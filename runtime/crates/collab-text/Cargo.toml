@@ -1,0 +1,32 @@
+[package]
+name = "collab-text"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Deterministic replicated text (RText) CRDT engine with marks, anchors, and inlines for Arca-9."
+keywords = ["crdt", "rtext", "text-editing", "collaboration", "arca9"]
+categories = ["data-structures", "text-processing"]
+
+[dependencies]
+collab-codec.workspace = true
+collab-types.workspace = true
+smallvec.workspace = true
+
+[features]
+# Counts every clone of a text state. Enabled only by collab-runtime's dev-dependencies, so
+# normal and release builds carry no counter.
+clone-instrumentation = []
+# Compiles the pairwise SPEC-005 reference order (`spec_order`) and the segment-index validator that
+# compares the index with it. Enabled only by the dev-only crate collab-text-oracle; a normal or
+# release build of a production crate carries neither.
+reference-order = []
+
+[dev-dependencies]
+collab-types.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "text"
+harness = false

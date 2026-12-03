@@ -1,0 +1,409 @@
+{
+  "schema_version": 1,
+  "inventory_date": "2026-09-20",
+  "campaign_capture_date_utc": "2026-08-03",
+  "purpose": "Preserve recoverable W2.6 evidence without executing a benchmark or manufacturing a final campaign classification.",
+  "recorded_campaign_decision": {
+    "verdict": "FAIL",
+    "source": "briefs/16-07-2026-scaleout-sprint.md: owner-directed execution closure dated 03-08-2026",
+    "basis": "The recorded owner decision says completed repetitions made the overall regression verdict irreversible; unfinished cs6 could not reverse it.",
+    "independently_reproduced_on_inventory_date": false
+  },
+  "evidence_status": "incomplete-final-provenance",
+  "new_performance_processes": 0,
+  "release_gate_satisfied": false,
+  "w26_closeout_status": "in-progress",
+  "missing": [
+    "Post-correction analyzer",
+    "Repeat captures and per-row final classification",
+    "Final campaign report tying the recorded regression verdict to the repeated evidence"
+  ],
+  "searched_locations": [
+    "Tracked repository evidence",
+    "Private local archive retained during development (excluded from public release)",
+    "Original ephemeral benchmark scratch directory (absent)"
+  ],
+  "available_source_archives": [
+    {
+      "name": "w26-initial-complete-pre-analyzer-correction-20260803.tar.gz",
+      "bytes": 7821546,
+      "sha256": "3c964fb056cd3e901e5ba59f90da99e4fb7c7388cf00bc80bed6471c9e23e8d6"
+    },
+    {
+      "name": "w26-partial-before-resume-20260802.tar.gz",
+      "bytes": 7660345,
+      "sha256": "7f60cdbeafad4b2d481cd0cb4c58b6d90a221c04d6d79c5b31be65a49049cd13"
+    }
+  ],
+  "curated_archive": {
+    "path": "docs/performance-runs/artifacts/2026-08-03-w26-initial-pre-correction-raw.tar.gz",
+    "bytes": 448201,
+    "sha256": "de8ab4464fff241a2560179446dbf7c1430f3d0656e6c20a4ecc2bfe6d912a9d",
+    "members": 1201,
+    "uncompressed_bytes": 5224778,
+    "manifest": "CURATION_MANIFEST.json",
+    "content": "Initial captures, per-process logs, completion markers, historical scripts, initial analysis, environment, preflight and lockfiles. All retained bytes unchanged; binaries and AppleDouble metadata excluded."
+  },
+  "provenance": {
+    "before_commit": "76ef9c8c1fe108e0f2d4686be25b119756ae7913",
+    "after_commit": "a1851f7e228822347be470108ee2717b62b3b2d1",
+    "host": "Apple M5 Max",
+    "arch": "arm64",
+    "compiler": "rustc 1.96.0 (ac68faa20 2026-05-25) (Homebrew), LLVM 22.1.6",
+    "protocol_deviation": "Both exact source commits were rebuilt together; these are not the lost original M1 Max binary artifacts.",
+    "binary_hashes_verified_against_archived_environment": {
+      "bin/arcanine-contract-bench-before": "abb22ce3d327ee72963b9a37912f89e0c24c3023f12c4c5ae103424883295122",
+      "bin/arcanine-d1-bench-after": "6450e65932cc6b954afe64d137b633371f9e2ad32b17b1468d0885ef76eef4eb",
+      "bin/arcanine-stress-after": "6a2168d69e86232f3fd3fc8dc2c7acd7472d033b7416da9ed3e0d4c4d0208a40",
+      "bin/arcanine-contract-bench-after": "155f7c01401b73e10315d866595c443e4c1955b0379c30cfa5f6781e651fa94c",
+      "bin/arcanine-d1-bench-before": "469d0b3ea89e9a75e0d839960be645a94c2741f25541db687b3907e1d3be8973",
+      "bin/arcanine-stress-before": "7d97b3d9e2aa1e47c3583cfac5aa6bc0d0e1fc241bbc8004ea3601a9314d2063"
+    },
+    "postgres": "not run",
+    "x86_64": "not run"
+  },
+  "initial_capture_inventory": {
+    "rows": 32,
+    "warmups": 64,
+    "measured_captures": 320,
+    "total_captures": 384,
+    "all_captures_report_valid": true,
+    "ratio_gate_arithmetic_checked": 179,
+    "archived_initial_states": {
+      "REPEAT_REQUIRED": 18,
+      "HARD_FAIL": 1,
+      "PASS": 13
+    }
+  },
+  "initial_analysis_limitations": [
+    "analysis-initial.json and analyze_w26.py explicitly predate the analyzer correction; their verdicts are historical diagnostics, not a new final classification.",
+    "The archived H10 HARD_FAIL reports varying snapshot_bytes for yrs. The harness uses Doc::new() and fingerprints encoded yrs state; this is not an ArcaNine canonical-state identity failure. No replacement H10 gate or retroactive PASS is introduced.",
+    "The original full-repeat data is not present in either recovered archive; initial ratios cannot establish a sustained regression under the frozen policy.",
+    "No multicore improvement, cross-architecture performance or B1 release claim is made."
+  ],
+  "rows": {
+    "H1": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H10": {
+      "archived_initial_state": "HARD_FAIL",
+      "archived_initial_invariants": {
+        "issues": [
+          "snapshot_bytes differs or is missing"
+        ],
+        "pass": false
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H11": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H2": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H3": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H4": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H5": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H6": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H7": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H8": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "H9": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c01-mem-r1-p1": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c02-mem-r1-p2": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c03-mem-r1-p4": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c04-mem-r1-p8": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c05-mem-r2-p1-sep": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c06-mem-r4-p1-sep": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c07-mem-r8-p1-sep": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c08-mem-r2-p1-shared": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c09-mem-r4-p1-shared": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c10-mem-r8-p1-shared": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c11-mem-r4-p4-sep": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c12-mem-r4-p4-shared": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c13-fs-r1-p1": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c14-fs-r4-p1-sep": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "c15-fs-r4-p1-shared": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "cs1-mem-1k": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "cs2-mem-10k": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "cs3-mem-50k": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "cs4-fs-1k": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "cs5-fs-10k": {
+      "archived_initial_state": "PASS",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    },
+    "cs6-fs-50k": {
+      "archived_initial_state": "REPEAT_REQUIRED",
+      "archived_initial_invariants": {
+        "issues": [],
+        "pass": true
+      },
+      "measured_captures": 10,
+      "warmup_captures": 2,
+      "completion_marker_present": true
+    }
+  },
+  "next_action": "Recover already-existing corrected analysis and repeat evidence if available; otherwise retain the provenance blocker. Do not repeat the campaign. New performance work requires a separately approved resource manifest and runner."
+}

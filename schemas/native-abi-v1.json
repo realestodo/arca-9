@@ -1,0 +1,1032 @@
+{
+  "schema": "arcanine.native-abi.v1",
+  "contract_id": "native-abi",
+  "version": {
+    "major": 1,
+    "minor": 2
+  },
+  "header": "runtime/crates/collab-ffi/include/arcanine_ffi.h",
+  "crate": "runtime/crates/collab-ffi",
+  "normative_refs": [
+    "adrs/0019-native-c-abi-v1-contract.md",
+    "adrs/0011-binding-boundary-encodings.md",
+    "specs/012-native-rendering-sdk.md",
+    "api/core.idl"
+  ],
+  "target_pointer_width_bits": 64,
+  "reference_targets": [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc"
+  ],
+  "opaque_handles": [
+    "ArcaRuntime",
+    "ArcaBufferOwner"
+  ],
+  "status_codes": [
+    { "code": 0, "c_macro": "ARCA_STATUS_OK", "name": "Ok", "message": "ok" },
+    { "code": 1, "c_macro": "ARCA_STATUS_NULL_POINTER", "name": "NullPointer", "message": "null pointer" },
+    { "code": 2, "c_macro": "ARCA_STATUS_INVALID_ID", "name": "InvalidId", "message": "invalid id" },
+    { "code": 3, "c_macro": "ARCA_STATUS_INVALID_UTF8", "name": "InvalidUtf8", "message": "invalid utf-8" },
+    { "code": 4, "c_macro": "ARCA_STATUS_RUNTIME_ERROR", "name": "RuntimeError", "message": "runtime error" },
+    { "code": 7, "c_macro": "ARCA_STATUS_INVALID_ARGUMENT", "name": "InvalidArgument", "message": "invalid argument" },
+    { "code": 8, "c_macro": "ARCA_STATUS_INVALID_RANGE", "name": "InvalidRange", "message": "invalid range or unknown target" },
+    { "code": 9, "c_macro": "ARCA_STATUS_INVALID_ANCHOR", "name": "InvalidAnchor", "message": "invalid anchor" },
+    { "code": 10, "c_macro": "ARCA_STATUS_PENDING_DEPENDENCIES", "name": "PendingDependencies", "message": "pending dependencies" },
+    { "code": 11, "c_macro": "ARCA_STATUS_UNSUPPORTED_UNDO", "name": "UnsupportedUndo", "message": "unsupported undo" },
+    { "code": 12, "c_macro": "ARCA_STATUS_STALE_TRANSACTION", "name": "StaleTransaction", "message": "stale transaction" },
+    { "code": 13, "c_macro": "ARCA_STATUS_UNKNOWN_TRANSACTION", "name": "UnknownTransaction", "message": "unknown transaction" },
+    { "code": 14, "c_macro": "ARCA_STATUS_EMPTY_TRANSACTION", "name": "EmptyTransaction", "message": "empty transaction" },
+    { "code": 15, "c_macro": "ARCA_STATUS_LIMIT_EXCEEDED", "name": "LimitExceeded", "message": "limit exceeded" },
+    { "code": 16, "c_macro": "ARCA_STATUS_ALLOCATION_FAILED", "name": "AllocationFailed", "message": "allocation failed" },
+    { "code": 17, "c_macro": "ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION", "name": "UnsupportedArtifactVersion", "message": "unsupported artifact version" },
+    { "code": 18, "c_macro": "ARCA_STATUS_INVALID_SNAPSHOT", "name": "InvalidSnapshot", "message": "invalid snapshot" },
+    { "code": 19, "c_macro": "ARCA_STATUS_CODEC_ERROR", "name": "CodecError", "message": "codec error" },
+    { "code": 20, "c_macro": "ARCA_STATUS_STRUCTURAL_ERROR", "name": "StructuralError", "message": "structural error" },
+    { "code": 21, "c_macro": "ARCA_STATUS_REVISION_MISMATCH", "name": "RevisionMismatch", "message": "revision mismatch" },
+    { "code": 22, "c_macro": "ARCA_STATUS_ACTOR_EXHAUSTED", "name": "ActorExhausted", "message": "actor sequence or revision exhausted" },
+    { "code": 23, "c_macro": "ARCA_STATUS_COMPONENT_KERNEL_ERROR", "name": "ComponentKernelError", "message": "component kernel error" },
+    { "code": 24, "c_macro": "ARCA_STATUS_INVALID_COMPONENT_PLACEMENT", "name": "InvalidComponentPlacement", "message": "invalid component placement" },
+    { "code": 25, "c_macro": "ARCA_STATUS_COMPONENT_TOMBSTONED", "name": "ComponentTombstoned", "message": "component tombstoned" },
+    { "code": 26, "c_macro": "ARCA_STATUS_AUTHORING_RECONCILIATION_REQUIRED", "name": "AuthoringReconciliationRequired", "message": "authoring reconciliation required" },
+    { "code": 27, "c_macro": "ARCA_STATUS_HANDLE_BUSY", "name": "HandleBusy", "message": "runtime handle is busy" },
+    { "code": 28, "c_macro": "ARCA_STATUS_HANDLE_POISONED", "name": "HandlePoisoned", "message": "runtime handle is poisoned" },
+    { "code": 255, "c_macro": "ARCA_STATUS_PANIC", "name": "Panic", "message": "panic across ffi boundary" }
+  ],
+  "unknown_status_fallbacks": {
+    "name": "UnknownStatus",
+    "message": "unknown status code"
+  },
+  "capability_flags": [
+    { "bit": 0, "mask": 1, "c_macro": "ARCA_CAP_CAUSAL_DATASET_REGISTERS" },
+    { "bit": 2, "mask": 4, "c_macro": "ARCA_CAP_PROJECTION_REVISIONS_V1" },
+    { "bit": 5, "mask": 32, "c_macro": "ARCA_CAP_COMPONENT_REGISTRY_ATTESTATION" },
+    { "bit": 6, "mask": 64, "c_macro": "ARCA_CAP_GENERIC_HOST_COMMANDS" },
+    { "bit": 7, "mask": 128, "c_macro": "ARCA_CAP_GENERIC_READS" }
+  ],
+  "constants": {
+    "artifact_versions": [
+      { "c_macro": "ARCA_PATCH_FORMAT_VERSION_V1", "c_type": "uint16_t", "value": 1 },
+      { "c_macro": "ARCA_TEXT_ANCHOR_VERSION_V1", "c_type": "uint16_t", "value": 1 },
+      { "c_macro": "ARCA_PATCH_BATCH_VERSION_V1", "c_type": "uint16_t", "value": 1 }
+    ],
+    "mark_boundary_modes": [
+      { "c_macro": "ARCA_MARK_BOUNDARY_FIXED", "c_type": "uint32_t", "value": 0 },
+      { "c_macro": "ARCA_MARK_BOUNDARY_EXPANDING", "c_type": "uint32_t", "value": 1 },
+      { "c_macro": "ARCA_MARK_BOUNDARY_EXPLICIT", "c_type": "uint32_t", "value": 2 }
+    ],
+    "anchor_associations": [
+      { "c_macro": "ARCA_ANCHOR_ASSOC_BEFORE_CONCURRENT", "c_type": "uint32_t", "value": 0 },
+      { "c_macro": "ARCA_ANCHOR_ASSOC_AFTER_CONCURRENT", "c_type": "uint32_t", "value": 1 }
+    ],
+    "command_kinds": [
+      { "c_macro": "ARCA_COMMAND_INSERT_TEXT", "c_type": "uint32_t", "value": 1 },
+      { "c_macro": "ARCA_COMMAND_DELETE_TEXT", "c_type": "uint32_t", "value": 2 },
+      { "c_macro": "ARCA_COMMAND_SET_MARK", "c_type": "uint32_t", "value": 3 },
+      { "c_macro": "ARCA_COMMAND_CLEAR_MARK", "c_type": "uint32_t", "value": 4 },
+      { "c_macro": "ARCA_COMMAND_CREATE_TEXT_COMMENT", "c_type": "uint32_t", "value": 5 }
+    ],
+    "batch_dispositions": [
+      { "c_macro": "ARCA_BATCH_DISPOSITION_IGNORED_OLD", "c_type": "uint8_t", "value": 0 },
+      { "c_macro": "ARCA_BATCH_DISPOSITION_APPLY", "c_type": "uint8_t", "value": 1 }
+    ]
+  },
+  "subcodes": {
+    "none": { "c_macro": "ARCA_SUBCODE_NONE", "c_type": "uint32_t", "value": 0 },
+    "groups": [
+      {
+        "parent_status": "ARCA_STATUS_INVALID_ID",
+        "parent_code": 2,
+        "header_comment": "Subcodes for ARCA_STATUS_INVALID_ID (2)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_ID_INVALID_LENGTH", "value": 0 },
+          { "c_macro": "ARCA_SUBCODE_ID_INVALID_HEX_LENGTH", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_ID_INVALID_HEX_CHARACTER", "value": 2 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_INVALID_RANGE",
+        "parent_code": 8,
+        "header_comment": "Subcodes for ARCA_STATUS_INVALID_RANGE (8)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_RANGE_INVALID_RANGE", "value": 0 },
+          { "c_macro": "ARCA_SUBCODE_RANGE_UNKNOWN_CHANGE", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_RANGE_UNKNOWN_ATOM", "value": 2 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_UNSUPPORTED_UNDO",
+        "parent_code": 11,
+        "header_comment": "Subcodes for ARCA_STATUS_UNSUPPORTED_UNDO (11)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_UNDO_GENERIC", "value": 0 },
+          { "c_macro": "ARCA_SUBCODE_UNDO_AVAILABLE", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_UNDO_DISABLED", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_UNDO_INVALID_METADATA", "value": 3 },
+          { "c_macro": "ARCA_SUBCODE_UNDO_UNSUPPORTED_OPERATIONS", "value": 4 },
+          { "c_macro": "ARCA_SUBCODE_UNDO_HISTORY_COMPACTED", "value": 5 },
+          { "c_macro": "ARCA_SUBCODE_UNDO_UNKNOWN_CHANGE", "value": 6 },
+          { "c_macro": "ARCA_SUBCODE_UNDO_NO_VISIBLE_EFFECT", "value": 7 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_STALE_TRANSACTION",
+        "parent_code": 12,
+        "header_comment": "Subcodes for ARCA_STATUS_STALE_TRANSACTION (12)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_STALE_TRANSACTION", "value": 0 },
+          { "c_macro": "ARCA_SUBCODE_STALE_PRECONDITION_FAILED", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_STALE_DOCUMENT_SEALED", "value": 2 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_EMPTY_TRANSACTION",
+        "parent_code": 14,
+        "header_comment": "Subcodes for ARCA_STATUS_EMPTY_TRANSACTION (14)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_EMPTY_OPERATIONS", "value": 0 },
+          { "c_macro": "ARCA_SUBCODE_EMPTY_INSERT_RUN", "value": 1 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_LIMIT_EXCEEDED",
+        "parent_code": 15,
+        "header_comment": "Subcodes for ARCA_STATUS_LIMIT_EXCEEDED (15)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_INPUT_BYTES", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_NESTING_DEPTH", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_TOTAL_VALUES", "value": 3 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_ARRAY_ENTRIES", "value": 4 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_MAP_ENTRIES", "value": 5 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_BYTE_STRING_BYTES", "value": 6 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_TEXT_STRING_BYTES", "value": 7 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CBOR_TOTAL_PAYLOAD_BYTES", "value": 8 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_CHANGE_BYTES", "value": 9 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_OPERATIONS_PER_CHANGE", "value": 10 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_DIRECT_DEPENDENCIES", "value": 11 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_METADATA_BYTES", "value": 12 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_INSERT_RUN_BYTES", "value": 13 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_DELETE_INTERVALS", "value": 14 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_PENDING_CHANGES", "value": 15 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_PENDING_BYTES", "value": 16 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_DEPENDENCY_FANOUT", "value": 17 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_FRONTIER_HEADS", "value": 18 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_SNAPSHOT_BYTES", "value": 19 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_LIVE_COMPONENTS", "value": 20 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_TOMBSTONED_COMPONENTS", "value": 21 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_COMPONENT_DEFINITIONS", "value": 22 },
+          { "c_macro": "ARCA_SUBCODE_LIMIT_SNAPSHOT_VALUES", "value": 23 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION",
+        "parent_code": 17,
+        "header_comment": "Subcodes for ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION (17)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_ARTIFACT_CHANGE_BODY", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_ARTIFACT_CANONICAL_STATE", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_ARTIFACT_SNAPSHOT_BLOB", "value": 3 },
+          { "c_macro": "ARCA_SUBCODE_ARTIFACT_SYNC_PROTOCOL_FRAME", "value": 4 },
+          { "c_macro": "ARCA_SUBCODE_ARTIFACT_PATCH_LIST", "value": 5 },
+          { "c_macro": "ARCA_SUBCODE_ARTIFACT_TEXT_ANCHOR", "value": 6 },
+          { "c_macro": "ARCA_SUBCODE_ARTIFACT_NATIVE_ABI", "value": 7 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_INVALID_SNAPSHOT",
+        "parent_code": 18,
+        "header_comment": "Subcodes for ARCA_STATUS_INVALID_SNAPSHOT (18)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_ACTOR_CLOCK", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_FRONTIER", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_CHANGE_IDENTITY_REUSE", "value": 3 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_QUARANTINE_OVERLAP", "value": 4 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_COMPONENT_IDENTITY", "value": 5 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_COMPONENT_KEY", "value": 6 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_TEXT_OWNERSHIP", "value": 7 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_COMPONENT_REFERENCE", "value": 8 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_DATASET_REFERENCE", "value": 9 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_VIEW_FIELD", "value": 10 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_ANCHOR", "value": 11 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_OPERATION_IDENTITY", "value": 12 },
+          { "c_macro": "ARCA_SUBCODE_SNAPSHOT_CANONICAL_CACHE", "value": 13 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_STRUCTURAL_ERROR",
+        "parent_code": 20,
+        "header_comment": "Subcodes for ARCA_STATUS_STRUCTURAL_ERROR (20)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_STRUCTURAL_GENERIC", "value": 0 },
+          { "c_macro": "ARCA_SUBCODE_STRUCTURAL_INVALID_ACTOR_SEQUENCE", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_STRUCTURAL_INVALID_OPERATION_INDEX", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_STRUCTURAL_ACTOR_FORK", "value": 3 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_REVISION_MISMATCH",
+        "parent_code": 21,
+        "header_comment": "Subcodes for ARCA_STATUS_REVISION_MISMATCH (21)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_REVISION_STALE_PROJECTION_REVISION", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_REVISION_PROJECTION_INSTANCE_MISMATCH", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_REVISION_RESYNC_DIFFERENT_INSTANCE", "value": 3 },
+          { "c_macro": "ARCA_SUBCODE_REVISION_RESYNC_UNSUPPORTED_VERSION", "value": 4 },
+          { "c_macro": "ARCA_SUBCODE_REVISION_RESYNC_INVALID_BATCH", "value": 5 },
+          { "c_macro": "ARCA_SUBCODE_REVISION_RESYNC_SEQUENCE_MISMATCH", "value": 6 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_ACTOR_EXHAUSTED",
+        "parent_code": 22,
+        "header_comment": "Subcodes for ARCA_STATUS_ACTOR_EXHAUSTED (22)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_EXHAUSTED_ACTOR_SEQUENCE", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_EXHAUSTED_REVISION", "value": 2 }
+        ]
+      },
+      {
+        "parent_status": "ARCA_STATUS_COMPONENT_KERNEL_ERROR",
+        "parent_code": 23,
+        "header_comment": "Subcodes for ARCA_STATUS_COMPONENT_KERNEL_ERROR (23) .. (25)",
+        "entries": [
+          { "c_macro": "ARCA_SUBCODE_KERNEL_COMPONENT_DEFINITION_CONFLICT", "value": 1 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_UNSUPPORTED_COMPONENT_VERSION", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_UNSUPPORTED_STATE_PROFILE", "value": 3 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_INVALID_DEFINITION", "value": 4 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_INVALID_ENVELOPE", "value": 5 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_OWNERSHIP_CONFLICT", "value": 6 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_INVALID_COMPONENT_REFERENCE", "value": 7 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_INVALID_PLACEMENT", "value": 8 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_COMPONENT_TOMBSTONED", "value": 9 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_MIGRATION_UNAVAILABLE", "value": 10 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_REGISTRY_MISMATCH", "value": 11 },
+          { "c_macro": "ARCA_SUBCODE_KERNEL_LIMIT_EXCEEDED", "value": 12 }
+        ]
+      }
+    ]
+  },
+  "structs": [
+    {
+      "name": "ArcaId16",
+      "size": 16,
+      "align": 1,
+      "copyable": true,
+      "fields": [
+        { "name": "bytes", "c_type": "uint8_t[16]", "offset": 0, "size": 16 }
+      ]
+    },
+    {
+      "name": "ArcaByteSlice",
+      "size": 16,
+      "align": 8,
+      "copyable": true,
+      "fields": [
+        { "name": "ptr", "c_type": "const uint8_t *", "offset": 0, "size": 8 },
+        { "name": "len", "c_type": "uint64_t", "offset": 8, "size": 8 }
+      ]
+    },
+    {
+      "name": "ArcaHash32",
+      "size": 32,
+      "align": 1,
+      "copyable": true,
+      "fields": [
+        { "name": "bytes", "c_type": "uint8_t[32]", "offset": 0, "size": 32 }
+      ]
+    },
+    {
+      "name": "ArcaAbiVersion",
+      "size": 4,
+      "align": 2,
+      "copyable": true,
+      "fields": [
+        { "name": "major", "c_type": "uint16_t", "offset": 0, "size": 2 },
+        { "name": "minor", "c_type": "uint16_t", "offset": 2, "size": 2 }
+      ]
+    },
+    {
+      "name": "ArcaAbiCapabilities",
+      "size": 40,
+      "align": 4,
+      "copyable": true,
+      "fields": [
+        { "name": "abi_version", "c_type": "ArcaAbiVersion", "offset": 0, "size": 4 },
+        { "name": "default_change_body_version", "c_type": "uint16_t", "offset": 4, "size": 2 },
+        { "name": "default_canonical_state_epoch", "c_type": "uint16_t", "offset": 6, "size": 2 },
+        { "name": "default_snapshot_format_version", "c_type": "uint16_t", "offset": 8, "size": 2 },
+        { "name": "default_protocol_version", "c_type": "uint16_t", "offset": 10, "size": 2 },
+        { "name": "patch_format_version", "c_type": "uint16_t", "offset": 12, "size": 2 },
+        { "name": "text_anchor_version", "c_type": "uint16_t", "offset": 14, "size": 2 },
+        { "name": "supported_change_body_mask", "c_type": "uint32_t", "offset": 16, "size": 4 },
+        { "name": "supported_state_epoch_mask", "c_type": "uint32_t", "offset": 20, "size": 4 },
+        { "name": "supported_snapshot_version_mask", "c_type": "uint32_t", "offset": 24, "size": 4 },
+        { "name": "supported_protocol_version_mask", "c_type": "uint32_t", "offset": 28, "size": 4 },
+        { "name": "capability_flags", "c_type": "uint32_t", "offset": 32, "size": 4 },
+        { "name": "reserved", "c_type": "uint32_t", "offset": 36, "size": 4 }
+      ]
+    },
+    {
+      "name": "ArcaAbiLayout",
+      "size": 8,
+      "align": 4,
+      "copyable": true,
+      "fields": [
+        { "name": "command_size", "c_type": "uint32_t", "offset": 0, "size": 4 },
+        { "name": "commit_result_size", "c_type": "uint32_t", "offset": 4, "size": 4 }
+      ]
+    },
+    {
+      "name": "ArcaErrorDetail",
+      "size": 32,
+      "align": 8,
+      "copyable": true,
+      "fields": [
+        { "name": "status", "c_type": "arca_status_t", "offset": 0, "size": 4 },
+        { "name": "subcode", "c_type": "uint32_t", "offset": 4, "size": 4 },
+        { "name": "primary_value", "c_type": "uint64_t", "offset": 8, "size": 8 },
+        { "name": "secondary_value", "c_type": "uint64_t", "offset": 16, "size": 8 },
+        { "name": "reserved", "c_type": "uint64_t", "offset": 24, "size": 8 }
+      ]
+    },
+    {
+      "name": "ArcaProjectionCursor",
+      "size": 24,
+      "align": 8,
+      "copyable": true,
+      "fields": [
+        { "name": "instance_id", "c_type": "ArcaId16", "offset": 0, "size": 16 },
+        { "name": "revision", "c_type": "uint64_t", "offset": 16, "size": 8 }
+      ]
+    },
+    {
+      "name": "ArcaCommand",
+      "size": 112,
+      "align": 8,
+      "copyable": true,
+      "fields": [
+        { "name": "kind", "c_type": "uint32_t", "offset": 0, "size": 4 },
+        { "name": "tag_u32", "c_type": "uint32_t", "offset": 4, "size": 4 },
+        { "name": "reserved_u32", "c_type": "uint32_t", "offset": 8, "size": 4 },
+        { "name": "primary_id", "c_type": "ArcaId16", "offset": 12, "size": 16 },
+        { "name": "start_index", "c_type": "uint64_t", "offset": 32, "size": 8 },
+        { "name": "end_index", "c_type": "uint64_t", "offset": 40, "size": 8 },
+        { "name": "str1_ptr", "c_type": "const uint8_t *", "offset": 48, "size": 8 },
+        { "name": "str1_len", "c_type": "uint64_t", "offset": 56, "size": 8 },
+        { "name": "str2_ptr", "c_type": "const uint8_t *", "offset": 64, "size": 8 },
+        { "name": "str2_len", "c_type": "uint64_t", "offset": 72, "size": 8 },
+        { "name": "str3_ptr", "c_type": "const uint8_t *", "offset": 80, "size": 8 },
+        { "name": "str3_len", "c_type": "uint64_t", "offset": 88, "size": 8 },
+        { "name": "bytes_ptr", "c_type": "const uint8_t *", "offset": 96, "size": 8 },
+        { "name": "bytes_len", "c_type": "uint64_t", "offset": 104, "size": 8 }
+      ]
+    },
+    {
+      "name": "ArcaByteBuffer",
+      "size": 24,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "ptr", "c_type": "const uint8_t *", "offset": 0, "size": 8 },
+        { "name": "len", "c_type": "uint64_t", "offset": 8, "size": 8 },
+        { "name": "owner", "c_type": "ArcaBufferOwner *", "offset": 16, "size": 8 }
+      ]
+    },
+    {
+      "name": "ArcaCommitResult",
+      "size": 144,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "change_id", "c_type": "ArcaHash32", "offset": 0, "size": 32 },
+        { "name": "state_hash", "c_type": "ArcaHash32", "offset": 32, "size": 32 },
+        { "name": "patch_format_version", "c_type": "uint16_t", "offset": 64, "size": 2 },
+        { "name": "reserved_u16", "c_type": "uint16_t[3]", "offset": 66, "size": 6 },
+        { "name": "outbound_change", "c_type": "ArcaByteBuffer", "offset": 72, "size": 24 },
+        { "name": "patch_list_cbor", "c_type": "ArcaByteBuffer", "offset": 96, "size": 24 },
+        { "name": "created_cbor", "c_type": "ArcaByteBuffer", "offset": 120, "size": 24 }
+      ]
+    },
+    {
+      "name": "ArcaApplyResult",
+      "size": 80,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "accepted_changes", "c_type": "uint64_t", "offset": 0, "size": 8 },
+        { "name": "pending_changes", "c_type": "uint64_t", "offset": 8, "size": 8 },
+        { "name": "state_hash", "c_type": "ArcaHash32", "offset": 16, "size": 32 },
+        { "name": "patch_format_version", "c_type": "uint16_t", "offset": 48, "size": 2 },
+        { "name": "reserved_u16", "c_type": "uint16_t[3]", "offset": 50, "size": 6 },
+        { "name": "patch_list_cbor", "c_type": "ArcaByteBuffer", "offset": 56, "size": 24 }
+      ]
+    },
+    {
+      "name": "ArcaSnapshotArtifact",
+      "size": 120,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "snapshot_format_version", "c_type": "uint16_t", "offset": 0, "size": 2 },
+        { "name": "canonical_state_epoch", "c_type": "uint16_t", "offset": 2, "size": 2 },
+        { "name": "reserved_u32", "c_type": "uint32_t", "offset": 4, "size": 4 },
+        { "name": "snapshot_blob_bytes", "c_type": "ArcaByteBuffer", "offset": 8, "size": 24 },
+        { "name": "snapshot_blob_hash", "c_type": "ArcaHash32", "offset": 32, "size": 32 },
+        { "name": "canonical_state_bytes", "c_type": "ArcaByteBuffer", "offset": 64, "size": 24 },
+        { "name": "kernel_state_hash", "c_type": "ArcaHash32", "offset": 88, "size": 32 }
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "name": "arca_abi_version",
+      "return_type": "ArcaAbiVersion",
+      "params": [],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_abi_check_version",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "expected_major", "c_type": "uint16_t" },
+        { "name": "minimum_minor", "c_type": "uint16_t" },
+        { "name": "out_actual", "c_type": "ArcaAbiVersion *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_abi_capabilities",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "out_capabilities", "c_type": "ArcaAbiCapabilities *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_abi_layout",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "out_layout", "c_type": "ArcaAbiLayout *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_status_message",
+      "return_type": "const char *",
+      "params": [
+        { "name": "status", "c_type": "arca_status_t" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_status_code_name",
+      "return_type": "const char *",
+      "params": [
+        { "name": "status", "c_type": "arca_status_t" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_last_thread_error",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "out_detail", "c_type": "ArcaErrorDetail *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_runtime_last_error",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_detail", "c_type": "ArcaErrorDetail *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_is_poisoned",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_poisoned", "c_type": "uint8_t *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_runtime_new",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "document_id", "c_type": "ArcaId16" },
+        { "name": "scope_id", "c_type": "ArcaId16" },
+        { "name": "actor_id", "c_type": "ArcaId16" },
+        { "name": "out_runtime", "c_type": "ArcaRuntime **" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_runtime_from_snapshot",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "snapshot_ptr", "c_type": "const uint8_t *" },
+        { "name": "snapshot_len", "c_type": "uint64_t" },
+        { "name": "actor_id", "c_type": "ArcaId16" },
+        { "name": "out_runtime", "c_type": "ArcaRuntime **" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_runtime_destroy",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "inout_runtime", "c_type": "ArcaRuntime **" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_free",
+      "return_type": "void",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_document_id",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_document_id", "c_type": "ArcaId16 *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_scope_id",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_scope_id", "c_type": "ArcaId16 *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_actor_id",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_actor_id", "c_type": "ArcaId16 *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_insert_text",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "text_id", "c_type": "ArcaId16" },
+        { "name": "index", "c_type": "uint64_t" },
+        { "name": "utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "utf8_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_delete_text",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "text_id", "c_type": "ArcaId16" },
+        { "name": "start_scalar", "c_type": "uint64_t" },
+        { "name": "end_scalar", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_set_mark",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "text_id", "c_type": "ArcaId16" },
+        { "name": "start_scalar", "c_type": "uint64_t" },
+        { "name": "end_scalar", "c_type": "uint64_t" },
+        { "name": "key_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "key_utf8_len", "c_type": "uint64_t" },
+        { "name": "value_cbor_ptr", "c_type": "const uint8_t *" },
+        { "name": "value_cbor_len", "c_type": "uint64_t" },
+        { "name": "boundary_mode", "c_type": "uint32_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_clear_mark",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "text_id", "c_type": "ArcaId16" },
+        { "name": "start_scalar", "c_type": "uint64_t" },
+        { "name": "end_scalar", "c_type": "uint64_t" },
+        { "name": "key_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "key_utf8_len", "c_type": "uint64_t" },
+        { "name": "boundary_mode", "c_type": "uint32_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_create_text_comment",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "text_id", "c_type": "ArcaId16" },
+        { "name": "start_scalar", "c_type": "uint64_t" },
+        { "name": "end_scalar", "c_type": "uint64_t" },
+        { "name": "body_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "body_utf8_len", "c_type": "uint64_t" },
+        { "name": "created_by_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "created_by_utf8_len", "c_type": "uint64_t" },
+        { "name": "quoted_context_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "quoted_context_utf8_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_begin_transaction",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "out_tx_handle", "c_type": "uint64_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_execute_command",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "tx_handle", "c_type": "uint64_t" },
+        { "name": "command", "c_type": "const ArcaCommand *" },
+        { "name": "out_patch_list_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_execute_host_command",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "tx_handle", "c_type": "uint64_t" },
+        { "name": "command_cbor_ptr", "c_type": "const uint8_t *" },
+        { "name": "command_cbor_len", "c_type": "uint64_t" },
+        { "name": "out_patch_list_cbor", "c_type": "ArcaByteBuffer *" },
+        { "name": "out_created_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_commit_transaction",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "tx_handle", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_abort_transaction",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "tx_handle", "c_type": "uint64_t" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_transact",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "commands_ptr", "c_type": "const ArcaCommand *" },
+        { "name": "commands_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_transact_host_command",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "command_cbor_ptr", "c_type": "const uint8_t *" },
+        { "name": "command_cbor_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_transact_projected_host_command",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "expected_cursor", "c_type": "ArcaProjectionCursor" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "command_cbor_ptr", "c_type": "const uint8_t *" },
+        { "name": "command_cbor_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" },
+        { "name": "out_patch_batch_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_undo_change",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "target_change_id", "c_type": "ArcaHash32" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_can_undo",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_can_undo", "c_type": "uint8_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_can_redo",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_can_redo", "c_type": "uint8_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_close_undo_group",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_undo",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "out_performed", "c_type": "uint8_t *" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_redo",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "out_performed", "c_type": "uint8_t *" },
+        { "name": "out_result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_anchor_at",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "text_id", "c_type": "ArcaId16" },
+        { "name": "scalar_index", "c_type": "uint64_t" },
+        { "name": "association", "c_type": "uint32_t" },
+        { "name": "out_anchor_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_resolve_anchor",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "anchor_cbor_ptr", "c_type": "const uint8_t *" },
+        { "name": "anchor_cbor_len", "c_type": "uint64_t" },
+        { "name": "out_scalar_index", "c_type": "uint64_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_resolve_comment_range",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "comment_id", "c_type": "ArcaId16" },
+        { "name": "out_start_scalar", "c_type": "uint64_t *" },
+        { "name": "out_end_scalar", "c_type": "uint64_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_text_block_order",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_component_ids", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_table_projection",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "view_id", "c_type": "ArcaId16" },
+        { "name": "out_projection_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_chart_projection",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "view_id", "c_type": "ArcaId16" },
+        { "name": "out_projection_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_apply_change",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "change_ptr", "c_type": "const uint8_t *" },
+        { "name": "change_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaApplyResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_apply_changes",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "changes_ptr", "c_type": "const ArcaByteSlice *" },
+        { "name": "changes_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaApplyResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_apply_changes_projected",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "changes_ptr", "c_type": "const ArcaByteSlice *" },
+        { "name": "changes_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaApplyResult *" },
+        { "name": "out_patch_batch_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_projection_cursor",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_cursor", "c_type": "ArcaProjectionCursor *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_projection_snapshot",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_cursor", "c_type": "ArcaProjectionCursor *" },
+        { "name": "out_artifact", "c_type": "ArcaSnapshotArtifact *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_validate_patch_batch",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "current_cursor", "c_type": "ArcaProjectionCursor" },
+        { "name": "patch_batch_cbor_ptr", "c_type": "const uint8_t *" },
+        { "name": "patch_batch_cbor_len", "c_type": "uint64_t" },
+        { "name": "out_next_cursor", "c_type": "ArcaProjectionCursor *" },
+        { "name": "out_disposition", "c_type": "uint8_t *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_runtime_visible_text",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "text_id", "c_type": "ArcaId16" },
+        { "name": "out_buffer", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_state_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_state_hash", "c_type": "ArcaHash32 *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_official_registry_sha256",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_hash", "c_type": "ArcaHash32 *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_state_profiles",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_profiles_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_registry_keys",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_keys_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_read",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "query_ptr", "c_type": "const uint8_t *" },
+        { "name": "query_len", "c_type": "uint64_t" },
+        { "name": "out_view_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_snapshot",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_artifact", "c_type": "ArcaSnapshotArtifact *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_buffer_free",
+      "return_type": "void",
+      "params": [
+        { "name": "buffer", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_commit_result_free",
+      "return_type": "void",
+      "params": [
+        { "name": "result", "c_type": "ArcaCommitResult *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_apply_result_free",
+      "return_type": "void",
+      "params": [
+        { "name": "result", "c_type": "ArcaApplyResult *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_snapshot_artifact_free",
+      "return_type": "void",
+      "params": [
+        { "name": "artifact", "c_type": "ArcaSnapshotArtifact *" }
+      ],
+      "acquires_handle_lock": false
+    }
+  ]
+}

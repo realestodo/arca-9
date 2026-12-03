@@ -1,0 +1,21 @@
+[package]
+name = "collab-debugger"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# Internal diagnostic and benchmark harness; never published to crates.io.
+publish = false
+
+[features]
+default = []
+yjs-bench = ["dep:yrs"]
+
+[dependencies]
+collab-history.workspace = true
+collab-provider.workspace = true
+collab-relay.workspace = true
+collab-runtime.workspace = true
+collab-snapshot.workspace = true
+collab-types.workspace = true
+yrs = { version = "0.27.2", optional = true }

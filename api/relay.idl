@@ -1,0 +1,155 @@
+// Language-neutral sketch of the current preview relay and WebSocket surface.
+// Protocol bytes are defined by schemas/wire-protocol.cddl, not this file.
+
+bytes Bytes;
+string Utf8;
+
+struct Id16 { Bytes value; }
+struct Id32 { Bytes value; }
+type DocumentId = Id16;
+type ScopeId = Id16;
+type ActorId = Id16;
+type ChangeId = Id32;
+type KernelStateHash = Id32;
+
+struct RelayRoomConfig {
+  u64 checked_recovery_page_limit;
+  u64 checked_snapshot_every_changes;
+  bool compact_after_snapshot;
+}
+
+struct AppendReceipt {
+  list<ChangeId> inserted_ids;
+  list<ChangeId> existing_ids;
+  u64 next_cursor;
+}
+
+struct SubmitChangesResult {
+  list<ChangeId> received_ids;
+  list<ChangeId> durable_ids;
+  list<ChangeId> existing_ids;
+  list<Bytes> fanout_changes;
+  AppendReceipt receipt;
+  KernelStateHash state_hash;
+  optional<SnapshotWriteOutcome> snapshot_write;
+}
+
+union SnapshotWriteOutcome {
+  Persisted { u64 generation; };
+  Lost {};
+  CompactionFailed { u64 generation; CollabError error; };
+  EncodeFailed { CollabError error; };
+  WriteFailed { ProviderError error; };
+}
+
+union RelayError {
+  InvalidConfig { Utf8 diagnostic; };
+  InvalidChange { CollabError error; };
+  WrongDocumentScope { ChangeId change_id; };
+  DuplicateChangeIdCollision { ChangeId change_id; };
+  SemanticRejected { ChangeId change_id; CollabError error; };
+  PendingDependencies { list<ChangeId> change_ids; };
+  RecoveryPendingDependencies { list<ChangeId> change_ids; };
+  Provider { ProviderError error; };
+}
+
+union WsRelayError {
+  ComponentRegistryMismatch { OfficialRegistrySha256 offered; OfficialRegistrySha256 required; };
+  UnsupportedStateProfile { list<Utf8> required; };
+  Codec { Utf8 diagnostic; };
+  Artifact { CollabError error; };
+  Protocol { Utf8 diagnostic; };
+  Relay { RelayError error; };
+  Transport { Utf8 diagnostic; };
+}
+
+// CollabError and ProviderError are the structured unions described by
+// core.idl and provider.idl. This file preserves them rather than flattening
+// them into sentinel codes or debug strings.
+
+enum FrameType {
+  ClientHello,
+  ServerHello,
+  ChangeBatch,
+  Ack,
+  Nack,
+  PresenceUpdate,
+  Ping,
+  Pong,
+  Close
+}
+
+enum NegotiatedArtifactKind {
+  ChangeBody,
+  CanonicalState,
+  SnapshotBlob
+}
+
+// SHA-256 of schemas/component-registry-official.json (ADR-0022 rule R-a and H1).
+type OfficialRegistrySha256 = Id32;
+opaque ComponentRegistry;
+
+union FramePayload {
+  ClientHello {
+    u64 max_frame_bytes; bool presence;
+    list<u16> change_body_versions;
+    list<u16> canonical_state_epochs;
+    list<u16> snapshot_blob_versions;
+    OfficialRegistrySha256 official_registry_sha256;
+    list<Utf8> state_profiles;
+  };
+  ServerHello {
+    u64 max_frame_bytes; bool presence;
+    u16 change_body_version;
+    u16 canonical_state_epoch;
+    u16 snapshot_blob_version;
+    KernelStateHash kernel_state_hash;
+    OfficialRegistrySha256 official_registry_sha256;
+    list<Utf8> state_profiles;
+  };
+  ChangeBatch { list<Bytes> canonical_changes; };
+  Ack { list<ChangeId> durable_ids; list<ChangeId> existing_ids; };
+  Nack {
+    Utf8 code; Utf8 diagnostic;
+    optional<NegotiatedArtifactKind> artifact;
+    list<u16> offered_versions; list<u16> supported_versions;
+    list<Utf8> required_state_profiles;
+    optional<OfficialRegistrySha256> required_official_registry;
+  };
+  PresenceUpdate { u64 sequence; Bytes body; };
+  Ping {};
+  Pong {};
+  Close {};
+}
+
+struct WireFrame {
+  u16 protocol_version;
+  FrameType frame_type;
+  ActorId session_id;
+  DocumentId document_id;
+  optional<ScopeId> scope_id;
+  optional<u64> request_id;
+  FramePayload payload;
+  optional<Bytes> checksum;
+}
+
+interface RelayRoom {
+  // recover adopts the component registry pinned by the persisted snapshot,
+  // or the official registry for an empty room. recover_with_component_registry
+  // requires the caller's expected official registry SHA-256 (ADR-0022 rule R-a).
+  OfficialRegistrySha256 component_registry_identity();
+  SubmitChangesResult submit_changes(list<Bytes> canonical_changes);
+  DocumentId document_id();
+  ScopeId scope_id();
+  optional<u64> recovered_cursor();
+}
+
+interface WebSocketRelay {
+  // Sessions use sync-protocol-frame 4 with the artifact tuple (2,4,4) and
+  // the room's official registry SHA-256 and state profiles (ADR-0022 decision 7).
+  // Any other protocol version is rejected at decode.
+  void handle_socket(Bytes websocket_transport_handle);
+}
+
+// Authentication, authorization, multi-room routing, snapshot transfer and
+// resume are future protocol surfaces and are intentionally absent here.

@@ -1,0 +1,181 @@
+{
+  "format_version": 1,
+  "kind": "connector-digest-golden-vectors",
+  "note": "The 29 F1 connector digests (id, kind, visibleText, stateHashHex) pinned for every surface: Rust, C ABI, Rust WASM, TypeScript (Node CJS, Browser ESM, Web Worker), React, and SwiftUI. Each value is a cross-surface agreement pin produced by the Rust reference implementation and asserted by value on every surface. Independent verification of the text-v1 and replication-v1 entries arrives with the RText reference (RM4.7); the binary-v1 entries await the command, transaction, anchor, and undo replays (RM4.2 and RM4.7). Tests must never rewrite this file; change it only through a reviewed regeneration recorded in the brief.",
+  "digests": [
+    {
+      "id": "concurrent-runs-same-gap",
+      "kind": "text-v1",
+      "visibleText": "milk apples oranges",
+      "stateHashHex": "54b603a81e48e0cadc06b1442c3544ec7c0ebb112d05fa8b13975c1025a6174d"
+    },
+    {
+      "id": "three-concurrent-runs-all-permutations",
+      "kind": "text-v1",
+      "visibleText": "AAABBBCCC",
+      "stateHashHex": "b19b0023d5bd4b2d71c4b979bc9168a2aa4565c128166873d94de158dc3f3798"
+    },
+    {
+      "id": "delete-observed-atom-insert-after-deleted-origin",
+      "kind": "text-v1",
+      "visibleText": "aXc",
+      "stateHashHex": "41eae28795cf46e4f2acd1ead70c8cbe77fe8abca970930a16e00bdcfc563534"
+    },
+    {
+      "id": "delete-range-does-not-capture-concurrent-insert",
+      "kind": "text-v1",
+      "visibleText": "aXd",
+      "stateHashHex": "9a1a79e5283c61ac623c553d1c7236779420539f28a9aa72191f26f6f16d8ef2"
+    },
+    {
+      "id": "anchor-association-at-same-gap",
+      "kind": "text-v1",
+      "visibleText": "aXb",
+      "stateHashHex": "22c67f843f54f3b02adcbe7f238b863a2f6cae8479a58847040f4927b2ff848e"
+    },
+    {
+      "id": "fixed-mark-boundaries",
+      "kind": "text-v1",
+      "visibleText": "LabR",
+      "stateHashHex": "8b34c14cf53df1ecf1d4934513b806f8dc3df49ccf3eacf3454c2de6dddae444"
+    },
+    {
+      "id": "expanding-mark-boundaries",
+      "kind": "text-v1",
+      "visibleText": "LabR",
+      "stateHashHex": "0f0281cf4ae02c23ac0e319a361e9a81be6d74838b2adf520075b2eec2621364"
+    },
+    {
+      "id": "unicode-index-conversion",
+      "kind": "text-v1",
+      "visibleText": "A😀é",
+      "stateHashHex": "754bd3d2c48103b5207edc1c02de5651a51f8ff14653f73cd4c83ec5f8b543c8"
+    },
+    {
+      "id": "duplicate-delivery-idempotence",
+      "kind": "text-v1",
+      "visibleText": "ab",
+      "stateHashHex": "e1de37a74247aa515e75104af16703e0b7764f6e4bf99dece1c9216a86c050b2"
+    },
+    {
+      "id": "child-before-parent",
+      "kind": "replication-v1",
+      "visibleText": "a1a2",
+      "stateHashHex": "87acc1e3c8c2d9075cfa583754c1248b90d502e88817c15f16831a8ff3996243"
+    },
+    {
+      "id": "duplicate-change",
+      "kind": "replication-v1",
+      "visibleText": "a1",
+      "stateHashHex": "d89a7eaa1cf709f20f54f0161f79555b4b1f38a520f904d3be560770ab7a6716"
+    },
+    {
+      "id": "actor-fork-deterministic-winner",
+      "kind": "replication-v1",
+      "visibleText": "fork-beta",
+      "stateHashHex": "15cae94c14f1e922756c29ffdd9fe8016b8e72c2f694a20bb1cbd03be2dbb74f"
+    },
+    {
+      "id": "three-concurrent-change-permutations",
+      "kind": "replication-v1",
+      "visibleText": "a1b1c1",
+      "stateHashHex": "3880cc48495c776875a736c305e98e918c6b5e525c9b1d00a37746d76a2e1e58"
+    },
+    {
+      "id": "merge-barrier-collapses-frontier",
+      "kind": "replication-v1",
+      "visibleText": "a1b1c1!",
+      "stateHashHex": "b4b2b33199e9dfd146b5d764f998860bac598a98558b4e0961ae7d0dd8e631c1"
+    },
+    {
+      "id": "empty-runtime",
+      "kind": "binary-v1-snapshot",
+      "visibleText": "",
+      "stateHashHex": "c6a795e00194606b9fb9ed77f750a404bc9dd56032786332eecbf358d4e0ce9d"
+    },
+    {
+      "id": "populated-authoring",
+      "kind": "binary-v1-snapshot",
+      "visibleText": "XYcd",
+      "stateHashHex": "c803cced651d7478d5ac2faec3fbd1cce33d120b3dde87c195ac7ada2b182ebb"
+    },
+    {
+      "id": "insert-text",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋✨beta",
+      "stateHashHex": "d60b0eac22832b2c1233e7a2116c7a8469ab6d05daf712a18c032093e78c4990"
+    },
+    {
+      "id": "delete-text",
+      "kind": "binary-v1-command",
+      "visibleText": "alphaeta",
+      "stateHashHex": "5d588d9fd6aaffd1a32324fff0fa1aed8687cc1179c7049334389aa14b192fa7"
+    },
+    {
+      "id": "set-mark",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "aecd036a9e219e9437af28dce11051e655810897cdae7cee2d9e851e0612cea7"
+    },
+    {
+      "id": "clear-mark",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "c2dacf7ddef9b31eb76d1d53401dcce7f3bbe4488454edb2948e5d4cc4276246"
+    },
+    {
+      "id": "create-text-comment",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "bed451e7fcbc44915311821dbd592deea3e245bb1caeb3a66e5e8b7def0d9d77"
+    },
+    {
+      "id": "create-text-block",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "973e279457d379a5581fa437cb550e66df01f059d0a52aa9a1ee93f35a201690"
+    },
+    {
+      "id": "create-dataset",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "2faf2cb823166bbee41305cde7effb35b16dcc9ea6ac838fe45c01654f9d3d27"
+    },
+    {
+      "id": "set-dataset-cell",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "4d5f0457b8c23e70980fde38ac8b28cb9122528e4794cdaee3cede059b0e48ea"
+    },
+    {
+      "id": "create-table-view",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "21e07754f864dff4248026cb57145f6dbd5ebc03163ad54e87a7fbad5c27e65e"
+    },
+    {
+      "id": "create-chart-view",
+      "kind": "binary-v1-command",
+      "visibleText": "alpha👋beta",
+      "stateHashHex": "da78d5a835cdcb2b29dfe9874ff71b5134d42f1b5d32364e54b3d9fd6588f832"
+    },
+    {
+      "id": "multi-command-with-failed-step-and-abort-v1",
+      "kind": "binary-v1-transaction",
+      "visibleText": "Hi🌍!?",
+      "stateHashHex": "b9e256645fd38c47868b0917e869c06a2a3f84a45f64abe4d874002b9fafff54"
+    },
+    {
+      "id": "text-anchor-v1-concurrent-edits",
+      "kind": "binary-v1-anchor",
+      "visibleText": "👋XYcd",
+      "stateHashHex": "7a7c9ad7efc30cf349fa39b8ae3a841baa9b67d0248f84e35134854a69dcc542"
+    },
+    {
+      "id": "selective-insertion-undo-and-rejections-v1",
+      "kind": "binary-v1-undo",
+      "visibleText": "Hello",
+      "stateHashHex": "d7ce52b206f7a251a724c4ac2077e8db13e49d87a6ebdd59ee4f8d21f3ed0a01"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+[package]
+name = "collab-authoring"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Crash-safe local authoring sessions, outbox journals, and reconnect reconciliation for Arca-9."
+keywords = ["crdt", "offline-first", "journal", "collaboration", "arca9"]
+categories = ["data-structures"]
+
+[dependencies]
+collab-codec.workspace = true
+collab-history.workspace = true
+collab-runtime.workspace = true
+collab-types.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+collab-snapshot.workspace = true
+serde_json.workspace = true

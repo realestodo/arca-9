@@ -1,0 +1,70 @@
+{
+  "name": "@arca9/react",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "description": "React connector and 24-block library for the Arca-9 collaborative document runtime.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "module": "dist/browser.mjs",
+  "browser": "dist/browser.mjs",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/browser.mjs",
+      "import": "./dist/browser.mjs",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./browser": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/browser.mjs",
+      "default": "./dist/browser.mjs"
+    },
+    "./client": {
+      "types": "./dist/thin_client.d.ts",
+      "browser": "./dist/thin_client.mjs",
+      "import": "./dist/thin_client.mjs",
+      "require": "./dist/thin_client.js",
+      "default": "./dist/thin_client.js"
+    },
+    "./blocks": {
+      "types": "./dist/blocks/index.d.ts",
+      "browser": "./dist/blocks.bundle.mjs",
+      "import": "./dist/blocks.bundle.mjs",
+      "require": "./dist/blocks/index.js",
+      "default": "./dist/blocks/index.js"
+    }
+  },
+  "scripts": {
+    "prepare:typescript": "cd ../typescript && npm run build",
+    "build:bundle": "node scripts/build_browser_bundle.mjs",
+    "build": "npm run prepare:typescript && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && npm run build:bundle",
+    "build:test": "tsc -p tsconfig.test.json",
+    "test": "npm run build && npm run build:test && node --test out/index.test.js out/blocks.*.test.js"
+  },
+  "dependencies": {
+    "@arca9/collab": "file:../typescript"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^28.0.3",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "jsdom": "^29.1.1",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "typescript": "^6.0.3"
+  }
+}

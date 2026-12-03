@@ -1,0 +1,43 @@
+[package]
+name = "collab-snapshot"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Canonical block-kernel snapshots, state hashing, and component registry admission for Arca-9."
+keywords = ["crdt", "snapshot", "collaboration", "hashing", "arca9"]
+categories = ["data-structures", "encoding"]
+
+[dependencies]
+collab-codec.workspace = true
+collab-history.workspace = true
+collab-text.workspace = true
+collab-types.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+
+[features]
+# Test-support counters of the commit, undo, and apply paths (RM4.6 P3): entry clones, outer-map copies,
+# full validations, whole-state derivations, and history-wide causal builds. Forwards to the counter of
+# collab-text. Enabled only by collab-runtime's dev-dependencies, so normal and release builds carry no
+# counter.
+clone-instrumentation = ["collab-text/clone-instrumentation"]
+# Lets a test lower the budgets of ADR-0022 decision 8.5 on its thread (`kernel::budget_override`), so a
+# budget is reachable by a small state. Enabled only by the dev-dependencies of the crates that test the
+# budgets; normal and release builds carry no override.
+test-budgets = []
+
+[build-dependencies]
+sha2.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+collab-history.workspace = true
+collab-text.workspace = true
+collab-types.workspace = true
+
+[[bench]]
+name = "snapshot_hash"
+harness = false

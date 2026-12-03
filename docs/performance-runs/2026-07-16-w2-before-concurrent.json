@@ -1,0 +1,552 @@
+{
+  "campaign": "w2-before-concurrent-coldstart",
+  "date": "2026-07-16",
+  "purpose": "Frozen BEFORE for the S0/W2 scale-out sprint: additive rooms x producers x provider concurrent rows and cold-start/late-joiner rows captured at the pre-W2 instrumentation commit, per briefs/16-07-2026-scaleout-sprint.md. W2.6 gates are computed on interleaved same-session ABBA pairs against the frozen binaries below; this standalone capture is the pre-registered anchor, the row-viability proof, and the deterministic identity record.",
+  "source": {
+    "commit": "76ef9c8c1fe108e0f2d4686be25b119756ae7913",
+    "note": "Last pre-W2 change: runtime library crates are untouched since the merged PR 1 state (4b952cf); only the collab-debugger harness and briefs differ."
+  },
+  "binaries": {
+    "root": "archived release binaries (see sha256 digests below)",
+    "sha256": {
+      "arcanine-stress": "8babc95064f05be639815964795f3b8e3447ec99c5c5e876f5f60223ccf64705",
+      "arcanine-contract-bench": "2936edf9728394b48130c8ac3b8d5b41939828cf6aea667488eab8bb73f953ab",
+      "arcanine-d1-bench": "f4ab230ebccb63c965a26f6c49bdb571e16de53025490c9f4bc9ca4ef220e239"
+    },
+    "byte_identity": "arcanine-contract-bench and arcanine-d1-bench are byte-identical to the D1 candidate-live binaries recorded in docs/performance-runs/2026-07-16-d1-formal-live-campaign.json, so H1/H2 and the focused D1 rows remain directly comparable; only arcanine-stress changed (new scenarios).",
+    "toolchain": "rustc/cargo 1.96.0 (Homebrew), locked workspace, release profile (opt-level 3, thin LTO, codegen-units 1)"
+  },
+  "environment": {
+    "host": "Apple M1 Max, 10 cores, 32 GiB, macOS, aarch64-apple-darwin",
+    "policy": "Owner 13-07-2026 shared-host mandate: normal workload, no isolation, AC power at 100 percent, per-run host/process state in *.host.log, no outlier removal",
+    "load_average_at_launch": 17.84
+  },
+  "protocol": {
+    "iterations": "one discarded warm-up then three measured processes per row, 5 s between iterations, 20 s between rows (run_w2_before.sh, retained beside the raw outputs)",
+    "concurrent_rows": "arcanine-stress relay-concurrent, 1000 changes per producer, seed 42, chunk 32, snapshot samples 16; measured operation is room submit only (lock-inclusive, start barrier, fan-out application excluded); ops_sec aggregates all rooms",
+    "cold_rows": "arcanine-stress cold-start, seed 42, chunk 32, 3 recover/joiner samples per process through per-sample provider instances after a one-time batched history build (build_batch 256)",
+    "gates": "Pre-registered in briefs/16-07-2026-scaleout-sprint.md BEFORE this capture: AFTER/BEFORE median aggregate throughput >= 0.95, submit p50 <= 1.05, p95 <= 1.10, p99 informational under pairwise log-ratio dispersion, five-run repeat rule; cold rows recover/joiner p50 <= 1.05; between-room claim criterion: rooms=4 separate >= 2.0x rooms=1",
+    "postgres": "Postgres rows intentionally absent: no local scratch service at capture time. The frozen binary supports them behind ARCANINE_TEST_DATABASE_URL; any future postgres row set must reset the scratch database between same-seed invocations and pair BEFORE/AFTER interleaved against one service instance.",
+    "h1_h11": "Historical H1-H11 rows are not re-captured standalone here; W2.6 runs them as interleaved ABBA pairs using the frozen binaries above (the D1-proven control for the +/-15 percent cross-day power-state variance)."
+  },
+  "headline_observations": {
+    "in_room_contention": "Producers per room strictly reduce aggregate throughput today (2431 -> 1463 -> 735 -> 326 ops/s at 1/2/4/8 producers, one memory room): per-room mutation is contractually serial and each submit clones the whole DocumentRuntime (W2.2 target).",
+    "between_room_scaling": "Separate memory providers: 1/2/4/8 rooms reach 2431 / 3493 / 6169 / 9949 ops/s = 1.44x / 2.54x / 4.09x versus one room (72/63/51 percent efficiency). The pre-registered rooms=4 >= 2.0x criterion is met by the BEFORE itself; the honest W2.6 claim is therefore an improvement claim over these numbers, phrased strictly as between-room scaling.",
+    "shared_provider_cost": "Sharing one MemoryProvider across rooms costs about 1-6 percent today (3536/5767/9454 at 2/4/8 rooms versus 3493/6169/9949 separate): the global provider mutex is not yet the bottleneck because the whole-runtime clone dominates submit.",
+    "filesystem_rows": "fsync-bound at 54-70 ops/s; four rooms lift aggregate throughput only to about 65-69 ops/s.",
+    "cold_start_growth": "Memory recover p50 grows superlinearly with history: 38.1 ms at 1k, 1872 ms at 10k, 51771 ms at 50k (about 49x for 10x and 1359x for 50x); the joiner tracks it (38 / 1923 / 53564 ms) and replays the full log because no snapshot records exist in the BEFORE (W2.3/W2.4 target). Filesystem rows track memory within noise (replay CPU dominates re-hydration IO).",
+    "determinism": "Every row produced identical canonical identities across all four processes, and per-room hashes are identical across provider sharing modes, provider backends, and room-count variations (room 0 hash is independent of the rooms axis)."
+  },
+  "rows": {
+    "c01-mem-r1-p1": {
+      "ops_sec": {
+        "median": 2431.14,
+        "all": [
+          2230.22,
+          2431.14,
+          2431.25
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.414,
+        "p95_median": 0.792,
+        "p99_median": 0.918,
+        "samples_per_process": 1000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e"
+      ]
+    },
+    "c02-mem-r1-p2": {
+      "ops_sec": {
+        "median": 1462.53,
+        "all": [
+          1239.74,
+          1462.53,
+          1474.08
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.655,
+        "p95_median": 1.357,
+        "p99_median": 1.572,
+        "samples_per_process": 2000
+      },
+      "snapshot_bytes": 366689,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "4524cd5c8b108efafd48c2d5bc25793267f1124294338a45ea72fbeda55f1bd0"
+      ]
+    },
+    "c03-mem-r1-p4": {
+      "ops_sec": {
+        "median": 734.73,
+        "all": [
+          734.73,
+          735.84,
+          716.99
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 1.262,
+        "p95_median": 2.821,
+        "p99_median": 3.514,
+        "samples_per_process": 4000
+      },
+      "snapshot_bytes": 733117,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "0c285592a0c9cd72234ef9345e2b920305c646c911a421ca1c2408f364306b31"
+      ]
+    },
+    "c04-mem-r1-p8": {
+      "ops_sec": {
+        "median": 326.19,
+        "all": [
+          344.65,
+          326.19,
+          322.67
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 2.754,
+        "p95_median": 6.141,
+        "p99_median": 6.97,
+        "samples_per_process": 8000
+      },
+      "snapshot_bytes": 1465973,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "32a726db5b433a97097015af4edf29305c87136f52f2afe40798656a8a1f08e3"
+      ]
+    },
+    "c05-mem-r2-p1-sep": {
+      "ops_sec": {
+        "median": 3493.21,
+        "all": [
+          3387.17,
+          3556.45,
+          3493.21
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.573,
+        "p95_median": 1.11,
+        "p99_median": 1.363,
+        "samples_per_process": 2000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd"
+      ]
+    },
+    "c06-mem-r4-p1-sep": {
+      "ops_sec": {
+        "median": 6169.22,
+        "all": [
+          5704.02,
+          6206.03,
+          6169.22
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.618,
+        "p95_median": 1.239,
+        "p99_median": 1.527,
+        "samples_per_process": 4000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd",
+        "90b12ee052e6833fc4752a468ac703f7bc4f7a55a17b0ad319690a012c6dd9d3",
+        "80a15fd9e07f6dd4ea0ffc5d08865d177e14ddafb46b7f6d2b990c16d5a6fe65"
+      ]
+    },
+    "c07-mem-r8-p1-sep": {
+      "ops_sec": {
+        "median": 9948.77,
+        "all": [
+          9415.64,
+          9948.77,
+          9993.66
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.744,
+        "p95_median": 1.589,
+        "p99_median": 2.137,
+        "samples_per_process": 8000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd",
+        "90b12ee052e6833fc4752a468ac703f7bc4f7a55a17b0ad319690a012c6dd9d3",
+        "80a15fd9e07f6dd4ea0ffc5d08865d177e14ddafb46b7f6d2b990c16d5a6fe65",
+        "b9ba14993d3d41c7f0d5a5e121c075994fca120e2d1b2794b116fd288133db39",
+        "7e35ab63f561fb466e48bd50b8acdf0a85429e6fc1fc108332e7f14330053a39",
+        "49a00a852fe8f2412b5475cda14aca4629c5172faef8bf6c5987cf550911ac9e",
+        "38d18f50240e40202d893f47d570e2c6b9313482bff01e27ccfec7b5e1006348"
+      ]
+    },
+    "c08-mem-r2-p1-shared": {
+      "ops_sec": {
+        "median": 3536.21,
+        "all": [
+          3652.39,
+          3536.21,
+          3332.77
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.548,
+        "p95_median": 1.091,
+        "p99_median": 1.268,
+        "samples_per_process": 2000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd"
+      ]
+    },
+    "c09-mem-r4-p1-shared": {
+      "ops_sec": {
+        "median": 5767.31,
+        "all": [
+          6039.69,
+          5445.58,
+          5767.31
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.647,
+        "p95_median": 1.333,
+        "p99_median": 1.844,
+        "samples_per_process": 4000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd",
+        "90b12ee052e6833fc4752a468ac703f7bc4f7a55a17b0ad319690a012c6dd9d3",
+        "80a15fd9e07f6dd4ea0ffc5d08865d177e14ddafb46b7f6d2b990c16d5a6fe65"
+      ]
+    },
+    "c10-mem-r8-p1-shared": {
+      "ops_sec": {
+        "median": 9453.71,
+        "all": [
+          9453.71,
+          9609.46,
+          8900.12
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 0.764,
+        "p95_median": 1.696,
+        "p99_median": 2.389,
+        "samples_per_process": 8000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd",
+        "90b12ee052e6833fc4752a468ac703f7bc4f7a55a17b0ad319690a012c6dd9d3",
+        "80a15fd9e07f6dd4ea0ffc5d08865d177e14ddafb46b7f6d2b990c16d5a6fe65",
+        "b9ba14993d3d41c7f0d5a5e121c075994fca120e2d1b2794b116fd288133db39",
+        "7e35ab63f561fb466e48bd50b8acdf0a85429e6fc1fc108332e7f14330053a39",
+        "49a00a852fe8f2412b5475cda14aca4629c5172faef8bf6c5987cf550911ac9e",
+        "38d18f50240e40202d893f47d570e2c6b9313482bff01e27ccfec7b5e1006348"
+      ]
+    },
+    "c11-mem-r4-p4-sep": {
+      "ops_sec": {
+        "median": 2057.19,
+        "all": [
+          2057.19,
+          2046.7,
+          2144.56
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 1.795,
+        "p95_median": 3.775,
+        "p99_median": 5.546,
+        "samples_per_process": 16000
+      },
+      "snapshot_bytes": 733117,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "0c285592a0c9cd72234ef9345e2b920305c646c911a421ca1c2408f364306b31",
+        "c92aeddd78a95a06dbe38bce3f8bac564772f94d648e8021501fb9ffe0bcd924",
+        "555f1ffcf37cc0a61bd45d50b7393a1bf57e09d11371ca99bf35cfc46c3ca222",
+        "1a2a921cdb8f27edf1de4a55588dba9eb11d768cde292f8105569e573fb91f8c"
+      ]
+    },
+    "c12-mem-r4-p4-shared": {
+      "ops_sec": {
+        "median": 2060.69,
+        "all": [
+          1837.21,
+          2077.35,
+          2060.69
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 1.931,
+        "p95_median": 3.726,
+        "p99_median": 5.256,
+        "samples_per_process": 16000
+      },
+      "snapshot_bytes": 733117,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "0c285592a0c9cd72234ef9345e2b920305c646c911a421ca1c2408f364306b31",
+        "c92aeddd78a95a06dbe38bce3f8bac564772f94d648e8021501fb9ffe0bcd924",
+        "555f1ffcf37cc0a61bd45d50b7393a1bf57e09d11371ca99bf35cfc46c3ca222",
+        "1a2a921cdb8f27edf1de4a55588dba9eb11d768cde292f8105569e573fb91f8c"
+      ]
+    },
+    "c13-fs-r1-p1": {
+      "ops_sec": {
+        "median": 54.18,
+        "all": [
+          54.18,
+          51.97,
+          55.91
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 17.533,
+        "p95_median": 23.4,
+        "p99_median": 28.628,
+        "samples_per_process": 1000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e"
+      ]
+    },
+    "c14-fs-r4-p1-sep": {
+      "ops_sec": {
+        "median": 65.45,
+        "all": [
+          65.45,
+          64.61,
+          67.64
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 59.136,
+        "p95_median": 88.095,
+        "p99_median": 118.936,
+        "samples_per_process": 4000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd",
+        "90b12ee052e6833fc4752a468ac703f7bc4f7a55a17b0ad319690a012c6dd9d3",
+        "80a15fd9e07f6dd4ea0ffc5d08865d177e14ddafb46b7f6d2b990c16d5a6fe65"
+      ]
+    },
+    "c15-fs-r4-p1-shared": {
+      "ops_sec": {
+        "median": 69.41,
+        "all": [
+          69.95,
+          69.41,
+          67.58
+        ]
+      },
+      "submit_latency_ms": {
+        "p50_median": 56.337,
+        "p95_median": 78.832,
+        "p99_median": 91.26,
+        "samples_per_process": 4000
+      },
+      "snapshot_bytes": 183475,
+      "identities_stable_across_all_four_processes": true,
+      "room_state_hashes": [
+        "41811cc0cafa3ed854a1f00ed26b5486fc97839e1d46787b0a03b343ff62189e",
+        "41835170ed75caa98a1ed7860561b46798b864570f6514b1b45bb06e517cfdfd",
+        "90b12ee052e6833fc4752a468ac703f7bc4f7a55a17b0ad319690a012c6dd9d3",
+        "80a15fd9e07f6dd4ea0ffc5d08865d177e14ddafb46b7f6d2b990c16d5a6fe65"
+      ]
+    },
+    "cs1-mem-1k": {
+      "ops_sec": {
+        "median": 0.0,
+        "all": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "recover_latency_ms": {
+        "p50_median": 38.135,
+        "p95_median": 38.714,
+        "p99_median": 38.714,
+        "samples_per_process": 3
+      },
+      "joiner_latency_ms": {
+        "p50_median": 38.042,
+        "p95_median": 38.054,
+        "p99_median": 38.054,
+        "samples_per_process": 3
+      },
+      "build_ms_median": 47.993,
+      "joiner_replayed_changes": 1000,
+      "snapshot_bytes": 206671,
+      "identities_stable_across_all_four_processes": true
+    },
+    "cs2-mem-10k": {
+      "ops_sec": {
+        "median": 0.0,
+        "all": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "recover_latency_ms": {
+        "p50_median": 1871.986,
+        "p95_median": 1889.215,
+        "p99_median": 1889.215,
+        "samples_per_process": 3
+      },
+      "joiner_latency_ms": {
+        "p50_median": 1923.291,
+        "p95_median": 1956.345,
+        "p99_median": 1956.345,
+        "samples_per_process": 3
+      },
+      "build_ms_median": 2194.462,
+      "joiner_replayed_changes": 10000,
+      "snapshot_bytes": 2089996,
+      "identities_stable_across_all_four_processes": true
+    },
+    "cs3-mem-50k": {
+      "ops_sec": {
+        "median": 0.0,
+        "all": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "recover_latency_ms": {
+        "p50_median": 51770.647,
+        "p95_median": 52065.442,
+        "p99_median": 52065.442,
+        "samples_per_process": 3
+      },
+      "joiner_latency_ms": {
+        "p50_median": 53564.014,
+        "p95_median": 53860.922,
+        "p99_median": 53860.922,
+        "samples_per_process": 3
+      },
+      "build_ms_median": 56158.543,
+      "joiner_replayed_changes": 50000,
+      "snapshot_bytes": 10468024,
+      "identities_stable_across_all_four_processes": true
+    },
+    "cs4-fs-1k": {
+      "ops_sec": {
+        "median": 0.0,
+        "all": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "recover_latency_ms": {
+        "p50_median": 54.201,
+        "p95_median": 85.145,
+        "p99_median": 85.145,
+        "samples_per_process": 3
+      },
+      "joiner_latency_ms": {
+        "p50_median": 53.677,
+        "p95_median": 53.981,
+        "p99_median": 53.981,
+        "samples_per_process": 3
+      },
+      "build_ms_median": 11736.117,
+      "joiner_replayed_changes": 1000,
+      "snapshot_bytes": 206671,
+      "identities_stable_across_all_four_processes": true
+    },
+    "cs5-fs-10k": {
+      "ops_sec": {
+        "median": 0.0,
+        "all": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "recover_latency_ms": {
+        "p50_median": 1718.225,
+        "p95_median": 2194.948,
+        "p99_median": 2194.948,
+        "samples_per_process": 3
+      },
+      "joiner_latency_ms": {
+        "p50_median": 1750.26,
+        "p95_median": 1769.219,
+        "p99_median": 1769.219,
+        "samples_per_process": 3
+      },
+      "build_ms_median": 123836.132,
+      "joiner_replayed_changes": 10000,
+      "snapshot_bytes": 2089996,
+      "identities_stable_across_all_four_processes": true
+    },
+    "cs6-fs-50k": {
+      "ops_sec": {
+        "median": 0.0,
+        "all": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "recover_latency_ms": {
+        "p50_median": 55022.402,
+        "p95_median": 55339.287,
+        "p99_median": 55339.287,
+        "samples_per_process": 3
+      },
+      "joiner_latency_ms": {
+        "p50_median": 52893.246,
+        "p95_median": 53435.562,
+        "p99_median": 53435.562,
+        "samples_per_process": 3
+      },
+      "build_ms_median": 660619.397,
+      "joiner_replayed_changes": 50000,
+      "snapshot_bytes": 10468024,
+      "identities_stable_across_all_four_processes": true
+    }
+  },
+  "raw": {
+    "tracked_archive": "docs/performance-runs/artifacts/2026-07-16-w2-before-concurrent-raw.tar.gz",
+    "archive_sha256": "556a816079bf2f5ffbe074f467a66dcb9aecc2a9c3ef169a7196f0e4dc7317c1",
+    "durable_copy": "private development archive (excluded from public release export)"
+  }
+}

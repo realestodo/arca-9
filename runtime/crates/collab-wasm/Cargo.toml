@@ -1,0 +1,24 @@
+[package]
+name = "collab-wasm"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "WebAssembly (wasm-bindgen) bindings for the Arca-9 collaborative document runtime."
+keywords = ["crdt", "wasm", "webassembly", "collaboration", "arca9"]
+categories = ["wasm", "web-programming"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+collab-history.workspace = true
+collab-runtime.workspace = true
+collab-snapshot.workspace = true
+collab-types.workspace = true
+wasm-bindgen.workspace = true
+
+[dev-dependencies]
+collab-conformance = { path = "../collab-conformance" }
+serde_json.workspace = true

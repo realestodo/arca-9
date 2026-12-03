@@ -1,0 +1,879 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arcanine:schema:component-manifest:1",
+  "title": "Block Kernel v1 Official Component Registry (ADR-0022 rule R-a)",
+  "description": "Describes schemas/component-registry-official.json: the official definition set O in manifest format 1, with the closed value-schema grammar of ADR-0022 decision 4. Keys and limits mirror tools/validate_component_manifests.py, which applies the cross-definition rules (checksum pin, exact key set, slot limits, reference targets) that JSON Schema cannot express.",
+  "type": "object",
+  "required": [
+    "registry_format",
+    "definitions"
+  ],
+  "properties": {
+    "registry_format": {
+      "const": 1
+    },
+    "definitions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1024,
+      "items": {
+        "$ref": "#/$defs/definition"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "value_schema": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "null"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "bool"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "any"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "int"
+            },
+            "min": {
+              "type": "integer",
+              "minimum": -9223372036854775808,
+              "maximum": 9223372036854775807
+            },
+            "max": {
+              "type": "integer",
+              "minimum": -9223372036854775808,
+              "maximum": 9223372036854775807
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "text"
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65536
+            },
+            "enum": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string"
+              }
+            },
+            "format": {
+              "enum": [
+                "decimal",
+                "positive_decimal",
+                "signed_decimal",
+                "decimal_percent",
+                "ascii",
+                "ascii_token"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "bytes"
+            },
+            "exact_size": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65536
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "items"
+          ],
+          "properties": {
+            "type": {
+              "const": "array"
+            },
+            "items": {
+              "$ref": "#/$defs/value_schema"
+            },
+            "max_items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65536
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "fields"
+          ],
+          "properties": {
+            "type": {
+              "const": "record"
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "schema",
+                  "optional"
+                ],
+                "properties": {
+                  "schema": {
+                    "$ref": "#/$defs/value_schema"
+                  },
+                  "optional": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "open": {
+              "const": true
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "options"
+          ],
+          "properties": {
+            "type": {
+              "const": "one_of"
+            },
+            "options": {
+              "type": "array",
+              "minItems": 2,
+              "items": {
+                "$ref": "#/$defs/value_schema"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "definition_key": {
+      "type": "object",
+      "required": [
+        "type_id",
+        "schema_version"
+      ],
+      "properties": {
+        "type_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "additionalProperties": false
+    },
+    "slot": {
+      "type": "object",
+      "required": [
+        "allowed_definitions",
+        "min",
+        "max"
+      ],
+      "properties": {
+        "allowed_definitions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "type_id",
+              "schema_version"
+            ],
+            "properties": {
+              "type_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+              },
+              "schema_version": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "min": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65536
+        },
+        "max": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65536
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "slot_family": {
+          "type": "object",
+          "required": [
+            "prefix",
+            "key_slot",
+            "key_definition"
+          ],
+          "properties": {
+            "prefix": {
+              "const": "cell"
+            },
+            "key_slot": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_]*$"
+            },
+            "key_definition": {
+              "type": "object",
+              "required": [
+                "type_id",
+                "schema_version"
+              ],
+              "properties": {
+                "type_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+                },
+                "schema_version": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4294967295
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "command": {
+      "type": "object",
+      "required": [
+        "name",
+        "runtime_command",
+        "atomic"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "runtime_command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Z][A-Za-z]*$"
+        },
+        "atomic": {
+          "const": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "definition": {
+      "type": "object",
+      "required": [
+        "manifest_format",
+        "type_id",
+        "schema_version",
+        "state_profile",
+        "fields",
+        "slots",
+        "commands",
+        "anchors",
+        "capabilities",
+        "migration_policy"
+      ],
+      "properties": {
+        "manifest_format": {
+          "const": 1
+        },
+        "type_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "state_profile": {
+          "enum": [
+            "core.dataset.v3",
+            "core.derived-view.v1",
+            "core.generic.v1"
+          ]
+        },
+        "fields": {
+          "type": "object",
+          "maxProperties": 256,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/appended_field"
+          }
+        },
+        "slots": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "allowed_definitions",
+              "min",
+              "max"
+            ],
+            "properties": {
+              "allowed_definitions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "type_id",
+                    "schema_version"
+                  ],
+                  "properties": {
+                    "type_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128,
+                      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+                    },
+                    "schema_version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 4294967295
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "min": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65536
+              },
+              "max": {
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65536
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "slot_family": {
+                "type": "object",
+                "required": [
+                  "prefix",
+                  "key_slot",
+                  "key_definition"
+                ],
+                "properties": {
+                  "prefix": {
+                    "const": "cell"
+                  },
+                  "key_slot": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z][a-z0-9_]*$"
+                  },
+                  "key_definition": {
+                    "type": "object",
+                    "required": [
+                      "type_id",
+                      "schema_version"
+                    ],
+                    "properties": {
+                      "type_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+                      },
+                      "schema_version": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4294967295
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "commands": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "runtime_command",
+              "atomic"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9_]*$"
+              },
+              "runtime_command": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Z][A-Za-z]*$"
+              },
+              "atomic": {
+                "const": true
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "anchors": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 2,
+          "items": {
+            "enum": [
+              "text_point",
+              "text_range"
+            ]
+          }
+        },
+        "capabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+          }
+        },
+        "root_placeable": {
+          "type": "boolean"
+        },
+        "migration_policy": {
+          "const": "explicit_only"
+        }
+      },
+      "additionalProperties": false
+    },
+    "appended_field": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "state_class",
+            "required",
+            "primitive",
+            "text_policy"
+          ],
+          "properties": {
+            "kind": {
+              "const": "owned_resource"
+            },
+            "state_class": {
+              "const": "replicated"
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "primitive": {
+              "const": "RText"
+            },
+            "text_policy": {
+              "enum": [
+                "rich",
+                "plain"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "state_class",
+            "required",
+            "immutable",
+            "value_schema"
+          ],
+          "properties": {
+            "kind": {
+              "const": "profile_state"
+            },
+            "state_class": {
+              "const": "replicated"
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "immutable": {
+              "type": "boolean"
+            },
+            "value_schema": {
+              "$ref": "#/$defs/value_schema"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "state_class",
+            "required",
+            "key_schema",
+            "value_schema"
+          ],
+          "properties": {
+            "kind": {
+              "const": "profile_map"
+            },
+            "state_class": {
+              "const": "replicated"
+            },
+            "required": {
+              "const": false
+            },
+            "key_schema": {
+              "type": "object",
+              "required": [
+                "type",
+                "max_bytes"
+              ],
+              "properties": {
+                "type": {
+                  "const": "text"
+                },
+                "max_bytes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 512
+                }
+              },
+              "additionalProperties": false
+            },
+            "value_schema": {
+              "$ref": "#/$defs/value_schema"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "state_class",
+            "required",
+            "target_definitions",
+            "integrity",
+            "scope_policy",
+            "immutable"
+          ],
+          "properties": {
+            "kind": {
+              "const": "reference"
+            },
+            "state_class": {
+              "const": "replicated"
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "target_definitions": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/definition_key"
+              }
+            },
+            "integrity": {
+              "enum": [
+                "strong_local",
+                "soft_loadable"
+              ]
+            },
+            "scope_policy": {
+              "enum": [
+                "same_scope",
+                "same_document"
+              ]
+            },
+            "immutable": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "state_class",
+            "required"
+          ],
+          "properties": {
+            "kind": {
+              "const": "local"
+            },
+            "state_class": {
+              "enum": [
+                "derived",
+                "user_scoped",
+                "presence"
+              ]
+            },
+            "required": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "appended_definition": {
+      "description": "A definition that operation 131 appends (ADR-0022 rules R-f and R-g; RM4.5 R1). The three profiles of decision 5 are the only state profiles. The official set O keeps its legacy profiles until RM4.5 R2.",
+      "type": "object",
+      "required": [
+        "manifest_format",
+        "type_id",
+        "schema_version",
+        "state_profile",
+        "fields",
+        "slots",
+        "commands",
+        "anchors",
+        "capabilities",
+        "migration_policy"
+      ],
+      "properties": {
+        "manifest_format": {
+          "const": 1
+        },
+        "type_id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$",
+          "not": {
+            "pattern": "^core\\."
+          }
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "state_profile": {
+          "enum": [
+            "core.generic.v1",
+            "core.dataset.v3",
+            "core.derived-view.v1"
+          ]
+        },
+        "fields": {
+          "type": "object",
+          "maxProperties": 256,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "maxLength": 64
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/appended_field"
+          }
+        },
+        "slots": {
+          "$ref": "#/$defs/definition/properties/slots"
+        },
+        "commands": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "runtime_command",
+              "atomic"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              },
+              "runtime_command": {
+                "enum": [
+                  "CreateComponent",
+                  "SetField",
+                  "AppendRegistryDefinitions",
+                  "InsertText",
+                  "DeleteText",
+                  "SetMark",
+                  "ClearMark",
+                  "InsertInline",
+                  "CreateComment",
+                  "AppendComment",
+                  "SetCommentStatus",
+                  "AttachComponent",
+                  "MoveComponent",
+                  "DetachComponent",
+                  "TombstoneComponent",
+                  "RestoreComponent"
+                ]
+              },
+              "atomic": {
+                "const": true
+              }
+            }
+          }
+        },
+        "anchors": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 2,
+          "items": {
+            "enum": [
+              "text_point",
+              "text_range"
+            ]
+          }
+        },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+          }
+        },
+        "migration_policy": {
+          "const": "explicit_only"
+        },
+        "root_placeable": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

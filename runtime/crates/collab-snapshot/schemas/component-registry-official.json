@@ -1,0 +1,3677 @@
+{
+  "registry_format": 1,
+  "definitions": [
+    {
+      "manifest_format": 1,
+      "type_id": "core.audio",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "left",
+              "center",
+              "right"
+            ]
+          }
+        },
+        "blob": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "record",
+            "fields": {
+              "sha256": {
+                "schema": {
+                  "type": "bytes",
+                  "exact_size": 32
+                },
+                "optional": false
+              },
+              "byte_length": {
+                "schema": {
+                  "type": "int",
+                  "min": 0
+                },
+                "optional": false
+              },
+              "media_type": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 255
+                },
+                "optional": false
+              },
+              "external_url": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 2048
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "caption": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "rich"
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "provider": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "source_url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        },
+        "url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "set_mark",
+          "runtime_command": "SetMark",
+          "atomic": true
+        },
+        {
+          "name": "clear_mark",
+          "runtime_command": "ClearMark",
+          "atomic": true
+        },
+        {
+          "name": "insert_inline",
+          "runtime_command": "InsertInline",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.text-marks",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.blockquote",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "checked": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "bool"
+          }
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "list_id": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "list_levels": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "array",
+            "max_items": 9,
+            "items": {
+              "type": "record",
+              "fields": {
+                "start": {
+                  "schema": {
+                    "type": "int",
+                    "min": -9007199254740991,
+                    "max": 9007199254740991
+                  },
+                  "optional": true
+                },
+                "restart_after": {
+                  "schema": {
+                    "type": "int",
+                    "min": -9007199254740991,
+                    "max": 9007199254740991
+                  },
+                  "optional": true
+                }
+              }
+            }
+          }
+        },
+        "list_restart": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -9007199254740991,
+            "max": 9007199254740991
+          }
+        },
+        "list_start": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -9007199254740991,
+            "max": 9007199254740991
+          }
+        },
+        "list_style": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "list_type": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "bulleted",
+              "numbered",
+              "task"
+            ]
+          }
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        }
+      },
+      "slots": {
+        "content": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.audio",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.blockquote",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.callout",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.chart-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.code-block",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.column-group",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.details",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.equation",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.excalidraw",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.file",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.footnote-definition",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.heading",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.horizontal-rule",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.image",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.media-embed",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.paragraph",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.toc",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.video",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": null
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.callout",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "background_color": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64,
+            "format": "ascii"
+          }
+        },
+        "icon": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "variant": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        }
+      },
+      "slots": {
+        "content": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.audio",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.blockquote",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.callout",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.chart-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.code-block",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.column-group",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.details",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.equation",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.excalidraw",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.file",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.footnote-definition",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.heading",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.horizontal-rule",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.image",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.media-embed",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.paragraph",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.toc",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.video",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": null
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.chart-view",
+      "schema_version": 1,
+      "state_profile": "core.derived-view.v1",
+      "fields": {
+        "label_field": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": true,
+          "immutable": true,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "projection": {
+          "kind": "local",
+          "state_class": "derived",
+          "required": false
+        },
+        "source": {
+          "kind": "reference",
+          "state_class": "replicated",
+          "required": true,
+          "integrity": "strong_local",
+          "scope_policy": "same_scope",
+          "immutable": true,
+          "target_definitions": [
+            {
+              "type_id": "core.dataset",
+              "schema_version": 1
+            }
+          ]
+        },
+        "value_field": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": true,
+          "immutable": true,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.dataset-view",
+        "core.chart-projection"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.code-block",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "code": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "plain"
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "language": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.column",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "width": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "decimal_percent"
+          }
+        }
+      },
+      "slots": {
+        "content": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.audio",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.blockquote",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.callout",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.chart-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.code-block",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.column-group",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.details",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.equation",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.excalidraw",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.file",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.footnote-definition",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.heading",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.horizontal-rule",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.image",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.media-embed",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.paragraph",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.toc",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.video",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": null
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "root_placeable": false,
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.column-group",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {},
+      "slots": {
+        "columns": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.column",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": 5
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.dataset",
+      "schema_version": 1,
+      "state_profile": "core.dataset.v3",
+      "fields": {
+        "cells": {
+          "kind": "profile_map",
+          "state_class": "replicated",
+          "required": false,
+          "key_schema": {
+            "type": "text",
+            "max_bytes": 266
+          },
+          "value_schema": {
+            "type": "one_of",
+            "options": [
+              {
+                "type": "text",
+                "max_bytes": 65536
+              },
+              {
+                "type": "int",
+                "min": -9223372036854775808,
+                "max": 9223372036854775807
+              }
+            ]
+          }
+        },
+        "columns": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": true,
+          "immutable": true,
+          "value_schema": {
+            "type": "array",
+            "max_items": 256,
+            "items": {
+              "type": "record",
+              "fields": {
+                "field_id": {
+                  "schema": {
+                    "type": "text",
+                    "max_bytes": 64
+                  },
+                  "optional": false
+                },
+                "type": {
+                  "schema": {
+                    "type": "text",
+                    "enum": [
+                      "text",
+                      "int"
+                    ]
+                  },
+                  "optional": false
+                }
+              }
+            }
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_cell",
+          "runtime_command": "SetField",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.structured-data",
+        "core.shared-views"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.details",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "open": {
+          "kind": "local",
+          "state_class": "user_scoped",
+          "required": false
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        }
+      },
+      "slots": {
+        "content": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.audio",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.blockquote",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.callout",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.chart-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.code-block",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.column-group",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.details",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.equation",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.excalidraw",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.file",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.footnote-definition",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.heading",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.horizontal-rule",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.image",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.media-embed",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.paragraph",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.toc",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.video",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": null
+        },
+        "summary": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.heading",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.paragraph",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": 1
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.equation",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "tex": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "plain"
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.excalidraw",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "app_state": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "record",
+            "fields": {},
+            "open": true
+          }
+        },
+        "elements": {
+          "kind": "profile_map",
+          "state_class": "replicated",
+          "required": false,
+          "key_schema": {
+            "type": "text",
+            "max_bytes": 512
+          },
+          "value_schema": {
+            "type": "record",
+            "fields": {
+              "id": {
+                "schema": {
+                  "type": "text"
+                },
+                "optional": false
+              },
+              "type": {
+                "schema": {
+                  "type": "text"
+                },
+                "optional": false
+              },
+              "index": {
+                "schema": {
+                  "type": "text"
+                },
+                "optional": false
+              }
+            },
+            "open": true
+          }
+        },
+        "files": {
+          "kind": "profile_map",
+          "state_class": "replicated",
+          "required": false,
+          "key_schema": {
+            "type": "text",
+            "max_bytes": 512
+          },
+          "value_schema": {
+            "type": "record",
+            "fields": {
+              "sha256": {
+                "schema": {
+                  "type": "bytes",
+                  "exact_size": 32
+                },
+                "optional": false
+              },
+              "byte_length": {
+                "schema": {
+                  "type": "int",
+                  "min": 0
+                },
+                "optional": false
+              },
+              "media_type": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 255
+                },
+                "optional": false
+              },
+              "external_url": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 2048
+                },
+                "optional": true
+              }
+            }
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.file",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "left",
+              "center",
+              "right"
+            ]
+          }
+        },
+        "blob": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "record",
+            "fields": {
+              "sha256": {
+                "schema": {
+                  "type": "bytes",
+                  "exact_size": 32
+                },
+                "optional": false
+              },
+              "byte_length": {
+                "schema": {
+                  "type": "int",
+                  "min": 0
+                },
+                "optional": false
+              },
+              "media_type": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 255
+                },
+                "optional": false
+              },
+              "external_url": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 2048
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "caption": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "rich"
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "name": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 255
+          }
+        },
+        "provider": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "source_url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        },
+        "url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "width": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "decimal"
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "set_mark",
+          "runtime_command": "SetMark",
+          "atomic": true
+        },
+        {
+          "name": "clear_mark",
+          "runtime_command": "ClearMark",
+          "atomic": true
+        },
+        {
+          "name": "insert_inline",
+          "runtime_command": "InsertInline",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.text-marks",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.footnote-definition",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "identifier": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": true,
+          "immutable": true,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64,
+            "format": "ascii_token"
+          }
+        }
+      },
+      "slots": {
+        "content": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.audio",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.blockquote",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.callout",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.chart-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.code-block",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.column-group",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.details",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.equation",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.excalidraw",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.file",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.footnote-definition",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.heading",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.horizontal-rule",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.image",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.media-embed",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.paragraph",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.toc",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.video",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": null
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.heading",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "checked": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "bool"
+          }
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "level": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": true,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 1,
+            "max": 6
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "list_id": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "list_levels": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "array",
+            "max_items": 9,
+            "items": {
+              "type": "record",
+              "fields": {
+                "start": {
+                  "schema": {
+                    "type": "int",
+                    "min": -9007199254740991,
+                    "max": 9007199254740991
+                  },
+                  "optional": true
+                },
+                "restart_after": {
+                  "schema": {
+                    "type": "int",
+                    "min": -9007199254740991,
+                    "max": 9007199254740991
+                  },
+                  "optional": true
+                }
+              }
+            }
+          }
+        },
+        "list_restart": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -9007199254740991,
+            "max": 9007199254740991
+          }
+        },
+        "list_start": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -9007199254740991,
+            "max": 9007199254740991
+          }
+        },
+        "list_style": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "list_type": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "bulleted",
+              "numbered",
+              "task"
+            ]
+          }
+        },
+        "text": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "rich"
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "set_mark",
+          "runtime_command": "SetMark",
+          "atomic": true
+        },
+        {
+          "name": "clear_mark",
+          "runtime_command": "ClearMark",
+          "atomic": true
+        },
+        {
+          "name": "insert_inline",
+          "runtime_command": "InsertInline",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.text-marks",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.horizontal-rule",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {},
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.image",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "left",
+              "center",
+              "right"
+            ]
+          }
+        },
+        "blob": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "record",
+            "fields": {
+              "sha256": {
+                "schema": {
+                  "type": "bytes",
+                  "exact_size": 32
+                },
+                "optional": false
+              },
+              "byte_length": {
+                "schema": {
+                  "type": "int",
+                  "min": 0
+                },
+                "optional": false
+              },
+              "media_type": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 255
+                },
+                "optional": false
+              },
+              "external_url": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 2048
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "caption": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "rich"
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "provider": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "source_url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        },
+        "url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "width": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "decimal"
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "set_mark",
+          "runtime_command": "SetMark",
+          "atomic": true
+        },
+        {
+          "name": "clear_mark",
+          "runtime_command": "ClearMark",
+          "atomic": true
+        },
+        {
+          "name": "insert_inline",
+          "runtime_command": "InsertInline",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.text-marks",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.media-embed",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "left",
+              "center",
+              "right"
+            ]
+          }
+        },
+        "caption": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "rich"
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "provider": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "source_kind": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "allowlisted_snippet",
+              "iframe",
+              "url"
+            ]
+          }
+        },
+        "source_url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        },
+        "url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": true,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "width": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "decimal"
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "set_mark",
+          "runtime_command": "SetMark",
+          "atomic": true
+        },
+        {
+          "name": "clear_mark",
+          "runtime_command": "ClearMark",
+          "atomic": true
+        },
+        {
+          "name": "insert_inline",
+          "runtime_command": "InsertInline",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.text-marks",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.paragraph",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "checked": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "bool"
+          }
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "list_id": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "list_levels": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "array",
+            "max_items": 9,
+            "items": {
+              "type": "record",
+              "fields": {
+                "start": {
+                  "schema": {
+                    "type": "int",
+                    "min": -9007199254740991,
+                    "max": 9007199254740991
+                  },
+                  "optional": true
+                },
+                "restart_after": {
+                  "schema": {
+                    "type": "int",
+                    "min": -9007199254740991,
+                    "max": 9007199254740991
+                  },
+                  "optional": true
+                }
+              }
+            }
+          }
+        },
+        "list_restart": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -9007199254740991,
+            "max": 9007199254740991
+          }
+        },
+        "list_start": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -9007199254740991,
+            "max": 9007199254740991
+          }
+        },
+        "list_style": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "list_type": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "bulleted",
+              "numbered",
+              "task"
+            ]
+          }
+        },
+        "text": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "rich"
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "set_mark",
+          "runtime_command": "SetMark",
+          "atomic": true
+        },
+        {
+          "name": "clear_mark",
+          "runtime_command": "ClearMark",
+          "atomic": true
+        },
+        {
+          "name": "insert_inline",
+          "runtime_command": "InsertInline",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.text-marks",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.table",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "margin_left": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "decimal"
+          }
+        }
+      },
+      "slots": {
+        "columns": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.table-column",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": 256
+        },
+        "rows": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.table-row",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": null
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.table-column",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "width": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "decimal"
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [],
+      "root_placeable": false,
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.table-row",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "cell_attributes": {
+          "kind": "profile_map",
+          "state_class": "replicated",
+          "required": false,
+          "key_schema": {
+            "type": "text",
+            "max_bytes": 32
+          },
+          "value_schema": {
+            "type": "record",
+            "fields": {
+              "header": {
+                "schema": {
+                  "type": "bool"
+                },
+                "optional": true
+              },
+              "background": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 64,
+                  "format": "ascii"
+                },
+                "optional": true
+              },
+              "borders": {
+                "schema": {
+                  "type": "record",
+                  "fields": {
+                    "top": {
+                      "schema": {
+                        "type": "any"
+                      },
+                      "optional": true
+                    },
+                    "right": {
+                      "schema": {
+                        "type": "any"
+                      },
+                      "optional": true
+                    },
+                    "bottom": {
+                      "schema": {
+                        "type": "any"
+                      },
+                      "optional": true
+                    },
+                    "left": {
+                      "schema": {
+                        "type": "any"
+                      },
+                      "optional": true
+                    }
+                  }
+                },
+                "optional": true
+              },
+              "col_span": {
+                "schema": {
+                  "type": "int",
+                  "min": 1,
+                  "max": 1024
+                },
+                "optional": true
+              },
+              "row_span": {
+                "schema": {
+                  "type": "int",
+                  "min": 1,
+                  "max": 1024
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "positive_decimal"
+          }
+        }
+      },
+      "slots": {
+        "cell": {
+          "allowed_definitions": [
+            {
+              "type_id": "core.audio",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.blockquote",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.callout",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.chart-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.code-block",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.column-group",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.details",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.equation",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.excalidraw",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.file",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.footnote-definition",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.heading",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.horizontal-rule",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.image",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.media-embed",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.paragraph",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.table-view",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.toc",
+              "schema_version": 1
+            },
+            {
+              "type_id": "core.video",
+              "schema_version": 1
+            }
+          ],
+          "min": 0,
+          "max": null,
+          "slot_family": {
+            "prefix": "cell",
+            "key_slot": "columns",
+            "key_definition": {
+              "type_id": "core.table-column",
+              "schema_version": 1
+            }
+          }
+        }
+      },
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.container"
+      ],
+      "root_placeable": false,
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.table-view",
+      "schema_version": 1,
+      "state_profile": "core.derived-view.v1",
+      "fields": {
+        "projection": {
+          "kind": "local",
+          "state_class": "derived",
+          "required": false
+        },
+        "source": {
+          "kind": "reference",
+          "state_class": "replicated",
+          "required": true,
+          "integrity": "strong_local",
+          "scope_policy": "same_scope",
+          "immutable": true,
+          "target_definitions": [
+            {
+              "type_id": "core.dataset",
+              "schema_version": 1
+            }
+          ]
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [
+        "core.dataset-view",
+        "core.table-projection"
+      ],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.toc",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {},
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        }
+      ],
+      "anchors": [],
+      "capabilities": [],
+      "migration_policy": "explicit_only"
+    },
+    {
+      "manifest_format": 1,
+      "type_id": "core.video",
+      "schema_version": 1,
+      "state_profile": "core.generic.v1",
+      "fields": {
+        "align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "left",
+              "center",
+              "right"
+            ]
+          }
+        },
+        "blob": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "record",
+            "fields": {
+              "sha256": {
+                "schema": {
+                  "type": "bytes",
+                  "exact_size": 32
+                },
+                "optional": false
+              },
+              "byte_length": {
+                "schema": {
+                  "type": "int",
+                  "min": 0
+                },
+                "optional": false
+              },
+              "media_type": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 255
+                },
+                "optional": false
+              },
+              "external_url": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 2048
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "caption": {
+          "kind": "owned_resource",
+          "state_class": "replicated",
+          "required": true,
+          "primitive": "RText",
+          "text_policy": "rich"
+        },
+        "indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": 0,
+            "max": 16
+          }
+        },
+        "line_height": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 16,
+            "format": "positive_decimal"
+          }
+        },
+        "provider": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64
+          }
+        },
+        "source_url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "text_align": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "enum": [
+              "start",
+              "left",
+              "center",
+              "right",
+              "end",
+              "justify"
+            ]
+          }
+        },
+        "text_indent": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "int",
+            "min": -16,
+            "max": 16
+          }
+        },
+        "url": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "width": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "format": "decimal"
+          }
+        }
+      },
+      "slots": {},
+      "commands": [
+        {
+          "name": "create",
+          "runtime_command": "CreateComponent",
+          "atomic": true
+        },
+        {
+          "name": "insert_text",
+          "runtime_command": "InsertText",
+          "atomic": true
+        },
+        {
+          "name": "delete_text",
+          "runtime_command": "DeleteText",
+          "atomic": true
+        },
+        {
+          "name": "set_mark",
+          "runtime_command": "SetMark",
+          "atomic": true
+        },
+        {
+          "name": "clear_mark",
+          "runtime_command": "ClearMark",
+          "atomic": true
+        },
+        {
+          "name": "insert_inline",
+          "runtime_command": "InsertInline",
+          "atomic": true
+        },
+        {
+          "name": "attach",
+          "runtime_command": "AttachComponent",
+          "atomic": true
+        },
+        {
+          "name": "move",
+          "runtime_command": "MoveComponent",
+          "atomic": true
+        },
+        {
+          "name": "detach",
+          "runtime_command": "DetachComponent",
+          "atomic": true
+        },
+        {
+          "name": "tombstone",
+          "runtime_command": "TombstoneComponent",
+          "atomic": true
+        },
+        {
+          "name": "restore",
+          "runtime_command": "RestoreComponent",
+          "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
+        }
+      ],
+      "anchors": [
+        "text_point",
+        "text_range"
+      ],
+      "capabilities": [
+        "core.text-input",
+        "core.text-marks",
+        "core.comments"
+      ],
+      "migration_policy": "explicit_only"
+    }
+  ]
+}

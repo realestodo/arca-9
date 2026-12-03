@@ -1,0 +1,66 @@
+{
+  "catalog_format": 1,
+  "availability": "contract_only",
+  "state_profiles": {
+    "core.dataset.v3": {
+      "commands": [
+        "CreateComponent",
+        "SetField",
+        "AppendRegistryDefinitions",
+        "InsertText",
+        "DeleteText",
+        "SetMark",
+        "ClearMark",
+        "InsertInline",
+        "CreateComment",
+        "AppendComment",
+        "SetCommentStatus",
+        "AttachComponent",
+        "MoveComponent",
+        "DetachComponent",
+        "TombstoneComponent",
+        "RestoreComponent"
+      ]
+    },
+    "core.derived-view.v1": {
+      "commands": [
+        "CreateComponent",
+        "SetField",
+        "AppendRegistryDefinitions",
+        "InsertText",
+        "DeleteText",
+        "SetMark",
+        "ClearMark",
+        "InsertInline",
+        "CreateComment",
+        "AppendComment",
+        "SetCommentStatus",
+        "AttachComponent",
+        "MoveComponent",
+        "DetachComponent",
+        "TombstoneComponent",
+        "RestoreComponent"
+      ]
+    },
+    "core.generic.v1": {
+      "commands": [
+        "CreateComponent",
+        "SetField",
+        "AppendRegistryDefinitions",
+        "InsertText",
+        "DeleteText",
+        "SetMark",
+        "ClearMark",
+        "InsertInline",
+        "CreateComment",
+        "AppendComment",
+        "SetCommentStatus",
+        "AttachComponent",
+        "MoveComponent",
+        "DetachComponent",
+        "TombstoneComponent",
+        "RestoreComponent"
+      ]
+    }
+  }
+}

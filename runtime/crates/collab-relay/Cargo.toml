@@ -1,0 +1,22 @@
+[package]
+name = "collab-relay"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Authoritative room coordinator, recovery, snapshot cadence, and catch-up engine for Arca-9."
+keywords = ["crdt", "sync", "relay", "collaboration", "arca9"]
+categories = ["network-programming", "concurrency"]
+
+[dependencies]
+collab-history.workspace = true
+collab-provider.workspace = true
+collab-runtime.workspace = true
+collab-snapshot.workspace = true
+collab-types.workspace = true
+
+[dev-dependencies]
+# Lets a relay test lower the budgets of ADR-0022 decision 8.5 on its thread (`budget_override`), so a
+# room reaches a budget with a small state. A room captures the budgets in force when it recovers.
+collab-snapshot = { workspace = true, features = ["test-budgets"] }

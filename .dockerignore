@@ -1,0 +1,10 @@
+# Exclude everything from the Docker build context by default so local build
+# artifacts (runtime/target, node_modules, .build), git metadata, and private
+# files are never sent to the daemon.
+*
+
+!runtime/Cargo.toml
+!runtime/Cargo.lock
+!runtime/crates/**
+!schemas/component-registry-official.json
+!schemas/contract-versions.json

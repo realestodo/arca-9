@@ -1,0 +1,24 @@
+[package]
+name = "collab-ffi"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "C-compatible native ABI bindings for the Arca-9 collaborative document runtime."
+keywords = ["crdt", "ffi", "c-abi", "collaboration", "arca9"]
+categories = ["api-bindings", "development-tools::ffi"]
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+collab-codec.workspace = true
+collab-history.workspace = true
+collab-runtime.workspace = true
+collab-snapshot.workspace = true
+collab-types.workspace = true
+
+[dev-dependencies]
+collab-conformance = { path = "../collab-conformance" }
+serde_json.workspace = true

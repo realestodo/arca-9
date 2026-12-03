@@ -1,0 +1,6 @@
+# Contributor default toolchain. CI additionally tests current stable; the
+# 1.95 floor exists solely for the yrs benchmark dependency in
+# collab-debugger (see docs/ci.md, "MSRV policy").
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]

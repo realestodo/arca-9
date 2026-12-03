@@ -1,0 +1,50 @@
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Editor and local workspace files
+.agents/
+.claude/
+.codex/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+tmp/
+temp/
+
+# Python validation caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Rust and build outputs
+target/
+.build/
+build/
+dist/
+out/
+
+# Node/WASM frontend experiments
+node_modules/
+.next/
+.vite/
+coverage/
+
+# Generated artifacts
+.generated/
+generated/

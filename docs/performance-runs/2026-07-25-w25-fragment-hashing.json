@@ -1,0 +1,65 @@
+{
+  "record": "W2.5 focused direct-fragment-hashing campaign",
+  "date": "2026-07-25",
+  "target_branch": "main",
+  "verdict": "INCONCLUSIVE",
+  "verdict_rationale": "No regression sustained across the two five-pair campaigns: the only row over the 1.05 time ceiling differs between them (decode_validate/8 at 1.0710 in the first campaign falls to 1.0261 in the repeat, while rehash_after_mutation/8 rises from 0.9776 to 1.0952). Pairwise log-ratio dispersion of 1.05-1.19 dominates the effect size on a shared host at load average 4.2-7.9, so the 13-07-2026 shared-host mandate classifies this as inconclusive rather than a manufactured pass. Direct fragment hashing is retained on its semantic and resource argument (it provably removes one full-buffer copy of the canonical state, and one of the snapshot blob, per hash call) plus byte-identity proof, not on a measured throughput win.",
+  "change_under_test": {
+    "summary": "Snapshot::state_hash and Snapshot::snapshot_blob_hash hash the cached canonical fragment in place instead of routing through canonical_state_bytes()/snapshot_blob_bytes(), whose only job on that path was fragment.as_bytes().to_vec().",
+    "file": "runtime/crates/collab-snapshot/src/lib.rs",
+    "public_accessors_unchanged": true,
+    "origin": "D1-deferred hardening list, briefs/10-07-2026-pre-connector-hardening.md line 132"
+  },
+  "identity_evidence": {
+    "claim": "Hash values and canonical bytes are unchanged by the candidate.",
+    "proof": "Full workspace suite green on exact 1.95.0 and current stable (35 suites, 327 tests each), including the snapshot-v2 literal golden and rejection vector suites (collab-conformance), decoded_v2_snapshot_primes_caches_with_exact_input_bytes, and the relay fan-out byte-identity tests. A hash change would fail the golden vectors."
+  },
+  "protocol": {
+    "mandate": "13-07-2026 shared-host mandate: normal workload, no isolation, no closing of unrelated applications, per-run host state recorded, pairwise log-ratio dispersion reported, no outlier removal, five-run repeat rule classifies first-run regressions.",
+    "shape": "Five interleaved pairs per campaign (baseline/candidate order alternates each pair), ten measured processes per campaign, twenty in total.",
+    "harness": "runtime/crates/collab-snapshot/benches/snapshot_hash.rs, criterion group snapshot/state_hash, unchanged by this slice.",
+    "isolation": "Each process ran with its own CRITERION_HOME so criterion never compared the two binaries against each other.",
+    "campaign_1_arguments": "--bench --warm-up-time 0.5 --measurement-time 2 --sample-size 20 snapshot/state_hash",
+    "campaign_2_arguments": "--bench --warm-up-time 1.5 --measurement-time 5 --sample-size 60 snapshot/state_hash",
+    "repeat_reason": "Campaign 1 dispersion reached 1.3630 and its absolute medians contradicted its paired ratios on three rows, so the five-run repeat rule was applied with higher measurement precision rather than accepting either direction."
+  },
+  "binaries": {
+    "baseline_sha256": "e9af98b63031955dacc34ab746165f49701a7214f274d82ac151323a014a47a9",
+    "candidate_sha256": "9021c2fbdcbc6bf0bbb2e91a918df48f76d14c88a8225b350c8c818df45ae2b3",
+    "note": "Both built with cargo build --locked --release -p collab-snapshot --bench snapshot_hash on Rust 1.95.0. The baseline reverts ONLY the two hash-path expressions; every other W2.5 change is present in both, so the comparison attributes fragment hashing alone.",
+    "measured_before_review_fixes": "Both binaries predate the adversarial review's snapshot fix, which moved the FrontierHeads budget check to the top of validate_decoded_v2_dependency_topology. That fix does not touch state_hash or snapshot_blob_hash; it relocates one O(1) length comparison inside a function the decode_validate rows call. The campaign was not re-run because its verdict is INCONCLUSIVE and no performance claim rests on it. Recorded rather than silently ignored."
+  },
+  "machine": {
+    "class": "Apple Silicon aarch64-apple-darwin, macOS 27.0.0",
+    "power": "AC power, battery 100 percent charged",
+    "load_average_range": "4.18 to 7.92 across the twenty measured processes",
+    "thermal": "not sampled; recorded as absent rather than assumed nominal"
+  },
+  "rows_campaign_1": [
+    {"row": "snapshot/state_hash/cold/8", "baseline_median_us": 30.76, "candidate_median_us": 33.50, "paired_ratio": 1.0450, "dispersion": 1.3630},
+    {"row": "snapshot/state_hash/cold/32", "baseline_median_us": 137.67, "candidate_median_us": 122.90, "paired_ratio": 1.0393, "dispersion": 1.1865},
+    {"row": "snapshot/state_hash/rehash_after_mutation/8", "baseline_median_us": 48.90, "candidate_median_us": 46.52, "paired_ratio": 0.9776, "dispersion": 1.2727},
+    {"row": "snapshot/state_hash/rehash_after_mutation/32", "baseline_median_us": 174.05, "candidate_median_us": 158.89, "paired_ratio": 0.9144, "dispersion": 1.1151},
+    {"row": "snapshot/state_hash/decode_validate/8", "baseline_median_us": 1291.40, "candidate_median_us": 1229.40, "paired_ratio": 1.0710, "dispersion": 1.3168},
+    {"row": "snapshot/state_hash/decode_validate/32", "baseline_median_us": 4770.10, "candidate_median_us": 4226.30, "paired_ratio": 1.0250, "dispersion": 1.1148}
+  ],
+  "rows_campaign_2_repeat": [
+    {"row": "snapshot/state_hash/cold/8", "baseline_median_us": 30.56, "candidate_median_us": 30.48, "paired_ratio": 1.0136, "dispersion": 1.0910},
+    {"row": "snapshot/state_hash/cold/32", "baseline_median_us": 117.75, "candidate_median_us": 117.53, "paired_ratio": 0.9967, "dispersion": 1.0528},
+    {"row": "snapshot/state_hash/rehash_after_mutation/8", "baseline_median_us": 40.90, "candidate_median_us": 44.77, "paired_ratio": 1.0952, "dispersion": 1.1892},
+    {"row": "snapshot/state_hash/rehash_after_mutation/32", "baseline_median_us": 195.87, "candidate_median_us": 183.02, "paired_ratio": 0.9344, "dispersion": 1.1814},
+    {"row": "snapshot/state_hash/decode_validate/8", "baseline_median_us": 1036.90, "candidate_median_us": 1064.00, "paired_ratio": 1.0261, "dispersion": 1.1098},
+    {"row": "snapshot/state_hash/decode_validate/32", "baseline_median_us": 4566.00, "candidate_median_us": 4695.00, "paired_ratio": 1.0474, "dispersion": 1.1345}
+  ],
+  "metrics_note": "paired_ratio is exp(median(ln(candidate/baseline))) over the five pairs; dispersion is exp(population stdev of those logs). A ratio below 1.0 means the candidate is faster. Medians are per-arm medians of the criterion point estimates and are reported alongside the paired ratio precisely because the two disagree in direction on several rows, which is the evidence of instability.",
+  "raw_archive": {
+    "path": "docs/performance-runs/artifacts/2026-07-25-w25-fragment-hashing-raw.tar.gz",
+    "sha256": "dc4d1091902239416f38a3bc3a7b19e112b53204115ee41c5dc28c83dedca5c4",
+    "contents": "All forty raw files: twenty criterion stdout captures and twenty per-run host-state captures across both campaigns."
+  },
+  "not_claimed": [
+    "No throughput or latency improvement is claimed for direct fragment hashing on this host.",
+    "No regression is established either; neither over-ceiling row sustained across campaigns.",
+    "These rows are focused attribution only and are not H1-H11 release rows; W2.6 owns the release comparison against the frozen S0.B BEFORE."
+  ]
+}

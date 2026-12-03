@@ -1,0 +1,30 @@
+[package]
+name = "collab-runtime"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "In-process collaborative document runtime with transactions, projection patches, and compaction for Arca-9."
+keywords = ["crdt", "collaboration", "document", "runtime", "arca9"]
+categories = ["data-structures"]
+
+[dependencies]
+collab-codec.workspace = true
+collab-history.workspace = true
+collab-snapshot.workspace = true
+collab-text.workspace = true
+collab-types.workspace = true
+
+[dev-dependencies]
+# The counters of the graph journal (graph clones and whole-graph undo copies) and the field-by-field
+# comparison of two graphs, for the tests of RM4.6 P5; normal and release builds carry neither.
+collab-history = { workspace = true, features = ["clone-instrumentation", "test-support"] }
+collab-snapshot = { workspace = true, features = ["clone-instrumentation", "test-budgets"] }
+collab-text = { workspace = true, features = ["clone-instrumentation"] }
+criterion.workspace = true
+collab-types.workspace = true
+
+[[bench]]
+name = "runtime_apply"
+harness = false

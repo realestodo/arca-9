@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Provider Manifest",
+  "type": "object",
+  "required": ["provider_id", "version", "capabilities"],
+  "properties": {
+    "provider_id": { "type": "string" },
+    "version": { "type": "string" },
+    "capabilities": {
+      "type": "object",
+      "required": ["atomic_append", "idempotent_append", "snapshot_cas"],
+      "properties": {
+        "atomic_append": { "const": true },
+        "idempotent_append": { "const": true },
+        "snapshot_cas": { "const": true },
+        "identity": { "type": "boolean" },
+        "blob_storage": { "type": "boolean" },
+        "change_notifications": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "configuration_schema": { "type": "object" },
+    "migration_bundle": { "type": "string" },
+    "conformance_version": { "type": "string" }
+  },
+  "additionalProperties": false
+}

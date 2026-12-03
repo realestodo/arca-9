@@ -1,0 +1,212 @@
+{
+  "format_version": 1,
+  "kind": "abstract-command-vectors",
+  "note": "These cases freeze semantic outcomes before binary golden bytes exist. Actor IDs are 16-byte lowercase hex strings; lower IDs sort first.",
+  "cases": [
+    {
+      "id": "concurrent-runs-same-gap",
+      "initial": "milk",
+      "branches": [
+        {
+          "actor": "0000000000000000000000000000000a",
+          "commands": [
+            { "insert": { "scalar_index": 4, "text": " apples" } }
+          ]
+        },
+        {
+          "actor": "0000000000000000000000000000000b",
+          "commands": [
+            { "insert": { "scalar_index": 4, "text": " oranges" } }
+          ]
+        }
+      ],
+      "deliveries": [
+        [0, 1],
+        [1, 0]
+      ],
+      "expected": {
+        "visible_text": "milk apples oranges",
+        "forbidden_substrings": ["aoprpalen"]
+      }
+    },
+    {
+      "id": "three-concurrent-runs-all-permutations",
+      "initial": "",
+      "branches": [
+        {
+          "actor": "00000000000000000000000000000001",
+          "commands": [{ "insert": { "scalar_index": 0, "text": "AAA" } }]
+        },
+        {
+          "actor": "00000000000000000000000000000002",
+          "commands": [{ "insert": { "scalar_index": 0, "text": "BBB" } }]
+        },
+        {
+          "actor": "00000000000000000000000000000003",
+          "commands": [{ "insert": { "scalar_index": 0, "text": "CCC" } }]
+        }
+      ],
+      "deliveries": "all_permutations",
+      "expected": {
+        "visible_text": "AAABBBCCC",
+        "contiguous_runs": ["AAA", "BBB", "CCC"]
+      }
+    },
+    {
+      "id": "delete-observed-atom-insert-after-deleted-origin",
+      "initial": "abc",
+      "branches": [
+        {
+          "actor": "0000000000000000000000000000000a",
+          "commands": [{ "delete": { "start_scalar": 1, "end_scalar": 2 } }]
+        },
+        {
+          "actor": "0000000000000000000000000000000b",
+          "commands": [{ "insert": { "scalar_index": 2, "text": "X" } }]
+        }
+      ],
+      "deliveries": [[0, 1], [1, 0]],
+      "expected": {
+        "visible_text": "aXc",
+        "deleted_text": "b",
+        "insert_survives": true
+      }
+    },
+    {
+      "id": "delete-range-does-not-capture-concurrent-insert",
+      "initial": "abcd",
+      "branches": [
+        {
+          "actor": "0000000000000000000000000000000a",
+          "commands": [{ "delete": { "start_scalar": 1, "end_scalar": 3 } }]
+        },
+        {
+          "actor": "0000000000000000000000000000000b",
+          "commands": [{ "insert": { "scalar_index": 2, "text": "X" } }]
+        }
+      ],
+      "deliveries": [[0, 1], [1, 0]],
+      "expected": {
+        "visible_text": "aXd",
+        "insert_survives": true
+      }
+    },
+    {
+      "id": "anchor-association-at-same-gap",
+      "initial": "ab",
+      "anchors": [
+        {
+          "name": "before",
+          "scalar_index": 1,
+          "association": "BeforeConcurrent"
+        },
+        {
+          "name": "after",
+          "scalar_index": 1,
+          "association": "AfterConcurrent"
+        }
+      ],
+      "branches": [
+        {
+          "actor": "0000000000000000000000000000000b",
+          "commands": [{ "insert": { "scalar_index": 1, "text": "X" } }]
+        }
+      ],
+      "expected": {
+        "visible_text": "aXb",
+        "resolved_scalar_indexes": {
+          "before": 1,
+          "after": 2
+        }
+      }
+    },
+    {
+      "id": "fixed-mark-boundaries",
+      "initial": "ab",
+      "setup": [
+        {
+          "mark": {
+            "start_scalar": 0,
+            "end_scalar": 2,
+            "key": "core.bold",
+            "value": true,
+            "boundary_mode": "Fixed"
+          }
+        }
+      ],
+      "branches": [
+        {
+          "actor": "0000000000000000000000000000000b",
+          "commands": [
+            { "insert": { "scalar_index": 0, "text": "L" } },
+            { "insert": { "scalar_index": 3, "text": "R" } }
+          ]
+        }
+      ],
+      "expected": {
+        "visible_text": "LabR",
+        "bold_ranges_scalars": [[1, 3]]
+      }
+    },
+    {
+      "id": "expanding-mark-boundaries",
+      "initial": "ab",
+      "setup": [
+        {
+          "mark": {
+            "start_scalar": 0,
+            "end_scalar": 2,
+            "key": "core.bold",
+            "value": true,
+            "boundary_mode": "Expanding"
+          }
+        }
+      ],
+      "branches": [
+        {
+          "actor": "0000000000000000000000000000000b",
+          "commands": [
+            { "insert": { "scalar_index": 0, "text": "L" } },
+            { "insert": { "scalar_index": 3, "text": "R" } }
+          ]
+        }
+      ],
+      "expected": {
+        "visible_text": "LabR",
+        "bold_ranges_scalars": [[0, 4]]
+      }
+    },
+    {
+      "id": "unicode-index-conversion",
+      "initial": "A😀é",
+      "expected": {
+        "utf8_bytes": 8,
+        "utf16_code_units": 5,
+        "unicode_scalars": 4,
+        "grapheme_count_is_not_normative": true,
+        "scalar_boundaries": [
+          { "scalar": 0, "utf8": 0, "utf16": 0 },
+          { "scalar": 1, "utf8": 1, "utf16": 1 },
+          { "scalar": 2, "utf8": 5, "utf16": 3 },
+          { "scalar": 3, "utf8": 6, "utf16": 4 },
+          { "scalar": 4, "utf8": 8, "utf16": 5 }
+        ]
+      }
+    },
+    {
+      "id": "duplicate-delivery-idempotence",
+      "initial": "a",
+      "branches": [
+        {
+          "actor": "0000000000000000000000000000000a",
+          "commands": [{ "insert": { "scalar_index": 1, "text": "b" } }]
+        }
+      ],
+      "deliveries": [[0, 0, 0]],
+      "expected": {
+        "visible_text": "ab",
+        "change_applied_count": 1
+      }
+    }
+  ]
+}

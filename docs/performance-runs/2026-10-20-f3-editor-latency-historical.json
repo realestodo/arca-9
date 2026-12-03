@@ -1,0 +1,45 @@
+{
+  "record_id": "2026-10-20-f3-editor-latency-historical",
+  "recorded_at": "2026-10-20",
+  "archived_at": "2026-11-29",
+  "status": "historical-invalidated-by-ce69aac-and-rm2-rm7",
+  "source_brief": "briefs/07-07-2026-frameworks-connectors.md",
+  "source_entry": "discovered (F3 completed, verified, and shipped, 20-10-2026)",
+  "harness": {
+    "file": "connectors/swiftui/Sources/ArcaNineTestSupport/ArcaEditorLatencyBench.swift",
+    "historical_file": "connectors/swiftui/Sources/ArcaNineSwiftUI/ArcaEditorLatencyBench.swift",
+    "platform": "macOS (AppKit NSTextView / ArcaNativeTextEditor)",
+    "opt_in_env": "ARCANINE_RUN_F3_EDITOR_BENCH=1"
+  },
+  "workload": {
+    "document_scalars": 100246,
+    "warmup_insertions": 30,
+    "measured_insertions": 200,
+    "insertion_scalar_offset": 50000,
+    "multi_scalar_run_length": 16
+  },
+  "spec_gates": {
+    "spec": "SPEC-005 section 17",
+    "local_insert_p50_ms_max": 2.0,
+    "local_insert_p99_ms_max": 8.0,
+    "full_text_replacements_after_attach_max": 0,
+    "patches_for_multi_scalar_run_max": 1
+  },
+  "historical_measurements": {
+    "localInsertP50Ms": 1.891,
+    "localInsertP99Ms": 3.006,
+    "localInsertMaxMs": 3.942,
+    "snapshotOpenMs": 141.811,
+    "fullTextReplacementsAfterAttach": 0,
+    "patchesForMultiScalarRun": 1
+  },
+  "invalidation_and_remeasurement": {
+    "invalidated_by": [
+      "Post-F3 commit ce69aac introduced an O(N) full-text comparison and uncounted full NSTextStorage replacement after every patch batch.",
+      "RM2 replaced the ce69aac fallback with an O(1) length check and counted divergence repairs.",
+      "RM1-RM7 subsequently changed the single current contract (ADR-0021), the generic component kernel (RM4), Native C ABI v1.2 with R0 projection patch batches (RM6/RM7a), static CArcaNineFFI.xcframework linkage, Swift 6 off-main-thread ArcaEngineExecutor/ArcaDocumentActor, and @Observable per-block projections (RM7)."
+    ],
+    "valid_for_current_head": false,
+    "remeasurement_policy": "Do not treat these archived numbers as current release evidence. Re-measuring the SPEC-005 section 17 editor latency gates requires a fresh Resource-Safe Performance Work preflight manifest under AGENTS.md and docs/performance.md plus explicit campaign-specific owner approval on AC power with no concurrent workloads."
+  }
+}

@@ -1,0 +1,542 @@
+// Language-neutral sketch of the current internal Rust semantic surface.
+// It is not a canonical-byte schema, generated native ABI, or stability claim.
+// `checked_*` u64 values map to Rust usize only after bounds checking.
+
+opaque DocumentRuntime;
+opaque Snapshot;
+opaque ValidatedSnapshot;
+opaque SnapshotInspection;
+opaque ComponentRegistry;
+opaque ComponentState;
+
+bytes Bytes;
+string Utf8;
+
+struct Id16 { Bytes value; }
+struct Id32 { Bytes value; }
+type DocumentId = Id16;
+type ScopeId = Id16;
+type ActorId = Id16;
+type TransactionId = Id16;
+type TransactionHandle = u64;
+type TextId = Id16;
+type ComponentId = Id16;
+type CommentId = Id16;
+type ChangeId = Id32;
+type KernelStateHash = Id32;
+// SHA-256 of schemas/component-registry-official.json (ADR-0022 rule R-a and H1).
+// The former registry identity carried an epoch and is removed (ADR-0022 H8).
+type OfficialRegistrySha256 = Id32;
+type SnapshotBlobHash = Id32;
+
+enum ArtifactKind {
+  ChangeBody,
+  CanonicalState,
+  SnapshotBlob,
+  SyncProtocolFrame,
+  PatchList,
+  TextAnchor,
+  NativeAbi
+}
+
+struct UnsupportedArtifactVersion {
+  ArtifactKind artifact;
+  u64 requested;
+  list<u64> supported;
+}
+
+enum LimitKind {
+  CborInputBytes,
+  CborNestingDepth,
+  CborTotalValues,
+  CborArrayEntries,
+  CborMapEntries,
+  CborByteStringBytes,
+  CborTextStringBytes,
+  CborTotalPayloadBytes,
+  ChangeBytes,
+  OperationsPerChange,
+  DirectDependencies,
+  MetadataBytes,
+  InsertRunBytes,
+  DeleteIntervals,
+  PendingChanges,
+  PendingBytes,
+  DependencyFanout,
+  FrontierHeads,
+  SnapshotBytes,
+  LiveComponents,
+  TombstonedComponents,
+  ComponentDefinitions,
+  SnapshotValues
+}
+
+union CollabError {
+  UnsupportedArtifactVersion { UnsupportedArtifactVersion value; };
+  InvalidIdLength { u64 expected; u64 actual; };
+  InvalidHexLength { u64 expected; u64 actual; };
+  InvalidHexCharacter { u64 index; };
+  InvalidActorSequence {};
+  ActorSequenceExhausted {};
+  InvalidOperationIndex {};
+  InvalidUtf8 {};
+  EmptyInsertRun {};
+  EmptyOperations {};
+  LimitExceeded { LimitKind limit; u64 actual; u64 maximum; };
+  AllocationFailed { Utf8 resource; u64 requested; };
+  Codec { Utf8 diagnostic; };
+  Structural { Utf8 diagnostic; };
+  ComponentKernel { ComponentKernelError reason; };
+  PendingDependencies {};
+  ActorFork { ChangeId canonical; ChangeId quarantined; };
+  UnsupportedUndo { Utf8 reason; };
+  UnknownTransaction {};
+  StaleTransaction {};
+  StaleProjectionRevision { u64 expected; u64 actual; };
+  ProjectionInstanceMismatch {};
+  RevisionExhausted {};
+  ResyncRequired { ResyncReason reason; };
+  UndoUnavailable { UndoReason reason; };
+  UnknownChange {};
+  UnknownAtom {};
+  InvalidAnchor {};
+  InvalidRange {};
+}
+
+struct RuntimeConfig {
+  u64 checked_max_change_bytes;
+  u64 checked_max_operations_per_change;
+  u64 checked_max_direct_dependencies;
+  u64 checked_max_metadata_bytes;
+  u64 checked_max_insert_run_bytes;
+  u64 checked_max_delete_intervals;
+  u64 checked_max_pending_changes;
+  u64 checked_max_pending_bytes;
+  u64 checked_max_dependency_fanout;
+  u64 checked_max_frontier_heads;
+}
+
+struct TransactionMetadata {
+  Utf8 origin;
+  optional<Utf8> principal_id;
+  optional<Utf8> agent_run_id;
+  optional<Utf8> undo_group;
+  bool undoable;
+  optional<Utf8> intent_label;
+}
+
+enum MarkBoundaryMode {
+  Fixed,
+  Expanding,
+  Explicit
+}
+
+enum CommentStatus {
+  Open,
+  Resolved
+}
+
+union CanonicalValue {
+  Null {};
+  Bool { bool value; };
+  Int { i128 value; };
+  Bytes { Bytes value; };
+  Text { Utf8 value; };
+  Array { list<CanonicalValue> items; };
+  Map { list<CanonicalMapEntry> entries; };
+}
+
+struct CanonicalMapEntry {
+  CanonicalValue key;
+  CanonicalValue value;
+}
+
+union MetadataValue { Text { Utf8 value; }; Bytes { Bytes value; }; }
+union MarkValue { Set { CanonicalValue value; }; Clear {}; }
+// The identity of a definition pinned by content hash (ADR-0022 rule R-c).
+struct PinnedDefinitionKey { Utf8 type_id; u32 schema_version; Id32 definition_hash; }
+union BlockRef { Start {}; End {}; Component { ComponentId component_id; }; }
+union PlacementTarget {
+  ScopeRoot {};
+  ComponentSlot { ComponentId parent; Utf8 slot; };
+}
+
+// The closed set of inline kinds (ADR-0024 decision 1, rule I5): the identifiers of the CDDL rule
+// `inline-kind-id`. The value of an inline is a map of text keys, checked against the closed schema
+// of its kind (a mention: ref and an optional label; a date: value; an inline equation: tex; a
+// footnote reference: identifier); a failure is InvalidRange.
+enum InlineKind { Mention, Date, InlineEquation, FootnoteReference }
+
+union Command {
+  InsertText { TextId text_id; u64 checked_scalar_index; Utf8 text; };
+  // Operation 35 (ADR-0024 decision 1): one inline atom, the scalar U+FFFC with an immutable typed
+  // payload, at a visible gap. Host command tag 16.
+  InsertInline { TextId text_id; u64 checked_scalar_index; InlineKind kind; CanonicalValue value; };
+  DeleteText { TextId text_id; u64 checked_start_scalar; u64 checked_end_scalar; };
+  SetMark {
+    TextId text_id;
+    u64 checked_start_scalar;
+    u64 checked_end_scalar;
+    Utf8 key;
+    CanonicalValue value;
+    MarkBoundaryMode boundary_mode;
+  };
+  ClearMark {
+    TextId text_id;
+    u64 checked_start_scalar;
+    u64 checked_end_scalar;
+    Utf8 key;
+    MarkBoundaryMode boundary_mode;
+  };
+  // The thread identity is derived from the creating operation (ADR-0022 decision 2.1) and reported
+  // in the commit result; the host never chooses it.
+  CreateTextComment {
+    TextId text_id;
+    u64 checked_start_scalar;
+    u64 checked_end_scalar;
+    Utf8 body;
+    MetadataValue created_by;
+    optional<Utf8> quoted_context;
+  };
+  // Operations 81 and 82 (ADR-0024 decision 5): a reply to a comment thread and a write of its
+  // status. The thread is named by its derived identity.
+  AppendComment { CommentId comment_id; Utf8 body; MetadataValue author; };
+  SetCommentStatus { CommentId comment_id; CommentStatus status; };
+  // Operation 129 (ADR-0022 decision 2). The created identities are derived from the operation
+  // and reported in the commit result.
+  CreateComponent {
+    PinnedDefinitionKey definition;
+    map<Utf8, CanonicalValue> initial_fields;
+    map<Utf8, ComponentReference> references;
+  };
+  // Operation 130 (ADR-0022 decision 3): a register write of one field, or of one key of a map field.
+  SetField {
+    ComponentId component_id;
+    Utf8 field;
+    optional<Utf8> key;
+    MarkValue value;
+  };
+  AttachComponent {
+    ComponentId component_id;
+    PlacementTarget target;
+    BlockRef before;
+    BlockRef after;
+  };
+  MoveComponent {
+    ComponentId component_id;
+    PlacementTarget target;
+    BlockRef before;
+    BlockRef after;
+  };
+  DetachComponent { ComponentId component_id; };
+  TombstoneComponent { ComponentId component_id; };
+  RestoreComponent {
+    ComponentId component_id;
+    PlacementTarget target;
+    BlockRef before;
+    BlockRef after;
+  };
+  AppendRegistryDefinitions { list<CanonicalValue> definitions; };
+}
+
+struct Utf16Range { u64 checked_start; u64 checked_len; }
+
+// ADR-0022 decision 9 (patch-list version 1): every patch encodes as [kind, payload]. The kind 10 is
+// reserved (ADR-0024) and, like every kind above 11, decodes as Unrecognized (rule P-U); the kind 4
+// is typed since RM4.7 T2 (ADR-0024 decision 1).
+union Patch {
+  TextInserted { TextId text_id; Utf16Range range; Utf8 text; };                       // kind 0
+  TextDeleted { TextId text_id; Utf16Range range; };                                   // kind 1
+  MarksChanged { TextId text_id; Utf16Range range; };                                  // kind 2
+  CommentChanged { CommentId comment_id; };                                            // kind 3
+  InlineChanged { TextId text_id; Utf16Range range; };                                 // kind 4
+  ComponentInserted { ComponentId component_id; PlacementTarget parent; u32 index; };  // kind 5
+  ComponentRemoved {                                                                   // kind 6
+    ComponentId component_id;
+    optional<PlacementTarget> old_target;
+    optional<u32> old_index;
+    RemovedState new_state;
+  };
+  ComponentMoved {                                                                     // kind 7
+    ComponentId component_id;
+    PlacementTarget old_target;
+    u32 old_index;
+    PlacementTarget new_target;
+    u32 new_index;
+  };
+  ComponentChanged { ComponentId component_id; list<FieldPath> field_paths; };         // kind 8
+  DerivedChanged { ComponentId component_id; };                                        // kind 9
+  RegistryChanged { list<Id32> definition_hashes; };                                   // kind 11
+  Unrecognized { u64 kind; Bytes raw; PatchTarget target; };
+}
+enum RemovedState { Detached, Tombstoned }
+struct FieldPath { Utf8 field; optional<Utf8> key; }
+union PatchTarget { Identifier { Bytes id16; }; Document {}; }
+
+// The identities that a commit or a step created, in creation order (ADR-0022 decision 2.1): a
+// created component, then each owned text of it in field-name order, or a created comment thread.
+// On the wire (native C ABI created_cbor, WASM createdBytes) the list is the canonical
+// `created-identities` rule of schemas/wire-protocol.cddl: [* [kind, id16]] with kind 0 for a
+// component, 1 for an owned text, and 2 for a comment.
+union CreatedIdentity {
+  Component { ComponentId id; };
+  Text { TextId id; };
+  Comment { CommentId id; };
+}
+
+struct CommitResult {
+  ChangeId change_id;
+  Bytes outbound_change;
+  list<Patch> patches;
+  KernelStateHash state_hash;
+  list<CreatedIdentity> created;
+}
+
+struct ApplyResult {
+  u64 checked_accepted_changes;
+  u64 checked_pending_changes;
+  list<Patch> patches;
+  KernelStateHash state_hash;
+}
+
+// Transaction-local preview only; not a committed projection batch. `created` lists the identities
+// that the command created (ADR-0022 decision 2.1), so a later command of the same transaction can
+// name them (rule I4).
+struct CommandResult { list<Patch> patches; list<CreatedIdentity> created; }
+
+struct SnapshotArtifactInfo {
+  u16 snapshot_format_version;
+  u16 canonical_state_epoch;
+  Bytes snapshot_blob_bytes;
+  SnapshotBlobHash snapshot_blob_hash;
+  Bytes canonical_state_bytes;
+  KernelStateHash kernel_state_hash;
+}
+
+interface DocumentRuntimeApi {
+  DocumentRuntime new_runtime(DocumentId document_id, ScopeId scope_id, ActorId actor_id);
+  DocumentRuntime from_snapshot(ValidatedSnapshot snapshot, ActorId actor_id);
+  DocumentRuntime with_config(DocumentRuntime runtime, RuntimeConfig config);
+  void set_actor(DocumentRuntime runtime, ActorId actor_id);
+
+  TransactionHandle begin_transaction(DocumentRuntime runtime, TransactionMetadata metadata);
+  CommandResult execute(DocumentRuntime runtime, TransactionHandle transaction, Command command);
+  CommitResult commit(DocumentRuntime runtime, TransactionHandle transaction);
+  void abort(DocumentRuntime runtime, TransactionHandle transaction);
+  CommitResult transact(DocumentRuntime runtime, TransactionMetadata metadata, list<Command> commands);
+  ApplyResult apply_change(DocumentRuntime runtime, Bytes canonical_change);
+
+  Snapshot current_snapshot(DocumentRuntime runtime);
+  SnapshotArtifactInfo snapshot_artifacts(Snapshot snapshot);
+  KernelStateHash state_hash(DocumentRuntime runtime);
+  Utf8 visible_text(DocumentRuntime runtime, TextId text_id);
+  list<ComponentId> text_block_order(DocumentRuntime runtime);
+  pair<u64, u64> resolve_comment_range(DocumentRuntime runtime, CommentId comment_id);
+
+  // Session undo/redo (RM4.12; exposed as native-abi 1.2 by RM7a: arca_runtime_can_undo,
+  // arca_runtime_can_redo, arca_runtime_close_undo_group, arca_runtime_undo, arca_runtime_redo, and
+  // the WASM canUndo, canRedo, closeUndoGroup, undo, redo). An undo or a redo replays the newest
+  // entry of its stack as one local change and returns its commit, or none when the stack is empty.
+  bool can_undo(DocumentRuntime runtime);
+  bool can_redo(DocumentRuntime runtime);
+  void close_undo_group(DocumentRuntime runtime);
+  optional<CommitResult> undo(DocumentRuntime runtime);
+  optional<CommitResult> redo(DocumentRuntime runtime);
+}
+
+struct AbiLayout { u16 major; u16 minor; u32 command_size; u32 commit_result_size; }
+
+// Host commands (native-abi 1.0, RM4.5 R4 and R5; ADR-0022 decision 5; capability bit 6,
+// ARCA_CAP_GENERIC_HOST_COMMANDS). The C ABI and the WASM binding
+// accept the generic write commands as canonical CBOR in the closed `host-command` grammar of
+// schemas/wire-protocol.cddl, never as typed per-command entry points:
+//   tag  1 InsertText, 2 DeleteText, 3 SetMark, 4 ClearMark, 5 CreateComment (CreateTextComment),
+//        6 CreateComponent, 7 SetField, 8 AppendRegistryDefinitions, 9 AttachComponent,
+//        10 MoveComponent, 11 DetachComponent, 12 TombstoneComponent, 13 RestoreComponent,
+//        14 an atomic batch [14, [+ step command]] (never nested, never a step),
+//        15 CreateRootText (ADR-0022 decision 2.3), 16 InsertInline (ADR-0024 decision 1),
+//        17 AppendComment, 18 SetCommentStatus (ADR-0024 decision 5).
+// A host command names existing identities only, or identities that an earlier step of the same
+// batch created (rule I4). There are no typed commands for a block, a dataset, a cell, or a view
+// (RM4.5 R5): a host library builds them from CreateComponent, SetField, and AttachComponent with
+// definitions pinned from the registry keys.
+interface HostCommandApi {
+  // arca_abi_layout / abiLayout() (RM4.5 review fix F2, ADR-0019 section 6): the sizes of
+  // ArcaCommand and ArcaCommitResult as the library built them, which a host verifies against the
+  // header it compiled on first use. The WASM binding reports the generation record it belongs to.
+  AbiLayout abi_layout();
+  // arca_runtime_transact_host_command / ArcaRuntime.transactHostCommand: one step command as a
+  // one-command change, or a batch as one change; atomic; the result lists created identities.
+  CommitResult transact_host_command(DocumentRuntime runtime, TransactionMetadata metadata, Bytes host_command);
+  // arca_runtime_execute_host_command / ArcaRuntime.executeHostCommand: one step command inside an
+  // open transaction; a batch is refused.
+  CommandResult execute_host_command(DocumentRuntime runtime, TransactionHandle transaction, Bytes host_command);
+  // arca_runtime_state_profiles / ArcaRuntime.stateProfiles: the executed state-profile-id-set
+  // (ADR-0022 decision 7, rule H1), sorted.
+  list<Utf8> state_profiles(DocumentRuntime runtime);
+  // arca_runtime_registry_keys / ArcaRuntime.registryKeys (RM4.5 R5): the keys of the registry as
+  // the canonical `registry-keys` rule of schemas/wire-protocol.cddl, [* [definition-hash, type_id,
+  // schema_version]] sorted by hash. A key can name more than one hash (rule R-e): a host library
+  // raises DefinitionKeyConflict then and never pins a hash from a key alone.
+  Bytes registry_keys(DocumentRuntime runtime);
+}
+
+// Deferred-hash and silent-apply methods are internal performance variants.
+// ADR-0019 (ABI0) defines the exact-width C ABI v1 contract below; FFI0 and
+// WASM0 own its executable C header/manifest and WASM harness verification.
+
+// R0 typed in-process projection surface; not a wire/native ABI definition.
+opaque ProjectionInstance;
+type ProjectionRevision = u64;
+struct ProjectionCursor { ProjectionInstance instance; ProjectionRevision revision; }
+struct StateAttestation { ProjectionCursor cursor; u16 canonical_state_epoch; KernelStateHash hash; }
+struct ProjectionSnapshot { ProjectionCursor cursor; Snapshot snapshot; }
+struct PatchBatchV1 {
+  u16 batch_version; // 1
+  u16 patch_format_version; // 1, ADR-0011 patch semantics
+  ProjectionInstance instance;
+  ProjectionRevision base_revision;
+  ProjectionRevision revision;
+  list<Patch> patches;
+  list<ProjectionDiagnostic> diagnostics;
+}
+union ProjectionDiagnostic {
+  PendingDependencies { u64 count; };
+  ActorFork { ChangeId canonical; ChangeId quarantined; };
+  Quarantined { list<ChangeId> changes; };
+}
+opaque TextAnchor; // existing text-anchor@1 semantic object
+opaque TextRange; // two validated anchors in the same text
+union ProjectionCommand {
+  AtRevision { ProjectionCursor cursor; Command command; };
+  InsertAtAnchor { TextAnchor anchor; Utf8 text; };
+  DeleteAnchored { TextRange range; };
+  SetMarkAnchored { TextRange range; Utf8 key; CanonicalValue value; MarkBoundaryMode boundary_mode; };
+  ClearMarkAnchored { TextRange range; Utf8 key; MarkBoundaryMode boundary_mode; };
+  CommentAnchored { CommentId comment_id; TextRange range; Utf8 body; MetadataValue created_by; optional<Utf8> quoted_context; };
+}
+enum UndoReason { Available, Disabled, InvalidMetadata, UnsupportedOperations, HistoryCompacted, UnknownChange, NoVisibleEffect }
+struct UndoCapability { optional<bool> requested; bool effective; UndoReason reason; }
+struct ProjectionCommitResult { ChangeId change_id; Bytes outbound_change; PatchBatchV1 batch; UndoCapability undo; }
+struct ProjectionApplyResult { u64 accepted_changes; u64 pending_changes; PatchBatchV1 batch; }
+struct PreviewPatchSet { list<Patch> patches; } // provisional, no committed revision
+// transact_projected / commit_projected / apply_projected / undo_projected
+// return projection results without hashing. attest_state returns StateAttestation.
+// Existing attested methods retain their mandatory KernelStateHash.
+
+enum ResyncReason { DifferentInstance, UnsupportedVersion, InvalidBatch, SequenceMismatch }
+
+// Prepared projection candidates expose change identity, outbound bytes and
+// PreviewPatchSet only. PatchBatchV1 and cursor-bound StateAttestation describe
+// installed state and are returned only after successful commit/installation.
+// Restoration finalizes a fresh stream at revision zero after all replay.
+
+
+// Block Kernel component model (ADR-0016 to ADR-0018), the only document model
+// (ADR-0021).
+union ComponentKernelError {
+  ComponentDefinitionConflict {};
+  UnsupportedComponentVersion {};
+  UnsupportedStateProfile {};
+  InvalidDefinition {};
+  InvalidEnvelope {};
+  OwnershipConflict {};
+  InvalidComponentReference {};
+  InvalidPlacement {};
+  ComponentTombstoned {};
+  MigrationUnavailable {};
+  RegistryMismatch {};
+  LimitExceeded { Utf8 resource; u64 checked_actual; u64 checked_maximum; };
+}
+struct OperationId { ActorId actor_id; u64 actor_sequence; u32 operation_index; }
+struct ComponentDefinitionKey { Utf8 type_id; u32 schema_version; }
+union ResourceIdentity { Text { TextId text_id; }; }
+union ResourceOwner { ScopeRoot { ScopeId scope_id; }; ComponentField { ComponentId component_id; Utf8 field; }; }
+struct ComponentReference { ScopeId target_scope; ComponentId target_component; }
+struct ComponentEnvelopeV1 {
+  ComponentId component_id;
+  ComponentDefinitionKey definition;
+  ScopeId state_scope_id;
+  OperationId created_by;
+  map<Utf8, CanonicalValue> durable_state;
+  map<Utf8, ResourceIdentity> owned_resources;
+  map<Utf8, ComponentReference> references;
+  map<Utf8, CanonicalValue> extensions;
+}
+struct ComponentCapabilities {
+  list<Utf8> declared;
+  list<Utf8> supported_commands;
+  list<Utf8> unavailable_commands;
+  bool can_validate;
+  bool can_preserve;
+  bool can_mutate;
+  bool renderer_available;
+  ComponentKernelError migration_unavailable;
+}
+union ComponentLifecycleState {
+  Attached { PlacementTarget target; u32 index; };
+  Detached {};
+  Tombstoned {};
+}
+enum PlacementConflictReason {
+  CycleDetected,
+  TargetUnavailable,
+  SlotConstraintViolation,
+  InvalidAnchorOrder,
+  InvalidLifecycleTransition
+}
+struct PlacementDiagnostic {
+  OperationId operation_id;
+  ComponentId component_id;
+  PlacementConflictReason reason;
+}
+enum ReferenceResolutionState {
+  Resolved,
+  MissingLoadable,
+  Tombstoned,
+  Inaccessible,
+  InvalidType
+}
+interface BlockKernelApi {
+  DocumentRuntime new_with_component_registry(DocumentId document_id, ScopeId scope_id, ActorId actor_id, ComponentRegistry registry);
+  ComponentRegistry component_registry(DocumentRuntime runtime);
+  ComponentState component_state(DocumentRuntime runtime);
+  optional<ComponentLifecycleState> component_lifecycle_state(ComponentState state, ComponentId component_id);
+  list<ComponentId> slot_children(ComponentState state, PlacementTarget target);
+  list<PlacementDiagnostic> placement_diagnostics(ComponentState state);
+  optional<ReferenceResolutionState> resolve_reference(ComponentState state, ComponentId component_id, Utf8 field);
+  ComponentCapabilities capabilities(ComponentRegistry registry, ComponentEnvelopeV1 envelope, bool renderer_available);
+  SnapshotInspection inspect_snapshot(Bytes bytes, u64 checked_maximum_bytes);
+  optional<CollabError> inspection_admission_error(SnapshotInspection inspection);
+  ValidatedSnapshot admit_inspected_snapshot(SnapshotInspection inspection);
+}
+
+// ADR-0019 (ABI0): Native C ABI v1 (1.0) contract.
+// All C ABI status inputs/outputs use exact-width u32 (arca_status_t), lengths/offsets/counts
+// use u64, booleans use u8 (0 or 1), and owned buffers use move-only ArcaByteBuffer with an
+// opaque ArcaBufferOwner pointer and pointer-taking idempotent *_free functions.
+type ArcaStatusCode = u32;
+opaque ArcaBufferOwner;
+struct ArcaAbiVersion { u16 major; u16 minor; }
+struct ArcaErrorDetail {
+  ArcaStatusCode status;
+  u32 subcode;
+  u64 primary_value;
+  u64 secondary_value;
+  u64 reserved;
+}
+struct ArcaAbiCapabilities {
+  ArcaAbiVersion abi_version;
+  u16 default_change_body_version;
+  u16 default_canonical_state_epoch;
+  u16 default_snapshot_format_version;
+  u16 default_protocol_version;
+  u16 patch_format_version;
+  u16 text_anchor_version;
+  u32 supported_change_body_mask;
+  u32 supported_state_epoch_mask;
+  u32 supported_snapshot_version_mask;
+  u32 supported_protocol_version_mask;
+  u32 capability_flags;
+  u32 reserved;
+}

@@ -1,0 +1,974 @@
+name: Continuous Integration
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  # Absolute path: upload-artifact v7+ rejects patterns containing "..", and
+  # the directory must live outside the checkout so the clean-state gate
+  # stays meaningful.
+  CI_ARTIFACTS: /tmp/ci-artifacts
+  RUST_BACKTRACE: "1"
+
+jobs:
+  quality:
+    name: Repository quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Overrides rust-toolchain.toml for every rustup proxy invocation
+      # (cargo subcommands like clippy/fmt resolve through PATH proxies).
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install stable Rust
+        env:
+          RUST_TOOLCHAIN: stable
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" \
+            --profile minimal \
+            --component clippy \
+            --component rustfmt 2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Check Rust formatting
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" fmt --manifest-path runtime/Cargo.toml --all --check \
+            2>&1 | tee "$CI_ARTIFACTS/rustfmt.log"
+
+      - name: Run Clippy
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" clippy \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            --workspace \
+            --all-targets \
+            -- \
+            -D warnings 2>&1 | tee "$CI_ARTIFACTS/clippy.log"
+
+      - name: Validate repository
+        run: |
+          set -o pipefail
+          python3 -c 'import sys; assert sys.version_info >= (3, 10), sys.version' \
+            2>&1 | tee "$CI_ARTIFACTS/python-version.log"
+          if [ -f tools/sync_agent_docs.py ]; then
+            python3 tools/validate_repo.py \
+              2>&1 | tee "$CI_ARTIFACTS/repository-validation.log"
+          else
+            python3 tools/validate_repo.py --release-tree \
+              2>&1 | tee "$CI_ARTIFACTS/repository-validation.log"
+          fi
+
+      - name: Verify independent golden oracle
+        run: |
+          set -o pipefail
+          python3 tools/oracle/verify.py \
+            --json "$CI_ARTIFACTS/golden-oracle.json" \
+            2>&1 | tee "$CI_ARTIFACTS/golden-oracle.log"
+
+      - name: Validate component manifests and catalog
+        run: |
+          set -o pipefail
+          python3 -m venv "$RUNNER_TEMP/component-validation"
+          component_python="$RUNNER_TEMP/component-validation/bin/python"
+          "$component_python" -m pip install --disable-pip-version-check \
+            --requirement tools/requirements-validation.txt \
+            2>&1 | tee "$CI_ARTIFACTS/component-validation-install.log"
+          "$component_python" tools/validate_component_manifests.py \
+            2>&1 | tee "$CI_ARTIFACTS/component-validation.log"
+          "$component_python" tools/test_component_manifests.py \
+            2>&1 | tee "$CI_ARTIFACTS/component-validation-tests.log"
+
+      - name: Verify synchronized agent instructions
+        run: |
+          set -o pipefail
+          if [ -f tools/sync_agent_docs.py ]; then
+            python3 tools/sync_agent_docs.py --check \
+              2>&1 | tee "$CI_ARTIFACTS/agent-doc-sync.log"
+          else
+            echo "Release export tree: agent instruction peers excluded by schemas/release-export-manifest.json" \
+              | tee "$CI_ARTIFACTS/agent-doc-sync.log"
+          fi
+
+      - name: Test release export workflow
+        run: |
+          set -o pipefail
+          if [ -f tools/sync_agent_docs.py ]; then
+            python3 tools/test_release_export.py \
+              2>&1 | tee "$CI_ARTIFACTS/release-export-tests.log"
+          else
+            echo "Release export tree: release export tests run in the development repository" \
+              | tee "$CI_ARTIFACTS/release-export-tests.log"
+          fi
+
+      - name: Check committed whitespace and clean state
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -o pipefail
+          base_sha="$BASE_SHA"
+          if [[ -z "$base_sha" || "$base_sha" =~ ^0+$ ]] || \
+            ! git cat-file -e "$base_sha^{commit}" 2>/dev/null; then
+            if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+              base_sha="$(git rev-parse HEAD^)"
+            else
+              base_sha="$(git hash-object -t tree /dev/null)"
+            fi
+          fi
+          git diff --check "$base_sha" "$GITHUB_SHA" \
+            2>&1 | tee "$CI_ARTIFACTS/git-diff-check.log"
+          git status --porcelain | tee "$CI_ARTIFACTS/git-status.log"
+          test ! -s "$CI_ARTIFACTS/git-status.log"
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: quality-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  security-audit:
+    name: Dependency security and license audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUST_TOOLCHAIN: stable
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install stable Rust
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Install cargo-deny and cargo-audit
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" install --locked cargo-deny \
+            2>&1 | tee "$CI_ARTIFACTS/cargo-deny-install.log"
+          "$CARGO_BIN" install --locked cargo-audit \
+            2>&1 | tee "$CI_ARTIFACTS/cargo-audit-install.log"
+
+      - name: Audit Rust licenses, bans, and sources
+        run: |
+          set -o pipefail
+          test -f runtime/deny.toml
+          "$CARGO_BIN" deny \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            check licenses bans sources \
+            2>&1 | tee "$CI_ARTIFACTS/cargo-deny.log"
+
+      - name: Audit Rust security advisories
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" audit \
+            --file runtime/Cargo.lock \
+            2>&1 | tee "$CI_ARTIFACTS/cargo-audit.log"
+
+      - name: Audit TypeScript and React npm dependencies
+        run: |
+          set -o pipefail
+          npm audit --prefix connectors/typescript --audit-level=high \
+            2>&1 | tee "$CI_ARTIFACTS/typescript-npm-audit.log"
+          npm audit --prefix connectors/react --audit-level=high \
+            2>&1 | tee "$CI_ARTIFACTS/react-npm-audit.log"
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: security-audit-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  rust:
+    name: Rust ${{ matrix.toolchain }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+        toolchain:
+          - stable
+          - "1.95.0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ matrix.toolchain }}
+        env:
+          RUST_TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Test workspace
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" test \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            --workspace 2>&1 | tee "$CI_ARTIFACTS/workspace-tests.log"
+
+      - name: Capture canonical identity record
+        run: |
+          set -o pipefail
+          mkdir -p "$CI_ARTIFACTS/identity"
+          "$CARGO_BIN" run \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            -p collab-debugger \
+            --bin arca9-replay \
+            -- \
+            "$RUNNER_TEMP/arca9-identity-replay" \
+            2>&1 | tee "$CI_ARTIFACTS/identity-replay.log"
+          python3 tools/oracle/verify.py \
+            --json "$CI_ARTIFACTS/identity/golden-oracle.json" \
+            2>&1 | tee "$CI_ARTIFACTS/identity-oracle.log"
+          python3 tools/generate_native_abi.py --check \
+            > "$CI_ARTIFACTS/identity/native-abi-check.log"
+          replay_bin="$GITHUB_WORKSPACE/runtime/target/debug/arca9-replay"
+          test -x "$replay_bin"
+          git_head="$(git rev-parse HEAD)"
+          rustc_version="$("$RUSTC" --version)"
+          rustc_host="$("$RUSTC" -vV | awk '/^host:/ { print $2 }')"
+          provider_hashes="$(grep 'provider hash:' "$CI_ARTIFACTS/identity-replay.log" | LC_ALL=C sort)"
+          test -n "$provider_hashes"
+          python3 - \
+            "$CI_ARTIFACTS/identity" \
+            "$git_head" \
+            "$rustc_version" \
+            "$rustc_host" \
+            "$replay_bin" \
+            "$provider_hashes" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+          git_head, rustc_version, rustc_host = sys.argv[2], sys.argv[3], sys.argv[4]
+          replay_bin = pathlib.Path(sys.argv[5])
+          provider_hashes = [line for line in sys.argv[6].splitlines() if line.strip()]
+
+          def sha256_file(path: pathlib.Path) -> str:
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          oracle_path = out_dir / "golden-oracle.json"
+          abi_log_path = out_dir / "native-abi-check.log"
+          oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
+          oracle_result = oracle["result"]
+          oracle_verified = oracle["totals"]["verified"]
+          oracle_gated_detected = oracle["mutation_check"]["gated_required_detected"]
+          oracle_sha256 = sha256_file(oracle_path)
+          abi_check_sha256 = sha256_file(abi_log_path)
+          replay_bin_sha256 = sha256_file(replay_bin)
+
+          canonical_lines = [
+              f"git_commit: {git_head}",
+              *provider_hashes,
+              f"oracle_result: {oracle_result}",
+              f"oracle_verified: {oracle_verified}",
+              f"oracle_gated_required_detected: {oracle_gated_detected}",
+              f"oracle_report_sha256: {oracle_sha256}",
+              f"native_abi_check_sha256: {abi_check_sha256}",
+          ]
+          (out_dir / "canonical-hashes.txt").write_text(
+              "\n".join(canonical_lines) + "\n", encoding="utf-8"
+          )
+
+          runner_lines = [
+              f"git_commit: {git_head}",
+              f"rustc_version: {rustc_version}",
+              f"rustc_host: {rustc_host}",
+              f"arca9_replay_sha256: {replay_bin_sha256}",
+              f"native_abi_check_sha256: {abi_check_sha256}",
+              f"oracle_report_sha256: {oracle_sha256}",
+              f"oracle_result: {oracle_result}",
+              f"oracle_verified: {oracle_verified}",
+              f"oracle_gated_required_detected: {oracle_gated_detected}",
+          ]
+          (out_dir / "runner-build-identity.txt").write_text(
+              "\n".join(runner_lines) + "\n", encoding="utf-8"
+          )
+          PY
+          test -s "$CI_ARTIFACTS/identity/canonical-hashes.txt"
+          test -s "$CI_ARTIFACTS/identity/runner-build-identity.txt"
+
+      - name: Upload canonical identity record
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: identity-${{ matrix.os }}-${{ matrix.toolchain }}
+          path: ${{ env.CI_ARTIFACTS }}/identity/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-${{ matrix.os }}-${{ matrix.toolchain }}-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  wasm:
+    name: WebAssembly ${{ matrix.toolchain }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - stable
+          - "1.95.0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and wasm32 target
+        env:
+          RUST_TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown \
+            2>&1 | tee "$CI_ARTIFACTS/wasm-target-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Build WebAssembly binding
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" build \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            -p collab-wasm \
+            --target wasm32-unknown-unknown \
+            2>&1 | tee "$CI_ARTIFACTS/wasm-build.log"
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wasm-${{ matrix.toolchain }}-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  connectors:
+    name: TypeScript and React connectors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUST_TOOLCHAIN: stable
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install stable Rust and wasm32 target
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown \
+            2>&1 | tee "$CI_ARTIFACTS/wasm-target-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Install matching wasm-bindgen CLI
+        run: |
+          set -o pipefail
+          wasm_bindgen_version="$(awk '
+            $0 == "name = \"wasm-bindgen\"" { found = 1; next }
+            found && /^version = / {
+              gsub(/\"/, "", $3)
+              print $3
+              exit
+            }
+          ' runtime/Cargo.lock)"
+          test -n "$wasm_bindgen_version"
+          "$CARGO_BIN" install wasm-bindgen-cli \
+            --version "$wasm_bindgen_version" \
+            --locked 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          test "$(wasm-bindgen --version)" = "wasm-bindgen $wasm_bindgen_version"
+
+      - name: Build arca9-relay for live relay tests
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" build \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            -p collab-ws \
+            --bin arca9-relay \
+            2>&1 | tee "$CI_ARTIFACTS/relay-build.log"
+          relay_bin="$GITHUB_WORKSPACE/runtime/target/debug/arca9-relay"
+          test -x "$relay_bin"
+          echo "ARCA9_RELAY_BIN=$relay_bin" >> "$GITHUB_ENV"
+          echo "ARCANINE_RELAY_BIN=$relay_bin" >> "$GITHUB_ENV"
+
+      - name: Install connector dependencies
+        run: |
+          set -o pipefail
+          npm ci --prefix connectors/typescript \
+            2>&1 | tee "$CI_ARTIFACTS/typescript-npm-ci.log"
+          npm ci --prefix connectors/react \
+            2>&1 | tee "$CI_ARTIFACTS/react-npm-ci.log"
+
+      - name: Test TypeScript connector
+        run: |
+          set -o pipefail
+          npm test --prefix connectors/typescript \
+            2>&1 | tee "$CI_ARTIFACTS/typescript-tests.log"
+
+      - name: Test React connector
+        run: |
+          set -o pipefail
+          npm test --prefix connectors/react \
+            2>&1 | tee "$CI_ARTIFACTS/react-tests.log"
+
+      - name: Test Arca-9 Web Utility
+        run: |
+          set -o pipefail
+          node --test apps/Arca9WebUtility/demo.test.mjs \
+            2>&1 | tee "$CI_ARTIFACTS/web-utility-tests.log"
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: connectors-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  swiftui:
+    name: SwiftUI connector and cross-connector conformance
+    # connectors/swiftui/Package.swift requires swift-tools-version: 6.2 and
+    # Xcode 26 / macOS 26 / iOS 26 SDKs (.macOS(.v26), .iOS(.v26)).
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      RUST_TOOLCHAIN: stable
+      RUSTUP_TOOLCHAIN: stable
+      # Every dev-profile build in this job, including the ones started by
+      # tools/run_conformance_vectors.py, shares this setting so collab-ffi and
+      # its dependency graph are compiled once.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install stable Rust, wasm32, and Apple iOS targets
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          rustup target add --toolchain "$RUST_TOOLCHAIN" \
+            wasm32-unknown-unknown \
+            aarch64-apple-ios \
+            aarch64-apple-ios-sim \
+            2>&1 | tee "$CI_ARTIFACTS/target-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Install matching wasm-bindgen CLI
+        run: |
+          set -o pipefail
+          wasm_bindgen_version="$(awk '
+            $0 == "name = \"wasm-bindgen\"" { found = 1; next }
+            found && /^version = / {
+              gsub(/\"/, "", $3)
+              print $3
+              exit
+            }
+          ' runtime/Cargo.lock)"
+          test -n "$wasm_bindgen_version"
+          "$CARGO_BIN" install wasm-bindgen-cli \
+            --version "$wasm_bindgen_version" \
+            --locked 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          test "$(wasm-bindgen --version)" = "wasm-bindgen $wasm_bindgen_version"
+
+      - name: Record Swift toolchain
+        run: |
+          set -o pipefail
+          {
+            xcode-select --print-path
+            swift --version
+          } 2>&1 | tee "$CI_ARTIFACTS/swift-toolchain.log"
+
+      - name: Build static Apple CArca9FFI.xcframework
+        run: |
+          set -o pipefail
+          python3 tools/build_apple_xcframework.py \
+            2>&1 | tee "$CI_ARTIFACTS/xcframework-build.log"
+          python3 tools/build_apple_xcframework.py --check --check-lse \
+            2>&1 | tee "$CI_ARTIFACTS/xcframework-check.log"
+
+      - name: Build arca9-relay for thin-client and sync tests
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" build \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            -p collab-ws \
+            --bin arca9-relay \
+            2>&1 | tee "$CI_ARTIFACTS/relay-build.log"
+          relay_bin="$GITHUB_WORKSPACE/runtime/target/debug/arca9-relay"
+          test -x "$relay_bin"
+          echo "ARCA9_RELAY_BIN=$relay_bin" >> "$GITHUB_ENV"
+          echo "ARCANINE_RELAY_BIN=$relay_bin" >> "$GITHUB_ENV"
+
+      - name: Test pure-Swift Arca9Client and verify zero FFI symbols
+        run: |
+          set -o pipefail
+          swift test --package-path connectors/swiftui --filter Arca9ClientTests \
+            2>&1 | tee "$CI_ARTIFACTS/swift-thin-client-tests.log"
+          objs="$(find connectors/swiftui/.build \( -name 'Arca9Client.o' -o -path '*/Arca9Client.build/*.swift.o' -o -path '*/Arca9Client-t.build/Objects-normal/*/*.o' \))"
+          test -n "$objs"
+          for obj in $objs; do
+            ! nm -u "$obj" | grep -E '(^|[[:space:]])_?arca_'
+          done
+
+      - name: Test SwiftUI connector
+        run: |
+          set -o pipefail
+          swift test --package-path connectors/swiftui \
+            2>&1 | tee "$CI_ARTIFACTS/swiftui-tests.log"
+
+      - name: Test SwiftUI connector on iOS Simulator
+        run: |
+          set -o pipefail
+          sim_udid="$(python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+
+          data = json.loads(
+              subprocess.check_output(
+                  ["xcrun", "simctl", "list", "devices", "available", "--json"],
+                  text=True,
+              )
+          )
+          runtime_re = re.compile(
+              r"^com\.apple\.CoreSimulator\.SimRuntime\.iOS-(\d+)-(\d+)(?:-\d+)?$"
+          )
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              match = runtime_re.match(runtime)
+              if not match:
+                  continue
+              version = (int(match.group(1)), int(match.group(2)))
+              if version[0] < 26:
+                  continue
+              for dev in devs:
+                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                      candidates.append(
+                          (
+                              dev.get("state") == "Booted",
+                              version,
+                              dev.get("name", ""),
+                              dev["udid"],
+                          )
+                      )
+          candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+          print(candidates[0][3] if candidates else "")
+          PY
+          )"
+          (
+            cd connectors/swiftui
+            if [[ -n "$sim_udid" ]]; then
+              echo "Running iOS Simulator tests on device UDID: $sim_udid"
+              xcodebuild test \
+                -scheme Arca9SwiftUI-Package \
+                -destination "platform=iOS Simulator,id=$sim_udid" \
+                -quiet
+            else
+              echo "No available iOS 26+ iPhone simulator found; falling back to build-for-testing"
+              xcodebuild build-for-testing \
+                -scheme Arca9SwiftUI-Package \
+                -destination 'generic/platform=iOS Simulator' \
+                -quiet
+            fi
+          ) 2>&1 | tee "$CI_ARTIFACTS/ios-sim-test.log"
+
+      - name: Test Arca9Utility
+        run: |
+          set -o pipefail
+          swift test --package-path apps/Arca9Utility \
+            2>&1 | tee "$CI_ARTIFACTS/utility-tests.log"
+
+      - name: Install connector dependencies
+        run: |
+          set -o pipefail
+          npm ci --prefix connectors/typescript \
+            2>&1 | tee "$CI_ARTIFACTS/typescript-npm-ci.log"
+          npm ci --prefix connectors/react \
+            2>&1 | tee "$CI_ARTIFACTS/react-npm-ci.log"
+
+      - name: Run cross-connector conformance vectors
+        run: |
+          set -o pipefail
+          python3 tools/run_conformance_vectors.py \
+            2>&1 | tee "$CI_ARTIFACTS/conformance-vectors.log"
+          # The runner skips surfaces whose package is absent or whose host
+          # platform is unsupported; require positive evidence for each one.
+          for surface in \
+            rust:collab-conformance \
+            c-abi:collab-ffi+c11/c++17 \
+            rust-wasm:collab-wasm \
+            wasm-ts:node-cjs+browser-esm+web-worker \
+            react:connectors/react \
+            swiftui:connectors/swiftui; do
+            grep -Fq "$surface" "$CI_ARTIFACTS/conformance-vectors.log"
+          done
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: swiftui-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  postgres:
+    name: PostgreSQL provider integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # PostgresProvider::connect defaults bare URLs to Require TLS since RM5; the disposable CI service container runs unencrypted loopback Postgres.
+      ARCANINE_TEST_DATABASE_URL: postgres://arcanine:arcanine@localhost:5432/arcanine_ci?sslmode=disable
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: stable
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: arcanine_ci
+          POSTGRES_PASSWORD: arcanine
+          POSTGRES_USER: arcanine
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U arcanine -d arcanine_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        env:
+          RUST_TOOLCHAIN: stable
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify PostgreSQL provider contract
+        run: |
+          set -o pipefail
+          test -n "$ARCANINE_TEST_DATABASE_URL"
+          "$CARGO_BIN" test \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            -p collab-provider \
+            tests::postgres_provider_matches_core_contract_when_database_url_is_set \
+            -- \
+            --exact \
+            --nocapture \
+            --test-threads=1 \
+            2>&1 | tee "$CI_ARTIFACTS/postgres-provider-tests.log"
+          grep -Fq \
+            'test tests::postgres_provider_matches_core_contract_when_database_url_is_set ... ok' \
+            "$CI_ARTIFACTS/postgres-provider-tests.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' \
+            "$CI_ARTIFACTS/postgres-provider-tests.log"
+
+      - name: Verify PostgreSQL relay recovery
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" test \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            -p collab-relay \
+            tests::postgres_relay_restart_preserves_durable_acknowledgement_when_database_url_is_set \
+            -- \
+            --exact \
+            --nocapture \
+            --test-threads=1 \
+            2>&1 | tee "$CI_ARTIFACTS/postgres-relay-tests.log"
+          grep -Fq \
+            'test tests::postgres_relay_restart_preserves_durable_acknowledgement_when_database_url_is_set ... ok' \
+            "$CI_ARTIFACTS/postgres-relay-tests.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' \
+            "$CI_ARTIFACTS/postgres-relay-tests.log"
+
+      - name: Prove PostgreSQL replay path executed
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" run \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            -p collab-debugger \
+            --bin arca9-replay \
+            -- \
+            "$RUNNER_TEMP/arca9-replay" \
+            2>&1 | tee "$CI_ARTIFACTS/postgres-replay.log"
+          grep -q '^postgres provider hash:' "$CI_ARTIFACTS/postgres-replay.log"
+
+      - name: Collect PostgreSQL service logs
+        if: ${{ failure() }}
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          docker logs "${{ job.services.postgres.id }}" \
+            > "$CI_ARTIFACTS/postgres-service.log" 2>&1 || true
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: postgres-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  cross-arch-identity:
+    name: Cross-architecture identity
+    needs:
+      - rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download canonical identity records
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: identity-*
+          path: identity-records
+
+      - name: Require byte-identical canonical hashes across architectures
+        run: |
+          set -o pipefail
+          find identity-records -name canonical-hashes.txt | LC_ALL=C sort \
+            > record-paths.txt
+          count="$(wc -l < record-paths.txt)"
+          echo "identity records: $count"
+          test "$count" -ge 6
+          reference="$(head -n 1 record-paths.txt)"
+          echo "reference: $reference"
+          cat "$reference"
+          while read -r record; do
+            diff -u "$reference" "$record"
+          done < record-paths.txt
+          find identity-records -name runner-build-identity.txt | LC_ALL=C sort \
+            > runner-paths.txt
+          runner_count="$(wc -l < runner-paths.txt)"
+          echo "runner build identities: $runner_count"
+          test "$runner_count" -ge 6
+          while read -r runner_record; do
+            test -s "$runner_record"
+          done < runner-paths.txt
+
+  macos-x86-rosetta:
+    name: x86_64 macOS (Rosetta 2, advisory)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust with the x86_64 target
+        env:
+          RUST_TOOLCHAIN: stable
+        run: |
+          mkdir -p "$CI_ARTIFACTS"
+          set -o pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal \
+            2>&1 | tee "$CI_ARTIFACTS/rust-install.log"
+          rustup target add --toolchain "$RUST_TOOLCHAIN" x86_64-apple-darwin \
+            2>&1 | tee "$CI_ARTIFACTS/x86-target-install.log"
+          {
+            echo "CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)"
+            echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
+            echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
+          } >> "$GITHUB_ENV"
+
+      - name: Test workspace under Rosetta 2
+        run: |
+          set -o pipefail
+          "$CARGO_BIN" test \
+            --manifest-path runtime/Cargo.toml \
+            --locked \
+            --workspace \
+            --target x86_64-apple-darwin \
+            2>&1 | tee "$CI_ARTIFACTS/rosetta-tests.log"
+
+      - name: Upload failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rosetta-failure
+          path: ${{ env.CI_ARTIFACTS }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  required:
+    name: Required CI
+    if: ${{ always() }}
+    needs:
+      - quality
+      - security-audit
+      - rust
+      - wasm
+      - connectors
+      - swiftui
+      - postgres
+      - cross-arch-identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every CI leaf to pass
+        env:
+          CONNECTORS_RESULT: ${{ needs.connectors.result }}
+          IDENTITY_RESULT: ${{ needs.cross-arch-identity.result }}
+          POSTGRES_RESULT: ${{ needs.postgres.result }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          SECURITY_AUDIT_RESULT: ${{ needs.security-audit.result }}
+          SWIFTUI_RESULT: ${{ needs.swiftui.result }}
+          WASM_RESULT: ${{ needs.wasm.result }}
+        run: |
+          printf 'quality=%s\nsecurity-audit=%s\nrust=%s\nwasm=%s\nconnectors=%s\nswiftui=%s\npostgres=%s\nidentity=%s\n' \
+            "$QUALITY_RESULT" \
+            "$SECURITY_AUDIT_RESULT" \
+            "$RUST_RESULT" \
+            "$WASM_RESULT" \
+            "$CONNECTORS_RESULT" \
+            "$SWIFTUI_RESULT" \
+            "$POSTGRES_RESULT" \
+            "$IDENTITY_RESULT"
+          for result in \
+            "$QUALITY_RESULT" \
+            "$SECURITY_AUDIT_RESULT" \
+            "$RUST_RESULT" \
+            "$WASM_RESULT" \
+            "$CONNECTORS_RESULT" \
+            "$SWIFTUI_RESULT" \
+            "$POSTGRES_RESULT" \
+            "$IDENTITY_RESULT"; do
+            test "$result" = success
+          done

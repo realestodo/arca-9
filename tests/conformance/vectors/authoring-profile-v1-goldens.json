@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "note": "R0 producer-profile vectors. Transaction IDs independently calculated using Python hashlib SHA-256; undo extension CBOR is a literal map/string/array/bool encoding. Historical vectors remain unchanged.",
+  "transaction_ids": [
+    {
+      "actor_id": "00000000000000000000000000000001",
+      "sequence": 1,
+      "transaction_id": "4b21aac4a597c9b22c6e0de67e7959c5"
+    },
+    {
+      "actor_id": "00000000000000000000000000000002",
+      "sequence": 1,
+      "transaction_id": "f4f9091302148ecc024083ca356e733f"
+    },
+    {
+      "actor_id": "ffffffffffffffffffffffffffffffff",
+      "sequence": 18446744073709551615,
+      "transaction_id": "7abdc3d0fa916b470999c256e14a8f84"
+    }
+  ],
+  "undo_metadata": [
+    {
+      "requested": false,
+      "extension_cbor_hex": "a16d617263616e696e652e756e646f8201f4"
+    },
+    {
+      "requested": true,
+      "extension_cbor_hex": "a16d617263616e696e652e756e646f8201f5"
+    }
+  ]
+}

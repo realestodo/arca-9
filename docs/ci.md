@@ -1,0 +1,187 @@
+# Continuous Integration
+
+Arca-9's required GitHub Actions workflow is
+`.github/workflows/ci.yml`. It is intentionally split into independent leaves
+so one failure does not hide diagnostics from the other supported boundaries.
+The stable `Required CI` job succeeds only when every leaf succeeds.
+
+## Required jobs
+
+| Job | Contract |
+|---|---|
+| Repository quality | Stable Rust formatting and Clippy, repository validation (including `tools/generate_native_abi.py --check` verifying the `58`-symbol, `13`-struct `native-abi` `1.2` contract and byte-identical mirrored files such as the SwiftUI connector's copy of `arcanine_ffi.h`), the independent golden oracle `tools/oracle/verify.py` (standard library only; recomputes every golden it can, reports deferred items with their owning sub-slice, and fails on any failed item, unmapped vector file, or family without items), synchronized agent instructions, committed-range whitespace checking, and a clean checkout |
+| Rust matrix | Locked workspace tests and doctests on exact Rust 1.95.0 and current stable across Ubuntu 24.04 (x86_64), Ubuntu 24.04 ARM (aarch64), and macOS 15 (aarch64); every leg also captures a live build and verification identity record: cross-architecture `canonical-hashes.txt` (`git rev-parse HEAD`, live `arca9-replay` `provider hash:` output, live `tools/oracle/verify.py --json` summary and report SHA-256, and live `tools/generate_native_abi.py --check` output SHA-256) plus per-runner `runner-build-identity.txt` (active `rustc --version`, host target triple, and built `arca9-replay` binary SHA-256) |
+| Cross-architecture identity | A required gate that downloads every leg's identity artifact, verifies non-empty per-runner `runner-build-identity.txt` records, and fails on any byte difference in `canonical-hashes.txt` across the three architectures and two toolchains |
+| x86_64 macOS (advisory) | Workspace tests built for x86_64-apple-darwin and executed under Rosetta 2 on the macOS 15 ARM64 runner; advisory only, excluded from the Required CI aggregate until proven stable |
+| WebAssembly matrix | Locked `collab-wasm` builds for `wasm32-unknown-unknown` on exact Rust 1.95.0 and current stable |
+| TypeScript and React connectors | Node.js 24, lockfile installs for both packages (`@arca9/collab` and `@arca9/react`), the exact `wasm-bindgen` CLI version from `runtime/Cargo.lock`, a locked `arca9-relay` build exported as `ARCANINE_RELAY_BIN` for the live relay tests, dual generated `wasm-bindgen` targets (`--target nodejs` and `--target web`), the Node/browser-ESM/Web-Worker harness suite in `connectors/typescript`, the DOM-backed React + 24-block library suite in `connectors/react`, and the `apps/Arca9WebUtility` suite |
+| SwiftUI connector and cross-connector conformance | `macos-26` with Xcode 26 / macOS 26 / iOS 26 SDKs for `swift-tools-version: 6.2` (version recorded in the job log), Apple Rust targets (`aarch64-apple-ios`, `aarch64-apple-ios-sim`), a verified 3-slice static `CArca9FFI.xcframework` built and checked via `python3 tools/build_apple_xcframework.py` and `--check --check-lse` (`macos-arm64`, `ios-arm64`, and `ios-arm64-simulator` slices, verifying all `.o` archive members at `minos <= 26.0`, every `collab_*` workspace `.o` member at exact `minos 26.0`, and ARMv8.1 LSE atomics across all 3 `arm64` slices with zero `dlopen` loader), a locked `arca9-relay` build exported as `ARCANINE_RELAY_BIN`, `swift test --package-path connectors/swiftui --filter Arca9ClientTests` with `nm -u` verifying zero `arca_` C ABI symbols in `Arca9Client` object files, full `swift test` for `connectors/swiftui` and `apps/Arca9Utility`, live iOS Simulator execution via `xcodebuild test -scheme Arca9SwiftUI-Package` against an available iOS 26+ iPhone simulator resolved via `xcrun simctl list devices available` (falling back to `build-for-testing` with `generic/platform=iOS Simulator` only if no iOS 26+ simulator is available), and `tools/run_conformance_vectors.py` with positive evidence across all 6 surfaces (Rust, C ABI, Rust WASM, TypeScript, React, and SwiftUI) covering all 3 suites: `29` F1 digests (`tests/conformance/vectors/connector-digests-v1.json`), `54` `block-kernel-v4` items (`block-kernel-v4-goldens.json`), and `49` `catalog-parity-v1` multi-actor families / `618` permutations (`catalog-parity-v1-goldens.json`) |
+| PostgreSQL provider integration | A fresh PostgreSQL 17 service (`?sslmode=disable` for the disposable unencrypted loopback container, since `PostgresProvider::connect` defaults bare URLs to `Require` TLS), the explicit provider and relay database tests, and a debugger replay (`arca9-replay`) whose output proves that the PostgreSQL path executed |
+
+Every Rust job resolves `cargo`, `rustc`, and `rustdoc` from the selected rustup
+toolchain explicitly. This prevents a host-provided compiler or documentation
+tool from being mixed into an MSRV result.
+
+The WebAssembly builder (`tools/build_wasm_node_package.sh`) applies the same
+rule through `RUST_TOOLCHAIN`: one rustup toolchain supplies Cargo, Rustc,
+Rustdoc, and the wasm32 target, and emits both `--target nodejs`
+(`connectors/typescript/generated/`) and `--target web`
+(`connectors/typescript/generated/web/`).
+
+The PostgreSQL leaf is positive-evidence based. The existing database tests are
+allowed to skip when `ARCANINE_TEST_DATABASE_URL` is absent for normal local
+development, so CI sets a literal disposable service URL, runs the tests by
+their exact names, requires positive one-test pass evidence for both, and
+requires the replay to print `postgres provider hash:`. This leaf proves the
+current PostgreSQL integration path; it does not claim the
+full crash, disconnection, concurrency, retry, and tenant-isolation suite still
+required by `tests/conformance/provider.md`.
+
+## Failure evidence
+
+Each leaf writes command output outside the checkout under `ci-artifacts/` with
+shell pipeline failure propagation enabled. Failed jobs upload those logs for
+30 days. The PostgreSQL leaf also captures its service-container log. Workflow
+permissions are read-only, checkout credentials are not persisted, action
+revisions are pinned to immutable commit hashes, and superseded pull-request runs may be
+cancelled while pushes to `main` always finish.
+
+The formal H1-H11 performance campaigns do not run inside ordinary CI or on the
+owner's interactive machine. They require a campaign-specific resource manifest,
+fresh owner approval, and an explicitly approved disposable runner under the
+fresh-release, cooldown, power-state, checkpoint, and no-concurrent-work protocol
+in `docs/performance.md`. The runner's compute and storage must be separate from
+the interactive workstation; replacing it with unapproved shared-runner timings
+would produce misleading release evidence.
+
+## Local equivalents
+
+Run the normal repository gates from the repository root:
+
+```bash
+cargo fmt --manifest-path runtime/Cargo.toml --all --check
+cargo test --manifest-path runtime/Cargo.toml --locked --workspace
+cargo clippy --manifest-path runtime/Cargo.toml --locked --workspace --all-targets -- -D warnings
+python3 tools/validate_repo.py
+python3 tools/generate_native_abi.py --check
+python3 tools/oracle/verify.py
+# In the private development checkout (skipped automatically in release exports):
+if [ -f tools/sync_agent_docs.py ]; then python3 tools/sync_agent_docs.py --check; fi
+python3 tools/test_release_export.py
+git diff --check
+```
+
+In an exported release tree (created with `tools/export_release.py` per
+`schemas/release-export-manifest.json`), `tools/sync_agent_docs.py` and the
+private agent/brief paths are excluded and CI runs
+`python3 tools/validate_repo.py --release-tree` instead.
+
+`tools/oracle/verify.py` needs no installed packages. It exits non-zero on any
+failed item, any vector file that is neither verified nor listed as deferred
+(the directory is walked recursively), any family whose item count differs from
+its pinned count, any grammar tag table that differs from
+`schemas/contract-versions.json`, any hash domain that no verified item
+exercises, and any mutation the family's own check does not detect (every item
+of each byte-level family is mutated: pinned bytes at a deterministic spread of
+offsets, hash fields at every nibble, and rejection expectations relabelled).
+Its report separates golden items, abstract items, shape checks, self-probes,
+and fuzz seeds, and lists the deferred and superseded items with their owning
+sub-slice. `--json <path>` writes the same report as JSON evidence.
+
+Run the connector gates and cross-language conformance vector runner (`F1`)
+after installing the `wasm-bindgen` CLI version shown in `runtime/Cargo.lock`.
+The live relay tests need a built `arca9-relay`, and the SwiftUI package
+consumes the static 3-slice `connectors/swiftui/build/CArca9FFI.xcframework`
+built by `tools/build_apple_xcframework.py` (no `dlopen` loader or
+`ARCANINE_FFI_LIB_PATH` env var; see [`docs/arm64-builds.md`](arm64-builds.md)
+for the `apple-a12` iOS/iPadOS 26 target floor, `--release` shipping builds,
+and Linux ARM64 server `RUSTFLAGS`):
+
+```bash
+python3 tools/build_apple_xcframework.py
+python3 tools/build_apple_xcframework.py --check --check-lse
+cargo build --manifest-path runtime/Cargo.toml --locked -p collab-ws --bin arca9-relay
+export ARCANINE_RELAY_BIN="$PWD/runtime/target/debug/arca9-relay"
+swift test --package-path connectors/swiftui --filter Arca9ClientTests
+npm ci --prefix connectors/typescript
+npm ci --prefix connectors/react
+npm test --prefix connectors/typescript
+npm test --prefix connectors/react
+node --test apps/Arca9WebUtility/demo.test.mjs
+swift test --package-path connectors/swiftui
+swift test --package-path apps/Arca9Utility
+(cd connectors/swiftui && xcodebuild test -scheme Arca9SwiftUI-Package -destination "platform=iOS Simulator,name=iPhone 18 Pro" -quiet)
+python3 tools/run_conformance_vectors.py
+```
+
+The CI workflow resolves an available iPhone simulator UDID dynamically via
+`xcrun simctl list devices available --json` and falls back to
+`xcodebuild build-for-testing -scheme Arca9SwiftUI-Package -destination 'generic/platform=iOS Simulator'`
+only when no simulator runtime is installed. `tools/run_conformance_vectors.py`
+verifies all three vector suites (`29` F1 digests, `54` `block-kernel-v4` items,
+and `49` `catalog-parity-v1` multi-actor families / `618` permutations) across
+all six surfaces.
+
+The SwiftUI SPEC-005 section 17 editor benchmark stays skipped unless
+`ARCANINE_RUN_F3_EDITOR_BENCH=1` is set after an approved resource manifest.
+
+A library and a header of two ABI or layout generations fail on first use
+instead of corrupting memory (ADR-0019 section 6): the Swift connector verifies
+both `arca_abi_check_version(1, 2)` and `arca_abi_layout` against the compiled
+header on first use, and the TypeScript connector compares the `abiLayout()`
+record of the generated WebAssembly package with the generation it was written
+against. Both errors name the two versions/layouts and say how to rebuild
+(`python3 tools/build_apple_xcframework.py`, `npm run build:wasm`); after a
+header layout change, delete the ignored `.build` directories of
+`connectors/swiftui` and `apps/Arca9Utility` if a stale Clang module cache
+still holds the old header.
+
+To execute PostgreSQL locally, point `ARCANINE_TEST_DATABASE_URL` at an isolated
+database where the configured user can create tables and indexes, then run the
+provider test, relay test, and one `arca9-replay` process serially as encoded
+by the workflow.
+
+## MSRV policy
+
+The default workspace MSRV is Rust `1.89` (driven by `std::fs::File::try_lock`
+in `collab-provider`). The optional `yjs-bench` feature in `collab-debugger`
+pulls in `yrs` (which requires Rust `1.95+` for match-arm `if let` guards) and
+is excluded from default workspace builds. `cddl-cat`, a `collab-conformance`
+dev-dependency, declares Rust `1.81` and stays below the workspace floor by
+design. CI tests the workspace on pinned Rust `1.95.0` and current `stable`.
+
+## Offline component contract gate
+
+The quality job also validates the Block Kernel component registry with pinned
+Draft 2020-12 tooling in an isolated Python environment. The registry is the
+single file `schemas/component-registry-official.json` (ADR-0022 rule R-a). The
+validator checks the grammar of every official definition, the per-profile shape
+of rule R-f step 8 for the three state profiles, the exact key set, and the
+references that must stay inside the set. The retained-definition check against a
+Git baseline is suspended by ADR-0021 decision 7, so the validator takes no
+baseline argument. It also rejects a retired epoch-1 registry file, component
+examples that were not folded into the registry, and a registry epoch in the
+catalog. Raw source checksums are file-integrity pins, not kernel hashes. The
+SHA-256 of the official file is pinned in `schemas/contract-versions.json`, and
+the Rust build fails on a mismatch.
+
+Local equivalent (no Rust build or network service is required after installing
+the tooling dependencies):
+
+```bash
+python3 -m venv /tmp/arca9-component-validation
+/tmp/arca9-component-validation/bin/python -m pip install -r tools/requirements-validation.txt
+/tmp/arca9-component-validation/bin/python tools/validate_component_manifests.py
+/tmp/arca9-component-validation/bin/python tools/test_component_manifests.py
+```
+
+The validator reports that the retained-definition check is suspended. The gate
+proves offline contract consistency only, not K1 runtime support or executable
+migrations.
+
+The retired epoch-1 seed file and the registry epoch are gone (ADR-0022 decision 6).
+Rust builds the official registry from `schemas/component-registry-official.json`
+alone, and the build reads no catalog input for it. Native conformance
+consumes the frozen state, snapshot-blob and registry hashes, frame bytes and
+typed rejections of the single current contract (ADR-0021). The native C ABI,
+the WebAssembly binding and every connector open only that contract.

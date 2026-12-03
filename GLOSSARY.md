@@ -1,0 +1,30 @@
+# Glossary
+
+- **Actor**: Persistent causal authoring stream. A user may have multiple actors across devices; an AI agent may also be an actor.
+- **Actor clock**: Pair of actor ID and monotonically increasing sequence within a document scope.
+- **Replica**: A local runtime instance holding some document state.
+- **Change**: Immutable durable causal unit produced by committing one transaction.
+- **Change DAG**: Directed acyclic graph formed by change dependency edges.
+- **Operation**: Low-level replicated mutation inside a change.
+- **Operation ID**: Actor clock plus zero-based operation index inside a change.
+- **Command**: Semantic request from an editor or component.
+- **Patch**: Incremental local projection emitted to a renderer after state changes.
+- **Version**: Actor-prefix maxima plus causal frontier heads for one scope.
+- **Frontier / heads**: Accepted changes that are not ancestors of another accepted change.
+- **Scope**: Independently loadable and synchronizable portion of a document.
+- **Anchor**: Durable reference to a text gap, component, record, field or another semantic target.
+- **Association**: Rule deciding whether an anchor stays before or after text later inserted into its gap.
+- **Text ID**: Stable identity of one RText value.
+- **Run**: Immutable UTF-8 payload inserted by one operation.
+- **Atom**: One Unicode scalar value in RText's logical model.
+- **Atom ID**: Run operation ID plus scalar offset.
+- **Origin**: Stable atom reference describing an insertion gap.
+- **Segment**: Physical contiguous slice of a run in an indexed rope or B-tree.
+- **Tombstone**: Metadata retained for removed replicated entities until safe compaction.
+- **Component**: Typed node with schema, state, commands, slots and anchors.
+- **Dataset**: Replicated structured data that can be rendered by one or more views.
+- **View**: Component that references data and stores presentation/query configuration.
+- **Provider**: Adapter implementing storage, identity or blob contracts.
+- **Relay**: Service intended to authenticate, persist, acknowledge and broadcast protocol frames; the current `collab-ws` implementation has no authentication or authorization yet (README Security).
+- **Presence**: Ephemeral state such as cursor, selection, viewport and online status.
+- **Canonical state**: Deterministic logical representation used for hashing and convergence tests.

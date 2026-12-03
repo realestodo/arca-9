@@ -1,0 +1,18 @@
+[package]
+name = "collab-text-oracle"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# Dev-only differential oracles for collab-text (RM4.2 item 2). No production
+# crate depends on it; tools/validate_repo.py enforces that with cargo tree.
+publish = false
+
+[dependencies]
+collab-codec.workspace = true
+# `validate_segment_index`, which the differential tests of this crate call, compares the maintained
+# index with the pairwise SPEC-005 order that `collab-text` compiles only with this feature. This
+# crate is dev-only (no production crate depends on it), so the feature is never enabled by a
+# build of a production crate on its own.
+collab-text = { workspace = true, features = ["reference-order"] }
+collab-types.workspace = true

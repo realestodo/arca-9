@@ -1,0 +1,30 @@
+[package]
+name = "collab-ws"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "WebSocket sync relay server, room-ticket authentication, and multi-room fan-out for Arca-9."
+keywords = ["crdt", "websocket", "sync", "relay", "arca9"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+base64.workspace = true
+collab-codec.workspace = true
+collab-history.workspace = true
+collab-provider.workspace = true
+collab-relay.workspace = true
+collab-snapshot.workspace = true
+collab-types.workspace = true
+futures-util.workspace = true
+ring.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+collab-runtime.workspace = true
+# Lets a ws test lower the budgets of ADR-0022 decision 8.5 on its thread (`budget_override`); a room
+# captures the budgets in force when it recovers, so the relay threads keep them.
+collab-snapshot = { workspace = true, features = ["test-budgets"] }

@@ -1,0 +1,496 @@
+{
+  "schema_version": 2,
+  "artifacts": {
+    "change-body": {
+      "version_type": "u16",
+      "write": 2,
+      "read": [
+        2
+      ],
+      "versions": {
+        "2": {
+          "lifecycle": "supported",
+          "exposure": "internal-pre-stable-durable",
+          "schema": "wire-protocol.cddl#change-body",
+          "closed_world": true,
+          "capabilities": [],
+          "authority": "adrs/0021-single-current-contract-before-first-release.md",
+          "numeric_constraints": {
+            "signed-i64": {
+              "minimum": "-9223372036854775808",
+              "maximum": "9223372036854775807"
+            },
+            "unsigned-u32": {
+              "minimum": "0",
+              "maximum": "4294967295"
+            },
+            "positive-u64": {
+              "minimum": "1",
+              "maximum": "18446744073709551615"
+            }
+          },
+          "operation_tags": [
+            0,
+            32,
+            33,
+            34,
+            35,
+            36,
+            80,
+            81,
+            82,
+            128,
+            129,
+            130,
+            131
+          ]
+        }
+      }
+    },
+    "canonical-state": {
+      "version_type": "u16-epoch",
+      "write": 4,
+      "read": [
+        4
+      ],
+      "versions": {
+        "4": {
+          "lifecycle": "supported",
+          "exposure": "internal-pre-stable",
+          "schema": "wire-protocol.cddl#canonical-state",
+          "closed_world": true,
+          "capabilities": [
+            "causal-dataset-registers",
+            "block-kernel"
+          ],
+          "authority": "adrs/0021-single-current-contract-before-first-release.md"
+        }
+      }
+    },
+    "snapshot-blob": {
+      "version_type": "u16",
+      "write": 4,
+      "read": [
+        4
+      ],
+      "versions": {
+        "4": {
+          "lifecycle": "supported",
+          "exposure": "internal-pre-stable",
+          "schema": "wire-protocol.cddl#snapshot",
+          "closed_world": true,
+          "capabilities": [
+            "exact-compacted-causality"
+          ],
+          "canonical_state_epoch": 4,
+          "contains": [
+            "canonical-state@4",
+            "text-anchor@1",
+            "component-envelope@1"
+          ],
+          "authority": "adrs/0021-single-current-contract-before-first-release.md"
+        }
+      }
+    },
+    "sync-protocol-frame": {
+      "version_type": "u16",
+      "write": 4,
+      "read": [
+        4
+      ],
+      "versions": {
+        "4": {
+          "lifecycle": "supported",
+          "exposure": "preview",
+          "schema": "wire-protocol.cddl#frame",
+          "closed_world": true,
+          "capabilities": [
+            "presence",
+            "artifact-tuple-negotiation",
+            "component-registry-attestation",
+            "thin-client-sessions",
+            "catch-up-synchronization",
+            "sealed-documents-and-successors"
+          ],
+          "frame_tags": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25
+          ],
+          "negotiates_artifact_versions": true,
+          "executable_tuple": {
+            "change-body": 2,
+            "canonical-state": 4,
+            "snapshot-blob": 4
+          },
+          "authority": "adrs/0021-single-current-contract-before-first-release.md",
+          "requires_official_registry_sha256": true,
+          "requires_state_profiles": true
+        }
+      }
+    },
+    "patch-list": {
+      "version_type": "u16",
+      "write": 1,
+      "read": [
+        1
+      ],
+      "versions": {
+        "1": {
+          "lifecycle": "supported",
+          "exposure": "boundary-format",
+          "schema": "wire-protocol.cddl#patch-list",
+          "closed_world": true,
+          "capabilities": [],
+          "authority": "adrs/0022-generic-component-contract.md",
+          "encoding": "ADR-0022 decision 9: a definite array of [kind, payload] patches, kinds 0 to 11 and tolerated unknown kinds (rule P-U); the version travels out of band (patch_format_version 1)"
+        }
+      }
+    },
+    "text-anchor": {
+      "version_type": "u16",
+      "write": 1,
+      "read": [
+        1
+      ],
+      "versions": {
+        "1": {
+          "lifecycle": "supported",
+          "exposure": "embedded-and-standalone",
+          "schema": "wire-protocol.cddl#text-anchor",
+          "closed_world": true,
+          "capabilities": [],
+          "version_transport": "out-of-band for standalone blobs"
+        }
+      }
+    },
+    "native-abi": {
+      "version_type": "u16-major-minor",
+      "write": {
+        "major": 1,
+        "minor": 2
+      },
+      "read": [
+        {
+          "major": 1,
+          "minor": 0
+        },
+        {
+          "major": 1,
+          "minor": 1
+        },
+        {
+          "major": 1,
+          "minor": 2
+        }
+      ],
+      "versions": {
+        "1.2": {
+          "lifecycle": "accepted",
+          "exposure": "stable",
+          "schema": "schemas/native-abi-v1.json",
+          "header": "runtime/crates/collab-ffi/include/arcanine_ffi.h",
+          "authority": "adrs/0019-native-c-abi-v1-contract.md",
+          "closed_world": true,
+          "capabilities": [
+            "exact-width-c-abi-v1",
+            "move-only-buffer-ownership",
+            "runtime-handle-poisoning",
+            "abi-capability-negotiation",
+            "generic-host-commands",
+            "generic-reads",
+            "projection-revisions-v1",
+            "session-undo-redo"
+          ],
+          "host_command": {
+            "schema": "wire-protocol.cddl#host-command",
+            "created_identities_schema": "wire-protocol.cddl#created-identities",
+            "registry_keys_schema": "wire-protocol.cddl#registry-keys",
+            "command_tags": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              16,
+              17,
+              18
+            ],
+            "created_kinds": [
+              0,
+              1,
+              2,
+              3
+            ],
+            "goldens": "tests/conformance/vectors/host-command-goldens.json",
+            "authority": "adrs/0022-generic-component-contract.md"
+          }
+        }
+      }
+    }
+  },
+  "capabilities": {
+    "presence": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Peer can consume replaceable presence updates and is included in presence fan-out"
+    },
+    "causal-dataset-registers": {
+      "artifact": "canonical-state@4",
+      "meaning": "Dataset cells retain every causally maximal concurrent write and project the greatest OperationId"
+    },
+    "exact-compacted-causality": {
+      "artifact": "snapshot-blob@4",
+      "meaning": "Snapshot actor-clock entries retain exact direct dependencies"
+    },
+    "artifact-tuple-negotiation": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Client and server agree on the executable change-body, canonical-state, and snapshot-blob tuple before change exchange"
+    },
+    "block-kernel": {
+      "artifact": "canonical-state@4",
+      "meaning": "Pinned component definitions and envelopes with explicit resource ownership, exact reference versions, and deterministic RMoveList/RTree placement, slot hierarchy, lifecycle states, and conflict diagnostics"
+    },
+    "component-registry-attestation": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Official registry SHA-256 (ADR-0022 decision 7, rule R-a) must agree before session admission, and the room's state-profile set must be a subset of the client's (rules H2 to H5)"
+    },
+    "thin-client-sessions": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Thin clients open a room-managed session (ClientOpen/ServerOpen, tags 14 and 15), execute canonical host commands, undo, redo, and undo-group boundaries under the room-assigned ActorId (CommandRequest/CommandResponse, tags 16 and 17), run canonical read-query and registry-keys reads (ReadRequest/ReadResponse, tags 18 and 19), and receive durable patch-list fan-out (PatchPush, tag 20)"
+    },
+    "catch-up-synchronization": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Embedded replicas submit a VersionSummary (tag 3) and catch up via threshold-selected delta CatchUpBatch frames (tag 4) or chunked SnapshotStart/SnapshotChunk streams (tags 6 and 7) followed by tail CatchUpBatch frames"
+    },
+    "sealed-documents-and-successors": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Rooms seal a scope at its durable frontier and seed an empty successor scope (SealRequest, tag 21), report durable predecessor and seal lineage by query or live fan-out (LineageRequest/ScopeLineage, tags 22 and 23), translate refused changes or host commands into a canonical successor-reapply-plan (PlanReapplyRequest/PlanReapplyResponse, tags 24 and 25), and execute a canonical successor-reapply-plan on thin sessions (CommandRequest kind 4)"
+    },
+    "exact-width-c-abi-v1": {
+      "artifact": "native-abi@1.2",
+      "meaning": "All C ABI signatures and structs use architecture-independent fixed-width integers, u8 booleans, and u32 status inputs/outputs"
+    },
+    "move-only-buffer-ownership": {
+      "artifact": "native-abi@1.2",
+      "meaning": "ArcaByteBuffer hides allocator capacity behind an opaque ArcaBufferOwner and zeroes caller structs idempotently on pointer-based free"
+    },
+    "runtime-handle-poisoning": {
+      "artifact": "native-abi@1.2",
+      "meaning": "Runtime handles enforce non-blocking shared read and exclusive write access (ARCA_STATUS_HANDLE_BUSY) and permanently poison on caught panics (ARCA_STATUS_HANDLE_POISONED)"
+    },
+    "abi-capability-negotiation": {
+      "artifact": "native-abi@1.2",
+      "meaning": "Callers can query ArcaAbiVersion, supported artifact version bitmasks, and ARCA_CAP_* flags at runtime"
+    },
+    "generic-host-commands": {
+      "artifact": "native-abi@1.2",
+      "meaning": "Writes arrive as canonical CBOR host commands (ADR-0022 decision 5): one closed grammar of generic commands and atomic batches, commit and step results list the created identities, and the executed state profiles and the keys of the effective registry are readable (ARCA_CAP_GENERIC_HOST_COMMANDS)"
+    },
+    "generic-reads": {
+      "artifact": "native-abi@1.2",
+      "query_schema": "wire-protocol.cddl#read-query",
+      "view_schemas": [
+        "wire-protocol.cddl#component-view",
+        "wire-protocol.cddl#component-children",
+        "wire-protocol.cddl#text-view",
+        "wire-protocol.cddl#comment-ids",
+        "wire-protocol.cddl#comment-view",
+        "wire-protocol.cddl#root-texts",
+        "wire-protocol.cddl#reference-resolution-view",
+        "wire-protocol.cddl#effective-registry-view"
+      ],
+      "query_tags": [1, 2, 3, 4, 5, 6, 7, 8],
+      "meaning": "Reads arrive as canonical CBOR read queries (roadmap step 2, RM6): one closed grammar of eight queries, each answered by the canonical CBOR of its view, a pure function of the canonical state (ARCA_CAP_GENERIC_READS)"
+    },
+    "projection-revisions-v1": {
+      "artifact": "native-abi@1.2",
+      "meaning": "Native ABI exposes instance-scoped ProjectionCursor queries, atomic cursor+snapshot recovery, revision-checked host-command transactions, atomic multi-change batches, and PatchBatchV1 classification (ARCA_CAP_PROJECTION_REVISIONS_V1)"
+    },
+    "session-undo-redo": {
+      "artifact": "native-abi@1.2",
+      "meaning": "Native ABI exposes the runtime session undo stack (RM7a): arca_runtime_can_undo and arca_runtime_can_redo under a shared read lock, and arca_runtime_close_undo_group, arca_runtime_undo, and arca_runtime_redo under the exclusive write lock, each undo or redo committing one local change with an ArcaCommitResult or reporting performed = 0 when the stack is empty"
+    }
+  },
+  "supporting_profiles": {
+    "projection-patch-batch": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0015-projection-revisions-and-authoring-policy.md",
+      "encoding": "wire-protocol.cddl#projection-patch-batch",
+      "patch_format_version": 1,
+      "runtime_support": true
+    },
+    "table-projection": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0013-dataset-cell-registers-and-derived-views.md",
+      "encoding": "wire-protocol.cddl#table-projection",
+      "runtime_support": true
+    },
+    "chart-projection": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0013-dataset-cell-registers-and-derived-views.md",
+      "encoding": "wire-protocol.cddl#chart-projection",
+      "runtime_support": true
+    },
+    "transaction-id-profile": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0015-projection-revisions-and-authoring-policy.md",
+      "output_bytes": 16
+    },
+    "component-manifest": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0017-block-kernel-state-and-snapshot-v3.md",
+      "schema": "component-manifest.schema.json",
+      "catalog": "component-catalog.json",
+      "runtime_support": true
+    },
+    "component-envelope": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0017-block-kernel-state-and-snapshot-v3.md",
+      "encoding": "wire-protocol.cddl#component-envelope-v1",
+      "runtime_support": true
+    },
+    "component-registry-official": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0022-generic-component-contract.md",
+      "file": "schemas/component-registry-official.json",
+      "registry_format": 1,
+      "sha256": "82e4c0792f2bcf1c181210a839830d41eaf9591640ff1e7609bc756734d76099",
+      "meaning": "Official definition set O: the SHA-256 of this file is pinned and the build fails on a mismatch (ADR-0022 rule R-a)"
+    },
+    "component-definition-hash-profile": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0022-generic-component-contract.md",
+      "output_bytes": 32
+    },
+    "successor-reapply-plan": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0026-sealed-documents-and-successors.md",
+      "encoding": "wire-protocol.cddl#successor-reapply-plan",
+      "runtime_support": true
+    }
+  },
+  "hash_domains": {
+    "transaction-id": {
+      "domain_ascii": "collab-runtime/transaction-id/v1",
+      "separator_hex": "00",
+      "preimage": "ActorId[16] followed by actor_sequence u64 big-endian",
+      "governed_by": "transaction-id-profile@1",
+      "digest": "first 16 bytes of SHA-256"
+    },
+    "change-id": {
+      "domain_ascii": "collab-runtime/change/v2",
+      "separator_hex": "00",
+      "preimage": "canonical ChangeBody bytes",
+      "governed_by": "change-body@2",
+      "digest": "SHA-256"
+    },
+    "change-set-hash": {
+      "domain_ascii": "collab-runtime/change-set/v1",
+      "separator_hex": "00",
+      "preimage": "canonical CBOR array of sorted deduplicated ChangeIds",
+      "governed_by": "change-set-hash-profile@1"
+    },
+    "kernel-state-hash": {
+      "domain_ascii": "collab-runtime/state/v4",
+      "separator_hex": "00",
+      "preimage": "canonical logical-state bytes",
+      "governed_by": "canonical-state@4",
+      "digest": "SHA-256"
+    },
+    "snapshot-blob-hash": {
+      "domain_ascii": "collab-runtime/snapshot-blob/v4",
+      "separator_hex": "00",
+      "preimage": "canonical restorable snapshot bytes",
+      "governed_by": "snapshot-blob@4",
+      "digest": "SHA-256"
+    },
+    "view-hash": {
+      "domain_ascii": "collab-runtime/view/v1",
+      "separator_hex": "00",
+      "preimage": "canonical CBOR array of TextId and visible-text pairs in TextId order",
+      "governed_by": "view-hash-profile@1"
+    },
+    "frontier-hash": {
+      "domain_ascii": "collab-runtime/frontier/v1",
+      "separator_hex": "00",
+      "preimage": "canonical CBOR array of sorted deduplicated frontier ChangeIds",
+      "governed_by": "frontier-hash-profile@1"
+    },
+    "component-definition-hash": {
+      "domain_ascii": "collab-runtime/component-definition/v1",
+      "separator_hex": "00",
+      "preimage": "canonical deterministic CBOR of the component-definition-v1 map (text keys sorted by encoded bytes, no floats)",
+      "governed_by": "component-definition-hash-profile@1",
+      "digest": "SHA-256"
+    },
+    "component-id": {
+      "domain_ascii": "collab-runtime/component-id/v1",
+      "separator_hex": "00",
+      "preimage": "canonical CBOR of the operation-id of the creating operation 129",
+      "governed_by": "change-body@2",
+      "digest": "first 16 bytes of SHA-256"
+    },
+    "owned-text-id": {
+      "domain_ascii": "collab-runtime/owned-text-id/v1",
+      "separator_hex": "00",
+      "preimage": "canonical CBOR array of the operation-id of the creating operation 129 and the field-name",
+      "governed_by": "change-body@2",
+      "digest": "first 16 bytes of SHA-256"
+    },
+    "root-text-id": {
+      "domain_ascii": "collab-runtime/root-text-id/v1",
+      "separator_hex": "00",
+      "preimage": "canonical CBOR of the operation-id of the creating operation 36",
+      "governed_by": "change-body@2",
+      "digest": "first 16 bytes of SHA-256"
+    },
+    "comment-id": {
+      "domain_ascii": "collab-runtime/comment-id/v1",
+      "separator_hex": "00",
+      "preimage": "canonical CBOR of the operation-id of the creating operation 80",
+      "governed_by": "change-body@2",
+      "digest": "first 16 bytes of SHA-256"
+    }
+  }
+}

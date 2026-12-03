@@ -1,0 +1,81 @@
+{
+  "color-space-for-untagged-svg-colors" : "display-p3",
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.79693,0.82506,0.82506,1.00000",
+          "display-p3:1.00000,0.45835,0.24689,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.10289,0.10652,0.10652,1.00000",
+          "display-p3:1.00000,0.45835,0.24689,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "blend-mode" : "plus-lighter",
+          "glass" : true,
+          "image-name" : "Unas.png",
+          "name" : "Unas",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -277
+            ]
+          }
+        },
+        {
+          "blend-mode" : "multiply",
+          "fill" : "automatic",
+          "glass" : true,
+          "hidden" : false,
+          "image-name" : "Marcas.png",
+          "name" : "Marcas",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              136
+            ]
+          }
+        },
+        {
+          "image-name" : "Fondo.png",
+          "name" : "Fondo",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              199
+            ]
+          }
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.3
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [
+      "watchOS"
+    ],
+    "squares" : "shared"
+  }
+}

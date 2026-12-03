@@ -1,0 +1,450 @@
+# SPEC-007: Sync Protocol
+
+Status: Accepted
+Depends on: SPEC-002, SPEC-011, ADR-0012, ADR-0021
+
+## Scope
+
+The sync protocol is the byte-preserving preview protocol implemented by
+`runtime/crates/collab-ws`. Sync-protocol frame version 4 is its single version
+(ADR-0021). It is a closed-world deterministic CBOR grammar. Its complete byte
+shape is `frame` in `schemas/wire-protocol.cddl`; its version, tag set,
+lifecycle, and exposure are registered in `schemas/contract-versions.json`.
+
+The protocol negotiates the executable artifact tuple and the exact component
+registry identity before any change exchange, and supports threshold-selected
+delta and chunked snapshot-plus-tail catch-up synchronization. It does not
+authenticate principals, authorize scopes, compress frames, resume logical
+sessions across sockets, or expose a general extension point. Those are future
+protocol requirements and must not be inferred from the Hello payloads.
+
+## Transport and envelope
+
+The current transport is WebSocket binary messages. The logical frame grammar
+is transport-independent, but another transport claiming support for this
+protocol MUST carry the identical canonical frame bytes.
+
+Every frame is an exact eight-key CBOR map:
+
+```text
+{
+  "protocol_version": 4,
+  "frame_type": uint,
+  "session_id": bstr .size 16,
+  "document_id": bstr .size 16,
+  "scope_id": bstr .size 16 / null,
+  "request_id": uint / null,
+  "payload": frame-specific value,
+  "checksum": bstr / null
+}
+```
+
+All keys are required even when their values are `null`. Unknown or missing
+keys, unknown tags, wrong payload shapes, and non-canonical CBOR are rejected.
+A frame whose `protocol_version` is not 4 is rejected with a canonical v4
+`UnsupportedArtifactVersion` `Nack` (`artifact = 4`, `offered_versions`,
+`supported_versions = [4]`), a canonical v4 `Close` frame, and an RFC 6455
+WebSocket `CloseFrame` (`1002 Protocol`) carrying a sanitized ASCII/UTF-8 reason;
+there is no reader for earlier frame versions. Oversized frames and malformed
+CBOR or unknown frame tags likewise close the WebSocket with RFC 6455 `1008
+Policy` (`LimitExceeded`) or `1002 Protocol`. The checksum field is reserved:
+a producer SHOULD emit `null`; a non-null byte string has no standardized
+verification meaning and MUST NOT be presented as authenticated integrity.
+Giving it meaning changes this contract and requires an accepted ADR.
+
+## Frame registry
+
+| Tag | Frame | Payload |
+|---:|---|---|
+| 1 | `ClientHello` | `[max_frame_bytes: uint, presence: bool, change_body_versions: [+ uint16], canonical_state_epochs: [+ uint16], snapshot_blob_versions: [+ uint16], official_registry_sha256: bstr .size 32, state_profiles: [+ state-profile-id]]` |
+| 2 | `ServerHello` | `[max_frame_bytes: uint, presence: bool, change_body_version: uint16, canonical_state_epoch: uint16, snapshot_blob_version: uint16, state_hash: bstr .size 32, official_registry_sha256: bstr .size 32, state_profiles: [+ state-profile-id]]` |
+| 3 | `VersionSummary` | `[mode: (0 / 1), actor_max: [* [actor_id: bstr .size 16, actor_sequence: uint .gt 0]], heads: [* bstr .size 32]]` |
+| 4 | `CatchUpBatch` | `[changes: [* bstr], done: bool, state_hash: bstr .size 32]` |
+| 5 | `ChangeBatch` | `[* canonical-change-body-bytes: bstr]` |
+| 6 | `SnapshotStart` | `[generation: uint, snapshot_blob_hash: bstr .size 32, total_bytes: uint .gt 0, state_hash: bstr .size 32]` |
+| 7 | `SnapshotChunk` | `[offset: uint, data: bstr .size (1..16777216), done: bool]` |
+| 8 | `Ack` | `[[* durable_change_id], [* existing_change_id]]` |
+| 9 | `Nack` | `[code: tstr, diagnostic: tstr, artifact: (1 / 2 / 3 / 4 / null), offered_versions: [* uint16], supported_versions: [* uint16], required_state_profiles: [* state-profile-id], required_official_registry: (bstr .size 32 / null)]` |
+| 10 | `PresenceUpdate` | `[sequence: uint, body: bstr]` |
+| 11 | `Ping` | `null` |
+| 12 | `Pong` | `null` |
+| 13 | `Close` | `null` |
+| 14 | `ClientOpen` | `[max_frame_bytes: uint, presence: bool]` |
+| 15 | `ServerOpen` | `[max_frame_bytes: uint, presence: bool, state_hash: bstr .size 32, registry_keys: bstr]` |
+| 16 | `CommandRequest` | `[0, command_bytes: bstr, undoable: bool, undo_group: (tstr / null)] / [1] / [2] / [3] / [4, plan_bytes: bstr, undoable: bool, undo_group: (tstr / null)]` |
+| 17 | `CommandResponse` | `[change_id: (bstr .size 32 / null), state_hash: bstr .size 32, patches: bstr, created: bstr, can_undo: bool, can_redo: bool]` |
+| 18 | `ReadRequest` | `[0, query_bytes: bstr] / [1]` |
+| 19 | `ReadResponse` | `[state_hash: bstr .size 32, view_bytes: bstr]` |
+| 20 | `PatchPush` | `[change_ids: [+ bstr .size 32], state_hash: bstr .size 32, patches: bstr]` |
+| 21 | `SealRequest` | `[successor_document_id: bstr .size 16, successor_scope_id: bstr .size 16]` |
+| 22 | `LineageRequest` | `null` |
+| 23 | `ScopeLineage` | `[predecessor: (predecessor-link / null), seal: (seal-link / null)]` |
+| 24 | `PlanReapplyRequest` | `[0, changes: [* bstr]] / [1, commands: [* bstr]]` |
+| 25 | `PlanReapplyResponse` | `[plan_bytes: bstr]` |
+
+`official_registry_sha256` is the full 32-byte SHA-256 of the official
+definition file `schemas/component-registry-official.json` (ADR-0022 rule R-a).
+There is no registry epoch. `state_profiles` is a sorted, unique set of
+state-profile identifiers. Each member matches the identifier grammar of
+ADR-0022 decision 6 (the type-id grammar: lowercase ASCII segments joined by
+dots, at least two segments, at most 128 bytes). The wire does not enumerate
+the profiles. The set that a build executes is `core.dataset.v3`,
+`core.derived-view.v1`, and `core.generic.v1` (ADR-0022 decision 5 as renamed by
+ADR-0023 decision 1), and it is enforced at admission, not by the codec (rules
+H3, H5, and H6). The Nack `artifact` field uses `1 = change-body`,
+`2 = canonical-state`, `3 = snapshot-blob`, and `4 = sync-protocol-frame`.
+Every `Nack.diagnostic` string on the wire MUST be sanitized structured text or
+fixed prose; raw internal Rust `Debug` formatting, filesystem paths, and SQL or
+driver error strings MUST NEVER be emitted.
+
+## Handshake
+
+A client opens a session with `ClientHello`. The payload advertises its
+maximum frame size, whether it can consume presence, three non-empty canonical
+sorted sets (supported change-body versions, canonical-state epochs, and
+snapshot-blob versions), and the component registry identity it has pinned.
+Both sides are already configured for one document and one scope; the protocol
+does not negotiate those identities.
+
+The server admits the session only when the offered sets contain the
+executable tuple `(change-body 2, canonical-state 4, snapshot-blob 4)`, the
+offered `official_registry_sha256` equals the room's exactly (rule H2), and every
+state profile that the room uses is in the client's `state_profiles` (rule H3).
+It answers with `ServerHello`, which selects that tuple and advertises its
+maximum frame size, its presence support, the current `KernelStateHash` (domain
+`collab-runtime/state/v4`), the room's official SHA-256, and the state profiles
+that the room uses (rule H5). A difference in appended definitions is never a
+handshake failure (rule H4); missing operation 131 changes arrive through change
+exchange and catch-up. There is no version-range selection, automatic registry
+merge, epoch selection, or downgrade.
+
+A decoded first frame that the server rejects receives a `Nack` followed by
+`Close`, and the session does not join:
+
+- `UnsupportedArtifactVersion` names the first artifact, in change-body,
+  canonical-state, snapshot-blob order, whose offered set lacks the executable
+  version, echoes the offered set, and lists the single supported version;
+- `ComponentRegistryMismatch` carries the room's official SHA-256 in
+  `required_official_registry` and an empty `required_state_profiles`;
+- `UnsupportedStateProfile` carries the profiles that the room uses and the
+  client lacks in `required_state_profiles`, and a null
+  `required_official_registry` (rule H3);
+- `InvalidHello` covers every other rejection, such as a first frame that is
+  not `ClientHello` or a Hello for a different document or scope.
+
+The client performs the symmetric check before sending any `ChangeBatch`. The
+`ServerHello` must repeat the `ClientHello` session, document, scope, and
+request identity, select exactly the executable tuple that the client offered,
+and carry the official SHA-256 that the client offered (rule H5). A different
+official SHA-256 is a `ComponentRegistryMismatch` failure. A server profile
+that is not in the client's `state_profiles` is an `UnsupportedStateProfile`
+failure. Any other difference rejects the selection.
+
+A client that receives a change whose operation 131 names a state profile that
+it does not execute cannot validate that change, so it MUST NOT admit the
+change as mutable (rule H6, ADR-0016 decision 5). The client closes the session
+with `UnsupportedStateProfile` as a terminal failure and sends no further
+`ChangeBatch`. The refusal comes from admission (ADR-0022 rule R-f step 2), so
+the frame codec accepts that identifier when it is grammatical.
+
+Every later frame must repeat that configured document and scope. A mismatch
+receives `DocumentScopeMismatch` and is not applied or fanned out. A frame whose
+`session_id` differs from the session's receives `SessionMismatch`, and a frame
+type that is not valid after the handshake receives `UnexpectedFrame`. Only one
+live socket may own a `session_id`; a duplicate live Hello is rejected.
+
+The receiver applies SPEC-002's protocol-frame structural decode profile before
+materializing the frame, and pre-buffers WebSocket messages using the same
+configured `max_frame_bytes` ceiling (`max_message_size` and `max_frame_size`).
+The inbound limit is the receiver's local configured maximum; the current server
+default is 1 MiB. A peer's `ClientHello` or `ClientOpen` `max_frame_bytes`
+advertisement MUST be at least `512` bytes (`MIN_PEER_MAX_FRAME_BYTES`; smaller
+values are rejected with `InvalidHello` `Nack` plus `Close`), describes what
+that peer can receive (`effective_peer_max = min(server_max_frame_bytes,
+offered_max_frame_bytes)`), and never raises the local inbound limit. On
+outbound delivery, multi-change `ChangeBatch` fan-out is chunked into multiple
+`ChangeBatch` frames each `<= effective_peer_max` whenever individual changes
+fit; if an unchunkable outbound frame (`CommandResponse`, `ReadResponse`,
+`PatchPush`, or a single-change `ChangeBatch`) exceeds `effective_peer_max`, the
+relay emits a structured `LimitExceeded` `Nack` instead of exceeding the peer's
+declared frame ceiling. Declared container and string lengths are rejected before
+allocation. `LimitExceeded` reports the stable limit name plus actual and maximum
+values. Besides the decode and change limits it answers a budget refusal of the
+relay (ADR-0022 decision 8.5, rule B-3), whose diagnostic is
+`limit=<name>;actual=<n>;maximum=<n>` with the name `live-components`,
+`tombstoned-components`, `component-definitions`, `snapshot-values`,
+`max_snapshot_bytes`, or `max_frontier_heads` (`frontier-heads` budget).
+
+## Nack correlations
+
+For `UnsupportedArtifactVersion`, `artifact` is non-null and both version lists
+are non-empty, sorted, and unique. For every other code, `artifact` is null and
+both lists are empty. `ComponentRegistryMismatch` requires a non-null
+`required_official_registry` and an empty `required_state_profiles`.
+`UnsupportedStateProfile` requires a non-empty, sorted, unique
+`required_state_profiles` and a null `required_official_registry`. Every other
+code requires both fields to be null or empty. Invalid correlations, unknown
+artifact kinds, duplicate or unsorted version and profile lists, profile
+identifiers outside the state-profile-id grammar, wrong hash widths, and wrong
+payload lengths are rejected by the codec. A grammatical profile identifier
+that this build does not execute is not a codec error.
+
+## Change batches and durability
+
+A `ChangeBatch` contains complete canonical ChangeBody byte strings. An empty
+batch is a legal no-op and receives an acknowledgement with empty ID lists.
+Non-empty changes may be duplicated and reordered; the receiving runtime uses
+SPEC-002 readiness rules. A change body whose format version is not 2 is
+rejected with an `UnsupportedArtifactVersion` Nack that names artifact `1`, the
+offered version, and the supported set `[2]`.
+
+The relay validates and durably appends accepted changes before it sends `Ack`
+or fans bytes out to peers. `Ack.durable_ids` identifies newly committed
+changes; `Ack.existing_ids` identifies idempotent duplicates already present.
+`Nack` reports rejection. The protocol does not have a separate received-only
+acknowledgement level or provider receipt in the frame grammar.
+
+A client may discard an outbound retry copy only after the durable `Ack` or
+after writing that copy to its own durable local outbox. Local semantic commit
+does not wait for this network acknowledgement.
+
+The reference local outbox and its `local` → `locally-durable` →
+`remotely-durable` state machine are defined by SPEC-016. Fan-out and socket
+delivery are not durability evidence.
+
+## Nack classes
+
+Every change from one actor depends on that actor's previous change, so a
+client MUST NOT drop an outbound batch while later batches that depend on it
+remain queued or in flight. A `Nack` answering a `ChangeBatch` belongs to one
+of two classes.
+
+Transient: the batch itself is valid and may succeed unchanged later.
+
+| Code | Cause |
+|---|---|
+| `BlockingCapacityExhausted` | The relay's bounded submit capacity is in use. |
+| `PendingDependencies` | Some changes depend on changes the relay has not persisted; the diagnostic is `unresolved=` followed by their comma-separated hex IDs. |
+| `ProviderUnavailable` | The relay could not persist the batch; the diagnostic carries no provider detail. |
+| `AllocationFailed` | The relay could not reserve memory for the batch. |
+
+On a transient Nack the client MUST keep the rejected batch and every later
+in-flight batch, put them back in their original order ahead of any newer
+outbound change, and resubmit them after a delay that grows on repeated
+transient rejections and resets on the next `Ack`. A Nack whose request is no
+longer in flight is ignored, because its batch was already put back.
+
+Terminal: resubmitting the same bytes cannot succeed. The codes are
+`UnsupportedArtifactVersion`, `LimitExceeded`, `DocumentSealed`, `SealNotAllowed`,
+and `Rejected`, plus the
+session-level `SessionMismatch`, `DocumentScopeMismatch` and `UnexpectedFrame`,
+which indicate a client defect. On a terminal Nack the client MUST keep the
+rejected batch and everything after it, stop sending, and report a failed
+session with the code and diagnostic. It MUST NOT resubmit the batch without
+an external decision, such as a new document state.
+
+When a room is sealed (`ADR-0026`), every mutating request (`ChangeBatch` or
+`CommandRequest`) receives `DocumentSealed` with the structured diagnostic
+`successor_document_id=<hex>;successor_scope_id=<hex>;sealed_state_hash=<hex>`.
+The room continues serving `VersionSummary` catch-up, `ReadRequest`,
+`LineageRequest`, and `PlanReapplyRequest`.
+
+A `LimitExceeded` that answers a budget refusal is terminal: the relay refused a
+batch whose staged state would be past a budget (ADR-0022 decision 8.5, rule B-3), the
+refusal is relay policy and not a merge rule, and the same bytes cannot succeed until
+the room changes. The relay policy for an appended definition that conflicts under
+rule R-e (`refuse_conflicting_definitions`, off by default) refuses with the terminal
+code `DefinitionKeyConflict`. The client path for a terminal refusal belongs to RM5
+(rule B-5): the refused change and its local dependents are reported to the host as
+rejected, and the client resynchronizes from the room.
+
+A code the client does not know is terminal. `SlowConsumer`, `InvalidHello`,
+`ComponentRegistryMismatch`, and `UnsupportedStateProfile` are followed by `Close`; after `SlowConsumer` a
+reconnecting client resubmits every unacknowledged batch in order.
+
+## Room registry and recovery
+
+A relay room persists snapshot-blob 4. Its normal recovery restores the latest
+stored snapshot and adopts the registry state inside it (ADR-0022 rule H8). The
+snapshot's official base must be the set whose SHA-256 is pinned in
+`schemas/contract-versions.json`; a snapshot whose base is not that set is refused
+with the component-kernel error `ComponentRegistryMismatch`. A separate recovery
+API additionally requires a supplied registry and rejects a stored snapshot
+pinned to a different registry with the same error. A scope without a stored snapshot
+starts from the official component registry, or from the supplied registry.
+No recovery replaces a pinned registry with the current catalog.
+
+## Catch-up synchronization
+
+After `ServerHello`, an embedded (`ClientHello`) session MAY request durable
+catch-up at any time by sending `VersionSummary` (tag 3) with a non-null
+`request_id`, `mode` (`0 = Auto`, `1 = Snapshot`), strictly ascending unique
+`actor_max` pairs (`actor_sequence >= 1`), and strictly ascending unique
+`heads`. Sending `VersionSummary` on a thin session or with `request_id: null`
+is rejected with `UnexpectedFrame`.
+
+The relay answers `VersionSummary` with every response frame echoing
+`request_id`:
+
+- **Already caught up (`mode = Auto`)**: when the client's `actor_max` and
+  `heads` already match the room's accepted version, the relay emits a single
+  empty `CatchUpBatch` (tag 4, `changes = []`, `done = true`, `state_hash`).
+- **Delta catch-up (`mode = Auto` at or below threshold)**: when every missing
+  actor sequence range is present in the durable provider, the total missing
+  change byte count is at most `catch_up_snapshot_threshold_bytes` (default
+  `256 KiB`), the client has no divergent unknown head at `<= room_actor_max`,
+  and every missing change fits within `effective_peer_max`, the relay emits one
+  or more `CatchUpBatch` frames ordered by provider `ingest_cursor`, each
+  `<= effective_peer_max`, with `done = true` only on the final frame.
+- **Snapshot-plus-tail catch-up (`mode = Snapshot`, divergent client head, pruned
+  provider delta, or delta above threshold)**: the relay emits `SnapshotStart`
+  (tag 6: `generation`, `snapshot_blob_hash`, `total_bytes >= 1`, snapshot
+  `state_hash`), followed by one or more contiguous non-empty `SnapshotChunk`
+  frames (tag 7: `offset`, `data`, `done = true` only on the final chunk, each
+  frame `<= effective_peer_max`), followed by one or more trailing
+  `CatchUpBatch` frames carrying any post-snapshot tail changes (or one empty
+  `CatchUpBatch` with `done = true` when the tail is empty) and the final post-tail
+  `state_hash`. A receiving replica MUST verify `total_bytes` and
+  `snapshot_blob_hash`, admit the reassembled bytes through
+  `Snapshot::decode_canonical`, verify `SnapshotStart.state_hash`, apply the
+  trailing `CatchUpBatch` changes, and verify the final `CatchUpBatch.state_hash`
+  before installing the state.
+
+## Backpressure
+
+Each session has an outbound queue bounded in both frame count (default `256`)
+and total queued bytes (default `8 MiB`, tracked via RAII byte leases freed when
+the socket writer flushes or drops each item). Presence may be dropped under
+pressure. A durable fan-out frame is never silently dropped: an overflowing queue
+causes a `SlowConsumer` Nack followed by Close over a dedicated terminal bypass
+channel, and the peer reconnects and catches up via `VersionSummary`. Catch-up
+streams (`SnapshotStart`, `SnapshotChunk`, `CatchUpBatch`) use backpressure-aware
+delivery bounded by the session idle timeout so an actively reading peer is not
+evicted while streaming a multi-chunk snapshot.
+
+The relay bounds the concurrent `ChangeBatch`, `CommandRequest`, and
+`VersionSummary` operations that may occupy blocking worker threads. When that
+capacity is exhausted it rejects the request with a `BlockingCapacityExhausted`
+Nack without touching the room or provider; the rejection is transient and may
+be retried unchanged after in-flight work drains.
+
+## Presence
+
+Presence is replaceable per `(session_id, sequence)` and rate-limited per
+session by a token bucket (default burst `16`, refill `20/s`); updates arriving
+when no token is available are silently dropped without disconnecting the
+session. A sequence not greater than the last accepted sequence for that session
+is ignored and not fanned out. Sessions whose `ClientHello` or `ClientOpen`
+advertises `presence = false` are excluded from presence fan-out. Presence
+expires when the WebSocket session disconnects; it has no wire TTL. Presence is
+never durable and never participates in canonical state or change identity.
+
+## Thin-client sessions
+
+Instead of `ClientHello`, a client without a local replica may open a
+room-managed thin session with `ClientOpen` (tag 14). `ClientOpen` MUST carry an
+all-zero `session_id` (`16` zero bytes) and a non-null `scope_id` matching the
+room's `(document_id, scope_id)`; any violation is rejected with an
+`InvalidHello` `Nack` followed by `Close`. Under the room lock, the relay
+allocates a fresh non-colliding `ActorId`, opens an isolated per-session undo
+stack, and replies with `ServerOpen` (tag 15) carrying the assigned
+`session_id`, echoed `request_id`, advertised `max_frame_bytes` and `presence`,
+current `KernelStateHash`, and canonical `registry-keys` CBOR bytes, before any
+`PatchPush` can be enqueued for that session.
+
+After `ServerOpen`, every `CommandRequest` (tag 16) and `ReadRequest` (tag 18)
+MUST carry the assigned `session_id` and a non-null `request_id` (a null
+`request_id` receives `UnexpectedFrame`):
+
+- `CommandRequest` executes canonical `host-command` bytes (`[0, command_bytes,
+  undoable, undo_group]`), `undo` (`[1]`), `redo` (`[2]`),
+  `close_undo_group` (`[3]`), or a canonical `successor-reapply-plan` (`[4,
+  plan_bytes, undoable, undo_group]`, `ADR-0026`), and is answered by
+  `CommandResponse` (tag 17)
+  echoing `request_id` with `change_id` (`null` on `close_undo_group`, an empty
+  reapply plan, or a
+  no-op `undo`/`redo`), `state_hash`, canonical `patch-list` v1 `patches`,
+  canonical `created-identities` `created`, `can_undo`, and `can_redo`, or by a
+  typed `Nack` that leaves the session open.
+- `ReadRequest` executes a canonical `read-query` (`[0, query_bytes]`) or reads
+  `registry-keys` (`[1]`), and is answered by `ReadResponse` (tag 19) echoing
+  `request_id` with `state_hash` and canonical `view_bytes`, or by a typed
+  `Nack`.
+- `PatchPush` (tag 20) is an unsolicited server push (`request_id: null`,
+  `session_id` naming the originating peer) carrying one or more committed
+  `change_ids`, the post-commit `state_hash`, and canonical `patch-list` v1
+  `patches`. `PatchPush` belongs to the durable backpressure class: an
+  overflowing thin-session outbound queue emits `SlowConsumer` `Nack` plus
+  `Close` and drops the room's thin session state immediately.
+
+Session modes do not mix: `ChangeBatch` on a thin session and `CommandRequest`
+or `ReadRequest` on an embedded (`ClientHello`) session are rejected with
+`UnexpectedFrame` while keeping the session open. Commits fan out
+bidirectionally across modes: a commit from a thin session fans out `PatchPush`
+to other thin sessions and `ChangeBatch` to embedded sessions, and an accepted
+`ChangeBatch` from an embedded session fans out `ChangeBatch` to other embedded
+sessions and `PatchPush` to thin sessions.
+
+## Sealed documents, lineage, and successor re-application (ADR-0026)
+
+Both joined embedded (`ClientHello`) and thin (`ClientOpen`) sessions MAY send
+`SealRequest` (tag 21), `LineageRequest` (tag 22), and `PlanReapplyRequest`
+(tag 24) with a non-null `request_id` and matching `(session_id, document_id,
+scope_id)`. Inbound `ScopeLineage` (tag 23) or `PlanReapplyResponse` (tag 25)
+from a client, or a null `request_id` on `SealRequest` / `LineageRequest` /
+`PlanReapplyRequest`, receives `UnexpectedFrame`:
+
+- `SealRequest` (`[successor_document_id, successor_scope_id]`) requests that the
+  room durably seed the empty successor scope from the current room snapshot,
+  record its predecessor link, and seal the current scope at its accepted
+  frontier. On success, the server replies with `ScopeLineage` (`request_id`
+  echoed) and pushes an unsolicited `ScopeLineage` (`request_id: null`, durable
+  backpressure class) to every other joined embedded and thin session in the
+  room. Repeating `SealRequest` with the same successor target on an already
+  sealed room returns the stored `ScopeLineage` idempotently without re-pushing;
+  naming a different target returns `DocumentSealed`, premature sealing under
+  `TriggeredByLimit` returns `SealNotAllowed`, and targeting a non-empty or
+  already active successor room returns `Rejected`.
+- `LineageRequest` (`null`) queries the room's durable lineage and is answered by
+  `ScopeLineage` (`[predecessor_link / null, seal_link / null]`), where
+  `predecessor_heads` and `sealed_heads` are strictly ascending and unique by
+  32-byte `ChangeId`.
+- `PlanReapplyRequest` (`[0, [* change_bytes]]` or `[1, [* command_bytes]]`)
+  translates refused `ChangeBody` records or canonical `host-command` payloads
+  against the sealed room's snapshot into a canonical `successor-reapply-plan`
+  returned in `PlanReapplyResponse` (`[plan_bytes]`), or `Rejected` when the room
+  is not sealed, or `LimitExceeded` if the unchunkable response exceeds
+  `effective_peer_max`.
+
+## Ping, Pong, and Close
+
+Ping, Pong, and Close require a literal `null` payload. A non-null payload is a
+shape error. WebSocket transport control messages (`Message::Ping`,
+`Message::Pong`, and `Message::Close`) remain transport control and are handled
+without disconnecting the session: inbound WebSocket `Ping` frames (payload at
+most `125` bytes) receive a WebSocket `Pong`, and inbound WebSocket `Pong` as
+well as protocol `Pong` (tag 12) frames refresh session liveness.
+
+The server enforces a bounded handshake deadline (default `10s`) on both the
+WebSocket upgrade and the initial `ClientHello` / `ClientOpen` frame, emits
+periodic protocol `Ping` heartbeats (default every `20s`), and evicts silent
+sessions after `idle_timeout` (default `60s`) with a `Close` frame and WebSocket
+`CloseFrame`.
+
+## Future protocol requirements
+
+A future change may add authentication and authorization, multi-scope
+subscription, compression, resume tokens, and receive windows. Before the first
+release, such a change amends this single protocol contract in place through an
+accepted ADR; it adds no protocol version and keeps no older reader (ADR-0021).
+The change must:
+
+- update the complete schema and its registry entry together;
+- negotiate exact supported sets rather than numeric ranges;
+- select only from a non-empty intersection or return
+  `UnsupportedArtifactVersion`;
+- authenticate a complete compressed or chunked payload before semantic apply;
+- keep provider cursors separate from document versions.
+
+The ADR that ADR-0021 requires before the first release decides how protocol
+versions coexist after it.

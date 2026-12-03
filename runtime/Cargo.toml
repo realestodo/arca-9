@@ -1,0 +1,79 @@
+[workspace]
+members = [
+  "crates/collab-authoring",
+  "crates/collab-codec",
+  "crates/collab-conformance",
+  "crates/collab-debugger",
+  "crates/collab-ffi",
+  "crates/collab-history",
+  "crates/collab-provider",
+  "crates/collab-relay",
+  "crates/collab-runtime",
+  "crates/collab-snapshot",
+  "crates/collab-text",
+  "crates/collab-text-oracle",
+  "crates/collab-types",
+  "crates/collab-wasm",
+  "crates/collab-ws",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+readme = "../README.md"
+# `std::fs::File::try_lock` was stabilized in Rust 1.89 (default workspace builds
+# exclude the optional `yjs-bench` feature and its `yrs` dependency).
+rust-version = "1.89"
+
+[workspace.dependencies]
+base64 = "0.22"
+cddl-cat = { version = "=0.7.1", default-features = false, features = ["ciborium"] }
+collab-authoring = { path = "crates/collab-authoring", version = "0.1.0-alpha.1" }
+collab-codec = { path = "crates/collab-codec", version = "0.1.0-alpha.1" }
+collab-conformance = { path = "crates/collab-conformance", version = "0.1.0-alpha.1" }
+collab-debugger = { path = "crates/collab-debugger", version = "0.1.0-alpha.1" }
+collab-ffi = { path = "crates/collab-ffi", version = "0.1.0-alpha.1" }
+collab-history = { path = "crates/collab-history", version = "0.1.0-alpha.1" }
+collab-provider = { path = "crates/collab-provider", version = "0.1.0-alpha.1" }
+collab-relay = { path = "crates/collab-relay", version = "0.1.0-alpha.1" }
+collab-runtime = { path = "crates/collab-runtime", version = "0.1.0-alpha.1" }
+collab-snapshot = { path = "crates/collab-snapshot", version = "0.1.0-alpha.1" }
+collab-text = { path = "crates/collab-text", version = "0.1.0-alpha.1" }
+collab-text-oracle = { path = "crates/collab-text-oracle", version = "0.1.0-alpha.1" }
+collab-types = { path = "crates/collab-types", version = "0.1.0-alpha.1" }
+collab-wasm = { path = "crates/collab-wasm", version = "0.1.0-alpha.1" }
+collab-ws = { path = "crates/collab-ws", version = "0.1.0-alpha.1" }
+futures-util = "0.3"
+postgres = "0.19"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+sha2 = "0.11"
+smallvec = "1.15"
+serde_json = "1.0"
+tokio = "1"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots", "native-certs"] }
+tokio-tungstenite = "0.23"
+wasm-bindgen = "0.2"
+webpki-roots = "1"
+# Dev-only micro-benchmark harness. `default-features = false` drops the
+# plotters/gnuplot HTML reporting and the rayon parallel sampler, keeping the
+# dependency surface small; `cargo_bench_support` is the feature `cargo bench`
+# requires. Criterion is a dev-dependency of the bench targets only, so it never
+# links into the libraries and does not affect their runtime, ABI, or the
+# no-networking/no-db/no-ui isolation of collab-text.
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+# Tuned profiles for reproducible, publishable benchmark numbers.
+# The benchmark binaries (arcanine-stress, arcanine-contract-bench) must be run
+# with --release; debug builds are not representative.
+[profile.release]
+opt-level = 3
+# Thin LTO + a single codegen unit keeps benchmark builds reproducible and close
+# to fat-LTO performance without the full-LTO build-time cost across phases.
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"

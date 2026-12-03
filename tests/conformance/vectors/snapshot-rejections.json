@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "base_case": "empty-v4",
+  "base_vectors": "block-kernel-v4-goldens.json",
+  "cases": [
+    {
+      "id": "unsupported-snapshot-format",
+      "mutation": "snapshot_format_version=3",
+      "expected_error": "UnsupportedArtifactVersion"
+    },
+    {
+      "id": "wrapper-epoch-mismatch",
+      "mutation": "canonical_state_epoch=1",
+      "expected_error": "InvalidSnapshot",
+      "expected_invariant": "canonical_cache"
+    },
+    {
+      "id": "truncated-wrapper",
+      "mutation": "remove-last-byte",
+      "expected_error": "Codec"
+    },
+    {
+      "id": "unsorted-actor-clock",
+      "base_case": "populated-conflict-v4",
+      "mutation": "reverse-actor-clock",
+      "expected_error": "InvalidSnapshot",
+      "expected_invariant": "canonical_cache"
+    },
+    {
+      "id": "duplicate-direct-dependency",
+      "base_case": "populated-conflict-v4",
+      "mutation": "duplicate-last-dependency",
+      "expected_error": "Structural"
+    },
+    {
+      "id": "missing-direct-dependency",
+      "base_case": "populated-conflict-v4",
+      "mutation": "replace-last-dependency-with-uncovered-id",
+      "expected_error": "InvalidSnapshot",
+      "expected_invariant": "actor_clock"
+    },
+    {
+      "id": "dataset-candidate-type-mismatch",
+      "base_case": "populated-conflict-v4",
+      "mutation": "first-candidate-int-to-text",
+      "expected_error": "InvalidComponentEnvelope"
+    },
+    {
+      "id": "uncovered-dataset-candidate",
+      "base_case": "populated-conflict-v4",
+      "mutation": "first-candidate-sequence-uncovered",
+      "expected_error": "InvalidComponentEnvelope"
+    },
+    {
+      "id": "actor-clock-failure-precedes-later-register-candidate-failure",
+      "base_case": "populated-conflict-v4",
+      "mutation": "first-candidate-sequence-uncovered-and-last-dependency-uncovered",
+      "expected_error": "InvalidSnapshot",
+      "expected_invariant": "actor_clock"
+    },
+    {
+      "id": "register-not-an-antichain",
+      "base_case": "populated-conflict-v4",
+      "mutation": "second-candidate-same-actor-as-first",
+      "expected_error": "InvalidComponentEnvelope"
+    },
+    {
+      "id": "register-candidate-concurrent-with-component-creation",
+      "base_case": "populated-conflict-v4",
+      "mutation": "clear-last-dependencies",
+      "expected_error": "InvalidComponentEnvelope"
+    },
+    {
+      "id": "placement-entry-concurrent-with-component-creation",
+      "base_case": "placed-hierarchy-and-lifecycle-v4",
+      "mutation": "clear-last-dependencies",
+      "expected_error": "InvalidComponentPlacement"
+    }
+  ]
+}

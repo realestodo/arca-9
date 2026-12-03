@@ -1,0 +1,1818 @@
+//! The undo and redo stacks of a runtime (roadmap step 3, RM4.12).
+//!
+//! Every local transaction records, when each of its commands runs, the inverse of that command,
+//! read from the state that the command is about to change. An undo replays the inverses of the
+//! newest entry, newest first, as one ordinary transaction: it is a new change built from the
+//! existing commands, so it replicates like any other change and the wire format does not know
+//! about undo. The inverses of that transaction are recorded in turn as a redo entry, and a redo
+//! replays them the same way.
+//!
+//! An undo keeps the work of other actors. The inverse of an insertion deletes the atoms of that
+//! run that are still visible, and never the text that another run put between them. The inverse
+//! of a deletion inserts the deleted text again, as new atoms, where it was. Because restored
+//! text has new atoms, the stack remembers which run stands for which older atoms (`aliases`), so
+//! that the undo of an insertion also removes what an earlier undo restored of it.
+//!
+//! The stacks belong to the session: they are not part of the document state, and a runtime
+//! restored from a snapshot starts with empty stacks. The runtime has no clock; a host that wants
+//! a pause in typing to start a new entry calls `close_undo_group`.
+
+use super::*;
+use crate::causal::AuthoringCausalContext;
+use crate::overlay::MaterializedCowReads;
+use crate::projection::resolve_anchored_command;
+use collab_text::CausalContext;
+use collab_types::inline_catalog::InlineKind;
+use collab_types::{
+    AnchorAssociation, AtomId, AtomInterval, AtomRef, BlockRef, CanonicalValue, ComponentId,
+    ComponentLifecycleState, MarkBoundaryMode, MarkValue, PlacementTarget, TextAnchor,
+    TransactionHandle,
+};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// One piece of deleted content, in document order.
+#[derive(Debug, Clone)]
+pub(crate) enum RestoredPiece {
+    /// Text, with the intervals of the runs that it was read from, in order.
+    Text {
+        text: String,
+        sources: Vec<AtomInterval>,
+    },
+    /// One inline atom, with the run that it was.
+    Inline {
+        kind: InlineKind,
+        value: CanonicalValue,
+        source: OperationId,
+    },
+}
+
+/// What a typed insertion needs to decide whether the next keystroke continues it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Typing {
+    left: AtomRef,
+    starts_with_space: bool,
+    ends_with_space: bool,
+}
+
+/// One part of the range of a mark command, with what the key showed on it before the command.
+/// The part is held by its first and its last atom, so that it follows text that an undo or a
+/// redo inserted again.
+#[derive(Debug, Clone)]
+pub(crate) struct MarkPart {
+    first: AtomId,
+    last: AtomId,
+    previous: Option<CanonicalValue>,
+}
+
+/// A mark that covered part of deleted content, in scalars from the start of that content.
+#[derive(Debug, Clone)]
+pub(crate) struct RestoredMark {
+    key: String,
+    start: usize,
+    end: usize,
+    value: CanonicalValue,
+}
+
+/// Where a component was attached: its target and its siblings on each side, nearest first.
+#[derive(Debug, Clone)]
+pub(crate) struct Position {
+    target: PlacementTarget,
+    left: Vec<ComponentId>,
+    right: Vec<ComponentId>,
+}
+
+/// The inverse of a placement command.
+#[derive(Debug, Clone)]
+pub(crate) enum PlacementInverse {
+    /// The command attached the component into `into` (or restored it there, when `tombstone`):
+    /// detach it (or tombstone it) again.
+    Remove {
+        into: PlacementTarget,
+        tombstone: bool,
+    },
+    /// The command moved the component from `from` into `into`.
+    MoveBack {
+        into: PlacementTarget,
+        from: Position,
+    },
+    /// The command detached the component from `from`. A detach also detaches the attached
+    /// descendants of the component (the kernel records that cascade only for a tombstone), so
+    /// they are recorded here, parents first, with where each was.
+    Reattach {
+        from: Position,
+        descendants: Vec<(ComponentId, Position)>,
+    },
+    /// The command tombstoned the component, which was attached at `from`. The attached
+    /// descendants are recorded, parents first: the restore of the kernel attaches them again
+    /// unless something placed them since, and the ones that this actor placed since are
+    /// attached by the replay.
+    Restore {
+        from: Position,
+        descendants: Vec<(ComponentId, Position)>,
+    },
+}
+
+/// What a replay knows about a component after its own earlier steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Standing {
+    Attached(PlacementTarget),
+    Detached,
+    Tombstoned,
+}
+
+/// The inverse of one command.
+#[derive(Debug, Clone)]
+pub(crate) enum Inverse {
+    /// Of an insertion: delete the atoms of the run that are still visible.
+    DeleteRun {
+        text_id: TextId,
+        run_id: OperationId,
+        scalars: u32,
+        typing: Option<Typing>,
+    },
+    /// Of a deletion: insert the content again at `anchor`.
+    RestoreText {
+        anchor: TextAnchor,
+        pieces: Vec<RestoredPiece>,
+        /// The marks that the content showed, written again when it is restored.
+        marks: Vec<RestoredMark>,
+        /// The last atom that the deletion removed.
+        last_atom: Option<AtomId>,
+    },
+    /// Of a mark command: write back what the key showed on each part of the range, where the
+    /// value that the command wrote still shows.
+    RestoreMarks {
+        text_id: TextId,
+        key: String,
+        /// What the command wrote: a value, or `None` for a clear.
+        written: Option<CanonicalValue>,
+        /// The boundary mode of the command, so that the inverse covers what the command covers.
+        boundary_mode: MarkBoundaryMode,
+        parts: Vec<MarkPart>,
+    },
+    /// Of a field write: write back what the register showed, when what the command wrote is
+    /// still what it shows.
+    RestoreField {
+        component_id: ComponentId,
+        field: String,
+        key: Option<String>,
+        written: MarkValue,
+        previous: MarkValue,
+    },
+    /// Of a placement command, with the operation that the command lowered to.
+    Placement {
+        component_id: ComponentId,
+        operation: OperationId,
+        inverse: PlacementInverse,
+    },
+    /// Of a creation: retire the component when it is attached and holds nothing of another actor
+    /// (owner decision of 13-11-2026). Recorded after the step, when the identity is known.
+    RetireCreated { component_id: ComponentId },
+}
+
+/// What the mark `key` shows on the visible range `[start, end)`: the parts of the range in
+/// order, each with its value, or `None` where the key shows no value.
+fn mark_parts(
+    state: &ProductionTextState,
+    key: &str,
+    start: usize,
+    end: usize,
+    causal: &impl CausalContext,
+) -> Vec<(usize, usize, Option<CanonicalValue>)> {
+    let mut parts = Vec::new();
+    let mut cursor = start;
+    for (from, to, value) in state.projected_mark_ranges(key, causal) {
+        let from = from.max(start);
+        let to = to.min(end);
+        if from >= to {
+            continue;
+        }
+        if cursor < from {
+            parts.push((cursor, from, None));
+        }
+        parts.push((from, to, Some(value)));
+        cursor = to;
+    }
+    if cursor < end {
+        parts.push((cursor, end, None));
+    }
+    parts
+}
+
+/// The atom at the visible scalar `index`.
+fn atom_at(state: &ProductionTextState, index: usize) -> Option<AtomId> {
+    let interval = state
+        .visible_pieces(index, index + 1)
+        .ok()?
+        .into_iter()
+        .next()?;
+    Some(AtomId::new(interval.run_id, interval.start_scalar))
+}
+
+/// The inverse of a mark command that writes `written` (a value, or `None` for a clear) on
+/// `[start, end)`: the parts of the range where the key shows something else, with what it shows.
+#[allow(clippy::too_many_arguments)]
+fn capture_mark(
+    reads: MaterializedCowReads<'_>,
+    text_id: TextId,
+    start: usize,
+    end: usize,
+    key: &str,
+    written: Option<CanonicalValue>,
+    boundary_mode: MarkBoundaryMode,
+    causal: &impl CausalContext,
+) -> Vec<Inverse> {
+    let Some(state) = reads.texts.get(&text_id) else {
+        return Vec::new();
+    };
+    if start >= end || end > state.scalar_len() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    for (from, to, previous) in mark_parts(state, key, start, end, causal) {
+        if previous == written {
+            // The command changes nothing on this part.
+            continue;
+        }
+        let (Some(first), Some(last)) = (atom_at(state, from), atom_at(state, to - 1)) else {
+            return Vec::new();
+        };
+        parts.push(MarkPart {
+            first,
+            last,
+            previous,
+        });
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    vec![Inverse::RestoreMarks {
+        text_id,
+        key: key.to_owned(),
+        written,
+        boundary_mode,
+        parts,
+    }]
+}
+
+/// The position of a component that is attached at `index` of `target`.
+fn position_of(
+    kernel: &collab_snapshot::kernel::ComponentKernelMetadata,
+    target: &PlacementTarget,
+    index: u32,
+) -> Position {
+    let children = kernel.placement_children(target).unwrap_or(&[]);
+    let index = (index as usize).min(children.len());
+    Position {
+        target: target.clone(),
+        left: children[..index].iter().rev().copied().collect(),
+        right: children.get(index + 1..).unwrap_or(&[]).to_vec(),
+    }
+}
+
+/// The attached descendants of `parent`, parents first, each with where it is attached.
+fn attached_descendants(
+    kernel: &collab_snapshot::kernel::ComponentKernelMetadata,
+    parent: ComponentId,
+    out: &mut Vec<(ComponentId, Position)>,
+) {
+    for target in kernel.placement_slots_of(parent).unwrap_or_default() {
+        let children = kernel.placement_children(&target).unwrap_or(&[]).to_vec();
+        for (index, child) in children.iter().enumerate() {
+            out.push((
+                *child,
+                position_of(kernel, &target, u32::try_from(index).unwrap_or(u32::MAX)),
+            ));
+            attached_descendants(kernel, *child, out);
+        }
+    }
+}
+
+/// The inverse of a placement command on `component_id`, read before the command runs.
+/// `operation` is the operation that the command lowers to.
+fn capture_placement(
+    reads: MaterializedCowReads<'_>,
+    component_id: ComponentId,
+    command: &Command,
+    operation: OperationId,
+) -> Vec<Inverse> {
+    let kernel = reads.component_kernel;
+    let attached = match kernel.placement_lifecycle(component_id) {
+        Some(ComponentLifecycleState::Attached { target, index }) => {
+            Some(position_of(kernel, &target, index))
+        }
+        _ => None,
+    };
+    let inverse = match (command, attached) {
+        (Command::AttachComponent { target, .. }, None) => PlacementInverse::Remove {
+            into: target.clone(),
+            tombstone: false,
+        },
+        (Command::RestoreComponent { target, .. }, None) => PlacementInverse::Remove {
+            into: target.clone(),
+            tombstone: true,
+        },
+        (Command::MoveComponent { target, .. }, Some(from)) => PlacementInverse::MoveBack {
+            into: target.clone(),
+            from,
+        },
+        (Command::DetachComponent { .. }, Some(from)) => {
+            let mut descendants = Vec::new();
+            attached_descendants(kernel, component_id, &mut descendants);
+            PlacementInverse::Reattach { from, descendants }
+        }
+        (Command::TombstoneComponent { .. }, Some(from)) => {
+            let mut descendants = Vec::new();
+            attached_descendants(kernel, component_id, &mut descendants);
+            PlacementInverse::Restore { from, descendants }
+        }
+        // The tombstone of a detached component has no inverse: a restore always places.
+        _ => return Vec::new(),
+    };
+    vec![Inverse::Placement {
+        component_id,
+        operation,
+        inverse,
+    }]
+}
+
+/// The inverse of `command`, read from `reads`, the state that the command is about to change.
+/// `creating` is the identity of the first operation that the command lowers to. A command that
+/// has no inverse here (or that is about to be refused) yields nothing.
+pub(crate) fn capture_inverse(
+    command: &Command,
+    reads: MaterializedCowReads<'_>,
+    creating: OperationId,
+    causal: &impl CausalContext,
+) -> Vec<Inverse> {
+    if let Command::AnchoredText(anchored) = command {
+        return match resolve_anchored_command(anchored, reads) {
+            Ok(resolved) => capture_inverse(&resolved, reads, creating, causal),
+            Err(_) => Vec::new(),
+        };
+    }
+    match command {
+        Command::InsertText {
+            text_id,
+            scalar_index,
+            text,
+        } => {
+            let Some(state) = reads.texts.get(text_id) else {
+                return Vec::new();
+            };
+            let Ok(anchor) = state.anchor_at(*scalar_index, AnchorAssociation::AfterConcurrent)
+            else {
+                return Vec::new();
+            };
+            let scalars = match u32::try_from(text.chars().count()) {
+                Ok(scalars) if scalars > 0 => scalars,
+                _ => return Vec::new(),
+            };
+            vec![Inverse::DeleteRun {
+                text_id: *text_id,
+                run_id: creating,
+                scalars,
+                typing: Some(Typing {
+                    left: anchor.left,
+                    starts_with_space: text.chars().next().is_some_and(char::is_whitespace),
+                    ends_with_space: text.chars().next_back().is_some_and(char::is_whitespace),
+                }),
+            }]
+        }
+        Command::InsertInline { text_id, .. } => vec![Inverse::DeleteRun {
+            text_id: *text_id,
+            run_id: creating,
+            scalars: 1,
+            typing: None,
+        }],
+        Command::DeleteText {
+            text_id,
+            start_scalar,
+            end_scalar,
+        } => {
+            let Some(state) = reads.texts.get(text_id) else {
+                return Vec::new();
+            };
+            let Ok(intervals) = state.visible_pieces(*start_scalar, *end_scalar) else {
+                return Vec::new();
+            };
+            let Ok(anchor) = state.anchor_at(*start_scalar, AnchorAssociation::AfterConcurrent)
+            else {
+                return Vec::new();
+            };
+            let mut pieces: Vec<RestoredPiece> = Vec::new();
+            let mut last_atom = None;
+            for interval in intervals {
+                last_atom = Some(AtomId::new(
+                    interval.run_id,
+                    interval.start_scalar + interval.scalar_count - 1,
+                ));
+                if let Some((kind, value)) = state.inline_payload(interval.run_id) {
+                    pieces.push(RestoredPiece::Inline {
+                        kind,
+                        value,
+                        source: interval.run_id,
+                    });
+                    continue;
+                }
+                let Some(text) = state.interval_text(&interval) else {
+                    return Vec::new();
+                };
+                match pieces.last_mut() {
+                    // One piece is inserted as one run, so it stays within the limit of a run.
+                    Some(RestoredPiece::Text {
+                        text: joined,
+                        sources,
+                    }) if joined.len() + text.len() <= collab_types::MAX_INSERT_RUN_BYTES_V1 => {
+                        joined.push_str(&text);
+                        sources.push(interval);
+                    }
+                    _ => pieces.push(RestoredPiece::Text {
+                        text,
+                        sources: vec![interval],
+                    }),
+                }
+            }
+            // The marks that the deleted content shows, in scalars from its start.
+            let mut marks = Vec::new();
+            let keys: BTreeSet<&str> = state
+                .marks()
+                .iter()
+                .map(|record| record.span.key.as_str())
+                .collect();
+            for key in keys {
+                for (from, to, value) in mark_parts(state, key, *start_scalar, *end_scalar, causal)
+                {
+                    if let Some(value) = value {
+                        marks.push(RestoredMark {
+                            key: key.to_owned(),
+                            start: from - *start_scalar,
+                            end: to - *start_scalar,
+                            value,
+                        });
+                    }
+                }
+            }
+            vec![Inverse::RestoreText {
+                anchor,
+                pieces,
+                marks,
+                last_atom,
+            }]
+        }
+        Command::SetMark {
+            text_id,
+            start_scalar,
+            end_scalar,
+            key,
+            value,
+            boundary_mode,
+        } => capture_mark(
+            reads,
+            *text_id,
+            *start_scalar,
+            *end_scalar,
+            key,
+            Some(value.clone()),
+            *boundary_mode,
+            causal,
+        ),
+        Command::ClearMark {
+            text_id,
+            start_scalar,
+            end_scalar,
+            key,
+            boundary_mode,
+        } => capture_mark(
+            reads,
+            *text_id,
+            *start_scalar,
+            *end_scalar,
+            key,
+            None,
+            *boundary_mode,
+            causal,
+        ),
+        Command::SetField {
+            component_id,
+            field,
+            key,
+            value,
+        } => {
+            let Some(component) = reads.component_kernel.generic_component(*component_id) else {
+                return Vec::new();
+            };
+            let visible = match key {
+                Some(key) => component.visible_map_value(field, key),
+                None => component.visible_value(field),
+            };
+            let previous = visible.cloned().map_or(MarkValue::Clear, MarkValue::Set);
+            if previous == *value {
+                return Vec::new();
+            }
+            vec![Inverse::RestoreField {
+                component_id: *component_id,
+                field: field.clone(),
+                key: key.clone(),
+                written: value.clone(),
+                previous,
+            }]
+        }
+        Command::AttachComponent { component_id, .. }
+        | Command::MoveComponent { component_id, .. }
+        | Command::DetachComponent { component_id }
+        | Command::TombstoneComponent { component_id }
+        | Command::RestoreComponent { component_id, .. } => {
+            capture_placement(reads, *component_id, command, creating)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The most entries that one stack keeps. The oldest entry is dropped when a stack is full.
+const MAX_ENTRIES: usize = 1000;
+
+/// The inverses of one or more transactions that are undone together.
+#[derive(Debug, Clone, Default)]
+struct UndoEntry {
+    /// In the order in which the commands ran.
+    inverses: Vec<Inverse>,
+    group: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    Undo,
+    Redo,
+}
+
+/// `count` scalars of an older run from `start` on are now the scalars of `run_id` from
+/// `run_start` on.
+#[derive(Debug, Clone, Copy)]
+struct Alias {
+    start: u32,
+    count: u32,
+    run_id: OperationId,
+    run_start: u32,
+}
+
+/// The stacks share their entries (`Arc`), so that the clone of a runtime (a prepared authoring
+/// commit clones it) copies handles, not the recorded text.
+#[derive(Debug, Clone, Default)]
+pub struct UndoStack {
+    undo: Vec<Arc<UndoEntry>>,
+    redo: Vec<Arc<UndoEntry>>,
+    aliases: Arc<BTreeMap<OperationId, Vec<Alias>>>,
+    /// The components that this session created. Retiring one of them keeps the rule of the undo
+    /// of a creation in every later undo.
+    created: BTreeSet<ComponentId>,
+    /// Set by `close_undo_group` and by a replay: the next recorded transaction starts a new
+    /// entry.
+    boundary: bool,
+    /// Set while an undo or a redo commits, so that its inverses go to the other stack.
+    replaying: Option<Replay>,
+}
+
+/// Adds `entry` to `stack` and drops the oldest entry when the stack is full.
+fn push_entry(stack: &mut Vec<Arc<UndoEntry>>, entry: UndoEntry) {
+    stack.push(Arc::new(entry));
+    if stack.len() > MAX_ENTRIES {
+        stack.remove(0);
+    }
+}
+
+/// Whether `next`, the inverses of one transaction, joins the entry `top`.
+fn continues(top: &UndoEntry, next: &UndoEntry) -> bool {
+    match (&top.group, &next.group) {
+        (Some(before), Some(after)) => return before == after,
+        (None, None) => {}
+        _ => return false,
+    }
+    match (top.inverses.last(), next.inverses.as_slice()) {
+        // Typing: the new run starts right after the last scalar of the previous run, and both
+        // sides of the join are text or both are white space (a word is one entry).
+        (
+            Some(Inverse::DeleteRun {
+                text_id: before_text,
+                run_id,
+                scalars,
+                typing: Some(before),
+            }),
+            [Inverse::DeleteRun {
+                text_id: after_text,
+                typing: Some(after),
+                ..
+            }],
+        ) => {
+            before_text == after_text
+                && after.left == AtomRef::Atom(AtomId::new(*run_id, scalars - 1))
+                && before.ends_with_space == after.starts_with_space
+        }
+        // Deleting: a backspace removes the atom to the left of the previous deletion, and a
+        // forward delete removes at the same position.
+        (
+            Some(Inverse::RestoreText { anchor: before, .. }),
+            [Inverse::RestoreText {
+                anchor: after,
+                last_atom,
+                ..
+            }],
+        ) => {
+            before.text_id == after.text_id
+                && (last_atom.map(AtomRef::Atom) == Some(before.left) || after.left == before.left)
+        }
+        _ => false,
+    }
+}
+
+impl UndoStack {
+    /// Whether `undo` has an entry to replay.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether `redo` has an entry to replay.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Ends the current undo entry so the next recorded transaction starts a new one.
+    pub fn close_group(&mut self) {
+        self.boundary = true;
+    }
+
+    /// Records the inverses of one committed local transaction.
+    pub(crate) fn record(&mut self, metadata: &TransactionMetadata, inverses: Vec<Inverse>) {
+        if self.replaying.is_none() {
+            // Any new local change ends what could be redone, whether or not it has an inverse.
+            self.redo.clear();
+            if self.undo.is_empty() {
+                // Nothing is left that could name an older atom.
+                self.aliases = Arc::default();
+            }
+        }
+        for inverse in &inverses {
+            if let Inverse::RetireCreated { component_id } = inverse {
+                self.created.insert(*component_id);
+            }
+        }
+        if inverses.is_empty() {
+            return;
+        }
+        let entry = UndoEntry {
+            inverses,
+            group: metadata.undo_group.clone(),
+        };
+        match self.replaying {
+            Some(Replay::Undo) => push_entry(&mut self.redo, entry),
+            Some(Replay::Redo) => push_entry(&mut self.undo, entry),
+            None => {
+                if !metadata.undoable {
+                    return;
+                }
+                let joins =
+                    !self.boundary && self.undo.last().is_some_and(|top| continues(top, &entry));
+                self.boundary = false;
+                match self.undo.last_mut() {
+                    Some(top) if joins => Arc::make_mut(top).inverses.extend(entry.inverses),
+                    _ => push_entry(&mut self.undo, entry),
+                }
+            }
+        }
+    }
+
+    /// The intervals that stand for `interval` now: itself, and the runs that an undo or a redo
+    /// inserted in place of its atoms, transitively. `staged` holds the aliases of the replay in
+    /// flight, which are recorded only when it commits.
+    fn targets_of(
+        &self,
+        interval: AtomInterval,
+        staged: &[(OperationId, Alias)],
+    ) -> Vec<AtomInterval> {
+        let mut targets = vec![interval];
+        let mut next = 0;
+        while next < targets.len() {
+            let run_id = targets[next].run_id;
+            let start = targets[next].start_scalar;
+            let end = start + targets[next].scalar_count;
+            next += 1;
+            let recorded = self.aliases.get(&run_id).into_iter().flatten().copied();
+            let in_flight = staged
+                .iter()
+                .filter(|(source, _)| *source == run_id)
+                .map(|(_, alias)| *alias);
+            let found: Vec<Alias> = recorded.chain(in_flight).collect();
+            for alias in found {
+                let from = alias.start.max(start);
+                let to = (alias.start + alias.count).min(end);
+                if from < to {
+                    targets.push(AtomInterval {
+                        run_id: alias.run_id,
+                        start_scalar: alias.run_start + (from - alias.start),
+                        scalar_count: to - from,
+                    });
+                }
+            }
+        }
+        targets
+    }
+
+    /// The atom that stands for `atom` now: the atom itself, or the atom of the run that the
+    /// newest undo or redo inserted in its place, transitively. `staged` holds the aliases of the
+    /// replay in flight.
+    fn current_atom(&self, atom: AtomRef, staged: &[(OperationId, Alias)]) -> AtomRef {
+        let AtomRef::Atom(mut id) = atom else {
+            return atom;
+        };
+        loop {
+            let recorded = self.aliases.get(&id.run_id).into_iter().flatten().copied();
+            let in_flight = staged
+                .iter()
+                .filter(|(source, _)| *source == id.run_id)
+                .map(|(_, alias)| *alias);
+            let newest = recorded.chain(in_flight).rfind(|alias| {
+                alias.start <= id.scalar_offset && id.scalar_offset < alias.start + alias.count
+            });
+            match newest {
+                Some(alias) => {
+                    id = AtomId::new(
+                        alias.run_id,
+                        alias.run_start + (id.scalar_offset - alias.start),
+                    );
+                }
+                None => return AtomRef::Atom(id),
+            }
+        }
+    }
+}
+
+impl DocumentRuntime {
+    /// Whether `undo` has an entry to replay.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.undo.is_empty()
+    }
+
+    /// Whether `redo` has an entry to replay.
+    pub fn can_redo(&self) -> bool {
+        !self.undo_stack.redo.is_empty()
+    }
+
+    /// Ends the current undo entry: the next local transaction starts a new one. A host calls
+    /// this after a pause in typing; the runtime has no clock.
+    pub fn close_undo_group(&mut self) {
+        self.undo_stack.boundary = true;
+    }
+
+    /// Undoes the newest entry of the undo stack as one transaction and returns its commit, or
+    /// `None` when there is nothing to undo. An entry that has nothing left to revert is dropped
+    /// and the entry below it is tried.
+    pub fn undo(&mut self) -> Result<Option<CommitResult>> {
+        self.replay(Replay::Undo)
+    }
+
+    /// Redoes the newest entry of the redo stack as one transaction and returns its commit, or
+    /// `None` when there is nothing to redo.
+    pub fn redo(&mut self) -> Result<Option<CommitResult>> {
+        self.replay(Replay::Redo)
+    }
+
+    /// Persist-before-install variant of [`Self::undo`]: stages the inverse transaction under
+    /// `budget_limit`, runs `persist` before installing the staged change, and restores the
+    /// popped undo entry if `persist` fails so transient provider errors never lose user undo
+    /// state.
+    pub fn undo_gated<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&Arc<ChangeRecord>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<CommitResult>, crate::command::StagedCommitError<E>> {
+        match self.undo_gated_deferred_hash(
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )? {
+            Some(deferred) => {
+                let state_hash = self
+                    .state_hash()
+                    .map_err(crate::command::StagedCommitError::Runtime)?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn undo_gated_deferred_hash<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&Arc<ChangeRecord>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<DeferredCommitResult>, crate::command::StagedCommitError<E>>
+    {
+        self.replay_gated_deferred_hash(
+            Replay::Undo,
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )
+    }
+
+    /// Persist-before-install variant of [`Self::redo`].
+    pub fn redo_gated<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&Arc<ChangeRecord>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<CommitResult>, crate::command::StagedCommitError<E>> {
+        match self.redo_gated_deferred_hash(
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )? {
+            Some(deferred) => {
+                let state_hash = self
+                    .state_hash()
+                    .map_err(crate::command::StagedCommitError::Runtime)?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn redo_gated_deferred_hash<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&Arc<ChangeRecord>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<DeferredCommitResult>, crate::command::StagedCommitError<E>>
+    {
+        self.replay_gated_deferred_hash(
+            Replay::Redo,
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )
+    }
+
+    fn replay_gated_deferred_hash<E>(
+        &mut self,
+        mode: Replay,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        mut persist: impl FnMut(&Arc<ChangeRecord>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<DeferredCommitResult>, crate::command::StagedCommitError<E>>
+    {
+        use crate::command::StagedCommitError;
+        self.ensure_not_sealed()
+            .map_err(StagedCommitError::Runtime)?;
+        let origin = match mode {
+            Replay::Undo => "undo",
+            Replay::Redo => "redo",
+        };
+        loop {
+            let entry = match mode {
+                Replay::Undo => self.undo_stack.undo.pop(),
+                Replay::Redo => self.undo_stack.redo.pop(),
+            };
+            let Some(entry) = entry else {
+                return Ok(None);
+            };
+            let handle_counter = self.next_transaction_handle;
+            let handle = match self.begin_transaction_with_budget(
+                TransactionMetadata {
+                    origin: origin.into(),
+                    undo_group: entry.group.clone(),
+                    ..TransactionMetadata::default()
+                },
+                budget_limit,
+            ) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    match mode {
+                        Replay::Undo => self.undo_stack.undo.push(entry),
+                        Replay::Redo => self.undo_stack.redo.push(entry),
+                    }
+                    return Err(StagedCommitError::Runtime(error));
+                }
+            };
+            let mut aliases: Vec<(OperationId, Alias)> = Vec::new();
+            match self.replay_steps(mode, handle, &entry, &mut aliases) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = self.abort(handle);
+                    self.next_transaction_handle = handle_counter;
+                    continue;
+                }
+                Err(error) => {
+                    let _ = self.abort(handle);
+                    self.next_transaction_handle = handle_counter;
+                    return Err(StagedCommitError::Runtime(error));
+                }
+            }
+            self.undo_stack.replaying = Some(mode);
+            let committed =
+                self.commit_transaction_gated(handle, refuse_conflicting_definitions, &mut persist);
+            self.undo_stack.replaying = None;
+            match committed {
+                Ok(deferred) => {
+                    if !aliases.is_empty() {
+                        let recorded = Arc::make_mut(&mut self.undo_stack.aliases);
+                        for (source, alias) in aliases {
+                            recorded.entry(source).or_default().push(alias);
+                        }
+                    }
+                    self.undo_stack.boundary = true;
+                    return Ok(Some(deferred));
+                }
+                Err(
+                    error @ (StagedCommitError::Persist(_)
+                    | StagedCommitError::Runtime(
+                        CollabError::PendingDependencies | CollabError::AllocationFailed { .. },
+                    )),
+                ) => {
+                    let _ = self.abort(handle);
+                    self.next_transaction_handle = handle_counter;
+                    match mode {
+                        Replay::Undo => self.undo_stack.undo.push(entry),
+                        Replay::Redo => self.undo_stack.redo.push(entry),
+                    }
+                    return Err(error);
+                }
+                Err(other) => {
+                    let _ = self.abort(handle);
+                    self.next_transaction_handle = handle_counter;
+                    return Err(other);
+                }
+            }
+        }
+    }
+
+    fn replay(&mut self, mode: Replay) -> Result<Option<CommitResult>> {
+        self.ensure_not_sealed()?;
+        loop {
+            let entry = match mode {
+                Replay::Undo => self.undo_stack.undo.pop(),
+                Replay::Redo => self.undo_stack.redo.pop(),
+            };
+            let Some(entry) = entry else {
+                return Ok(None);
+            };
+            match self.replay_entry(mode, &entry) {
+                Ok(Some(result)) => return Ok(Some(result)),
+                Ok(None) => continue,
+                Err(error) => {
+                    // A refused replay drops its entry: an entry that cannot be replayed must not
+                    // block the entries below it. The caller gets the refusal.
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn replay_entry(&mut self, mode: Replay, entry: &UndoEntry) -> Result<Option<CommitResult>> {
+        let handle_counter = self.next_transaction_handle;
+        let origin = match mode {
+            Replay::Undo => "undo",
+            Replay::Redo => "redo",
+        };
+        let handle = self.begin_transaction(TransactionMetadata {
+            origin: origin.into(),
+            undo_group: entry.group.clone(),
+            ..TransactionMetadata::default()
+        })?;
+        let mut aliases: Vec<(OperationId, Alias)> = Vec::new();
+        let executed = match self.replay_steps(mode, handle, entry, &mut aliases) {
+            Ok(executed) => executed,
+            Err(error) => {
+                self.abort(handle)?;
+                self.next_transaction_handle = handle_counter;
+                return Err(error);
+            }
+        };
+        if !executed {
+            self.abort(handle)?;
+            self.next_transaction_handle = handle_counter;
+            return Ok(None);
+        }
+        self.undo_stack.replaying = Some(mode);
+        let committed = self.commit(handle);
+        self.undo_stack.replaying = None;
+        match committed {
+            Ok(result) => {
+                if !aliases.is_empty() {
+                    let recorded = Arc::make_mut(&mut self.undo_stack.aliases);
+                    for (source, alias) in aliases {
+                        recorded.entry(source).or_default().push(alias);
+                    }
+                }
+                // The next edit does not join the entry below the one that was replayed.
+                self.undo_stack.boundary = true;
+                Ok(Some(result))
+            }
+            Err(error) => {
+                self.abort(handle)?;
+                self.next_transaction_handle = handle_counter;
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs the inverses of `entry`, newest first, as steps of the open transaction `handle`.
+    /// Each step is computed from the text as the transaction sees it at that moment. Returns
+    /// whether any step ran.
+    fn replay_steps(
+        &mut self,
+        mode: Replay,
+        handle: TransactionHandle,
+        entry: &UndoEntry,
+        aliases: &mut Vec<(OperationId, Alias)>,
+    ) -> Result<bool> {
+        let mut executed = false;
+        // The components that this entry created: they are retired as a whole, so their own
+        // placement and field inverses are not replayed one by one.
+        let retiring: BTreeSet<ComponentId> = entry
+            .inverses
+            .iter()
+            .filter_map(|inverse| match inverse {
+                Inverse::RetireCreated { component_id } => Some(*component_id),
+                _ => None,
+            })
+            .collect();
+        // What the steps of this replay did so far, which the committed state does not show yet.
+        let mut moved: BTreeMap<ComponentId, Standing> = BTreeMap::new();
+        let mut written: BTreeMap<(ComponentId, String, Option<String>), MarkValue> =
+            BTreeMap::new();
+        // The children of each target that a step of this replay placed into or took from.
+        let mut lists: BTreeMap<PlacementTarget, Vec<ComponentId>> = BTreeMap::new();
+        for inverse in entry.inverses.iter().rev() {
+            match inverse {
+                Inverse::DeleteRun {
+                    text_id,
+                    run_id,
+                    scalars,
+                    ..
+                } => {
+                    if self.text_owner_is_tombstoned(*text_id, &moved) {
+                        continue;
+                    }
+                    let targets = self.undo_stack.targets_of(
+                        AtomInterval {
+                            run_id: *run_id,
+                            start_scalar: 0,
+                            scalar_count: *scalars,
+                        },
+                        aliases,
+                    );
+                    let mut ranges: Vec<(usize, usize)> =
+                        match self.text_in_transaction(handle, *text_id) {
+                            Some(state) => targets
+                                .iter()
+                                .flat_map(|target| state.visible_ranges_of_interval(target))
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                    // From the end of the text to its start, so that a deletion does not move the
+                    // ranges that are still to delete.
+                    ranges.sort_unstable_by(|left, right| right.cmp(left));
+                    for (start, count) in ranges {
+                        self.execute(
+                            handle,
+                            Command::DeleteText {
+                                text_id: *text_id,
+                                start_scalar: start,
+                                end_scalar: start + count,
+                            },
+                        )?;
+                        executed = true;
+                    }
+                }
+                Inverse::RestoreText {
+                    anchor,
+                    pieces,
+                    marks,
+                    ..
+                } => {
+                    if self.text_owner_is_tombstoned(anchor.text_id, &moved) {
+                        continue;
+                    }
+                    // The content goes back right after the atom that stood before it, or after
+                    // the atom that stands for that one now. The atom that followed it is not
+                    // used: text that an undo or a redo inserted again sits in front of the old
+                    // atoms, so counting up to an old atom counts too much.
+                    let position = TextAnchor {
+                        text_id: anchor.text_id,
+                        left: self.undo_stack.current_atom(anchor.left, aliases),
+                        right: anchor.right,
+                        association: AnchorAssociation::BeforeConcurrent,
+                    };
+                    let mut index = match self.text_in_transaction(handle, anchor.text_id) {
+                        Some(state) => match state.resolve_anchor_scalar(&position) {
+                            Ok(index) => index,
+                            Err(_) => continue,
+                        },
+                        None => continue,
+                    };
+                    let first = index;
+                    for piece in pieces {
+                        match piece {
+                            RestoredPiece::Text { text, sources } => {
+                                self.execute(
+                                    handle,
+                                    Command::InsertText {
+                                        text_id: anchor.text_id,
+                                        scalar_index: index,
+                                        text: text.clone(),
+                                    },
+                                )?;
+                                let run_id = self.last_inserted_run(handle)?;
+                                let mut run_start = 0u32;
+                                for source in sources {
+                                    aliases.push((
+                                        source.run_id,
+                                        Alias {
+                                            start: source.start_scalar,
+                                            count: source.scalar_count,
+                                            run_id,
+                                            run_start,
+                                        },
+                                    ));
+                                    run_start += source.scalar_count;
+                                }
+                                index += run_start as usize;
+                            }
+                            RestoredPiece::Inline {
+                                kind,
+                                value,
+                                source,
+                            } => {
+                                self.execute(
+                                    handle,
+                                    Command::InsertInline {
+                                        text_id: anchor.text_id,
+                                        scalar_index: index,
+                                        kind: *kind,
+                                        value: value.clone(),
+                                    },
+                                )?;
+                                let run_id = self.last_inserted_run(handle)?;
+                                aliases.push((
+                                    *source,
+                                    Alias {
+                                        start: 0,
+                                        count: 1,
+                                        run_id,
+                                        run_start: 0,
+                                    },
+                                ));
+                                index += 1;
+                            }
+                        }
+                        executed = true;
+                    }
+                    // The restored content shows exactly the marks that it showed when it was
+                    // deleted. A span that reaches over the place also covers the new atoms, so
+                    // what the content shows now is compared, key by key, with what was
+                    // recorded: a mark that is missing is written and a mark that was not there
+                    // is cleared.
+                    let fixes: Vec<Command> = {
+                        let causal = AuthoringCausalContext::new(
+                            &self.graph,
+                            self.actor_id,
+                            self.next_sequence,
+                        );
+                        match self.text_in_transaction(handle, anchor.text_id) {
+                            Some(state) if first < index => {
+                                let mut keys: BTreeSet<String> = state
+                                    .marks()
+                                    .iter()
+                                    .map(|record| record.span.key.clone())
+                                    .collect();
+                                keys.extend(marks.iter().map(|mark| mark.key.clone()));
+                                let mut fixes = Vec::new();
+                                for key in keys {
+                                    let shown = mark_parts(state, &key, first, index, &causal);
+                                    let mut cuts: BTreeSet<usize> = shown
+                                        .iter()
+                                        .flat_map(|(from, to, _)| [*from, *to])
+                                        .collect();
+                                    for mark in marks.iter().filter(|mark| mark.key == key) {
+                                        cuts.insert((first + mark.start).min(index));
+                                        cuts.insert((first + mark.end).min(index));
+                                    }
+                                    let cuts: Vec<usize> = cuts.into_iter().collect();
+                                    for pair in cuts.windows(2) {
+                                        let (from, to) = (pair[0], pair[1]);
+                                        let current = shown
+                                            .iter()
+                                            .find(|(start, end, _)| *start <= from && to <= *end)
+                                            .and_then(|(_, _, value)| value.clone());
+                                        let wanted = marks
+                                            .iter()
+                                            .find(|mark| {
+                                                mark.key == key
+                                                    && first + mark.start <= from
+                                                    && to <= first + mark.end
+                                            })
+                                            .map(|mark| mark.value.clone());
+                                        if current == wanted {
+                                            continue;
+                                        }
+                                        fixes.push(match wanted {
+                                            Some(value) => Command::SetMark {
+                                                text_id: anchor.text_id,
+                                                start_scalar: from,
+                                                end_scalar: to,
+                                                key: key.clone(),
+                                                value,
+                                                boundary_mode: MarkBoundaryMode::Fixed,
+                                            },
+                                            None => Command::ClearMark {
+                                                text_id: anchor.text_id,
+                                                start_scalar: from,
+                                                end_scalar: to,
+                                                key: key.clone(),
+                                                boundary_mode: MarkBoundaryMode::Fixed,
+                                            },
+                                        });
+                                    }
+                                }
+                                fixes
+                            }
+                            _ => Vec::new(),
+                        }
+                    };
+                    for command in fixes {
+                        self.execute(handle, command)?;
+                    }
+                }
+                Inverse::RestoreMarks {
+                    text_id,
+                    key,
+                    written,
+                    boundary_mode,
+                    parts,
+                } => {
+                    if self.text_owner_is_tombstoned(*text_id, &moved) {
+                        continue;
+                    }
+                    // An explicit boundary needs associations that the inverse does not hold.
+                    let mode = match boundary_mode {
+                        MarkBoundaryMode::Explicit => MarkBoundaryMode::Fixed,
+                        other => *other,
+                    };
+                    for part in parts {
+                        // The range of the part now, and the pieces of it where the value that the
+                        // command wrote still shows: what another actor wrote over it stays.
+                        let pieces: Vec<(usize, usize)> = {
+                            let causal = AuthoringCausalContext::new(
+                                &self.graph,
+                                self.actor_id,
+                                self.next_sequence,
+                            );
+                            // The part runs from its first atom to its last, or to the atoms
+                            // that stand for them now.
+                            let first = self
+                                .undo_stack
+                                .current_atom(AtomRef::Atom(part.first), aliases);
+                            let last = self
+                                .undo_stack
+                                .current_atom(AtomRef::Atom(part.last), aliases);
+                            match self.text_in_transaction(handle, *text_id) {
+                                Some(state) => {
+                                    let start = state.resolve_anchor_scalar(&TextAnchor {
+                                        text_id: *text_id,
+                                        left: AtomRef::Start,
+                                        right: first,
+                                        association: AnchorAssociation::AfterConcurrent,
+                                    });
+                                    let end = state.resolve_anchor_scalar(&TextAnchor {
+                                        text_id: *text_id,
+                                        left: last,
+                                        right: AtomRef::End,
+                                        association: AnchorAssociation::BeforeConcurrent,
+                                    });
+                                    match (start, end) {
+                                        (Ok(start), Ok(end)) if start < end => {
+                                            mark_parts(state, key, start, end, &causal)
+                                                .into_iter()
+                                                .filter(|(_, _, value)| value == written)
+                                                .map(|(from, to, _)| (from, to))
+                                                .collect()
+                                        }
+                                        _ => Vec::new(),
+                                    }
+                                }
+                                None => Vec::new(),
+                            }
+                        };
+                        for (start, end) in pieces {
+                            let command = match &part.previous {
+                                Some(value) => Command::SetMark {
+                                    text_id: *text_id,
+                                    start_scalar: start,
+                                    end_scalar: end,
+                                    key: key.clone(),
+                                    value: value.clone(),
+                                    boundary_mode: mode,
+                                },
+                                None => Command::ClearMark {
+                                    text_id: *text_id,
+                                    start_scalar: start,
+                                    end_scalar: end,
+                                    key: key.clone(),
+                                    boundary_mode: mode,
+                                },
+                            };
+                            self.execute(handle, command)?;
+                            executed = true;
+                        }
+                    }
+                }
+                Inverse::RestoreField {
+                    component_id,
+                    field,
+                    key,
+                    written: mine,
+                    previous,
+                } => {
+                    if retiring.contains(component_id)
+                        || self.standing(*component_id, &moved) == Some(Standing::Tombstoned)
+                    {
+                        continue;
+                    }
+                    let register = (*component_id, field.clone(), key.clone());
+                    let current = match written.get(&register) {
+                        Some(value) => value.clone(),
+                        None => {
+                            let Some(component) =
+                                self.component_kernel.generic_component(*component_id)
+                            else {
+                                continue;
+                            };
+                            let visible = match key {
+                                Some(key) => component.visible_map_value(field, key),
+                                None => component.visible_value(field),
+                            };
+                            visible.cloned().map_or(MarkValue::Clear, MarkValue::Set)
+                        }
+                    };
+                    // What another actor wrote over the author's value stays.
+                    if current != *mine {
+                        continue;
+                    }
+                    self.execute(
+                        handle,
+                        Command::SetField {
+                            component_id: *component_id,
+                            field: field.clone(),
+                            key: key.clone(),
+                            value: previous.clone(),
+                        },
+                    )?;
+                    written.insert(register, previous.clone());
+                    executed = true;
+                }
+                Inverse::Placement {
+                    component_id,
+                    operation,
+                    inverse,
+                } => {
+                    let standing = self.standing(*component_id, &moved);
+                    // A placement of another actor after the author's, or concurrent with it,
+                    // stays.
+                    if self.placed_by_another_since(*component_id, *operation) {
+                        continue;
+                    }
+                    match inverse {
+                        PlacementInverse::Remove { into, tombstone } => {
+                            if retiring.contains(component_id)
+                                || standing != Some(Standing::Attached(into.clone()))
+                            {
+                                continue;
+                            }
+                            let (command, next) = if *tombstone {
+                                // Retiring a component that this session created keeps the rule
+                                // of the undo of a creation. The redo of a tombstone that the
+                                // author asked for does not.
+                                if mode == Replay::Undo
+                                    && self.undo_stack.created.contains(component_id)
+                                    && self.holds_foreign_content(*component_id, &retiring)
+                                {
+                                    continue;
+                                }
+                                (
+                                    Command::TombstoneComponent {
+                                        component_id: *component_id,
+                                    },
+                                    Standing::Tombstoned,
+                                )
+                            } else {
+                                (
+                                    Command::DetachComponent {
+                                        component_id: *component_id,
+                                    },
+                                    Standing::Detached,
+                                )
+                            };
+                            self.execute(handle, command)?;
+                            self.note_placement(*component_id, &standing, None, &mut lists);
+                            moved.insert(*component_id, next);
+                            executed = true;
+                        }
+                        PlacementInverse::MoveBack { into, from } => {
+                            if standing != Some(Standing::Attached(into.clone())) {
+                                continue;
+                            }
+                            let (before, after, index) =
+                                self.neighbours(from, *component_id, &mut lists);
+                            self.execute(
+                                handle,
+                                Command::MoveComponent {
+                                    component_id: *component_id,
+                                    target: from.target.clone(),
+                                    before,
+                                    after,
+                                },
+                            )?;
+                            self.note_placement(
+                                *component_id,
+                                &standing,
+                                Some((&from.target, index)),
+                                &mut lists,
+                            );
+                            moved.insert(*component_id, Standing::Attached(from.target.clone()));
+                            executed = true;
+                        }
+                        PlacementInverse::Reattach { from, descendants } => {
+                            if standing != Some(Standing::Detached) {
+                                continue;
+                            }
+                            let (before, after, index) =
+                                self.neighbours(from, *component_id, &mut lists);
+                            self.execute(
+                                handle,
+                                Command::AttachComponent {
+                                    component_id: *component_id,
+                                    target: from.target.clone(),
+                                    before,
+                                    after,
+                                },
+                            )?;
+                            self.note_placement(
+                                *component_id,
+                                &standing,
+                                Some((&from.target, index)),
+                                &mut lists,
+                            );
+                            moved.insert(*component_id, Standing::Attached(from.target.clone()));
+                            executed = true;
+                            // The detach detached the attached descendants too: each goes back
+                            // to its slot, parents first, unless something placed it since.
+                            for (descendant, position) in descendants {
+                                let standing = self.standing(*descendant, &moved);
+                                if standing != Some(Standing::Detached) {
+                                    continue;
+                                }
+                                let (before, after, index) =
+                                    self.neighbours(position, *descendant, &mut lists);
+                                self.execute(
+                                    handle,
+                                    Command::AttachComponent {
+                                        component_id: *descendant,
+                                        target: position.target.clone(),
+                                        before,
+                                        after,
+                                    },
+                                )?;
+                                self.note_placement(
+                                    *descendant,
+                                    &standing,
+                                    Some((&position.target, index)),
+                                    &mut lists,
+                                );
+                                moved.insert(
+                                    *descendant,
+                                    Standing::Attached(position.target.clone()),
+                                );
+                            }
+                        }
+                        PlacementInverse::Restore { from, descendants } => {
+                            if standing != Some(Standing::Tombstoned) {
+                                continue;
+                            }
+                            let (before, after, index) =
+                                self.neighbours(from, *component_id, &mut lists);
+                            self.execute(
+                                handle,
+                                Command::RestoreComponent {
+                                    component_id: *component_id,
+                                    target: from.target.clone(),
+                                    before,
+                                    after,
+                                },
+                            )?;
+                            self.note_placement(
+                                *component_id,
+                                &standing,
+                                Some((&from.target, index)),
+                                &mut lists,
+                            );
+                            moved.insert(*component_id, Standing::Attached(from.target.clone()));
+                            executed = true;
+                            // The restore of the kernel attaches again the descendants that
+                            // nothing placed since the tombstone (ADR-0022 decision 8.3), and
+                            // skips the others. A descendant that this actor placed since, and
+                            // that is detached again now, goes back to its slot here, and so do
+                            // the descendants below it, which the kernel left detached with it.
+                            // The kernel reads the cascade of the latest tombstone, which is
+                            // not always the one that this inverse was recorded for (a redo
+                            // tombstones the component again).
+                            let since = self
+                                .latest_own_tombstone(*component_id)
+                                .unwrap_or(*operation);
+                            let mut attached_here: BTreeSet<ComponentId> = BTreeSet::new();
+                            for (descendant, position) in descendants {
+                                let standing = self.standing(*descendant, &moved);
+                                let below_one = matches!(
+                                    &position.target,
+                                    PlacementTarget::ComponentSlot { parent, .. }
+                                        if attached_here.contains(parent)
+                                );
+                                if standing != Some(Standing::Detached)
+                                    || !(below_one || self.placed_by_self_after(*descendant, since))
+                                {
+                                    continue;
+                                }
+                                let (before, after, index) =
+                                    self.neighbours(position, *descendant, &mut lists);
+                                self.execute(
+                                    handle,
+                                    Command::AttachComponent {
+                                        component_id: *descendant,
+                                        target: position.target.clone(),
+                                        before,
+                                        after,
+                                    },
+                                )?;
+                                self.note_placement(
+                                    *descendant,
+                                    &standing,
+                                    Some((&position.target, index)),
+                                    &mut lists,
+                                );
+                                moved.insert(
+                                    *descendant,
+                                    Standing::Attached(position.target.clone()),
+                                );
+                                attached_here.insert(*descendant);
+                            }
+                        }
+                    }
+                }
+                Inverse::RetireCreated { component_id } => {
+                    // A component that is not attached is not visible: it is left as it is.
+                    if !matches!(
+                        self.standing(*component_id, &moved),
+                        Some(Standing::Attached(_))
+                    ) || self.holds_foreign_content(*component_id, &retiring)
+                    {
+                        continue;
+                    }
+                    self.execute(
+                        handle,
+                        Command::TombstoneComponent {
+                            component_id: *component_id,
+                        },
+                    )?;
+                    let standing = self.standing(*component_id, &moved);
+                    self.note_placement(*component_id, &standing, None, &mut lists);
+                    moved.insert(*component_id, Standing::Tombstoned);
+                    executed = true;
+                }
+            }
+        }
+        Ok(executed)
+    }
+
+    /// Where `component_id` stands for the replay in flight: what an earlier step of the replay
+    /// did to it, or its lifecycle in the committed state.
+    fn standing(
+        &self,
+        component_id: ComponentId,
+        moved: &BTreeMap<ComponentId, Standing>,
+    ) -> Option<Standing> {
+        if let Some(standing) = moved.get(&component_id) {
+            return Some(standing.clone());
+        }
+        match self.component_kernel.placement_lifecycle(component_id)? {
+            ComponentLifecycleState::Attached { target, .. } => Some(Standing::Attached(target)),
+            ComponentLifecycleState::Detached => Some(Standing::Detached),
+            ComponentLifecycleState::Tombstoned => Some(Standing::Tombstoned),
+        }
+    }
+
+    /// The children of `target` for the replay in flight: as the steps of the replay left them,
+    /// or as the committed state holds them.
+    fn children_in_replay<'a>(
+        &self,
+        target: &PlacementTarget,
+        lists: &'a mut BTreeMap<PlacementTarget, Vec<ComponentId>>,
+    ) -> &'a mut Vec<ComponentId> {
+        lists.entry(target.clone()).or_insert_with(|| {
+            self.component_kernel
+                .placement_children(target)
+                .unwrap_or(&[])
+                .to_vec()
+        })
+    }
+
+    /// The neighbours to place `component_id` between, back at `position`, and its index among
+    /// the other children: after its nearest earlier sibling that is still a child of the
+    /// target, or, when none of those is left, before its nearest later sibling that is still
+    /// there. Both neighbours come from the children of the target as the replay sees them, so
+    /// they are adjacent.
+    fn neighbours(
+        &self,
+        position: &Position,
+        component_id: ComponentId,
+        lists: &mut BTreeMap<PlacementTarget, Vec<ComponentId>>,
+    ) -> (BlockRef, BlockRef, usize) {
+        let children: Vec<ComponentId> = self
+            .children_in_replay(&position.target, lists)
+            .iter()
+            .copied()
+            .filter(|child| *child != component_id)
+            .collect();
+        let after_index = position
+            .left
+            .iter()
+            .find_map(|left| children.iter().position(|child| child == left))
+            .map(|index| index + 1)
+            .or_else(|| {
+                position
+                    .right
+                    .iter()
+                    .find_map(|right| children.iter().position(|child| child == right))
+            })
+            .unwrap_or(if position.left.is_empty() {
+                0
+            } else {
+                children.len()
+            });
+        let before = match after_index.checked_sub(1) {
+            Some(index) => BlockRef::Component(children[index]),
+            None => BlockRef::Start,
+        };
+        let after = children
+            .get(after_index)
+            .map_or(BlockRef::End, |child| BlockRef::Component(*child));
+        (before, after, after_index)
+    }
+
+    /// Notes what a step of the replay did to the children lists: the component left the target
+    /// it stood in, and, when `placed` names one, entered that target at that index.
+    fn note_placement(
+        &self,
+        component_id: ComponentId,
+        stood: &Option<Standing>,
+        placed: Option<(&PlacementTarget, usize)>,
+        lists: &mut BTreeMap<PlacementTarget, Vec<ComponentId>>,
+    ) {
+        if let Some(Standing::Attached(target)) = stood {
+            self.children_in_replay(target, lists)
+                .retain(|child| *child != component_id);
+        }
+        if let Some((target, index)) = placed {
+            let children = self.children_in_replay(target, lists);
+            children.retain(|child| *child != component_id);
+            let index = index.min(children.len());
+            children.insert(index, component_id);
+        }
+    }
+
+    /// Whether another actor placed the component after the operation `since`, or concurrently
+    /// with it.
+    fn placed_by_another_since(&self, component_id: ComponentId, since: OperationId) -> bool {
+        let causal = crate::causal::GraphCausalContext::new(&self.graph);
+        self.component_kernel
+            .explicit_placement_log()
+            .values()
+            .any(|entry| {
+                entry.component_id == component_id
+                    && entry.operation_id.actor_id != self.actor_id
+                    && !causal.operation_happens_before(entry.operation_id, since)
+            })
+    }
+
+    /// Whether this actor placed the component after its own operation `since`.
+    fn placed_by_self_after(&self, component_id: ComponentId, since: OperationId) -> bool {
+        self.component_kernel
+            .explicit_placement_log()
+            .values()
+            .any(|entry| {
+                entry.component_id == component_id
+                    && entry.operation_id.actor_id == self.actor_id
+                    && (
+                        entry.operation_id.actor_sequence,
+                        entry.operation_id.operation_index,
+                    ) > (since.actor_sequence, since.operation_index)
+            })
+    }
+
+    /// The latest tombstone of the component by this actor: the one that the restore of the
+    /// kernel takes its cascade from, when no other actor tombstoned the component later.
+    fn latest_own_tombstone(&self, component_id: ComponentId) -> Option<OperationId> {
+        self.component_kernel
+            .explicit_placement_log()
+            .values()
+            .filter(|entry| {
+                entry.component_id == component_id
+                    && entry.operation_id.actor_id == self.actor_id
+                    && matches!(entry.action, PlacementAction::Tombstone)
+            })
+            .map(|entry| entry.operation_id)
+            .max_by_key(|operation| (operation.actor_sequence, operation.operation_index))
+    }
+
+    /// Whether the component holds something that an undo must not hide: a child that is not
+    /// retired with it, text or a mark of another actor in one of its texts, or a comment on one
+    /// of its texts.
+    fn holds_foreign_content(
+        &self,
+        component_id: ComponentId,
+        retiring: &BTreeSet<ComponentId>,
+    ) -> bool {
+        let kernel = &self.component_kernel;
+        let has_children = kernel
+            .placement_slots_of(component_id)
+            .unwrap_or_default()
+            .iter()
+            .any(|target| {
+                kernel
+                    .placement_children(target)
+                    .is_some_and(|children| children.iter().any(|child| !retiring.contains(child)))
+            });
+        if has_children {
+            return true;
+        }
+        let Some(component) = kernel.generic_component(component_id) else {
+            return false;
+        };
+        component.owned_resources().values().any(|text_id| {
+            let foreign_text = self.texts.as_map().get(text_id).is_some_and(|state| {
+                state
+                    .operation_ids()
+                    .any(|operation| operation.actor_id != self.actor_id)
+            });
+            let commented = self
+                .comments
+                .as_map()
+                .values()
+                .any(|thread| thread.anchor().start.text_id == *text_id);
+            foreign_text || commented
+        })
+    }
+
+    /// The run that the last step of the open transaction inserted: the step recorded it as the
+    /// run that its own inverse deletes.
+    fn last_inserted_run(&self, handle: TransactionHandle) -> Result<OperationId> {
+        match self
+            .open_transactions
+            .get(&handle)
+            .and_then(|transaction| transaction.inverses.last())
+        {
+            Some(Inverse::DeleteRun { run_id, .. }) => Ok(*run_id),
+            _ => Err(CollabError::UnsupportedUndo(
+                "a restored insertion reported no run",
+            )),
+        }
+    }
+
+    /// The text as the open transaction `handle` sees it: the staged entry when a step of the
+    /// transaction wrote the text, the live one otherwise.
+    fn text_in_transaction(
+        &self,
+        handle: TransactionHandle,
+        text_id: TextId,
+    ) -> Option<&ProductionTextState> {
+        self.open_transactions
+            .get(&handle)
+            .and_then(|transaction| transaction.stage.texts.entries.get(&text_id))
+            .or_else(|| self.texts.as_map().get(&text_id))
+            .map(|entry| &**entry)
+    }
+
+    /// A text of a tombstoned component takes no write (ADR-0018 section 2), and nothing of it is
+    /// visible, so an inverse on it has nothing to revert. `moved` holds what the replay in
+    /// flight did to components so far.
+    fn text_owner_is_tombstoned(
+        &self,
+        text_id: TextId,
+        moved: &BTreeMap<ComponentId, Standing>,
+    ) -> bool {
+        self.component_kernel
+            .owned_text_owner(text_id)
+            .and_then(|owner| self.standing(owner, moved))
+            == Some(Standing::Tombstoned)
+    }
+}

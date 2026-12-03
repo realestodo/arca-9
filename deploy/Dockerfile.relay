@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+
+# Multi-stage, ARM64-optimized container image for the Arca-9 sync relay (`arca9-relay`).
+#
+# Build from the repository root:
+#   # Portable Linux ARM64 (default: runtime-dispatched LSE atomics + ARMv8 SHA-256)
+#   docker build --platform linux/arm64 -f deploy/Dockerfile.relay -t arca9-relay:0.1.0-alpha.1 .
+#
+#   # Controlled ARM64 server fleets (inline LSE, CRC, RCPC, and target scheduling):
+#   #   AWS Graviton2 / Ampere Altra: --build-arg RUSTFLAGS="-C target-cpu=neoverse-n1"
+#   #   AWS Graviton3:                --build-arg RUSTFLAGS="-C target-cpu=neoverse-v1"
+#   #   AWS Graviton4:                --build-arg RUSTFLAGS="-C target-cpu=neoverse-v2"
+#   #   AmpereOne:                    --build-arg RUSTFLAGS="-C target-cpu=ampere1"
+#   #   Linux x86_64:                 automatic (no --build-arg required)
+#
+# Note: Never set `-C target-cpu=native` for published or multi-host container images.
+# See `docs/arm64-builds.md` for full codegen rules and `docs/auth-room-tickets.md` for
+# production SPEC-013 JWT Room Ticket configuration (`--require-auth` fails closed until
+# a verification key source is provided).
+
+# -----------------------------------------------------------------------------
+# Stage 1: Build `arca9-relay` with the workspace MSRV Rust toolchain
+# -----------------------------------------------------------------------------
+FROM rust:1.95-slim-bookworm AS builder
+
+WORKDIR /src
+
+# BuildKit populates TARGETARCH (`arm64`, `amd64`, ...). When RUSTFLAGS is left
+# empty on `arm64`, default to portable runtime-dispatched LSE atomics; on
+# `amd64`, compile with empty RUSTFLAGS automatically; caller RUSTFLAGS always wins.
+ARG TARGETARCH
+ARG RUSTFLAGS=""
+ENV CARGO_INCREMENTAL=0
+
+# Copy workspace manifests, crate sources, and pinned schemas required by
+# `collab-snapshot/build.rs` (excluding any local `runtime/target/` directory).
+COPY runtime/Cargo.toml runtime/Cargo.lock /src/runtime/
+COPY runtime/crates /src/runtime/crates
+COPY schemas/component-registry-official.json schemas/contract-versions.json /src/schemas/
+
+RUN EFFECTIVE_RUSTFLAGS="${RUSTFLAGS}"; \
+    if [ -z "${EFFECTIVE_RUSTFLAGS}" ] && [ "${TARGETARCH}" = "arm64" ]; then \
+        EFFECTIVE_RUSTFLAGS="-C target-feature=+outline-atomics"; \
+    fi; \
+    RUSTFLAGS="${EFFECTIVE_RUSTFLAGS}" cargo build \
+        --manifest-path /src/runtime/Cargo.toml \
+        --locked \
+        --release \
+        -p collab-ws \
+        --bin arca9-relay
+
+# -----------------------------------------------------------------------------
+# Stage 2: Minimal non-root runtime image
+# -----------------------------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --home-dir /var/lib/arca9 --shell /usr/sbin/nologin arca9
+
+COPY --from=builder /src/runtime/target/release/arca9-relay /usr/local/bin/arca9-relay
+
+USER arca9
+WORKDIR /var/lib/arca9
+
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/arca9-relay"]
+# Fail-closed multi-room default: supply a verification key source (for example
+# `--auth-keyring-file /etc/arca9/keyring.json`, `--auth-ed25519-pubkey-env`, or
+# `--auth-hs256-secret-env`) and provider flags (for example `--provider postgres`)
+# at container startup. Terminate TLS (`wss://`) at your ingress or reverse proxy.
+CMD ["--bind", "0.0.0.0:8080", "--multi-room", "--require-auth"]

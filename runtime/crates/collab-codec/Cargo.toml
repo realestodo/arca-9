@@ -1,0 +1,19 @@
+[package]
+name = "collab-codec"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Strict deterministic CBOR codec with fallible allocation and decode budgets for Arca-9."
+keywords = ["cbor", "deterministic", "codec", "serialization", "arca9"]
+categories = ["encoding"]
+
+[dependencies]
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "codec"
+harness = false

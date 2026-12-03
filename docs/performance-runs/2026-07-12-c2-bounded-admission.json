@@ -1,0 +1,130 @@
+{
+  "campaign": "C2 bounded admission",
+  "date": "2026-07-12",
+  "baseline_commit": "4799986ad7069f336715907e3e4615826ec1c526",
+  "candidate_commit": "bb50c2e3e7c900a3eee75d9c94fa1805f999550d",
+  "target_branch": "main",
+  "host": {
+    "hardware": "Apple M1 Max",
+    "architecture": "arm64",
+    "os": "macOS 27.0 (26A5378j)",
+    "power_after_campaign": "battery, 54 percent, discharging",
+    "thermal_state": "not sampled; the interleaved ABBA order is the live thermal and host-drift control",
+    "stable_rustc": "1.96.0 (ac68faa20 2026-05-25)",
+    "msrv_rustc": "1.95.0 (59807616e 2026-04-14)"
+  },
+  "protocol": {
+    "order": ["A1", "B1", "B2", "A2", "A3", "B3", "B4", "A4", "A5", "B5"],
+    "pause_seconds": 5,
+    "codec": {
+      "command": "<codec-binary> 'codec/decode/' --bench --warm-up-time 1 --measurement-time 2 --sample-size 20 --noplot",
+      "warm_up_seconds": 1,
+      "measurement_seconds": 2,
+      "sample_size": 20,
+      "criterion_filter": "codec/decode/"
+    },
+    "stress": {
+      "snapshot_command": "<arcanine-stress-binary> snapshot --changes 1000 --seed 42 --snapshot-samples 16",
+      "relay_command": "<arcanine-stress-binary> relay --changes 1000 --seed 42 --snapshot-samples 16",
+      "discarded_warm_up_per_binary": 1,
+      "actors": 4,
+      "changes": 1000,
+      "seed": 42,
+      "chunk_bytes": 32,
+      "snapshot_samples": 16,
+      "hash_inclusive": false
+    }
+  },
+  "artifacts": {
+    "codec_before_sha256": "991374581447b4c364359e220dcdabd7d96efa9a2885553706af40ba4e6bc094",
+    "codec_after_sha256": "6889667c806cd1ba2ac65205bf9245690c830a8ef8827db7b5f229350a00ee76",
+    "codec_before_source_sha256": "191a1e34c19a863eee09e0b7a0fb88494d356a6344a97da4925b136cda1289d7",
+    "codec_after_source_sha256": "779df6cdbcf92ae19c8785dc9c560b56907cb0a70a65d13a1f98d51638f5b169",
+    "cargo_lock_before_sha256": "45b47ff095d94c7ee81adf8e4f68b10564d4743d36dae78a24abcea7a9a85f81",
+    "cargo_lock_after_sha256": "d764dac62493ca70242cbb4c59ded326ee0bae8d2bece182512f3ea68a7d84ec",
+    "stress_before_sha256": "8407d653cf80af4c9a1ae4d7e79a84e982e1e52d55383227c6144903d6b952a1",
+    "stress_after_sha256": "203f0a2d9a4a03252f6ef953f171c835ef9c9c32b2a86e84ad4ca64b06296861",
+    "raw_archive_path": "docs/performance-runs/artifacts/2026-07-12-c2-bounded-admission-raw.tar.gz",
+    "raw_archive_sha256": "e2ef06d55299e158f688d8405ee6f16eea2ae974e1d1c16c30e29b1f42e5fe56"
+  },
+  "codec_decode": [
+    {
+      "id": "codec/decode/64",
+      "before_time_us": [9.8276, 9.8151, 9.8140, 9.8224, 9.8470],
+      "after_time_us": [10.246, 10.256, 10.249, 10.230, 10.238],
+      "before_throughput_mib_s": [494.52, 495.15, 495.20, 494.78, 493.54],
+      "after_throughput_mib_s": [474.34, 473.88, 474.16, 475.07, 474.69],
+      "median_time_delta_percent": 4.313,
+      "median_throughput_delta_percent": -4.131,
+      "gate": "pass"
+    },
+    {
+      "id": "codec/decode/1024",
+      "before_time_us": [150.74, 151.42, 151.44, 151.68, 151.66],
+      "after_time_us": [158.38, 158.58, 158.42, 158.39, 157.65],
+      "before_throughput_mib_s": [498.71, 496.46, 496.40, 495.61, 495.66],
+      "after_throughput_mib_s": [474.65, 474.05, 474.51, 474.62, 476.84],
+      "median_time_delta_percent": 4.589,
+      "median_throughput_delta_percent": -4.388,
+      "gate": "pass"
+    },
+    {
+      "id": "codec/decode/8192",
+      "before_time_ms": [1.2059, 1.2055, 1.2059, 1.2072, 1.2070],
+      "after_time_ms": [1.2600, 1.2615, 1.2608, 1.2644, 1.2623],
+      "before_throughput_mib_s": [498.83, 499.01, 498.82, 498.29, 498.39],
+      "after_throughput_mib_s": [477.43, 476.86, 477.10, 475.76, 476.53],
+      "median_time_delta_percent": 4.611,
+      "median_throughput_delta_percent": -4.402,
+      "gate": "pass"
+    }
+  ],
+  "historical_focus": [
+    {
+      "id": "H3",
+      "scenario": "snapshot deferred",
+      "gated_latency_family": "snapshot_latency_ms",
+      "before_ops_s": [26919.05, 21814.55, 21169.71, 23050.75, 21473.59],
+      "after_ops_s": [24202.40, 27031.96, 21950.40, 21081.22, 21475.63],
+      "median_before_ops_s": 21814.55,
+      "median_after_ops_s": 21950.40,
+      "median_throughput_delta_percent": 0.623,
+      "median_snapshot_p50_ms_before": 0.847,
+      "median_snapshot_p50_ms_after": 0.770,
+      "median_snapshot_p95_ms_before": 1.539,
+      "median_snapshot_p95_ms_after": 1.548,
+      "median_snapshot_p99_ms_before": 1.539,
+      "median_snapshot_p99_ms_after": 1.548,
+      "snapshot_bytes": 146102,
+      "final_state_hash": "5b1d0492bc5762f46a852d30462cf7cda009d2ca48ebd46a36e0b07c78163c95",
+      "gate": "pass"
+    },
+    {
+      "id": "H4",
+      "scenario": "relay deferred",
+      "gated_latency_family": "relay_latency_ms",
+      "before_ops_s": [1586.64, 1575.35, 1571.20, 1574.25, 1578.78],
+      "after_ops_s": [1594.11, 1593.46, 1587.44, 1606.29, 1607.40],
+      "median_before_ops_s": 1575.35,
+      "median_after_ops_s": 1594.11,
+      "median_throughput_delta_percent": 1.191,
+      "median_relay_p50_ms_before": 0.585,
+      "median_relay_p50_ms_after": 0.579,
+      "median_relay_p95_ms_before": 1.088,
+      "median_relay_p95_ms_after": 1.082,
+      "median_relay_p99_ms_before": 1.133,
+      "median_relay_p99_ms_after": 1.124,
+      "snapshot_bytes": 147087,
+      "final_state_hash": "9925d1ec85838d136169f0ad776cf1240f13a3049a6f084744702fd46b503259",
+      "gate": "pass"
+    }
+  ],
+  "identity": {
+    "codec_benchmark_input_shape_unchanged": true,
+    "binary_golden_vectors_passed": true,
+    "ffi_binary_snapshot_goldens_passed": true,
+    "wasm_binary_snapshot_goldens_passed": true,
+    "stress_hashes_and_snapshot_sizes_identical_across_all_before_after_runs": true
+  },
+  "overall_gate": "pass"
+}

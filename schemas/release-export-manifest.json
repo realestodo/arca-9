@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "history_mode": "squashed-commit-per-release",
+  "license": {
+    "spdx": "MIT",
+    "file": "LICENSE",
+    "copyright_holder": "Francisco Ávila"
+  },
+  "excluded_exact_paths": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "llms.txt",
+    "tools/sync_agent_docs.py"
+  ],
+  "excluded_path_prefixes": [
+    ".agents/",
+    ".claude/",
+    ".codex/",
+    "briefs/",
+    "docs/performance-runs/artifacts/"
+  ],
+  "excluded_basenames": [
+    "settings.local.json",
+    ".DS_Store",
+    "Thumbs.db"
+  ],
+  "required_release_files": [
+    "LICENSE",
+    "README.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "FILE_INDEX.txt",
+    "schemas/release-export-manifest.json",
+    "schemas/contract-versions.json",
+    "schemas/native-abi-v1.json",
+    "schemas/component-registry-official.json",
+    "tools/validate_repo.py",
+    "tools/generate_native_abi.py",
+    "tools/oracle/verify.py",
+    "tools/export_release.py"
+  ],
+  "notes": "The development repository remains private. Release exports exclude private agent instructions, briefs, and per-user/local/secret files (including .env and .env.*). Creating any release remote or publishing requires explicit owner authorization."
+}

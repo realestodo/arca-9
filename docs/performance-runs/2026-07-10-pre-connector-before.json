@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "campaign": "pre-connectors-before",
+  "captured_at": "2026-07-10",
+  "git_sha": "5986ee8372942d47ea1015504c3a5c7212046a85",
+  "origin_main_sha": "5986ee8372942d47ea1015504c3a5c7212046a85",
+  "runtime_source_sha": "ef6c4c3",
+  "target_branch": "main",
+  "worktree_clean": true,
+  "environment": {
+    "os": "macOS 27.0 (26A5378j)",
+    "architecture": "aarch64-apple-darwin",
+    "cpu": "Apple M1 Max",
+    "physical_cores": 10,
+    "memory_bytes": 34359738368,
+    "rustc": "1.96.0 (ac68faa20 2026-05-25)",
+    "cargo": "1.96.0 (30a34c682 2026-05-25)",
+    "cargo_lock_sha256": "8d202262ae08a978baa4a532219e18cfdf13dff2da18c16186d44dca8b5ee778",
+    "thermal_warnings": false,
+    "power_state": "battery, 40 percent and discharging at campaign start"
+  },
+  "binaries": {
+    "arcanine-stress_sha256": "18bc583a352825a1aa9171e3f8647b68fe8b8e42b7fccf72a5e4485af8764006",
+    "arcanine-contract-bench_sha256": "067af3e9e7f7da293601b6333f7883af2effe575014b77f3ce3d5e28fa128b9b"
+  },
+  "protocol": {
+    "locked_release_build": true,
+    "seed": 42,
+    "actors": 4,
+    "chunk_bytes": 32,
+    "rollback_every": 10,
+    "snapshot_samples": 16,
+    "discarded_warmups": 1,
+    "measured_runs": 3,
+    "seconds_between_iterations": 5,
+    "seconds_between_scenarios": 20,
+    "aggregation": "median of process-level report values",
+    "parallel_activity": false
+  },
+  "raw_artifact": {
+    "local_path": "runtime/target/performance-runs/pre-connectors/before/5986ee8372942d47ea1015504c3a5c7212046a85/raw-outputs.tar.gz",
+    "sha256": "6363de595f64223ad540ac2a5af8b5831d589231b85a498feb6dc58c05c4891d"
+  },
+  "binary_artifact": {
+    "local_path": "runtime/target/performance-runs/pre-connectors/before/5986ee8372942d47ea1015504c3a5c7212046a85/before-binaries.tar.gz",
+    "sha256": "778afb0cd04895dca9b87f34ba3605c371dc16ff849beaf8cc5558ea538c2347",
+    "purpose": "Retained for a same-power-state ABBA control rerun during the final AFTER campaign"
+  },
+  "scenarios": [
+    {
+      "id": "H1",
+      "workload": "contract-bench deferred",
+      "rounds": 1000,
+      "ops_sec": 6216.35,
+      "elapsed_ms": 1144.562,
+      "commit_ms": { "p50": 0.409, "p95": 0.926, "p99": 1.116 },
+      "apply_ms": { "p50": 0.097, "p95": 0.202, "p99": 0.273 },
+      "snapshot_bytes": 201299,
+      "visible_text_scalars": 41014,
+      "final_state_hash": "79feca31675c50a3b66c442df2d51e8204a85d11083af678ca0349f751b6b131"
+    },
+    {
+      "id": "H2",
+      "workload": "contract-bench hash-inclusive",
+      "rounds": 300,
+      "ops_sec": 6802.50,
+      "elapsed_ms": 315.325,
+      "commit_ms": { "p50": 0.319, "p95": 0.597, "p99": 0.664 },
+      "apply_ms": { "p50": 0.271, "p95": 0.503, "p99": 0.565 },
+      "snapshot_bytes": 60772,
+      "visible_text_scalars": 12314,
+      "final_state_hash": "a1c53e801b476eeefc2302ad871a0d5dc35ce2f58478500549ad4bfb6a019f43"
+    },
+    {
+      "id": "H3",
+      "workload": "snapshot deferred",
+      "changes": 1000,
+      "ops_sec": 29942.81,
+      "elapsed_ms": 33.397,
+      "commit_ms": { "p50": 0.005, "p95": 0.007, "p99": 0.010 },
+      "snapshot_ms": { "p50": 0.579, "p95": 1.074, "p99": 1.074 },
+      "snapshot_bytes": 146102,
+      "visible_text_scalars": 37000,
+      "final_state_hash": "5b1d0492bc5762f46a852d30462cf7cda009d2ca48ebd46a36e0b07c78163c95"
+    },
+    {
+      "id": "H4",
+      "workload": "relay deferred",
+      "changes": 1000,
+      "ops_sec": 1746.99,
+      "elapsed_ms": 572.413,
+      "commit_ms": { "p50": 0.006, "p95": 0.011, "p99": 0.015 },
+      "apply_ms": { "p50": 0.023, "p95": 0.058, "p99": 0.106 },
+      "relay_ms": { "p50": 0.516, "p95": 0.989, "p99": 1.141 },
+      "snapshot_bytes": 147087,
+      "visible_text_scalars": 38000,
+      "final_state_hash": "9925d1ec85838d136169f0ad776cf1240f13a3049a6f084744702fd46b503259"
+    },
+    {
+      "id": "H5",
+      "workload": "text deferred",
+      "changes": 1000,
+      "ops_sec": 25799.21,
+      "elapsed_ms": 38.761,
+      "commit_ms": { "p50": 0.005, "p95": 0.007, "p99": 0.009 },
+      "apply_ms": { "p50": 0.021, "p95": 0.031, "p99": 0.033 },
+      "snapshot_bytes": 145111,
+      "visible_text_scalars": 36000,
+      "final_state_hash": "f70b64eed4d20b1a2c1c0c49ef04bc039c7dd6f8f1a035e5227ba93e5b2abb0a"
+    },
+    {
+      "id": "H6",
+      "workload": "text hash-inclusive",
+      "changes": 250,
+      "ops_sec": 3934.00,
+      "elapsed_ms": 63.548,
+      "commit_ms": { "p50": 0.113, "p95": 0.202, "p99": 0.220 },
+      "apply_ms": { "p50": 0.131, "p95": 0.243, "p99": 0.277 },
+      "snapshot_bytes": 36298,
+      "visible_text_scalars": 9000,
+      "final_state_hash": "97594535f40f1fb701c9d4d938950989e4a8eef89ce0e89b7a4d60c4aef06ea7"
+    },
+    {
+      "id": "H7",
+      "workload": "text hash-inclusive",
+      "changes": 1000,
+      "ops_sec": 1068.23,
+      "elapsed_ms": 936.125,
+      "commit_ms": { "p50": 0.399, "p95": 0.783, "p99": 0.863 },
+      "apply_ms": { "p50": 0.484, "p95": 0.983, "p99": 1.152 },
+      "snapshot_bytes": 145111,
+      "visible_text_scalars": 36000,
+      "final_state_hash": "f70b64eed4d20b1a2c1c0c49ef04bc039c7dd6f8f1a035e5227ba93e5b2abb0a"
+    },
+    {
+      "id": "H8",
+      "workload": "text hash-inclusive",
+      "changes": 3000,
+      "ops_sec": 345.35,
+      "elapsed_ms": 8686.721,
+      "commit_ms": { "p50": 1.226, "p95": 2.422, "p99": 2.574 },
+      "apply_ms": { "p50": 1.568, "p95": 3.209, "p99": 3.479 },
+      "snapshot_bytes": 440993,
+      "visible_text_scalars": 108000,
+      "final_state_hash": "df0b7615c46eb45499df0b67b142472aef6a1186aab5eb37c6fe81ac72366221"
+    },
+    {
+      "id": "H9",
+      "workload": "text deferred",
+      "changes": 10000,
+      "ops_sec": 5172.21,
+      "elapsed_ms": 1933.411,
+      "commit_ms": { "p50": 0.006, "p95": 0.011, "p99": 0.021 },
+      "apply_ms": { "p50": 0.136, "p95": 0.389, "p99": 0.728 },
+      "snapshot_bytes": 1476993,
+      "visible_text_scalars": 360000,
+      "final_state_hash": "19053c060954735b3fedcbd7436ef70fd364eccd88cfed40bd59262cd359ae2c"
+    },
+    {
+      "id": "H10",
+      "workload": "yrs text",
+      "changes": 1000,
+      "ops_sec": 45023.08,
+      "elapsed_ms": 22.211,
+      "commit_ms": { "p50": 0.010, "p95": 0.018, "p99": 0.029 },
+      "apply_ms": { "p50": 0.010, "p95": 0.018, "p99": 0.024 },
+      "snapshot_bytes": 36024,
+      "visible_text_scalars": 36000,
+      "state_fingerprint_stable": false
+    },
+    {
+      "id": "H11",
+      "workload": "yrs text",
+      "changes": 10000,
+      "ops_sec": 5447.12,
+      "elapsed_ms": 1835.831,
+      "commit_ms": { "p50": 0.091, "p95": 0.170, "p99": 0.179 },
+      "apply_ms": { "p50": 0.091, "p95": 0.170, "p99": 0.179 },
+      "snapshot_bytes": 360024,
+      "visible_text_scalars": 360000,
+      "state_fingerprint_stable": false
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "campaign": "d1-formal-live-abba",
+  "date": "2026-07-16",
+  "purpose": "Formal D1 shipment campaign for the integrated live tree against the frozen 01931f4 baseline, per ADR-0013 gated families and the pre-connector hardening brief protocol.",
+  "source": {
+    "implementation_commit": "cbb4a69ee49777427b56219043c0aa619819eeb1",
+    "provenance": "Scratch state d5beb87e6229aad2c063a836e433458b3294efdcbc9584564d035b22afd03a69 was reconstructed from the Codex session rollout record by inverting the nine post-anchor patches and proven by two byte-identical rebuilds (intermediate checkpoint 8356df4ac3709b6e4e2d7ad3920213096abf54abebfe110b70a0b1530d01dd50 and final d5beb87e...). The integrated tree adds one clippy::large_enum_variant allow with a design comment and the fallible decode-workspace hardening demanded by the adversarial hostile-input review."
+  },
+  "binaries": {
+    "baseline_root": "/tmp/arcanine-d1-formal-6c1fc3c/targets/baseline/release (frozen 01931f4 reconstruction)",
+    "baseline_sha256": {
+      "arcanine-stress": "5918ee14477e128d5bce4634294505a849a4c26e1e9050579b3d1e8c6ab9c6ee",
+      "arcanine-contract-bench": "780bd09d56b98ec72d18393267bdbb933596ec63f620e10eaf273fe60be0d8d3",
+      "arcanine-d1-bench": "293c6818e2c6d270049b8213ffdddd3327a2cf45a9162bca77d78c64d5449229"
+    },
+    "candidate_sha256": {
+      "arcanine-stress": "1e8ad40d1ca4996dac25198a5ee153f1d5df442eef8ae92d5977651274fd4435",
+      "arcanine-contract-bench": "2936edf9728394b48130c8ac3b8d5b41939828cf6aea667488eab8bb73f953ab",
+      "arcanine-d1-bench": "f4ab230ebccb63c965a26f6c49bdb571e16de53025490c9f4bc9ca4ef220e239"
+    },
+    "toolchain": "rustc/cargo 1.96.0 (Homebrew), locked workspace, release profile (opt-level 3, thin LTO, codegen-units 1)"
+  },
+  "environment": {
+    "host": "Apple M1 Max, 10 cores, 32 GiB, macOS 27.0, aarch64-apple-darwin",
+    "policy": "Owner 13-07-2026 shared-host mandate: normal workload, no isolation, AC power (100 percent charged), per-run host/process state recorded in host.log files, pairwise log-ratio dispersion reported, no outlier removal",
+    "load_averages_at_launch": { "nine_pair_diagnostic": 6.71, "formal_campaign": 4.37, "repeat": 4.61 }
+  },
+  "protocol": {
+    "formal": "Scenarios H1, H2, H3, H8, focused; per scenario one discarded warm-up pair then five measured pairs in order A1 B1 B2 A2 A3 B3 B4 A4 A5 B5 with 5 s pauses and 20 s between scenarios (run_abba_final.sh, a parametrized copy of the recorded run_abba.sh)",
+    "diagnostic": "Full nine-pair combined diagnostic (run_combined_nine_pair.sh), alternating pair order, seed 42, warmup 10, samples 100, widths 2/8/32, unique-cell and snapshot cells 1000/10000",
+    "repeat_rule": "Per the hardening brief release gate, a regression above 5 percent blocks shipment only if sustained after an ABBA five-run repeat; the repeat re-ran scenarios H1 and focused in full"
+  },
+  "gate_amendment": {
+    "recorded": "Owner-delegated 16-07-2026: internal 10k-to-1k p50 scaling ceiling for snapshot-v2 decode-and-validate and unique-cell commit rows amended 12.0x to 12.5x (briefs/16-07-2026-oss-cut-final-sprint.md)",
+    "outcome": "Not needed by the result: every scaling gate passed under the ORIGINAL 12.0x ceiling in both the nine-pair diagnostic and the formal campaign"
+  },
+  "results": {
+    "nine_pair_diagnostic": {
+      "overall_gate": true,
+      "all_60_relative_metrics": "pass",
+      "scaling_p50_10k_to_1k": { "snapshot-decode-validate": 11.532, "snapshot-encode": 10.026, "unique-cell-commit": 11.276 },
+      "headline_ratios_candidate_over_baseline": {
+        "snapshot-decode-validate_1k": { "ops": 1.300, "p50": 0.769 },
+        "snapshot-decode-validate_10k": { "ops": 1.223, "p50": 0.814 },
+        "snapshot-encode_10k": { "ops": 1.596, "p50": 0.645 },
+        "concurrent-register-apply-with-patches_w32": { "ops": 0.989, "p50": 1.016 },
+        "unique-cell-commit_10k": { "ops": 1.010, "p50": 1.004 }
+      }
+    },
+    "formal_campaign": {
+      "H2": "pass (all gated families)",
+      "H3": "pass (all gated families)",
+      "H8": "pass (all gated families including absolute latency limits)",
+      "H1": "pass except rollback p50 first run: median ratio 1.078 over the 1.05 ceiling with pairwise ratios [1.460, 0.965, 1.179, 0.962, 0.937] (one hot pair on a 0.14 ms operation); commit 0.477, apply 0.728, replay 0.862, snapshot 0.012 p50 ratios all pass",
+      "focused": "pass except concurrent-register-apply-with-patches width-8 p50 first run: median ratio 1.119 with pairwise [1.232, 1.119, 1.023, 1.129, 0.914] and baseline p50 swinging 51-70 us across pairs",
+      "scaling_p50_10k_to_1k": { "snapshot-decode-validate": 11.549, "snapshot-encode": 10.027, "unique-cell-commit": 11.353, "ceiling_applied": "passes under both 12.0 and 12.5" }
+    },
+    "five_pair_repeat_H1_and_focused": {
+      "H1_rollback_p50": { "median_ratio": 0.971, "pairwise": [1.081, 1.022, 0.970, 0.964, 0.716], "verdict": "regression not sustained" },
+      "w8_patches_p50": { "median_ratio": 1.008, "pairwise": [1.008, 1.577, 0.915, 1.028, 0.918], "note": "the 1.577 pair is a baseline-side 44 us outlier against its own 68-69 us other pairs", "verdict": "regression not sustained" }
+    },
+    "fallibility_ab_control": {
+      "comparison": "candidate f4ab230e (fallible workspaces) vs variant 9dc1a7dd (identical source without the fallibility hardening), three interleaved pairs",
+      "outcome": "parity: ops ratios 0.991-1.094 and p50 ratios 0.934-1.006 across all rows, semantic digests identical on every row; the hardening costs nothing measurable"
+    },
+    "verdict": "PASS: every ADR-0013 gated family passes; the two first-run dispersion rows failed to sustain in the five-run repeat as the release gate requires; candidate identities and hashes stable across all repetitions"
+  },
+  "reviews": {
+    "semantics": "Independent adversarial review PASS (accepted-lineage confirmation items 1-8, defect hunt clean) plus re-review PASS after the fallibility hardening (zero semantic drift, error precedence preserved)",
+    "hostile_input": "Initial review FAIL with one BLOCKER (infallible attacker-facing decode workspaces, specs/002 line 330); fix applied by the single writer; re-review PASS with a 17-row allocation-site table, no double-reservation, no quadratic re-reservation",
+    "deferred_to_W2": "O(HxN) frontier-head resolution before the FrontierHeads limit (parity with the general validator, reorder would change error precedence), the pre-existing infallible sibling in validate_v2_dependency_graph, the keys disambiguation vector on the unsorted rejection path, the RequiresValidation ids collect, general fallible-B-tree strategy, unchecked u32 CSR arithmetic debug asserts"
+    },
+  "artifacts": {
+    "raw_archive": "docs/performance-runs/artifacts/2026-07-16-d1-formal-live-raw.tar.gz",
+    "raw_archive_sha256": "c3159562c7e32b1e972a90a17ee2b7f16590766f23e2e768fc7a3aa982e1f607",
+    "contents": "formal campaign raws (60 runs + environment), H1+focused repeat raws (24 runs + environment), nine-pair diagnostic raws (20 runs + environment + analysis), fallibility A/B control raws, per-run host/process logs, amended and original analyzer outputs"
+  },
+  "process_notes": [
+    "The archived scratch candidate tree proved to be the REJECTED post-d5beb87e state (2fc101d3); integration used the rollout-reconstructed, checksum-proven d5beb87e state instead.",
+    "rustup run on this host resolves Homebrew binaries; the 1.95.0 and wasm32 gates were re-run with explicit toolchain paths after detecting the false green (E1 toolchain-mixing precedent).",
+    "A first read of the nine-pair diagnostic mistakenly analyzed the analyzer's DEFAULT directory (the historical failed width-32 diagnostic); the error was caught by cross-day baseline comparison and the correct analysis passed every gate. Both analyzer copies now hardcode the intended directory.",
+    "The clippy large_enum_variant allow shifted line numbers, so the integrated binary hash differs from d5beb87e by panic-location metadata; the fresh diagnostic and formal campaign measured the actual integrated binary f4ab230e."
+  ]
+}

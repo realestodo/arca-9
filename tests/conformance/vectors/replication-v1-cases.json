@@ -1,0 +1,57 @@
+{
+  "format_version": 1,
+  "kind": "abstract-replication-vectors",
+  "cases": [
+    {
+      "id": "child-before-parent",
+      "arrival": ["a2", "a1"],
+      "changes": {
+        "a1": { "actor": "01", "sequence": 1, "dependencies": [] },
+        "a2": { "actor": "01", "sequence": 2, "dependencies": ["a1"] }
+      },
+      "expected": {
+        "after_first_arrival": { "pending": ["a2"], "applied": [] },
+        "final_applied": ["a1", "a2"]
+      }
+    },
+    {
+      "id": "duplicate-change",
+      "arrival": ["a1", "a1", "a1"],
+      "expected": {
+        "accepted_once": true,
+        "duplicate_is_noop": true
+      }
+    },
+    {
+      "id": "actor-fork-deterministic-winner",
+      "same_actor_clock": ["low_hash", "high_hash"],
+      "arrival_orders": [
+        ["low_hash", "high_hash"],
+        ["high_hash", "low_hash"]
+      ],
+      "expected": {
+        "canonical": "low_hash",
+        "quarantined": ["high_hash"],
+        "diagnostic": "ActorFork"
+      }
+    },
+    {
+      "id": "three-concurrent-change-permutations",
+      "changes": ["a1", "b1", "c1"],
+      "arrival": "all_permutations",
+      "expected": {
+        "same_canonical_state_hash": true,
+        "frontier_size": 3
+      }
+    },
+    {
+      "id": "merge-barrier-collapses-frontier",
+      "initial_frontier": ["a1", "b1", "c1"],
+      "barrier_dependencies": ["a1", "b1", "c1"],
+      "expected": {
+        "frontier": ["barrier"],
+        "component_state_unchanged": true
+      }
+    }
+  ]
+}

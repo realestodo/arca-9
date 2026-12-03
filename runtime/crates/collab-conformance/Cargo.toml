@@ -1,0 +1,23 @@
+[package]
+name = "collab-conformance"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# Internal conformance harness consuming the tracked vector files by relative
+# path; never published to crates.io.
+publish = false
+
+[dependencies]
+collab-codec.workspace = true
+collab-history.workspace = true
+collab-runtime.workspace = true
+collab-snapshot.workspace = true
+collab-text.workspace = true
+collab-types.workspace = true
+sha2.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+
+[dev-dependencies]
+cddl-cat.workspace = true
+collab-ws.workspace = true

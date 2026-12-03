@@ -1,0 +1,168 @@
+// Language-neutral sketch of the current internal provider contract.
+// This is not a byte schema or stable ABI. IDs are fixed-width opaque values.
+
+bytes Bytes;
+string Utf8;
+
+struct Id16 { Bytes value; }
+struct Id32 { Bytes value; }
+type DocumentId = Id16;
+type ScopeId = Id16;
+type ActorId = Id16;
+type ChangeId = Id32;
+type SnapshotBlobHash = Id32;
+
+struct StoredChange {
+  DocumentId document_id;
+  ScopeId scope_id;
+  ChangeId change_id;
+  ActorId actor_id;
+  u64 actor_sequence;
+  Bytes canonical_bytes;
+  u64 ingest_cursor;
+}
+
+struct AppendReceipt {
+  list<ChangeId> inserted_ids;
+  list<ChangeId> existing_ids;
+  u64 next_cursor;
+}
+
+struct ChangePage {
+  list<StoredChange> records;
+  optional<u64> next_cursor;
+}
+
+struct ActorMaximum {
+  ActorId actor_id;
+  u64 sequence;
+}
+
+struct SnapshotRecord {
+  u64 generation;
+  list<ActorMaximum> actor_max;
+  list<ChangeId> heads;
+  u16 snapshot_format_version;
+  u16 canonical_state_epoch;
+  Bytes snapshot_bytes;
+  SnapshotBlobHash snapshot_blob_hash;
+  u64 ingest_cursor;
+}
+
+struct ProviderHealth {
+  bool healthy;
+  optional<Utf8> detail;
+}
+
+enum ArtifactKind {
+  ChangeBody,
+  CanonicalState,
+  SnapshotBlob,
+  SyncProtocolFrame,
+  PatchList,
+  TextAnchor,
+  NativeAbi
+}
+
+struct UnsupportedArtifactVersion {
+  ArtifactKind artifact;
+  u64 requested;
+  list<u64> supported;
+}
+
+enum LimitKind {
+  CborInputBytes,
+  CborNestingDepth,
+  CborTotalValues,
+  CborArrayEntries,
+  CborMapEntries,
+  CborByteStringBytes,
+  CborTextStringBytes,
+  CborTotalPayloadBytes,
+  ChangeBytes,
+  OperationsPerChange,
+  DirectDependencies,
+  MetadataBytes,
+  InsertRunBytes,
+  DeleteIntervals,
+  PendingChanges,
+  PendingBytes,
+  DependencyFanout,
+  FrontierHeads,
+  SnapshotBytes
+}
+
+union ProviderError {
+  InvalidChange { CollabError structured_core_error; };
+  DocumentScopeMismatch {};
+  ChangeIdCollision { ChangeId change_id; };
+  ActorClockConflict { ChangeId known; ChangeId attempted; };
+  SnapshotChecksumMismatch {};
+  SnapshotGenerationMismatch { u64 expected_next; u64 actual; };
+  Io { Utf8 diagnostic; };
+  Database { Utf8 diagnostic; };
+  CorruptStore { Utf8 diagnostic; };
+  LockPoisoned {};
+}
+
+union CollabError {
+  UnsupportedArtifactVersion { UnsupportedArtifactVersion value; };
+  InvalidIdLength { u64 expected; u64 actual; };
+  InvalidHexLength { u64 expected; u64 actual; };
+  InvalidHexCharacter { u64 index; };
+  InvalidActorSequence {};
+  InvalidOperationIndex {};
+  InvalidUtf8 {};
+  EmptyInsertRun {};
+  EmptyOperations {};
+  LimitExceeded { LimitKind limit; u64 actual; u64 maximum; };
+  AllocationFailed { Utf8 resource; u64 requested; };
+  Codec { Utf8 diagnostic; };
+  Structural { Utf8 diagnostic; };
+  PendingDependencies {};
+  ActorFork { ChangeId canonical; ChangeId quarantined; };
+  UnsupportedUndo { Utf8 reason; };
+  UnknownChange {};
+  UnknownAtom {};
+  InvalidAnchor {};
+  InvalidRange {};
+}
+
+interface DurableDocumentStore {
+  AppendReceipt append_batch(
+    DocumentId document_id,
+    ScopeId scope_id,
+    list<Bytes> canonical_changes
+  );
+
+  ChangePage load_actor_range(
+    DocumentId document_id,
+    ScopeId scope_id,
+    ActorId actor_id,
+    u64 start_sequence,
+    u64 end_sequence
+  );
+
+  list<StoredChange> load_by_ids(
+    DocumentId document_id,
+    ScopeId scope_id,
+    list<ChangeId> change_ids
+  );
+
+  ChangePage load_after_cursor(
+    DocumentId document_id,
+    ScopeId scope_id,
+    optional<u64> cursor,
+    u64 checked_limit
+  );
+
+  optional<SnapshotRecord> read_latest_snapshot(DocumentId document_id, ScopeId scope_id);
+  bool compare_and_swap_snapshot(
+    DocumentId document_id,
+    ScopeId scope_id,
+    u64 expected_generation,
+    SnapshotRecord snapshot
+  );
+  list<ScopeId> list_scopes(DocumentId document_id);
+  ProviderHealth health_check();
+}

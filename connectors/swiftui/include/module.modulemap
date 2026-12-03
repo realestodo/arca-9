@@ -1,0 +1,4 @@
+module CArca9FFI [system] {
+    header "arcanine_ffi.h"
+    export *
+}

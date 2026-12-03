@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:arcanine:schema:component-catalog:1",
+  "title": "Block Kernel v1 Component Catalog (state profile command table)",
+  "description": "Describes schemas/component-catalog.json, which keeps only the state profile command table of ADR-0022 decision 5. The registry itself lives in schemas/component-registry-official.json; the catalog carries no registry epoch, definitions, or migration edges.",
+  "type": "object",
+  "required": [
+    "catalog_format",
+    "availability",
+    "state_profiles"
+  ],
+  "properties": {
+    "catalog_format": {
+      "const": 1
+    },
+    "availability": {
+      "const": "contract_only"
+    },
+    "state_profiles": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "core.dataset.v3",
+          "core.derived-view.v1",
+          "core.generic.v1"
+        ]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "commands"
+        ],
+        "properties": {
+          "commands": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Za-z]*$"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,888 @@
+; ArcaNine deterministic CBOR contract grammar for the single current contract
+; (ADR-0021): change body 2, canonical state and snapshot blob 4, sync protocol
+; frame 4, and text-anchor-v1. Every rule is closed-world. Normative semantics
+; live in specs; version ownership lives in schemas/contract-versions.json.
+;
+; Deterministic profile (enforced independently by collab-codec):
+; - definite lengths only
+; - shortest integer encodings
+; - no duplicate map keys
+; - no floats in canonical values
+; - map keys sorted by deterministic encoded bytes
+
+contract-value = change-body / frame / text-anchor / snapshot
+
+protocol-version = 4
+change-format-version = 2
+
+id16 = bstr .size 16
+id32 = bstr .size 32
+
+document-id = id16
+scope-id = id16
+actor-id = id16
+transaction-id = id16
+change-id = id32
+text-id = id16
+component-id = id16
+comment-id = id16
+kernel-state-hash = id32
+
+u32 = 0..4294967295
+; Exact bounds are registered in contract-versions.json and mechanically
+; enforced by the Rust semantic gate because cddl-cat stores range literals as i64.
+i64 = int
+actor-sequence = uint .gt 0
+operation-index = u32
+
+operation-id = [
+  actor-id,
+  actor-sequence,
+  operation-index
+]
+
+atom-id = [
+  operation-id,
+  scalar-offset: u32
+]
+
+; 0 = START, 1 = END, 2 = user atom
+atom-ref = [0] / [1] / [2, atom-id]
+
+; 0 = BeforeConcurrent, 1 = AfterConcurrent
+anchor-association = 0 / 1
+
+text-anchor = [
+  text-id,
+  left: atom-ref,
+  right: atom-ref,
+  association: anchor-association
+]
+
+text-range = [text-anchor, text-anchor]
+
+metadata-value = tstr / bstr
+
+change-metadata = {
+  ? 0 => metadata-value,
+  ? 1 => tstr,
+  ? 2 => metadata-value,
+  ? 3 => metadata-value,
+  ? 4 => tstr,
+  ? 5 => i64,
+  ? 255 => extension-metadata
+}
+
+extension-metadata = canonical-value
+
+canonical-value =
+    null
+  / bool
+  / int
+  / bstr
+  / tstr
+  / [* canonical-value]
+  / { * canonical-value => canonical-value }
+
+; ChangeId is SHA-256("collab-runtime/change/v2" || 0x00 ||
+; canonical encoding of this array).
+change-body = [
+  format-version: change-format-version,
+  document-id,
+  scope-id,
+  actor-id,
+  actor-sequence,
+  dependencies: [* change-id],
+  transaction-id,
+  change-metadata,
+  operations: [+ operation]
+]
+
+operation =
+    merge-barrier
+  / text-insert-run
+  / text-delete-atoms
+  / text-mark-span
+  / text-insert-inline
+  / root-text-create
+  / comment-create
+  / comment-append-message
+  / comment-set-status
+  / component-placement
+  / component-create
+  / component-set-field
+  / registry-append
+
+merge-barrier = [0, null]
+
+; ADR-0022 decision 2.3 (RT1), operation 36. The payload is the empty array and carries no identity:
+; the text it creates has the RootTextId derived from the OperationId of the operation
+; (SHA-256 domain "collab-runtime/root-text-id/v1"). No operation creates a text by naming it, and
+; an operation 32 to 35 requires the creator of its text, a 36 or the owning 129, in its causal
+; past or earlier in the same change (rule T3, enforced at admission, not by this grammar).
+root-text-create = [36, []]
+
+text-insert-run = [
+  32,
+  [text-id, left-origin: atom-ref, right-origin: atom-ref, utf8: bstr]
+]
+
+atom-interval = [
+  run-id: operation-id,
+  start-scalar: u32,
+  scalar-count: 1..4294967295
+]
+
+text-delete-atoms = [
+  33,
+  [text-id, intervals: [+ atom-interval]]
+]
+
+; value-or-clear: [0] means Clear, [1, value] means Set(value)
+mark-value = [0] / [1, canonical-value]
+
+; boundary mode: 0 Fixed, 1 Expanding, 2 Explicit
+mark-boundary-mode = 0 / 1 / 2
+
+; ADR-0024 decision 3: the closed catalog of mark keys. The value schema of each key (rule M2) and
+; the limits (a key of at most 128 bytes and a canonical Set value of at most 16 KiB, rule M1) are
+; admission rules that this grammar does not express.
+mark-key = mark-catalog-key / suggestion-mark-key / suggestion-format-mark-key
+mark-catalog-key =
+    "core.bold" / "core.italic" / "core.underline" / "core.strikethrough"
+  / "core.code" / "core.subscript" / "core.superscript" / "core.highlight" / "core.kbd"
+  / "core.color" / "core.background-color" / "core.font-size" / "core.font-family"
+  / "core.link"
+; The two suggestion families have exact lengths. Their literal prefix and their 32 lowercase
+; hexadecimal digits are checked by rules M1 and M2, and they are refused: ADR-0024 decision 6
+; (suggestions) is deferred beyond the first release.
+suggestion-mark-key = tstr .size 48           ; "core.suggestion:" + 32 hex digits
+suggestion-format-mark-key = tstr .size 55    ; "core.suggestion-format:" + 32 hex digits
+
+text-mark-span = [
+  34,
+  [
+    text-id,
+    start: text-anchor,
+    end: text-anchor,
+    key: mark-key,
+    value-or-clear: mark-value,
+    boundary-mode: mark-boundary-mode,
+    explicit-start-association: (anchor-association / null),
+    explicit-end-association: (anchor-association / null)
+  ]
+]
+
+; ADR-0024 decision 1, operation 35: one inline atom, a run of the single scalar U+FFFC under the
+; OperationId of the operation (rule I1). The kind is a member of the closed set below, and the
+; value is checked against the closed value schema of the kind (rule I5): mention {ref: text 1..512
+; bytes, ? label: text 0..512 bytes}, date {value: text 1..64 bytes}, inline-equation {tex: text
+; 0..16384 bytes}, and footnote-reference {identifier: text 1..64 bytes in the ascii_token format of
+; ADR-0023 decision 4}. The value schemas are admission rules that this grammar does not express.
+; An invalid kind or value refuses the whole change with the class of the mark catalog. Origins
+; follow the ordinary rules of operation 32 (rule I6), and the text creator must be in the causal
+; past (rule T3).
+text-insert-inline = [35, [
+  text-id,
+  left-origin: atom-ref,
+  right-origin: atom-ref,
+  inline-kind: inline-kind-id,
+  value: canonical-value
+]]
+
+inline-kind-id = "core.mention" / "core.date" / "core.inline-equation" / "core.footnote-reference"
+
+comment-status = 0 / 1
+comment-message = [metadata-value, body: tstr]
+; ADR-0022 decision 1 and rule I1, ADR-0024 decision 5 and rule K1 (operation 80): the payload
+; carries no identity and exactly one initial message. The CommentId is the first 16 bytes of
+; SHA-256("collab-runtime/comment-id/v1" || 0x00 || canonical operation-id of the operation 80), so
+; no author chooses it. That operation-id also identifies the initial message and is the initial
+; candidate of the status register.
+comment-body = [
+  anchor: text-range,
+  status: comment-status,
+  message: comment-message,
+  quoted-context: (tstr / null),
+  created-by: metadata-value
+]
+comment-create = [80, comment-body]
+
+; ADR-0024 decision 5, rules K2, K3, and K5: a reply and a status write name a thread whose
+; operation 80 is in the causal past of the operation or earlier in the same change. A reply is
+; identified by the operation-id of its operation 81. A status write is one candidate of the status
+; register of the thread.
+comment-append-message = [81, [comment-id, comment-message]]
+comment-set-status = [82, [comment-id, comment-status]]
+
+; Operations 96 and 112 to 115 are removed without a reader (ADR-0022 decision 1): their tags are
+; not in the operation union, so a change that carries one is a schema error (unknown operation tag).
+block-ref = [0] / [1] / [2, component-id]
+
+placement-target = [0] / [1, parent: component-id, slot: tstr]
+placement-action =
+    [0, placement-target, before: block-ref, after: block-ref]
+  / [1, placement-target, before: block-ref, after: block-ref]
+  / [2]
+  / [3]
+  / [4, placement-target, before: block-ref, after: block-ref]
+component-placement = [128, [component-id, placement-action]]
+
+; ADR-0022 decision 2 (operation 129). The payload carries no identity and no owned-resources
+; element: the ComponentId and every owned TextId are derived from the OperationId (rules I1, I3).
+component-create = [129, [
+  definition-key: pinned-definition-key,
+  initial-fields: { * field-name => canonical-value },
+  references: { * field-name => component-reference }
+]]
+; ADR-0022 decision 3 (operation 130). key is null for a profile_state field and the map key for a
+; profile_map field (rule P3). value-or-clear is [0] (Clear) or [1, value] (Set).
+component-set-field = [130, [component-id, field: field-name, key: (tstr / null), value-or-clear: mark-value]]
+pinned-definition-key = [type-id, component-schema-version, definition-hash]
+
+frame =
+    client-hello-frame
+  / server-hello-frame
+  / version-summary-frame
+  / catch-up-batch-frame
+  / change-batch-frame
+  / snapshot-start-frame
+  / snapshot-chunk-frame
+  / ack-frame
+  / nack-frame
+  / presence-update-frame
+  / ping-frame
+  / pong-frame
+  / close-frame
+  / client-open-frame
+  / server-open-frame
+  / command-request-frame
+  / command-response-frame
+  / read-request-frame
+  / read-response-frame
+  / patch-push-frame
+  / seal-request-frame
+  / lineage-request-frame
+  / scope-lineage-frame
+  / plan-reapply-request-frame
+  / plan-reapply-response-frame
+
+frame-envelope<frame-tag, payload-type> = {
+  protocol_version: protocol-version,
+  frame_type: frame-tag,
+  session_id: id16,
+  document_id: document-id,
+  scope_id: (scope-id / null),
+  request_id: (uint / null),
+  payload: payload-type,
+  checksum: (bstr / null)
+}
+
+uint16 = 0..65535
+version-set = [+ uint16]
+; 1 = change body, 2 = canonical state, 3 = snapshot blob, 4 = sync protocol frame
+artifact-kind = 1 / 2 / 3 / 4
+; ADR-0022 decision 7 (rules H1 to H5). The registry identity is the SHA-256 of the
+; official definition set O (rule R-a); there is no epoch.
+official-registry-sha256 = id32
+state-profile-id-set = [+ state-profile-id]     ; sorted, unique
+client-hello-frame = frame-envelope<1, [
+  max-frame-bytes: uint,
+  presence: bool,
+  change-body-versions: version-set,
+  canonical-state-epochs: version-set,
+  snapshot-blob-versions: version-set,
+  official-registry-sha256: official-registry-sha256,
+  state-profiles: state-profile-id-set
+]>
+server-hello-frame = frame-envelope<2, [
+  max-frame-bytes: uint,
+  presence: bool,
+  change-body-version: uint16,
+  canonical-state-epoch: uint16,
+  snapshot-blob-version: uint16,
+  kernel-state-hash,
+  official-registry-sha256: official-registry-sha256,
+  state-profiles: state-profile-id-set
+]>
+; UnsupportedArtifactVersion requires an artifact and non-empty version lists.
+; UnsupportedStateProfile requires a non-empty required-state-profiles list and a null
+; required-official-registry. ComponentRegistryMismatch requires a non-null
+; required-official-registry and an empty required-state-profiles list. Every other
+; code uses null and empty lists.
+nack-frame = frame-envelope<9, [
+  code: tstr,
+  diagnostic: tstr,
+  artifact: (artifact-kind / null),
+  offered-versions: [* uint16],
+  supported-versions: [* uint16],
+  required-state-profiles: [* state-profile-id],
+  required-official-registry: (official-registry-sha256 / null)
+]>
+; 0 = auto (delta below threshold, else snapshot-plus-tail), 1 = force snapshot-plus-tail
+catch-up-mode = 0 / 1
+; actor-max entries are strictly ascending and unique by actor-id bytes; heads are strictly ascending and unique by change-id bytes.
+version-summary-frame = frame-envelope<3, [
+  mode: catch-up-mode,
+  actor-max: [* actor-maximum],
+  heads: [* change-id]
+]>
+catch-up-batch-frame = frame-envelope<4, [
+  changes: [* bstr],
+  done: bool,
+  kernel-state-hash
+]>
+change-batch-frame = frame-envelope<5, [* bstr]>
+snapshot-start-frame = frame-envelope<6, [
+  generation: uint,
+  snapshot-blob-hash: id32,
+  total-bytes: uint .gt 0,
+  kernel-state-hash
+]>
+snapshot-chunk-frame = frame-envelope<7, [
+  offset: uint,
+  data: bstr .size (1..16777216),
+  done: bool
+]>
+ack-frame = frame-envelope<8, [[* change-id], [* change-id]]>
+presence-update-frame = frame-envelope<10, [sequence: uint, body: bstr]>
+ping-frame = frame-envelope<11, null>
+pong-frame = frame-envelope<12, null>
+close-frame = frame-envelope<13, null>
+client-open-frame = frame-envelope<14, [
+  max-frame-bytes: uint,
+  presence: bool
+]>
+server-open-frame = frame-envelope<15, [
+  max-frame-bytes: uint,
+  presence: bool,
+  kernel-state-hash,
+  registry-keys: bstr
+]>
+command-request-frame = frame-envelope<16, command-request-payload>
+command-request-payload =
+    [0, command-bytes: bstr, undoable: bool, undo-group: (tstr / null)]
+  / [1]
+  / [2]
+  / [3]
+  / [4, plan-bytes: bstr, undoable: bool, undo-group: (tstr / null)]
+command-response-frame = frame-envelope<17, [
+  change-id: (change-id / null),
+  kernel-state-hash,
+  patches: bstr,
+  created: bstr,
+  can-undo: bool,
+  can-redo: bool
+]>
+read-request-frame = frame-envelope<18, read-request-payload>
+read-request-payload =
+    [0, query-bytes: bstr]
+  / [1]
+read-response-frame = frame-envelope<19, [
+  kernel-state-hash,
+  view-bytes: bstr
+]>
+patch-push-frame = frame-envelope<20, [
+  change-ids: [+ change-id],
+  kernel-state-hash,
+  patches: bstr
+]>
+seal-request-frame = frame-envelope<21, [
+  successor-document-id: document-id,
+  successor-scope-id: scope-id
+]>
+lineage-request-frame = frame-envelope<22, null>
+; predecessor-heads and sealed-heads are strictly ascending and unique by change-id bytes.
+scope-lineage-frame = frame-envelope<23, [
+  predecessor: (predecessor-link / null),
+  seal: (seal-link / null)
+]>
+plan-reapply-request-frame = frame-envelope<24, plan-reapply-request-payload>
+plan-reapply-request-payload =
+    [0, changes: [* bstr]]
+  / [1, commands: [* bstr]]
+plan-reapply-response-frame = frame-envelope<25, [
+  plan-bytes: bstr
+]>
+
+; ADR-0022 decision 9 (patch-list version 1). Patches are projection-local and never durable. Every
+; patch is [kind, payload], including the kinds 0 to 3. The kind 4 (InlineChanged, ADR-0024
+; decision 1) is typed since RM4.7 T2; the kind 10 (SuggestionChanged) belongs to ADR-0024
+; decision 6, which is deferred beyond the first release, and stays a reserved kind:
+; a build that does not type a kind carries it as an unrecognized kind with the semantics of rule
+; P-U. A consumer MUST tolerate a kind above 11 and
+; any kind it does not type: it keeps the raw encoded bytes, does not fail, and resynchronizes the
+; target, which is the component or text named by payload[0] when that element is a 16-byte
+; identifier and the whole document otherwise.
+suggestion-id = id16
+field-path = [field-name, key: (tstr / null)]
+patch-list = [* patch]
+patch =
+    [0, [text-id, start: uint, len: uint, text: tstr]]
+  / [1, [text-id, start: uint, len: uint]]
+  / [2, [text-id, start: uint, len: uint]]
+  / [3, [comment-id]]
+  / [4, [text-id, start: uint, len: uint]]
+  / [5, [component-id, parent: placement-target, index: u32]]
+  / [6, [component-id, old-target: (placement-target / null), old-index: (u32 / null), new-state: 1 / 2]]
+  / [7, [component-id, old-target: placement-target, old-index: u32, new-target: placement-target, new-index: u32]]
+  / [8, [component-id, field-paths: [+ field-path]]]
+  / [9, [component-id]]
+  / [10, [suggestion-id]]
+  / [11, [definition-hashes: [+ definition-hash]]]
+  / [uint .gt 11, any]
+
+actor-maximum = [actor-id, actor-sequence]
+actor-clock-span = [start-seq: uint, change-ids: bstr]
+dep-override = [seq: uint, include-prev: bool, extra-deps: [* change-id]]
+actor-clock-stream = [
+  actor-id,
+  spans: [+ actor-clock-span],
+  dep-overrides: [* dep-override]
+]
+
+snapshot-text-runs = [count: u32, meta: bstr, utf8: bstr]
+snapshot-text-deletions = [count: u32, intervals: bstr]
+snapshot-text = {
+  text_id: text-id,
+  actors: [* actor-id],
+  runs: snapshot-text-runs,
+  deletions: snapshot-text-deletions,
+  marks: [* snapshot-mark],
+  inlines: [* snapshot-inline]
+}
+; ADR-0024 decision 1: the inline atoms of the text, sorted by operation-id bytes with every
+; operation-id unique. Each operation-id names a run whose payload is exactly U+FFFC (EF BF BC) and
+; whose scalar count is 1; a run with that payload and no entry is ordinary text. The value is
+; checked against the schema of the kind, every operation-id is covered by the actor clock, and a
+; text whose owned-resource field is plain has no entry. These are admission rules of the snapshot
+; decoder, not of this grammar.
+snapshot-inline = [operation-id, inline-kind: inline-kind-id, value: canonical-value]
+snapshot-mark = [
+  operation-id,
+  key: mark-key,
+  start: text-anchor,
+  end: text-anchor,
+  mark-value,
+  mark-boundary-mode,
+  (anchor-association / null),
+  (anchor-association / null)
+]
+
+; Canonical comment state (ADR-0024 decision 5, rule K7). The comments are sorted by comment-id
+; bytes and each comment-id is unique. `status` is the antichain of the status register (ADR-0022
+; rules R1 to R3), sorted by operation-id. `messages` is sorted by operation-id and unique, and
+; the comment-id is derived from the operation-id of one of them (the operation 80).
+snapshot-comment = [
+  comment-id,
+  anchor: text-range,
+  status: [+ [operation-id, comment-status]],
+  messages: [+ [operation-id, comment-message]],
+  quoted-context: (tstr / null),
+  created-by: metadata-value
+]
+
+component-schema-version = 1..4294967295
+field-name = tstr .size (1..64)
+type-id = tstr .size (1..128)
+definition-hash = id32
+component-definition-key = { type_id: type-id, schema_version: component-schema-version }
+; ADR-0022 decision 6: a state-profile-id is an identifier of the type-id grammar. The set of
+; profiles a build executes (RM4.5 R2c: core.dataset.v3, core.derived-view.v1, core.generic.v1) is
+; not part of this grammar. Admission refuses a 131 that names a profile outside that set with
+; UnsupportedStateProfile (rule R-f step 2), and a peer refuses it on receipt (rule H6). RM4.5
+; changes the executed set, not this rule.
+state-profile-id = type-id
+anchor-family = "text_point" / "text_range"
+generic-command-name = tstr
+; ADR-0022 decision 4: the closed value-schema grammar. Records are closed unless
+; open is true. A text schema may carry one closed format (ADR-0023 decision 4).
+value-schema =
+    { type: "null" }
+  / { type: "bool" }
+  / { type: "int", ? min: int, ? max: int }
+  / { type: "text", ? max_bytes: uint .le 65536, ? enum: [+ tstr], ? format: text-format }
+  / { type: "bytes", ? exact_size: uint, ? max_bytes: uint .le 65536 }
+  / { type: "array", items: value-schema, ? max_items: uint .le 65536 }
+  / { type: "record", fields: { * tstr => record-field }, ? open: true }
+  / { type: "one_of", options: [2* value-schema] }
+  / { type: "any" }
+text-format = "decimal" / "positive_decimal" / "signed_decimal" / "decimal_percent" / "ascii" / "ascii_token"
+record-field = { schema: value-schema, optional: bool }
+key-schema = { type: "text", max_bytes: uint .le 512 }
+; ADR-0022 decision 4: an owned RText carries its text_policy. `rich` allows formatting marks and
+; inline atoms; `plain` rejects them (the policy of the owning definition is checked for operations
+; 34 and 35, rule O4). The official paragraph and heading definitions are `rich` (RM4.5 R2b).
+component-owned-field = {
+  kind: "owned_resource", state_class: "replicated", required: bool,
+  primitive: "RText", text_policy: "rich" / "plain"
+}
+component-profile-field = {
+  kind: "profile_state", state_class: "replicated", required: bool,
+  immutable: bool, value_schema: value-schema
+}
+component-profile-map-field = {
+  kind: "profile_map", state_class: "replicated", required: false,
+  key_schema: key-schema, value_schema: value-schema
+}
+component-reference-field = {
+  kind: "reference", state_class: "replicated", required: bool,
+  target_definitions: [+ component-definition-key],
+  integrity: "strong_local" / "soft_loadable",
+  scope_policy: "same_scope" / "same_document", immutable: bool
+}
+component-local-field = { kind: "local", state_class: "derived" / "user_scoped" / "presence", required: bool }
+component-field =
+    component-owned-field
+  / component-profile-field
+  / component-profile-map-field
+  / component-reference-field
+  / component-local-field
+; ADR-0023 decision 2: the entry that carries slot_family declares the family named by its prefix
+; and no static slot (rule F1): its name equals the prefix, min is 0 and max is null. The prefix is
+; the literal "cell", the only family prefix of the contract. key_slot follows the plain slot grammar
+; (a lowercase letter, then lowercase letters, digits, and underscores, at most 64 bytes). The
+; members of a family are the placement-target slots "cell:<32 lowercase hexadecimal digits>", where
+; the digits are the ComponentId of the key component (rule F2); the slot of a placement target
+; stays an unconstrained non-empty tstr here.
+component-slot = {
+  allowed_definitions: [+ component-definition-key], min: uint, max: uint / null,
+  ? slot_family: slot-family-rule
+}
+slot-family-rule = {
+  prefix: "cell", key_slot: tstr .size (1..64),
+  key_definition: component-definition-key
+}
+component-command = { name: field-name, runtime_command: generic-command-name, atomic: true }
+; ADR-0022 decision 6. The definition is content-addressed by definition-hash
+; (rule R-b). root_placeable defaults to true (decision 8.2).
+component-definition-v1 = {
+  manifest_format: 1,
+  type_id: type-id,
+  schema_version: component-schema-version,
+  state_profile: state-profile-id,
+  fields: { * field-name => component-field },
+  slots: { * field-name => component-slot },
+  commands: [* component-command],
+  anchors: [* anchor-family],
+  capabilities: [* tstr],
+  ? root_placeable: bool,
+  migration_policy: "explicit_only"
+}
+; Document registry state (ADR-0022 rule R-i as amended by RR1). The official set is named by the
+; SHA-256 of the official registry file, the value that Hello carries, and is never copied into
+; the state. Entries are the definitions appended by operation 131, sorted by definition-hash
+; bytes, each with its provenance. Diagnostics are recomputed from the official set plus the
+; entries at admission.
+component-registry-state = [
+  official: official-registry-sha256,
+  entries: [* registry-entry],
+  diagnostics: [* registry-diagnostic]
+]
+registry-entry = [definition-hash, definition: component-definition-v1, introduced-by: [* operation-id]]
+registry-diagnostic = [definition-hash, reason: registry-diagnostic-reason]
+registry-diagnostic-reason = 0          ; 0 = DefinitionKeyConflict
+; ADR-0022 decision 6, operation 131. The manifest rules (R-f steps 1 to 8) and the
+; causal rules (R-h, R-p) are enforced at admission, not by this grammar.
+registry-append = [131, [definitions: [+ component-definition-v1]]]
+component-resource-identity = [0, text-id]
+; ADR-0022 decision 2.3 (RT1): a root-owned resource records the OperationId of the operation 36
+; that created it. text-id is the RootTextId derived from created-by, the entries are sorted by
+; text-id, and the derivation and the partition are checked at admission (rule T7).
+root-owned-resource = [0, text-id, created-by: operation-id]
+component-reference = [target-scope: scope-id, target-component: component-id]
+; ADR-0022 rule R-c: every envelope pins [type_id, schema_version, definition_hash].
+component-envelope-v1 = [
+  1, component-id, type-id: tstr, component-schema-version, state-scope: scope-id,
+  created-by: operation-id,
+  definition-hash: definition-hash,
+  durable-state: { * tstr => canonical-value },
+  owned-resources: { * tstr => component-resource-identity },
+  references: { * tstr => component-reference },
+  extensions: { * tstr => canonical-value }
+]
+
+packed-placement-log = [
+  actors: [* actor-id],
+  slots: [* tstr],
+  count: u32,
+  entries: bstr
+]
+component-lifecycle-state = [0, placement-target, index: u32] / [1] / [2]
+component-placement-state-entry = [component-id, component-lifecycle-state]
+packed-placement-diagnostics = [
+  actors: [* actor-id],
+  count: u32,
+  entries: bstr
+]
+component-placement-state = [
+  log: packed-placement-log,
+  states: [* component-placement-state-entry],
+  diagnostics: packed-placement-diagnostics
+]
+
+; KernelStateHash is SHA-256("collab-runtime/state/v4" || 0x00 || canonical
+; encoding of this map).
+canonical-state = {
+  canonical_state_epoch: 4,
+  document_id: document-id,
+  scope_id: scope-id,
+  actor_max: [* actor-maximum],
+  heads: [* change-id],
+  comments: [* snapshot-comment],
+  texts: [* snapshot-text],
+  quarantined: [* change-id],
+  component_registry: component-registry-state,
+  components: [* component-envelope-v1],
+  root_owned_resources: [* root-owned-resource],
+  component_placement: component-placement-state
+}
+
+; SnapshotBlobHash is SHA-256("collab-runtime/snapshot-blob/v4" || 0x00 ||
+; canonical encoding of this map).
+snapshot = {
+  snapshot_format_version: 4,
+  canonical_state_epoch: 4,
+  canonical_state: bstr .cbor canonical-state,
+  actor_clock: [* actor-clock-stream]
+}
+
+; Host command (native-abi 1.0, RM4.5 R4; ADR-0022 decision 5, remediation brief decision D1). The
+; closed grammar of the generic write commands that the C ABI and the WASM binding accept as
+; canonical CBOR. A host command names existing identities only: a creating command reports the
+; identities it creates in created-identities, and a later command of the same transaction names
+; them from that result (ADR-0022 rule I4). Indices are Unicode scalar offsets. Tags 1 to 13 and
+; 15 to 18 are the step commands, in the command order of ADR-0022 decision 5 (tag 15,
+; CreateRootText, follows it: ADR-0022 decision 2.3; tag 16, InsertInline, follows that:
+; ADR-0024 decision 1; tags 17 and 18, AppendComment and SetCommentStatus, follow: ADR-0024
+; decision 5); tag 14 is an atomic batch of step commands, applied as one change, which
+; never nests and is not a step.
+host-command = host-step-command / host-transaction
+host-step-command =
+    host-insert-text
+  / host-delete-text
+  / host-set-mark
+  / host-clear-mark
+  / host-create-comment
+  / host-create-component
+  / host-set-field
+  / host-append-registry-definitions
+  / host-attach-component
+  / host-move-component
+  / host-detach-component
+  / host-tombstone-component
+  / host-restore-component
+  / host-create-root-text
+  / host-insert-inline
+  / host-append-comment
+  / host-set-comment-status
+host-transaction = [14, [+ host-step-command]]
+host-insert-text = [1, [text-id, scalar-index: uint, text: tstr]]
+host-delete-text = [2, [text-id, start-scalar: uint, end-scalar: uint]]
+host-set-mark = [3, [
+  text-id, start-scalar: uint, end-scalar: uint, key: tstr, value: canonical-value,
+  boundary-mode: mark-boundary-mode
+]]
+host-clear-mark = [4, [
+  text-id, start-scalar: uint, end-scalar: uint, key: tstr, boundary-mode: mark-boundary-mode
+]]
+host-create-comment = [5, [
+  text-id, start-scalar: uint, end-scalar: uint, body: tstr, created-by: metadata-value,
+  quoted-context: (tstr / null)
+]]
+; The payload of host-create-component and host-set-field is the payload of operations 129 and 130.
+host-create-component = [6, [
+  definition-key: pinned-definition-key,
+  initial-fields: { * field-name => canonical-value },
+  references: { * field-name => component-reference }
+]]
+host-set-field = [7, [component-id, field: field-name, key: (tstr / null), value-or-clear: mark-value]]
+host-append-registry-definitions = [8, [definitions: [+ component-definition-v1]]]
+; before and after name different blocks, as in the placement action of operation 128.
+host-attach-component = [9, [component-id, placement-target, before: block-ref, after: block-ref]]
+host-move-component = [10, [component-id, placement-target, before: block-ref, after: block-ref]]
+host-detach-component = [11, [component-id]]
+host-tombstone-component = [12, [component-id]]
+host-restore-component = [13, [component-id, placement-target, before: block-ref, after: block-ref]]
+; ADR-0022 decision 2.3 (RT1): the only way for a host to make a root text. The payload is the empty
+; array; the runtime derives the identity of the text and reports it as created kind 3.
+host-create-root-text = [15, []]
+; ADR-0024 decision 1 (operation 35): inserts one inline atom at a visible gap, with the position
+; fields of host-insert-text. The kind is a member of the closed set and the value is checked
+; against the schema of the kind, so a host command with an unknown kind or an invalid value is
+; refused with the class of the mark catalog.
+host-insert-inline = [16, [
+  text-id, scalar-index: uint, inline-kind: inline-kind-id, value: canonical-value
+]]
+; ADR-0024 decision 5, rules K2 and K3 (tags 17 and 18 follow tag 16): a reply to a comment thread
+; and a write of its status register. The thread is named by its derived comment-id. An empty
+; reply body is refused.
+host-append-comment = [17, [comment-id, body: tstr, author: metadata-value]]
+host-set-comment-status = [18, [comment-id, comment-status]]
+
+; The identities that a commit or step created, in creation order (ADR-0022 decision 2.1): a
+; created component, then each owned text of it in field-name order, a created comment thread, or a
+; created root text. Kind 0 is a component, 1 an owned text, 2 a comment, and 3 a root text
+; (ADR-0022 decision 2.3). Every native commit result carries it.
+created-identities = [* created-identity]
+created-identity = [created-kind, id16]
+created-kind = 0 / 1 / 2 / 3
+
+; The key list of the effective registry of a runtime (native-abi 1.0, RM4.5 R5; ADR-0022 rules
+; R-c and R-e), read through arca_runtime_registry_keys and ArcaRuntime.registryKeys. One entry per
+; registry entry, the official definitions and every appended one, sorted by definition-hash bytes.
+; A host resolves a definition key to the hash that a CreateComponent pins through it, and a key
+; that two entries share appears once for each of its hashes, which the host reports as a conflict.
+; It is not the full registry read (RM6).
+registry-keys = [* registry-key]
+registry-key = [definition-hash, type-id, schema-version: uint]
+
+; Read surface (roadmap step 2, RM6). A host reads a document through one entry that takes a
+; read-query and returns the view that the query names, both as canonical CBOR. Every view is a
+; pure function of the canonical state. Text indices count Unicode scalar values, as in the host
+; commands.
+read-query = [1, component-id]              ; answered by component-view
+           / [2, placement-target]          ; answered by component-children
+           / [3, text-id]                   ; answered by text-view
+           / [4]                            ; answered by comment-ids
+           / [5, comment-id]                ; answered by comment-view
+           / [6]                            ; answered by root-texts
+           / [7, component-id, field-name]  ; answered by reference-resolution-view
+           / [8]                            ; answered by effective-registry-view
+component-view = [
+  component-id,
+  definition: pinned-definition-key,
+  lifecycle: component-lifecycle-view,
+  fields: { * tstr => field-view },
+  slots: [* [slot: tstr, children: [+ component-id]]]    ; the slots that have children, by slot name
+]
+component-lifecycle-view = [0, placement-target, index: uint]    ; attached
+                         / [1]                                    ; detached
+                         / [2]                                    ; tombstoned
+field-view = [0]                                    ; a register with no visible value
+           / [0, canonical-value]                   ; a register and its visible value
+           / [1, { * tstr => canonical-value }]     ; a map and its visible entries
+           / [2, text-id]                           ; an owned text
+           / [3, [scope-id, component-id]]          ; a reference
+component-children = [* component-id]
+text-view = [
+  text-id,
+  visible: tstr,
+  marks: [* [key: tstr, start: uint, end: uint, value: canonical-value]],    ; by key, then start
+  inlines: [* [index: uint, kind: tstr, value: canonical-value]]             ; by index
+]
+comment-ids = [* comment-id]
+comment-view = [
+  comment-id,
+  text-id,
+  range: [start: uint, end: uint],
+  status: 0 / 1,                                                  ; open, resolved
+  messages: [+ [operation-id, author: metadata-value, body: tstr]],
+  quoted_context: tstr / null,
+  created_by: metadata-value
+]
+root-texts = [* text-id]
+; 0 = Resolved, 1 = MissingLoadable, 2 = Tombstoned, 3 = Inaccessible, 4 = InvalidType
+reference-resolution-state = 0 / 1 / 2 / 3 / 4
+reference-resolution-view = null / [state: reference-resolution-state, target: component-reference]
+effective-registry-entry = [definition-hash, component-definition-v1]
+effective-registry-view = [* effective-registry-entry]
+
+; Sealed documents, lineage links, and successor re-application plan v1 (ADR-0026, RM10).
+predecessor-link = [
+  predecessor-document-id: document-id,
+  predecessor-scope-id: scope-id,
+  predecessor-state-hash: kernel-state-hash,
+  predecessor-heads: [* change-id]
+]
+seal-link = [
+  successor-document-id: document-id,
+  successor-scope-id: scope-id,
+  sealed-state-hash: kernel-state-hash,
+  sealed-heads: [* change-id]
+]
+reapply-id-ref = [0, id16] / [1, step-index: u32, slot: u32]
+reapply-block-ref = [0] / [1] / [2, reapply-id-ref]
+reapply-placement-target =
+    [0]
+  / [1, parent: reapply-id-ref, slot: tstr]
+  / [2, parent: reapply-id-ref, prefix: "cell", key: reapply-id-ref]
+reapply-reference = [target-scope: scope-id, target-component: reapply-id-ref]
+reapply-field-key = [0] / [1, key: tstr] / [2, column: reapply-id-ref]
+reapply-text-pos =
+    [0, scalar-index: uint]
+  / [1, intra-gap-offset: uint, anchor-cbor: bstr]
+reapply-text-span = [start: reapply-text-pos, end: reapply-text-pos]
+reapply-step =
+    [1, [text: reapply-id-ref, pos: reapply-text-pos, content: tstr]]
+  / [2, [text: reapply-id-ref, span: reapply-text-span]]
+  / [3, [text: reapply-id-ref, span: reapply-text-span, key: mark-catalog-key, value: canonical-value, boundary-mode: mark-boundary-mode]]
+  / [4, [text: reapply-id-ref, span: reapply-text-span, key: mark-catalog-key, boundary-mode: mark-boundary-mode]]
+  / [5, [text: reapply-id-ref, span: reapply-text-span, body: tstr, created-by: metadata-value, quoted-context: (tstr / null)]]
+  / [6, [definition-key: pinned-definition-key, initial-fields: { * field-name => canonical-value }, references: { * field-name => reapply-reference }]]
+  / [7, [component: reapply-id-ref, field: field-name, key: reapply-field-key, value-or-clear: mark-value]]
+  / [8, [definitions: [+ component-definition-v1]]]
+  / [9, [component: reapply-id-ref, target: reapply-placement-target, before: reapply-block-ref, after: reapply-block-ref]]
+  / [10, [component: reapply-id-ref, target: reapply-placement-target, before: reapply-block-ref, after: reapply-block-ref]]
+  / [11, [component: reapply-id-ref]]
+  / [12, [component: reapply-id-ref]]
+  / [13, [component: reapply-id-ref, target: reapply-placement-target, before: reapply-block-ref, after: reapply-block-ref]]
+  / [15, []]
+  / [16, [text: reapply-id-ref, pos: reapply-text-pos, inline-kind: inline-kind-id, value: canonical-value]]
+  / [17, [comment: reapply-id-ref, body: tstr, author: metadata-value]]
+  / [18, [comment: reapply-id-ref, status: comment-status]]
+reapply-skip-reason = 0 / 1 / 2 / 3 / 4 / 5
+reapply-skipped-item = [
+  source-index: u32,
+  operation-index: (u32 / null),
+  reason: reapply-skip-reason,
+  detail: tstr
+]
+successor-reapply-plan = [
+  plan-format-version: 1,
+  predecessor-document-id: document-id,
+  predecessor-scope-id: scope-id,
+  predecessor-state-hash: kernel-state-hash,
+  successor-document-id: document-id,
+  successor-scope-id: scope-id,
+  source-change-ids: [* change-id],
+  steps: [* reapply-step],
+  skipped: [* reapply-skipped-item]
+]
+
+; Boundary projection patch batch v1 (ADR-0015, RM6a).
+projection-patch-batch = [
+  batch-version: 1,
+  patch-format-version: 1,
+  instance-id: bstr .size 16,
+  base-revision: uint,
+  revision: uint,
+  patches: patch-list,
+  diagnostics: [* projection-diagnostic]
+]
+
+projection-diagnostic =
+    projection-diag-pending
+  / projection-diag-actor-fork
+  / projection-diag-quarantined
+
+projection-diag-pending = [0, count: uint]
+projection-diag-actor-fork = [1, actor-id, canonical: change-id, quarantined: change-id]
+projection-diag-quarantined = [2, [+ change-id]]
+
+; Derived dataset projections v1 (ADR-0013, RM6a).
+dataset-field-type = 0 / 1
+dataset-cell-value = [0, tstr] / [1, i64]
+table-projection = [
+  component-id,
+  dataset-id: component-id,
+  fields: [* [field-id: tstr, field-type: dataset-field-type]],
+  rows: [* [row-id: tstr, cells: [* [field-id: tstr, cell: (dataset-cell-value / null)]]]]
+]
+chart-projection = [
+  component-id,
+  dataset-id: component-id,
+  label-field-id: tstr,
+  value-field-id: tstr,
+  points: [* [row-id: tstr, label: tstr, value: i64]]
+]
