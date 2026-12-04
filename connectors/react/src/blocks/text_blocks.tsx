@@ -5,7 +5,6 @@ import React, {
   useRef,
   useState,
   useSyncExternalStore,
-  type CSSProperties,
   type ReactNode,
 } from "react";
 
@@ -158,23 +157,23 @@ export function ArcaListItemFrame({
       style: frameStyle,
     },
     gutter,
-    ordinalEntry
-      ? createElement(
-          "div",
-          {
-            "data-arca-list-content": "true",
-            style: arcaStyled(unstyled, {
+    createElement(
+      "div",
+      {
+        "data-arca-list-content": ordinalEntry ? "true" : undefined,
+        style: ordinalEntry
+          ? arcaStyled(unstyled, {
               flex: "1 1 0%",
               minWidth: 0,
               opacity:
                 ordinalEntry.kind === "task" && ordinalEntry.checked === true
                   ? 0.65
                   : undefined,
-            }),
-          },
-          children,
-        )
-      : children,
+            })
+          : undefined,
+      },
+      children,
+    ),
   );
 }
 
@@ -201,8 +200,12 @@ function ArcaParagraphBlock({
       },
       createElement(ArcaBlockTextEditor, {
         textId,
+        blockId: context.blockId,
         dataSource: context.dataSource,
         isEditable: context.isEditable,
+        textPolicy: "rich",
+        controller: context.editorController ?? null,
+        localState: context.localState,
         actions: context.actions,
         unstyled: context.unstyled,
         placeholder: context.canEditInline ? "Type text…" : undefined,
@@ -246,8 +249,12 @@ function ArcaHeadingBlock({
       },
       createElement(ArcaBlockTextEditor, {
         textId,
+        blockId: context.blockId,
         dataSource: context.dataSource,
         isEditable: context.isEditable,
+        textPolicy: "rich",
+        controller: context.editorController ?? null,
+        localState: context.localState,
         actions: context.actions,
         unstyled: context.unstyled,
         placeholder: context.canEditInline ? `Heading ${level}` : undefined,
@@ -387,8 +394,12 @@ function ArcaCodeBlock({
           null,
           createElement(ArcaBlockTextEditor, {
             textId: codeTextId,
+            blockId: context.blockId,
             dataSource: context.dataSource,
             isEditable: context.isEditable,
+            textPolicy: "plain",
+            controller: context.editorController ?? null,
+            localState: context.localState,
             actions: context.actions,
             unstyled: context.unstyled,
             monospace: true,
@@ -456,8 +467,12 @@ function ArcaEquationBlock({
       },
       createElement(ArcaBlockTextEditor, {
         textId: texId,
+        blockId: context.blockId,
         dataSource: context.dataSource,
         isEditable: context.isEditable,
+        textPolicy: "plain",
+        controller: context.editorController ?? null,
+        localState: context.localState,
         actions: context.actions,
         unstyled: context.unstyled,
         monospace: true,

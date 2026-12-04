@@ -10,6 +10,13 @@ import type {
   TextView,
 } from "@arca9/collab/client";
 
+import type {
+  ArcaBlockPasteLocation,
+  ArcaEditorSelectionState,
+  ArcaMentionTriggerEvent,
+  ArcaSlashTriggerEvent,
+} from "./editor_controller";
+
 /** Canonical `text_align` values defined by ADR-0023 decision 4. */
 export type ArcaBlockTextAlignment =
   | "start"
@@ -181,6 +188,18 @@ export interface ArcaBlockActions {
   readonly onOpenMedia?: (blockId: string, url: string | null) => void;
   readonly resolveBlobURL?: (sha256: Uint8Array, mediaType: string) => string | null;
   readonly onError?: (error: unknown) => void;
+  readonly onSelectionChange?: (selection: ArcaEditorSelectionState | null) => void;
+  readonly onSlashTrigger?: (trigger: ArcaSlashTriggerEvent | null) => void;
+  readonly onMentionTrigger?: (trigger: ArcaMentionTriggerEvent | null) => void;
+  readonly onPasteFiles?: (
+    files: readonly File[],
+    ctx: ArcaBlockPasteLocation,
+  ) => boolean | Promise<boolean>;
+  readonly onPasteUrl?: (
+    url: string,
+    ctx: ArcaBlockPasteLocation,
+  ) => boolean | Promise<boolean>;
+  readonly onBeforeBlockDelete?: (blockId: string) => boolean;
 }
 
 const EMPTY_STRING_ARRAY: readonly string[] = Object.freeze([]);

@@ -61,6 +61,7 @@ import {
   type ArcaReadRequest,
   type ArcaRelayConnectionStatus,
   type ArcaRelayNackError,
+  type ArcaRetryScheduler,
   type ArcaRoomTicketProvider,
   type ArcaScopeLineage,
   type ArcaWireFrame,
@@ -126,6 +127,7 @@ export {
   type ArcaReadRequest,
   type ArcaRelayConnectionStatus,
   type ArcaRelayNackError,
+  type ArcaRetryScheduler,
   type ArcaRoomTicketProvider,
   type ArcaScopeLineage,
   type ArcaWireFrame,
@@ -134,12 +136,6 @@ export {
   type WebSocketLike,
   type WebSocketMessageEventLike,
 };
-
-/** Schedules `retry` after `delayMs`; returns a function that cancels it. */
-export type ArcaRetryScheduler = (
-  retry: () => void,
-  delayMs: number,
-) => () => void;
 
 const DEFAULT_TRANSIENT_RETRY_BASE_DELAY_MS = 100;
 const DEFAULT_TRANSIENT_RETRY_MAX_DELAY_MS = 5000;

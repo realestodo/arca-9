@@ -192,6 +192,7 @@ import {
   type ArcaReadRequest,
   type ArcaRelayConnectionStatus,
   type ArcaRelayNackError,
+  type ArcaRetryScheduler,
   type ArcaRoomTicketProvider,
   type ArcaWireFrame,
   type ArcaWireFramePayload,
@@ -382,6 +383,7 @@ export {
   type ArcaReadRequest,
   type ArcaRelayConnectionStatus,
   type ArcaRelayNackError,
+  type ArcaRetryScheduler,
   type ArcaRoomTicketProvider,
   type ArcaWireFrame,
   type ArcaWireFramePayload,
@@ -390,19 +392,109 @@ export {
   type WebSocketMessageEventLike,
 };
 
+const DEFAULT_THIN_RECONNECT_BASE_DELAY_MS = 100;
+const DEFAULT_THIN_RECONNECT_MAX_DELAY_MS = 5000;
+const DEFAULT_THIN_MAX_RECONNECT_ATTEMPTS = Number.POSITIVE_INFINITY;
+const DEFAULT_THIN_MAX_TOKEN_REFRESH_ATTEMPTS = 3;
+
+const TERMINAL_THIN_RECONNECT_ERROR_CODES: ReadonlySet<string> = new Set([
+  "Forbidden",
+  "DocumentSealed",
+  "InvalidRoomTicket",
+  "UnsupportedVersion",
+  "UnsupportedStateProfile",
+  "RegistryMismatch",
+  "InvalidFrame",
+  "InvalidCbor",
+  "DocumentScopeMismatch",
+  "SessionMismatch",
+  "SlowConsumer",
+  "LimitExceeded",
+  "Unauthorized",
+  "UnexpectedFrame",
+  "ProtocolError",
+]);
+
+function defaultThinRetryScheduler(retry: () => void, delayMs: number): () => void {
+  const handle = setTimeout(retry, delayMs);
+  return () => clearTimeout(handle);
+}
+
+function normalizeThinDelayMs(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return fallback;
+  }
+  return value;
+}
+
+function normalizeThinMaxReconnectAttempts(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (value === Number.POSITIVE_INFINITY) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    return fallback;
+  }
+  return Math.trunc(value);
+}
+
+function normalizeThinMaxTokenRefreshAttempts(
+  value: number | undefined,
+  fallback: number,
+): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return fallback;
+  }
+  return Math.trunc(value);
+}
+
+export interface ArcaThinRefreshOptions {
+  /** Optional replacement JWT room ticket (static string or sync/async provider). */
+  readonly ticket?: ArcaRoomTicketProvider;
+}
+
 export interface ArcaThinConnectOptions {
   /** Optional per-connect JWT room ticket override (static string or sync/async provider). */
   readonly ticket?: ArcaRoomTicketProvider;
+  /** Optional per-connect override enabling automatic exponential-backoff reconnection (default: false). */
+  readonly autoReconnect?: boolean;
+  /** Base backoff delay in ms for automatic reconnection (default: 100). */
+  readonly reconnectBaseDelayMs?: number;
+  /** Maximum backoff delay in ms for automatic reconnection (default: 5000). */
+  readonly reconnectMaxDelayMs?: number;
+  /** Maximum consecutive reconnect attempts before transitioning to `"failed"` (default: Infinity). */
+  readonly maxReconnectAttempts?: number;
+  /** Maximum consecutive mid-session `TokenExpired` refresh-reconnect attempts when `ticket` is a function (default: 3). */
+  readonly maxTokenRefreshAttempts?: number;
+  /** Schedules reconnect backoff delays; defaults to `setTimeout`. */
+  readonly retryScheduler?: ArcaRetryScheduler;
 }
 
 export interface ArcaThinClientOptions {
   readonly documentIdHex: string;
   readonly scopeIdHex: string;
   readonly webSocketFactory?: WebSocketFactory;
-  /** Optional JWT room ticket (static string or sync/async provider called on each connect). */
+  /** Optional JWT room ticket (static string or sync/async provider called on each connect/reconnect). */
   readonly ticket?: ArcaRoomTicketProvider;
   readonly maxFrameBytes?: number;
   readonly presence?: boolean;
+  /** Automatically reconnect with exponential backoff on unexpected socket drops (default: false). */
+  readonly autoReconnect?: boolean;
+  /** Base backoff delay in ms for automatic reconnection (default: 100). */
+  readonly reconnectBaseDelayMs?: number;
+  /** Maximum backoff delay in ms for automatic reconnection (default: 5000). */
+  readonly reconnectMaxDelayMs?: number;
+  /** Maximum consecutive reconnect attempts before transitioning to `"failed"` (default: Infinity). */
+  readonly maxReconnectAttempts?: number;
+  /** Maximum consecutive mid-session `TokenExpired` refresh-reconnect attempts when `ticket` is a function (default: 3). */
+  readonly maxTokenRefreshAttempts?: number;
+  /** Schedules reconnect backoff delays; defaults to `setTimeout`. */
+  readonly retryScheduler?: ArcaRetryScheduler;
 }
 
 export interface ArcaThinClientSnapshot {
@@ -420,6 +512,9 @@ export interface ArcaThinClientSnapshot {
   readonly lastError: string | null;
   readonly lineage: ArcaScopeLineage | null;
   readonly refusedCommands: readonly Uint8Array[];
+  readonly reconnectCount: number;
+  readonly isReconnecting: boolean;
+  readonly reconnectAttempt: number;
 }
 
 export interface ArcaThinCommandOptions {
@@ -493,6 +588,12 @@ export class ArcaThinClient {
 
   private readonly webSocketFactory: WebSocketFactory;
   private readonly defaultTicketProvider?: ArcaRoomTicketProvider;
+  private readonly defaultAutoReconnect: boolean;
+  private readonly defaultReconnectBaseDelayMs: number;
+  private readonly defaultReconnectMaxDelayMs: number;
+  private readonly defaultMaxReconnectAttempts: number;
+  private readonly defaultMaxTokenRefreshAttempts: number;
+  private readonly defaultRetryScheduler: ArcaRetryScheduler;
   private readonly maxFrameBytes: number;
   private readonly presenceEnabled: boolean;
   private readonly listeners = new Set<() => void>();
@@ -503,9 +604,19 @@ export class ArcaThinClient {
   private readonly peerPresenceMap = new Map<string, Uint8Array>();
   private readonly peerPresenceSequences = new Map<string, number>();
 
+  private lastConnectUrl: string | null = null;
+  private activeTicketProvider?: ArcaRoomTicketProvider;
+  private activeAutoReconnect: boolean;
+  private activeReconnectBaseDelayMs: number;
+  private activeReconnectMaxDelayMs: number;
+  private activeMaxReconnectAttempts: number;
+  private activeMaxTokenRefreshAttempts: number;
+  private activeRetryScheduler: ArcaRetryScheduler;
+
   private socket: WebSocketLike | null = null;
   private detachSocketListeners: (() => void) | null = null;
   private pendingConnectReject: ((error: unknown) => void) | null = null;
+  private cancelReconnectTimer: (() => void) | null = null;
   private connectGeneration = 0;
   private status: ArcaRelayConnectionStatus = "disconnected";
   private actorIdHex: string | null = null;
@@ -516,6 +627,11 @@ export class ArcaThinClient {
   private lastError: string | null = null;
   private lineage: ArcaScopeLineage | null = null;
   private readonly refusedCommandList: Uint8Array[] = [];
+  private reconnectCount = 0;
+  private isReconnecting = false;
+  private reconnectAttempt = 0;
+  private tokenRefreshAttempts = 0;
+  private isRefreshingToken = false;
   private nextRequestId = 1;
   private nextPresenceSequence = 1;
   private currentSnapshot: ArcaThinClientSnapshot;
@@ -528,6 +644,37 @@ export class ArcaThinClient {
     this.scopeIdHex = options.scopeIdHex.toLowerCase();
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.defaultTicketProvider = options.ticket;
+    this.defaultAutoReconnect = options.autoReconnect ?? false;
+    this.defaultReconnectBaseDelayMs = normalizeThinDelayMs(
+      options.reconnectBaseDelayMs,
+      DEFAULT_THIN_RECONNECT_BASE_DELAY_MS,
+    );
+    this.defaultReconnectMaxDelayMs = Math.max(
+      this.defaultReconnectBaseDelayMs,
+      normalizeThinDelayMs(
+        options.reconnectMaxDelayMs,
+        DEFAULT_THIN_RECONNECT_MAX_DELAY_MS,
+      ),
+    );
+    this.defaultMaxReconnectAttempts = normalizeThinMaxReconnectAttempts(
+      options.maxReconnectAttempts,
+      DEFAULT_THIN_MAX_RECONNECT_ATTEMPTS,
+    );
+    this.defaultMaxTokenRefreshAttempts = normalizeThinMaxTokenRefreshAttempts(
+      options.maxTokenRefreshAttempts,
+      DEFAULT_THIN_MAX_TOKEN_REFRESH_ATTEMPTS,
+    );
+    this.defaultRetryScheduler =
+      options.retryScheduler ?? defaultThinRetryScheduler;
+
+    this.activeTicketProvider = this.defaultTicketProvider;
+    this.activeAutoReconnect = this.defaultAutoReconnect;
+    this.activeReconnectBaseDelayMs = this.defaultReconnectBaseDelayMs;
+    this.activeReconnectMaxDelayMs = this.defaultReconnectMaxDelayMs;
+    this.activeMaxReconnectAttempts = this.defaultMaxReconnectAttempts;
+    this.activeMaxTokenRefreshAttempts = this.defaultMaxTokenRefreshAttempts;
+    this.activeRetryScheduler = this.defaultRetryScheduler;
+
     this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
     this.presenceEnabled = options.presence ?? true;
     this.currentSnapshot = this.buildSnapshot();
@@ -582,10 +729,44 @@ export class ArcaThinClient {
       options?.ticket !== undefined
         ? options.ticket
         : this.defaultTicketProvider;
+    const effectiveBaseDelay = normalizeThinDelayMs(
+      options?.reconnectBaseDelayMs,
+      this.defaultReconnectBaseDelayMs,
+    );
+    const effectiveMaxDelay = Math.max(
+      effectiveBaseDelay,
+      normalizeThinDelayMs(
+        options?.reconnectMaxDelayMs,
+        this.defaultReconnectMaxDelayMs,
+      ),
+    );
+
+    this.lastConnectUrl = url;
+    this.activeTicketProvider = effectiveTicket;
+    this.activeAutoReconnect =
+      options?.autoReconnect !== undefined
+        ? options.autoReconnect
+        : this.defaultAutoReconnect;
+    this.activeReconnectBaseDelayMs = effectiveBaseDelay;
+    this.activeReconnectMaxDelayMs = effectiveMaxDelay;
+    this.activeMaxReconnectAttempts = normalizeThinMaxReconnectAttempts(
+      options?.maxReconnectAttempts,
+      this.defaultMaxReconnectAttempts,
+    );
+    this.activeMaxTokenRefreshAttempts = normalizeThinMaxTokenRefreshAttempts(
+      options?.maxTokenRefreshAttempts,
+      this.defaultMaxTokenRefreshAttempts,
+    );
+    this.activeRetryScheduler =
+      options?.retryScheduler ?? this.defaultRetryScheduler;
 
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.nextPresenceSequence = 1;
+    this.isReconnecting = false;
+    this.reconnectAttempt = 0;
+    this.tokenRefreshAttempts = 0;
+    this.isRefreshingToken = false;
     this.status = "connecting";
     this.lastError = null;
     this.actorIdHex = null;
@@ -594,19 +775,105 @@ export class ArcaThinClient {
     this.lineage = null;
     this.publish();
 
+    return this.attemptOpenAndHandshake(url, effectiveTicket, generation, {
+      isReconnect: false,
+      suppressFailPublish: false,
+    });
+  }
+
+  /**
+   * Proactively rotates the room ticket and reconnects before TTL expiry.
+   * Cleanly tears down the current socket, rejects any in-flight requests with
+   * a structured `"Disconnected"` error so non-idempotent commands are never
+   * silently double-applied, invokes the ticket provider freshly, completes
+   * `ClientOpen`/`ServerOpen`, and increments `reconnectCount`.
+   */
+  refreshAndReconnect(
+    options?: ArcaThinRefreshOptions,
+  ): Promise<ArcaThinClientSnapshot> {
+    if (this.lastConnectUrl === null) {
+      return Promise.reject(
+        createArcaError(
+          "InvalidState",
+          "Cannot call refreshAndReconnect() before connect(url)",
+        ),
+      );
+    }
+    const url = this.lastConnectUrl;
+    if (options?.ticket !== undefined) {
+      this.activeTicketProvider = options.ticket;
+    }
+    const effectiveTicket = this.activeTicketProvider;
+    const generation = (this.connectGeneration += 1);
+    this.cancelPendingReconnectTimer();
+
+    const reconnectErr = createArcaError(
+      "Disconnected",
+      "Thin client reconnecting with refreshed room ticket",
+    );
+    this.teardownCurrentSocket(true, 1000, "ticket refresh", reconnectErr);
+
+    this.peerPresenceMap.clear();
+    this.peerPresenceSequences.clear();
+    this.nextPresenceSequence = 1;
+    this.status = "connecting";
+    this.isReconnecting = true;
+    this.reconnectAttempt = 1;
+    this.isRefreshingToken = true;
+    this.tokenRefreshAttempts = 0;
+    this.lastError = null;
+    this.actorIdHex = null;
+    this.canUndo = false;
+    this.canRedo = false;
+    this.publish();
+
+    if (this.connectGeneration !== generation) {
+      return Promise.reject(
+        createArcaError(
+          "Disconnected",
+          "Thin client disconnected before opening refreshed WebSocket",
+        ),
+      );
+    }
+
+    return this.attemptOpenAndHandshake(url, effectiveTicket, generation, {
+      isReconnect: true,
+      suppressFailPublish: false,
+    });
+  }
+
+  private attemptOpenAndHandshake(
+    url: string,
+    ticketProvider: ArcaRoomTicketProvider | undefined,
+    generation: number,
+    opts: {
+      readonly isReconnect: boolean;
+      readonly suppressFailPublish: boolean;
+    },
+  ): Promise<ArcaThinClientSnapshot> {
     let protocolsOrPromise: string[] | Promise<string[]>;
     try {
       protocolsOrPromise =
-        this.resolveWebSocketProtocolsSyncOrAsync(effectiveTicket);
+        this.resolveWebSocketProtocolsSyncOrAsync(ticketProvider);
     } catch (error) {
-      this.status = "failed";
-      this.lastError = this.formatErrorMessage(error);
-      this.publish();
+      if (!opts.suppressFailPublish && this.connectGeneration === generation) {
+        this.isReconnecting = false;
+        this.isRefreshingToken = false;
+        this.reconnectAttempt = 0;
+        this.status = "failed";
+        this.lastError = this.formatErrorMessage(error);
+        this.publish();
+      }
       return Promise.reject(error);
     }
 
     if (Array.isArray(protocolsOrPromise)) {
-      return this.openSocketAndHandshake(url, protocolsOrPromise);
+      return this.openSocketAndHandshake(
+        url,
+        protocolsOrPromise,
+        generation,
+        opts,
+      );
     }
 
     return protocolsOrPromise.then(
@@ -617,7 +884,7 @@ export class ArcaThinClient {
             "Thin client disconnected before opening WebSocket",
           );
         }
-        return this.openSocketAndHandshake(url, protocols);
+        return this.openSocketAndHandshake(url, protocols, generation, opts);
       },
       (error: unknown) => {
         if (this.connectGeneration !== generation) {
@@ -626,9 +893,14 @@ export class ArcaThinClient {
             "Thin client disconnected while resolving room ticket",
           );
         }
-        this.status = "failed";
-        this.lastError = this.formatErrorMessage(error);
-        this.publish();
+        if (!opts.suppressFailPublish) {
+          this.isReconnecting = false;
+          this.isRefreshingToken = false;
+          this.reconnectAttempt = 0;
+          this.status = "failed";
+          this.lastError = this.formatErrorMessage(error);
+          this.publish();
+        }
         throw error;
       },
     );
@@ -637,14 +909,24 @@ export class ArcaThinClient {
   private openSocketAndHandshake(
     url: string,
     protocols: readonly string[],
+    generation: number,
+    opts: {
+      readonly isReconnect: boolean;
+      readonly suppressFailPublish: boolean;
+    },
   ): Promise<ArcaThinClientSnapshot> {
     let ws: WebSocketLike;
     try {
       ws = this.webSocketFactory(url, protocols);
     } catch (error) {
-      this.status = "failed";
-      this.lastError = this.formatErrorMessage(error);
-      this.publish();
+      if (!opts.suppressFailPublish && this.connectGeneration === generation) {
+        this.isReconnecting = false;
+        this.isRefreshingToken = false;
+        this.reconnectAttempt = 0;
+        this.status = "failed";
+        this.lastError = this.formatErrorMessage(error);
+        this.publish();
+      }
       return Promise.reject(error);
     }
     ws.binaryType = "arraybuffer";
@@ -652,7 +934,15 @@ export class ArcaThinClient {
 
     return new Promise<ArcaThinClientSnapshot>((resolve, reject) => {
       let handshakeCompleted = false;
-      this.pendingConnectReject = reject;
+      let connectSettled = false;
+      let inboundChain: Promise<void> = Promise.resolve();
+      this.pendingConnectReject = (error: unknown) => {
+        if (connectSettled) {
+          return;
+        }
+        connectSettled = true;
+        reject(error);
+      };
       const openRequestId = this.allocateRequestId();
       const clientOpen = createClientOpenFrame({
         documentIdHex: this.documentIdHex,
@@ -662,12 +952,43 @@ export class ArcaThinClient {
         presence: this.presenceEnabled,
       });
 
-      const failHandshake = (reason: string, err?: unknown) => {
+      const failHandshake = (
+        reason: string,
+        err?: unknown,
+        protocolTerminal = false,
+      ) => {
+        if (connectSettled) {
+          return;
+        }
+        connectSettled = true;
         this.pendingConnectReject = null;
-        this.status = "failed";
-        this.lastError = reason;
-        this.publish();
-        reject(err ?? createArcaError("RelayHandshakeFailed", reason));
+        if (this.socket === ws) {
+          this.socket = null;
+          if (this.detachSocketListeners) {
+            this.detachSocketListeners();
+            this.detachSocketListeners = null;
+          }
+          try {
+            ws.close(protocolTerminal ? 1002 : 1000, "handshake failed");
+          } catch {
+            // Ignore close errors.
+          }
+        }
+        const finalError =
+          err ??
+          createArcaError(
+            protocolTerminal ? "ProtocolError" : "RelayHandshakeFailed",
+            reason,
+          );
+        if (!opts.suppressFailPublish && this.connectGeneration === generation) {
+          this.isReconnecting = false;
+          this.isRefreshingToken = false;
+          this.reconnectAttempt = 0;
+          this.status = "failed";
+          this.lastError = reason;
+          this.publish();
+        }
+        reject(finalError);
       };
 
       const onOpen = () => {
@@ -677,7 +998,7 @@ export class ArcaThinClient {
         try {
           ws.send(encodeWireFrame(clientOpen));
         } catch (error) {
-          failHandshake("Failed to encode/send ClientOpen", error);
+          failHandshake("Failed to encode/send ClientOpen", error, false);
         }
       };
 
@@ -686,7 +1007,8 @@ export class ArcaThinClient {
           return;
         }
         const event = rawEvent as WebSocketMessageEventLike;
-        void extractBinaryFrameData(event.data)
+        inboundChain = inboundChain
+          .then(() => extractBinaryFrameData(event.data))
           .then((bytes) => {
             if (this.socket !== ws) {
               return;
@@ -695,6 +1017,8 @@ export class ArcaThinClient {
               if (!handshakeCompleted) {
                 failHandshake(
                   "Relay returned non-binary WebSocket message during handshake",
+                  undefined,
+                  true,
                 );
               }
               return;
@@ -709,11 +1033,11 @@ export class ArcaThinClient {
                   frame.payload,
                   "Relay rejected ClientOpen",
                 );
-                failHandshake(error.message, error);
+                failHandshake(error.message, error, false);
                 return;
               }
               if (frame.payload.kind !== "serverOpen") {
-                failHandshake("Expected ServerOpen payload");
+                failHandshake("Expected ServerOpen payload", undefined, true);
                 return;
               }
               if (
@@ -724,6 +1048,8 @@ export class ArcaThinClient {
               ) {
                 failHandshake(
                   "ServerOpen headers do not match ClientOpen request",
+                  undefined,
+                  true,
                 );
                 return;
               }
@@ -731,8 +1057,16 @@ export class ArcaThinClient {
                 frame.payload.registryKeysBytes,
               );
               handshakeCompleted = true;
+              connectSettled = true;
               this.pendingConnectReject = null;
               this.status = "connected";
+              this.isReconnecting = false;
+              this.reconnectAttempt = 0;
+              this.isRefreshingToken = false;
+              if (opts.isReconnect) {
+                this.reconnectCount += 1;
+              }
+              this.lastError = null;
               this.actorIdHex = frame.sessionIdHex;
               this.stateHashHex = frame.payload.stateHashHex;
               this.registryKeys = decodedKeys;
@@ -750,7 +1084,7 @@ export class ArcaThinClient {
             }
             const msg = this.formatErrorMessage(error);
             if (!handshakeCompleted) {
-              failHandshake(msg, error);
+              failHandshake(msg, error, true);
             } else {
               this.failSession(error, msg);
             }
@@ -767,7 +1101,17 @@ export class ArcaThinClient {
         );
         if (!handshakeCompleted) {
           this.rejectAllPendingRequests(transportErr);
-          failHandshake("WebSocket transport error during handshake");
+          failHandshake(
+            "WebSocket transport error during handshake",
+            undefined,
+            false,
+          );
+        } else if (this.activeAutoReconnect && this.status === "connected") {
+          this.handleUnexpectedDrop(
+            ws,
+            transportErr,
+            "WebSocket transport error",
+          );
         } else {
           this.failSession(transportErr, "WebSocket transport error");
         }
@@ -777,23 +1121,39 @@ export class ArcaThinClient {
         if (this.socket !== ws) {
           return;
         }
-        this.socket = null;
-        this.detachSocketListeners = null;
-        this.peerPresenceMap.clear();
-        this.peerPresenceSequences.clear();
-        this.rejectAllPendingRequests(
-          createArcaError(
-            "Disconnected",
-            "WebSocket closed before receiving response",
-          ),
+        const closeErr = createArcaError(
+          "Disconnected",
+          "WebSocket closed before receiving response",
         );
         if (!handshakeCompleted) {
-          failHandshake("WebSocket closed before ServerOpen handshake");
-        } else if (this.status === "connected") {
-          this.status = "disconnected";
-          this.canUndo = false;
-          this.canRedo = false;
-          this.publish();
+          this.socket = null;
+          this.detachSocketListeners = null;
+          this.peerPresenceMap.clear();
+          this.peerPresenceSequences.clear();
+          this.rejectAllPendingRequests(closeErr);
+          failHandshake(
+            "WebSocket closed before ServerOpen handshake",
+            undefined,
+            false,
+          );
+        } else if (this.activeAutoReconnect && this.status === "connected") {
+          this.handleUnexpectedDrop(
+            ws,
+            closeErr,
+            "WebSocket closed unexpectedly",
+          );
+        } else {
+          this.socket = null;
+          this.detachSocketListeners = null;
+          this.peerPresenceMap.clear();
+          this.peerPresenceSequences.clear();
+          this.rejectAllPendingRequests(closeErr);
+          if (this.status === "connected") {
+            this.status = "disconnected";
+            this.canUndo = false;
+            this.canRedo = false;
+            this.publish();
+          }
         }
       };
 
@@ -812,49 +1172,24 @@ export class ArcaThinClient {
 
   disconnect(): void {
     this.connectGeneration += 1;
-    const ws = this.socket;
-    const sessionIdHex = this.actorIdHex;
-    const wasConnected = this.status === "connected";
-    this.socket = null;
-    if (this.detachSocketListeners) {
-      this.detachSocketListeners();
-      this.detachSocketListeners = null;
-    }
-    if (this.pendingConnectReject) {
-      const rejectConnect = this.pendingConnectReject;
-      this.pendingConnectReject = null;
-      rejectConnect(
-        createArcaError(
-          "Disconnected",
-          "Thin client disconnected before ServerOpen handshake",
-        ),
-      );
-    }
-    this.rejectAllPendingRequests(
+    this.cancelPendingReconnectTimer();
+    this.isReconnecting = false;
+    this.reconnectAttempt = 0;
+    this.isRefreshingToken = false;
+    this.tokenRefreshAttempts = 0;
+    this.teardownCurrentSocket(
+      true,
+      1000,
+      "client disconnect",
       createArcaError(
         "Disconnected",
         "Thin client disconnected before receiving response",
       ),
+      createArcaError(
+        "Disconnected",
+        "Thin client disconnected before ServerOpen handshake",
+      ),
     );
-    if (ws) {
-      try {
-        if (wasConnected && sessionIdHex !== null) {
-          const closeFrame = createCloseFrame({
-            sessionIdHex,
-            documentIdHex: this.documentIdHex,
-            scopeIdHex: this.scopeIdHex,
-          });
-          ws.send(encodeWireFrame(closeFrame));
-        }
-      } catch {
-        // Ignore send errors during disconnect.
-      }
-      try {
-        ws.close(1000, "client disconnect");
-      } catch {
-        // Ignore close errors.
-      }
-    }
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.nextPresenceSequence = 1;
@@ -862,6 +1197,16 @@ export class ArcaThinClient {
     this.canUndo = false;
     this.canRedo = false;
     this.publish();
+  }
+
+  dispose(): void {
+    this.disconnect();
+    this.listeners.clear();
+    this.patchListeners.clear();
+  }
+
+  [Symbol.dispose](): void {
+    this.dispose();
   }
 
   async executeHostCommandBytes(
@@ -1279,6 +1624,7 @@ export class ArcaThinClient {
           this.failSession(error);
           return;
         }
+        this.tokenRefreshAttempts = 0;
         this.stateHashHex = frame.payload.stateHashHex;
         this.canUndo = frame.payload.canUndo;
         this.canRedo = frame.payload.canRedo;
@@ -1339,6 +1685,7 @@ export class ArcaThinClient {
             return;
           }
         }
+        this.tokenRefreshAttempts = 0;
         this.stateHashHex = frame.payload.stateHashHex;
         const outcome: ArcaThinReadOutcome = Object.freeze({
           stateHashHex: frame.payload.stateHashHex,
@@ -1394,6 +1741,7 @@ export class ArcaThinClient {
           return;
         }
         this.pendingRequests.delete(frame.requestId);
+        this.tokenRefreshAttempts = 0;
         this.lineage = nextLineage;
         this.publish();
         pending.resolve(nextLineage);
@@ -1424,6 +1772,7 @@ export class ArcaThinClient {
           this.failSession(error);
           return;
         }
+        this.tokenRefreshAttempts = 0;
         this.publish();
         pending.resolve(
           Object.freeze({
@@ -1439,28 +1788,34 @@ export class ArcaThinClient {
         if (frame.payload.code === "DocumentSealed") {
           this.applyDocumentSealedDiagnostic(frame.payload.diagnostic);
         }
-        if (
-          frame.requestId !== null &&
-          this.pendingRequests.has(frame.requestId)
-        ) {
-          const pending = this.pendingRequests.get(frame.requestId)!;
+        const matchingPending =
+          frame.requestId !== null && this.pendingRequests.has(frame.requestId)
+            ? this.pendingRequests.get(frame.requestId)!
+            : null;
+        if (matchingPending !== null && frame.requestId !== null) {
           this.pendingRequests.delete(frame.requestId);
           if (
-            pending.kind === "command" &&
-            pending.refusedCommandCandidate !== null &&
+            matchingPending.kind === "command" &&
+            matchingPending.refusedCommandCandidate !== null &&
             (frame.payload.code === "LimitExceeded" ||
               frame.payload.code === "DocumentSealed")
           ) {
             this.refusedCommandList.push(
-              new Uint8Array(pending.refusedCommandCandidate),
+              new Uint8Array(matchingPending.refusedCommandCandidate),
             );
           }
-          this.lastError = diag;
-          this.publish();
-          pending.reject(error);
+        }
+        if (frame.payload.code === "TokenExpired") {
+          this.handleTokenExpiredNack(error, diag, matchingPending);
           return;
         }
-        // Unsolicited terminal Nack (e.g. SlowConsumer).
+        if (matchingPending !== null) {
+          this.lastError = diag;
+          this.publish();
+          matchingPending.reject(error);
+          return;
+        }
+        // Unsolicited terminal Nack (e.g. SlowConsumer, Forbidden).
         this.failSession(error, diag);
         break;
       }
@@ -1516,7 +1871,239 @@ export class ArcaThinClient {
     });
   }
 
-  private teardownCloseFromServer(): void {
+  private cancelPendingReconnectTimer(): void {
+    if (this.cancelReconnectTimer !== null) {
+      const cancel = this.cancelReconnectTimer;
+      this.cancelReconnectTimer = null;
+      cancel();
+    }
+  }
+
+  private teardownCurrentSocket(
+    sendCloseFrame: boolean,
+    closeCode: number,
+    closeReason: string,
+    pendingRequestError: unknown,
+    pendingConnectError?: unknown,
+  ): void {
+    const ws = this.socket;
+    const sessionIdHex = this.actorIdHex;
+    const wasConnected = this.status === "connected";
+    this.socket = null;
+    if (this.detachSocketListeners) {
+      this.detachSocketListeners();
+      this.detachSocketListeners = null;
+    }
+    if (this.pendingConnectReject) {
+      const rejectConnect = this.pendingConnectReject;
+      this.pendingConnectReject = null;
+      rejectConnect(pendingConnectError ?? pendingRequestError);
+    }
+    this.rejectAllPendingRequests(pendingRequestError);
+    if (ws) {
+      if (sendCloseFrame && wasConnected && sessionIdHex !== null) {
+        try {
+          const closeFrame = createCloseFrame({
+            sessionIdHex,
+            documentIdHex: this.documentIdHex,
+            scopeIdHex: this.scopeIdHex,
+          });
+          ws.send(encodeWireFrame(closeFrame));
+        } catch {
+          // Ignore send errors during teardown.
+        }
+      }
+      try {
+        ws.close(closeCode, closeReason);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+
+  private handleUnexpectedDrop(
+    ws: WebSocketLike,
+    requestError: unknown,
+    reason: string,
+  ): void {
+    if (this.socket === ws) {
+      this.socket = null;
+      if (this.detachSocketListeners) {
+        this.detachSocketListeners();
+        this.detachSocketListeners = null;
+      }
+      try {
+        ws.close(1000, "reconnecting");
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.peerPresenceMap.clear();
+    this.peerPresenceSequences.clear();
+    this.nextPresenceSequence = 1;
+    this.canUndo = false;
+    this.canRedo = false;
+    this.actorIdHex = null;
+    this.rejectAllPendingRequests(requestError);
+    this.scheduleAutoReconnect(reason);
+  }
+
+  private scheduleAutoReconnect(reason: string): void {
+    if (this.lastConnectUrl === null) {
+      this.isReconnecting = false;
+      this.isRefreshingToken = false;
+      this.reconnectAttempt = 0;
+      this.status = "failed";
+      this.lastError = reason;
+      this.publish();
+      return;
+    }
+    if (this.cancelReconnectTimer !== null) {
+      return;
+    }
+    const nextAttempt = this.reconnectAttempt + 1;
+    if (nextAttempt > this.activeMaxReconnectAttempts) {
+      this.isReconnecting = false;
+      this.isRefreshingToken = false;
+      this.reconnectAttempt = 0;
+      this.status = "failed";
+      this.lastError = reason;
+      this.publish();
+      return;
+    }
+    const delayMs = Math.min(
+      this.activeReconnectBaseDelayMs * 2 ** (nextAttempt - 1),
+      this.activeReconnectMaxDelayMs,
+    );
+    const scheduledGen = this.connectGeneration;
+    this.reconnectAttempt = nextAttempt;
+    this.isReconnecting = true;
+    this.status = "connecting";
+    this.actorIdHex = null;
+    this.lastError = reason;
+    this.publish();
+    if (this.connectGeneration !== scheduledGen) {
+      return;
+    }
+    let firedSynchronously = false;
+    const cancelHandle = this.activeRetryScheduler(() => {
+      firedSynchronously = true;
+      this.cancelReconnectTimer = null;
+      if (this.connectGeneration !== scheduledGen) {
+        return;
+      }
+      this.executeScheduledReconnect(scheduledGen);
+    }, delayMs);
+    if (!firedSynchronously && this.connectGeneration === scheduledGen) {
+      this.cancelReconnectTimer = cancelHandle;
+    }
+  }
+
+  private executeScheduledReconnect(scheduledGen: number): void {
+    if (
+      this.connectGeneration !== scheduledGen ||
+      this.lastConnectUrl === null
+    ) {
+      return;
+    }
+    const url = this.lastConnectUrl;
+    const attemptGen = (this.connectGeneration += 1);
+    void this.attemptOpenAndHandshake(url, this.activeTicketProvider, attemptGen, {
+      isReconnect: true,
+      suppressFailPublish: true,
+    }).catch((error: unknown) => {
+      if (this.connectGeneration !== attemptGen) {
+        return;
+      }
+      const disposition = this.consumeReconnectFailureDisposition(error);
+      if (disposition === "retry") {
+        this.scheduleAutoReconnect(this.formatErrorMessage(error));
+      } else {
+        this.isReconnecting = false;
+        this.isRefreshingToken = false;
+        this.reconnectAttempt = 0;
+        this.status = "failed";
+        this.lastError = this.formatErrorMessage(error);
+        this.publish();
+      }
+    });
+  }
+
+  private consumeReconnectFailureDisposition(
+    error: unknown,
+  ): "retry" | "terminal" {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "nack" in error &&
+      typeof (error as { nack?: { code?: unknown } }).nack?.code === "string"
+    ) {
+      const code = (error as ArcaRelayNackError).nack.code;
+      if (isTransientNackCode(code)) {
+        return "retry";
+      }
+      if (
+        code === "TokenExpired" &&
+        typeof this.activeTicketProvider === "function" &&
+        this.tokenRefreshAttempts < this.activeMaxTokenRefreshAttempts
+      ) {
+        this.tokenRefreshAttempts += 1;
+        return "retry";
+      }
+      return "terminal";
+    }
+    if (isArcaError(error)) {
+      if (TERMINAL_THIN_RECONNECT_ERROR_CODES.has(error.code)) {
+        return "terminal";
+      }
+      if (error.code === "TokenExpired") {
+        if (
+          typeof this.activeTicketProvider === "function" &&
+          this.tokenRefreshAttempts < this.activeMaxTokenRefreshAttempts
+        ) {
+          this.tokenRefreshAttempts += 1;
+          return "retry";
+        }
+        return "terminal";
+      }
+      return "retry";
+    }
+    return "retry";
+  }
+
+  private handleTokenExpiredNack(
+    error: ArcaRelayNackError,
+    diag: string,
+    matchingPending: ThinPendingRequest | null,
+  ): void {
+    const canRefresh =
+      typeof this.activeTicketProvider === "function" &&
+      this.lastConnectUrl !== null &&
+      !this.isRefreshingToken &&
+      this.tokenRefreshAttempts < this.activeMaxTokenRefreshAttempts;
+
+    if (!canRefresh) {
+      this.failSession(error, diag);
+      if (matchingPending !== null) {
+        matchingPending.reject(error);
+      }
+      return;
+    }
+
+    this.tokenRefreshAttempts += 1;
+    this.isRefreshingToken = true;
+    this.isReconnecting = true;
+    this.reconnectAttempt = this.tokenRefreshAttempts;
+    this.cancelPendingReconnectTimer();
+
+    const reconnectUrl = this.lastConnectUrl!;
+    const ticketProvider = this.activeTicketProvider!;
+    const generation = (this.connectGeneration += 1);
+
+    const reconnectErr = createArcaError(
+      "Disconnected",
+      "Thin client reconnecting after TokenExpired",
+    );
     const ws = this.socket;
     this.socket = null;
     if (this.detachSocketListeners) {
@@ -1528,12 +2115,79 @@ export class ArcaThinClient {
     this.nextPresenceSequence = 1;
     this.canUndo = false;
     this.canRedo = false;
-    this.rejectAllPendingRequests(
-      createArcaError(
-        "Disconnected",
-        "Relay closed thin client session before receiving response",
-      ),
+    this.actorIdHex = null;
+    this.status = "connecting";
+    this.lastError = diag;
+    const remainingPending = [...this.pendingRequests.values()];
+    this.pendingRequests.clear();
+    if (ws) {
+      try {
+        ws.close(1000, "token refresh");
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.publish();
+    if (matchingPending !== null) {
+      matchingPending.reject(error);
+    }
+    for (const pending of remainingPending) {
+      pending.reject(reconnectErr);
+    }
+
+    if (this.connectGeneration !== generation) {
+      return;
+    }
+
+    void this.attemptOpenAndHandshake(reconnectUrl, ticketProvider, generation, {
+      isReconnect: true,
+      suppressFailPublish: true,
+    }).catch((refreshErr: unknown) => {
+      if (this.connectGeneration !== generation) {
+        return;
+      }
+      this.isRefreshingToken = false;
+      if (
+        this.activeAutoReconnect &&
+        this.consumeReconnectFailureDisposition(refreshErr) === "retry"
+      ) {
+        this.reconnectAttempt = 0;
+        this.scheduleAutoReconnect(this.formatErrorMessage(refreshErr));
+      } else {
+        this.isReconnecting = false;
+        this.reconnectAttempt = 0;
+        this.status = "failed";
+        this.lastError = this.formatErrorMessage(refreshErr);
+        this.publish();
+      }
+    });
+  }
+
+  private teardownCloseFromServer(): void {
+    const closeErr = createArcaError(
+      "Disconnected",
+      "Relay closed thin client session before receiving response",
     );
+    if (this.activeAutoReconnect && this.status === "connected" && this.socket) {
+      this.handleUnexpectedDrop(
+        this.socket,
+        closeErr,
+        "Relay closed thin client session",
+      );
+      return;
+    }
+    const ws = this.socket;
+    this.socket = null;
+    if (this.detachSocketListeners) {
+      this.detachSocketListeners();
+      this.detachSocketListeners = null;
+    }
+    this.peerPresenceMap.clear();
+    this.peerPresenceSequences.clear();
+    this.nextPresenceSequence = 1;
+    this.canUndo = false;
+    this.canRedo = false;
+    this.rejectAllPendingRequests(closeErr);
     if (ws) {
       try {
         ws.close(1000, "server close");
@@ -1548,6 +2202,10 @@ export class ArcaThinClient {
   }
 
   private failSession(error: unknown, fallbackReason?: string): void {
+    this.cancelPendingReconnectTimer();
+    this.isReconnecting = false;
+    this.isRefreshingToken = false;
+    this.reconnectAttempt = 0;
     const ws = this.socket;
     this.socket = null;
     if (this.detachSocketListeners) {
@@ -1661,6 +2319,9 @@ export class ArcaThinClient {
       refusedCommands: Object.freeze(
         this.refusedCommandList.map((c) => new Uint8Array(c)),
       ),
+      reconnectCount: this.reconnectCount,
+      isReconnecting: this.isReconnecting,
+      reconnectAttempt: this.reconnectAttempt,
     });
   }
 }

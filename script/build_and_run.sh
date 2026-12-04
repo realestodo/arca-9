@@ -14,7 +14,7 @@ esac
 APP_NAME="Arca9Utility"
 APP_DISPLAY_NAME="Arca-9 Utility"
 BUNDLE_ID="dev.arca9.utility"
-APP_SHORT_VERSION="0.1.0-alpha.1"
+APP_SHORT_VERSION="0.1.0-alpha.2"
 APP_BUNDLE_VERSION="1"
 MIN_SYSTEM_VERSION="26.0"
 

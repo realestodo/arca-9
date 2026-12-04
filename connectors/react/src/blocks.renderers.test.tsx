@@ -35,6 +35,7 @@ import {
   ArcaInMemoryBlockDataSource,
   ArcaRichTextView,
   DEFAULT_ARCA_BLOCK_THEME,
+  applyUtf16SelectionToDom,
   arcaThemeStyleVariables,
   computeChartBarMetrics,
   computeExcalidrawElementBounds,
@@ -42,7 +43,9 @@ import {
   createArcaEmbeddedBlockDataSource,
   createArcaThinBlockDataSource,
   createStandardArcaBlockRegistry,
+  extractCanonicalTextFromDom,
   normalizeColumnGroupWeights,
+  readDomSelectionUtf16,
   sanitizeCssColor,
   sortExcalidrawElements,
   splitArcaRichTextSegments,
@@ -177,14 +180,6 @@ function encodeDatasetCellKeyHex(rowId: string, fieldId: string): string {
   return bytesToLowerHex(
     encodeCborValue(Cbor.array([Cbor.text(rowId), Cbor.text(fieldId)])),
   );
-}
-
-function setNativeTextareaValue(el: HTMLTextAreaElement, value: string): void {
-  const descriptor = Object.getOwnPropertyDescriptor(
-    globals.window.HTMLTextAreaElement.prototype,
-    "value",
-  );
-  descriptor?.set?.call(el, value);
 }
 
 describe("RBL2 24/24 official catalog parity", () => {
@@ -411,10 +406,13 @@ describe("RBL2 0-sibling-rerender isolation proof", () => {
         initialRootReads,
         "Root <ArcaDocumentView /> must have 0 re-renders on block A text edit",
       );
-      const textareas = mounted.container.querySelectorAll("textarea");
-      assert.equal(textareas.length, 2);
-      assert.equal((textareas[0] as HTMLTextAreaElement).value, "Alpha updated");
-      assert.equal((textareas[1] as HTMLTextAreaElement).value, "Beta");
+      assert.equal(mounted.container.querySelectorAll("textarea").length, 0);
+      const editors = mounted.container.querySelectorAll<HTMLElement>(
+        '[data-arca-rich-editor="true"]',
+      );
+      assert.equal(editors.length, 2);
+      assert.equal(extractCanonicalTextFromDom(editors[0]!), "Alpha updated");
+      assert.equal(extractCanonicalTextFromDom(editors[1]!), "Beta");
     } finally {
       unsubRootSpy();
       await mounted.unmount();
@@ -608,27 +606,29 @@ describe("RBL2 multi-textId IME-safe inline editing, Undo/Redo, and read-only ga
         );
       });
 
-      const textarea = mounted.container.querySelector(
-        "textarea",
-      ) as HTMLTextAreaElement | null;
-      assert.ok(textarea, "Editable mode must render <textarea>");
-      assert.equal(textarea.value, "Hello ");
+      assert.equal(mounted.container.querySelector("textarea"), null);
+      const editor = mounted.container.querySelector<HTMLElement>(
+        '[data-arca-rich-editor="true"]',
+      );
+      assert.ok(editor, "Editable mode must render contenteditable rich editor");
+      assert.equal(editor.getAttribute("contenteditable"), "true");
+      assert.equal(extractCanonicalTextFromDom(editor), "Hello ");
 
       // 1. IME composition: 0 CRDT ops during compositionstart / compositionupdate
       const hashBeforeIme = store.stateHashHex();
       const pendingBeforeIme = store.pendingOutboundChangeCount();
 
       await act(async () => {
-        textarea.selectionStart = 6;
-        textarea.selectionEnd = 6;
-        textarea.dispatchEvent(
+        editor.focus();
+        applyUtf16SelectionToDom(editor, 6, 6);
+        editor.dispatchEvent(
           new globals.CompositionEvent("compositionstart", { data: "" }),
         );
-        textarea.dispatchEvent(
+        editor.dispatchEvent(
           new globals.CompositionEvent("compositionupdate", { data: "に" }),
         );
-        setNativeTextareaValue(textarea, "Hello に");
-        textarea.dispatchEvent(new globals.Event("input", { bubbles: true }));
+        editor.textContent = "Hello に";
+        editor.dispatchEvent(new globals.Event("input", { bubbles: true }));
       });
 
       assert.equal(
@@ -644,8 +644,8 @@ describe("RBL2 multi-textId IME-safe inline editing, Undo/Redo, and read-only ga
 
       // Commit on compositionend -> exactly 1 commit
       await act(async () => {
-        setNativeTextareaValue(textarea, "Hello 日本");
-        textarea.dispatchEvent(
+        editor.textContent = "Hello 日本";
+        editor.dispatchEvent(
           new globals.CompositionEvent("compositionend", { data: "日本" }),
         );
       });
@@ -659,7 +659,7 @@ describe("RBL2 multi-textId IME-safe inline editing, Undo/Redo, and read-only ga
 
       // 2. Undo via Cmd/Ctrl+Z
       await act(async () => {
-        textarea.dispatchEvent(
+        editor.dispatchEvent(
           new globals.KeyboardEvent("keydown", {
             key: "z",
             ctrlKey: true,
@@ -672,7 +672,7 @@ describe("RBL2 multi-textId IME-safe inline editing, Undo/Redo, and read-only ga
 
       // 3. Redo via Ctrl+Shift+Z
       await act(async () => {
-        textarea.dispatchEvent(
+        editor.dispatchEvent(
           new globals.KeyboardEvent("keydown", {
             key: "z",
             ctrlKey: true,
@@ -684,7 +684,7 @@ describe("RBL2 multi-textId IME-safe inline editing, Undo/Redo, and read-only ga
       });
       assert.equal(store.visibleText(textId), "Hello 日本");
 
-      // 4. Read-only mode renders ArcaRichTextView with NO <textarea> and NO editable placeholder
+      // 4. Read-only mode renders ArcaRichTextView with NO <textarea>, NO contenteditable, and NO editable placeholder
       const emptyP = store.createParagraph(1);
       const emptyTextId = emptyP.created.find((c) => c.kind === "text")!.idHex;
       await act(async () => {
@@ -698,6 +698,7 @@ describe("RBL2 multi-textId IME-safe inline editing, Undo/Redo, and read-only ga
         );
       });
       assert.equal(mounted.container.querySelector("textarea"), null);
+      assert.equal(mounted.container.querySelector('[data-arca-rich-editor="true"]'), null);
       assert.equal(mounted.container.textContent?.includes("Type text"), false);
     } finally {
       await mounted.unmount();
@@ -2128,6 +2129,88 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
       replaceTextUtf16Range(t: string, s: number, d: number, i: string) {
         return this.inner.replaceTextUtf16Range(t, s, d, i);
       }
+      replaceTextUtf16RangeWithMarks(
+        t: string,
+        s: number,
+        d: number,
+        i: string,
+        m: Parameters<ArcaBlockDataSource["replaceTextUtf16RangeWithMarks"]>[4],
+      ) {
+        return this.inner.replaceTextUtf16RangeWithMarks(t, s, d, i, m);
+      }
+      setTextMark(
+        ...args: Parameters<ArcaBlockDataSource["setTextMark"]>
+      ) {
+        return this.inner.setTextMark(...args);
+      }
+      clearTextMark(
+        ...args: Parameters<ArcaBlockDataSource["clearTextMark"]>
+      ) {
+        return this.inner.clearTextMark(...args);
+      }
+      toggleTextMark(
+        ...args: Parameters<ArcaBlockDataSource["toggleTextMark"]>
+      ) {
+        return this.inner.toggleTextMark(...args);
+      }
+      insertTextInline(
+        ...args: Parameters<ArcaBlockDataSource["insertTextInline"]>
+      ) {
+        return this.inner.insertTextInline(...args);
+      }
+      createBlock(...args: Parameters<ArcaBlockDataSource["createBlock"]>) {
+        return this.inner.createBlock(...args);
+      }
+      splitBlock(...args: Parameters<ArcaBlockDataSource["splitBlock"]>) {
+        return this.inner.splitBlock(...args);
+      }
+      mergeWithPreviousBlock(
+        ...args: Parameters<ArcaBlockDataSource["mergeWithPreviousBlock"]>
+      ) {
+        return this.inner.mergeWithPreviousBlock(...args);
+      }
+      convertBlock(...args: Parameters<ArcaBlockDataSource["convertBlock"]>) {
+        return this.inner.convertBlock(...args);
+      }
+      moveBlock(...args: Parameters<ArcaBlockDataSource["moveBlock"]>) {
+        return this.inner.moveBlock(...args);
+      }
+      moveBlockByDelta(
+        ...args: Parameters<ArcaBlockDataSource["moveBlockByDelta"]>
+      ) {
+        return this.inner.moveBlockByDelta(...args);
+      }
+      deleteBlock(...args: Parameters<ArcaBlockDataSource["deleteBlock"]>) {
+        return this.inner.deleteBlock(...args);
+      }
+      indentBlock(...args: Parameters<ArcaBlockDataSource["indentBlock"]>) {
+        return this.inner.indentBlock(...args);
+      }
+      addTableRow(...args: Parameters<ArcaBlockDataSource["addTableRow"]>) {
+        return this.inner.addTableRow(...args);
+      }
+      deleteTableRow(...args: Parameters<ArcaBlockDataSource["deleteTableRow"]>) {
+        return this.inner.deleteTableRow(...args);
+      }
+      addTableColumn(...args: Parameters<ArcaBlockDataSource["addTableColumn"]>) {
+        return this.inner.addTableColumn(...args);
+      }
+      deleteTableColumn(
+        ...args: Parameters<ArcaBlockDataSource["deleteTableColumn"]>
+      ) {
+        return this.inner.deleteTableColumn(...args);
+      }
+      toggleTableHeaderRow(
+        ...args: Parameters<ArcaBlockDataSource["toggleTableHeaderRow"]>
+      ) {
+        return this.inner.toggleTableHeaderRow(...args);
+      }
+      addColumn(...args: Parameters<ArcaBlockDataSource["addColumn"]>) {
+        return this.inner.addColumn(...args);
+      }
+      deleteColumn(...args: Parameters<ArcaBlockDataSource["deleteColumn"]>) {
+        return this.inner.deleteColumn(...args);
+      }
       undo() { return this.inner.undo(); }
       redo() { return this.inner.redo(); }
       closeUndoGroup() { return this.inner.closeUndoGroup(); }
@@ -2171,17 +2254,19 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
           }),
         );
       });
-      const textarea = mounted.container.querySelector("textarea") as HTMLTextAreaElement | null;
-      assert.ok(textarea);
+      const editor = mounted.container.querySelector<HTMLElement>(
+        '[data-arca-rich-editor="true"]',
+      );
+      assert.ok(editor);
 
       await act(async () => {
-        textarea.focus();
+        editor.focus();
       });
       await act(async () => {
-        textarea.blur();
+        editor.blur();
       });
       await act(async () => {
-        textarea.focus();
+        editor.focus();
       });
 
       assert.deepEqual(
@@ -2210,34 +2295,39 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
           createElement(ArcaDocumentView, { dataSource: ds, isEditable: true }),
         );
       });
-      const textarea = mounted.container.querySelector("textarea") as HTMLTextAreaElement | null;
-      assert.ok(textarea);
+      const editor = mounted.container.querySelector<HTMLElement>(
+        '[data-arca-rich-editor="true"]',
+      );
+      assert.ok(editor);
 
       // 1. Caret preservation across remote prefix insert
       await act(async () => {
-        textarea.focus();
-        textarea.setSelectionRange(2, 2);
-        textarea.dispatchEvent(new Event("select", { bubbles: true }));
+        editor.focus();
+        applyUtf16SelectionToDom(editor, 2, 2);
+        document.dispatchEvent(new Event("selectionchange"));
       });
       await act(async () => {
         ds.upsertText(makeText(tId, "Hello World"));
       });
-      assert.equal(textarea.value, "Hello World");
+      assert.equal(extractCanonicalTextFromDom(editor), "Hello World");
+      const remappedSel = readDomSelectionUtf16(editor);
+      assert.ok(remappedSel);
       assert.equal(
-        textarea.selectionStart,
+        remappedSel.startUtf16,
         8,
         "Caret must remap by +6 after remote prefix insert instead of jumping to end",
       );
-      assert.equal(textarea.selectionEnd, 8);
+      assert.equal(remappedSel.endUtf16, 8);
 
       // 2. Mid-IME concurrent remote insert must NOT be clobbered on compositionend
       await act(async () => {
         ds.upsertText(makeText(tId, "World"));
       });
       await act(async () => {
-        textarea.focus();
-        textarea.setSelectionRange(5, 5);
-        textarea.dispatchEvent(
+        editor.focus();
+        applyUtf16SelectionToDom(editor, 5, 5);
+        document.dispatchEvent(new Event("selectionchange"));
+        editor.dispatchEvent(
           new CompositionEvent("compositionstart", { bubbles: true, data: "" }),
         );
       });
@@ -2246,12 +2336,8 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
         ds.upsertText(makeText(tId, "Hello World"));
       });
       await act(async () => {
-        // Simulate frozen pre-remote DOM value during IME compositionend
-        Object.getOwnPropertyDescriptor(
-          HTMLTextAreaElement.prototype,
-          "value",
-        )!.set!.call(textarea, "World日本");
-        textarea.dispatchEvent(
+        editor.textContent = "World日本";
+        editor.dispatchEvent(
           new CompositionEvent("compositionend", { bubbles: true, data: "日本" }),
         );
       });
@@ -2262,14 +2348,27 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
       );
 
       // 3. Cmd+Z calls preventDefault() even when canUndo() === false; Cmd+Y on macOS is NOT intercepted
-      assert.equal(ds.canUndo(), false);
+      const dsEmpty = new ArcaInMemoryBlockDataSource({
+        rootChildren: [pId],
+        blocks: [makeBlock(pId, "core.paragraph", { fields: [["text", ownedTextField(tId)]] })],
+        texts: [makeText(tId, "Undo check")],
+      });
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, { dataSource: dsEmpty, isEditable: true }),
+        );
+      });
+      const editor2 = mounted.container.querySelector<HTMLElement>(
+        '[data-arca-rich-editor="true"]',
+      )!;
+      assert.equal(dsEmpty.canUndo(), false);
       const undoEvt = new KeyboardEvent("keydown", {
         key: "z",
         metaKey: true,
         bubbles: true,
         cancelable: true,
       });
-      textarea.dispatchEvent(undoEvt);
+      editor2.dispatchEvent(undoEvt);
       assert.equal(
         undoEvt.defaultPrevented,
         true,
@@ -2282,7 +2381,7 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
         bubbles: true,
         cancelable: true,
       });
-      textarea.dispatchEvent(macCmdYEvt);
+      editor2.dispatchEvent(macCmdYEvt);
       assert.equal(
         macCmdYEvt.defaultPrevented,
         false,
@@ -2295,12 +2394,13 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
         bubbles: true,
         cancelable: true,
       });
-      textarea.dispatchEvent(ctrlYEvt);
+      editor2.dispatchEvent(ctrlYEvt);
       assert.equal(
         ctrlYEvt.defaultPrevented,
         true,
         "Ctrl+Y must call preventDefault() even when canRedo() is false",
       );
+      dsEmpty.dispose();
     } finally {
       await mounted.unmount();
       ds.dispose();

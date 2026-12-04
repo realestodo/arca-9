@@ -25,6 +25,7 @@ import {
   type ArcaThinConnectOptions,
   type ArcaThinPatchEvent,
   type ArcaThinReadOutcome,
+  type ArcaThinRefreshOptions,
   type CommentView,
   type ComponentView,
   type EffectiveRegistryEntryView,
@@ -52,7 +53,12 @@ export interface ArcaThinReactSnapshot {
   readonly canRedo: boolean;
   readonly lineage: ArcaScopeLineage | null;
   readonly refusedCommands: readonly Uint8Array[];
+  readonly reconnectCount: number;
+  readonly isReconnecting: boolean;
+  readonly reconnectAttempt: number;
 }
+
+export type ArcaThinReactStoreSnapshot = ArcaThinReactSnapshot;
 
 /**
  * WASM-free observable React store wrapping `ArcaThinClient`.
@@ -113,6 +119,12 @@ export class ArcaThinReactStore {
     options?: ArcaThinConnectOptions,
   ): Promise<ArcaThinClientSnapshot> {
     return this.client.connect(url, options);
+  }
+
+  refreshAndReconnect(
+    options?: ArcaThinRefreshOptions,
+  ): Promise<ArcaThinClientSnapshot> {
+    return this.client.refreshAndReconnect(options);
   }
 
   disconnect(): void {
@@ -273,6 +285,9 @@ export class ArcaThinReactStore {
       canRedo: clientSnapshot.canRedo,
       lineage: clientSnapshot.lineage,
       refusedCommands: clientSnapshot.refusedCommands,
+      reconnectCount: clientSnapshot.reconnectCount,
+      isReconnecting: clientSnapshot.isReconnecting,
+      reconnectAttempt: clientSnapshot.reconnectAttempt,
     });
   }
 }
@@ -478,7 +493,7 @@ export function useArcaThinChildren(
         void reload();
       }
     });
-  }, [store, isConnected, snapshot.actorIdHex, targetKey, reload]);
+  }, [store, isConnected, snapshot.actorIdHex, snapshot.reconnectCount, targetKey, reload]);
 
   return { childrenIdsHex, error, loading, reload };
 }
@@ -567,7 +582,7 @@ export function useArcaThinComponent(
         void reload();
       }
     });
-  }, [store, isConnected, snapshot.actorIdHex, normalizedId, reload]);
+  }, [store, isConnected, snapshot.actorIdHex, snapshot.reconnectCount, normalizedId, reload]);
 
   return { component, error, loading, reload };
 }
@@ -655,7 +670,7 @@ export function useArcaThinText(
         void reload();
       }
     });
-  }, [store, isConnected, snapshot.actorIdHex, normalizedId, reload]);
+  }, [store, isConnected, snapshot.actorIdHex, snapshot.reconnectCount, normalizedId, reload]);
 
   return { textView, error, loading, reload };
 }

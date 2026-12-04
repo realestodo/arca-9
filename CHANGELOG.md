@@ -6,6 +6,71 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Arca-9 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 during pre-release (`0.1.0-alpha.*`).
 
+## [0.1.0-alpha.2] - 2026-12-04
+
+Adds a headless Plate/Notion-class `contenteditable` rich-text editor in
+`@arca9/react/blocks` (replacing `<textarea>` editing), atomic single-transaction
+block editing commands, and automatic reconnection with JWT Room Ticket refresh
+in `ArcaThinClient` / `ArcaThinReactStore`, with zero changes to frozen wire,
+snapshot, C ABI, or golden-vector contracts.
+
+### Added
+
+#### Headless Rich-Text Editor (`@arca9/react/blocks`)
+- **True `contenteditable` rich-text editing (`ArcaRichTextEditor`, `rich_text_dom.ts`):**
+  Replaces `<textarea>` inside `ArcaBlockTextEditor` with a canonical
+  `contenteditable="true"` surface preserving all 14 official marks, 4 inline
+  void atoms (`core.mention`, `core.date`, `core.inline-equation`,
+  `core.footnote-reference` as atomic `contentEditable="false"` 1-scalar tokens),
+  surrogate-pair/emoji scalar mapping, IME composition safety (Spanish dead keys
+  and CJK), and concurrent remote caret remapping.
+- **Formatting shortcuts & collapsed-caret pending marks:** `Cmd/Ctrl+B` (bold),
+  `I` (italic), `U` (underline), `E`/`` ` `` (code), `Shift+S`/`Shift+X`
+  (strikethrough), `Z` / `Shift+Z` (undo/redo), plus `pendingMarks` applied on
+  subsequent typing when the caret is collapsed.
+- **Atomic block editing primitives on `ArcaBlockDataSource` (`data_source_ops.ts`, `editor_commands.ts`):**
+  `setTextMark`, `clearTextMark`, `toggleTextMark`, `insertTextInline`,
+  `createBlock`, `splitBlock` (`Enter`, preserving tail marks & inline atoms),
+  `mergeWithPreviousBlock` (`Backspace` at offset `0`, outdenting/clearing
+  lists/converting headings/merging blocks), `convertBlock`, `moveBlock` /
+  `moveBlockByDelta` (`Alt+ArrowUp/Down`), `deleteBlock`, `indentBlock`
+  (`Tab` / `Shift+Tab`), Markdown shortcuts (`# `..`###### `, `- `, `1. `,
+  `[] `, `> `, `---`), cross-block Arrow navigation, and table/column editing
+  (`addTableRow`, `deleteTableRow`, `addTableColumn`, `deleteTableColumn`,
+  `toggleTableHeaderRow`, `addColumn`, `deleteColumn`). Executes as a single
+  canonical `ChangeBody` and single undo step on embedded `ArcaReactStore` via
+  `executeHostCommand(txHandle, command)` and via shared `undoGroup` on
+  `ArcaThinReactStore`.
+- **Headless host UI hooks (`editor_controller.ts`):** `onSelectionChange`
+  (active marks, link href, `boundingRect`), `onSlashTrigger` (`/`),
+  `onMentionTrigger` (`@`), `onPasteFiles`, `onPasteUrl`, rich HTML + URL-on-selection
+  auto-link paste handling, and `onBeforeBlockDelete` block-locking guard.
+- **Upgraded `Arca-9 Web Utility` & Playwright E2E suite:** Reference floating
+  toolbar, `/` slash menu, `@` mention picker, and block/table controls in
+  `apps/Arca9WebUtility/app.mjs`, verified by 10 live headless Chromium
+  Playwright E2E flows in `apps/Arca9WebUtility/editor.playwright.mjs` with
+  bit-for-bit two-replica WASM `stateHash` convergence.
+
+#### Thin-Client Reconnection & Embedded Host Transactions (`@arca9/collab`, `@arca9/react`)
+- **Automatic backoff reconnection & JWT ticket refresh (`ArcaThinClient`, `ArcaThinReactStore`):**
+  Adds `autoReconnect`, `reconnectBaseDelayMs`, `reconnectMaxDelayMs`,
+  `maxReconnectAttempts`, `maxTokenRefreshAttempts`, injectable `retryScheduler`,
+  `reconnectCount` / `isReconnecting` / `reconnectAttempt` snapshot state,
+  automatic mid-session `TokenExpired` refresh-reconnect with function ticket
+  providers, proactive `refreshAndReconnect()`, clean timer cancellation on
+  `disconnect()`/`dispose()`, and automatic `ArcaThinBlockDataSource` re-hydration
+  on reconnect.
+- **Embedded multi-step host transactions:** Exposes `executeHostCommand(txHandle, command)`
+  on `ArcaDocumentSession` and `ArcaReactStore` wrapping the existing frozen
+  WASM runtime entrypoint.
+- **Thin-client & blocks purity preserved:** `@arca9/collab/client`,
+  `@arca9/react/client`, and `@arca9/react/blocks` remain 100% free of WASM and
+  `node:*` imports.
+
+### Changed
+- Bumped workspace crates, npm packages (`@arca9/collab`, `@arca9/react`), and
+  macOS utility metadata from `0.1.0-alpha.1` to `0.1.0-alpha.2`.
+
 ## [0.1.0-alpha.1] - 2026-12-01
 
 First public alpha release of **Arca-9**: a deterministic, provider-agnostic,

@@ -324,6 +324,7 @@ export {
   type ArcaThinPatchEvent,
   type ArcaThinPatchEventSource,
   type ArcaThinReadOutcome,
+  type ArcaThinRefreshOptions,
   type CustomPlateBlockAdapter,
   type CustomPlateBlockImportPlan,
   type PlateDescendant,

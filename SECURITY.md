@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Arca-9 is currently in alpha (`v0.1.0-alpha.1`). Security fixes are applied to the latest commit on the default branch and included in subsequent release exports.
+Arca-9 is currently in alpha (`v0.1.0-alpha.2`). Security fixes are applied to the latest commit on the default branch and included in subsequent release exports.
 
 | Version | Supported |
 | --- | --- |
-| `0.1.0-alpha.1` (latest) | Yes |
-| Earlier pre-alpha snapshots | No |
+| `0.1.0-alpha.2` (latest) | Yes |
+| `0.1.0-alpha.1` / earlier pre-alpha snapshots | No |
 
 ## Deployment Security Posture
 

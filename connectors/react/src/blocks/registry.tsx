@@ -8,6 +8,7 @@ import React, {
 
 import { registerOfficialContainerBlocks } from "./container_blocks";
 import type { ArcaBlockDataSource, ArcaBlockLocalState } from "./data_source";
+import type { ArcaEditorController } from "./editor_controller";
 import { registerOfficialMediaBlocks } from "./media_blocks";
 import { registerOfficialTableAndDataBlocks } from "./table_data_blocks";
 import { registerOfficialTextBlocks } from "./text_blocks";
@@ -80,6 +81,7 @@ export interface ArcaBlockRenderContext {
   readonly actions: ArcaBlockActions;
   readonly isEditable: boolean;
   readonly canEditInline: boolean;
+  readonly editorController?: ArcaEditorController | null;
   readonly focusedTextId: string | null;
   readonly setFocusedTextId: (textId: string | null) => void;
   readonly onBlurText?: (textId: string) => void;
@@ -322,6 +324,7 @@ export interface CreateArcaBlockRenderContextInput {
   readonly localState: ArcaBlockLocalState;
   readonly actions: ArcaBlockActions;
   readonly isEditable: boolean;
+  readonly editorController?: ArcaEditorController | null;
   readonly focusedTextId: string | null;
   readonly setFocusedTextId: (textId: string | null) => void;
   readonly onBlurText?: (textId: string) => void;
@@ -417,6 +420,7 @@ export function createArcaBlockRenderContext(
     actions: input.actions,
     isEditable: input.isEditable,
     canEditInline: input.isEditable && input.dataSource.canEditInline,
+    editorController: input.editorController ?? null,
     focusedTextId: input.focusedTextId,
     setFocusedTextId: input.setFocusedTextId,
     onBlurText: input.onBlurText,

@@ -21,6 +21,7 @@ import {
   type ArcaEmbeddedStoreLike,
   type ArcaThinStoreLike,
 } from "./data_source";
+import { ArcaEditorController } from "./editor_controller";
 import {
   ArcaBlockRendererRegistry,
   createArcaBlockRenderContext,
@@ -35,6 +36,7 @@ import { normalizeArcaHexId, type ArcaBlockActions } from "./types";
 
 const EMPTY_ACTIONS: ArcaBlockActions = Object.freeze({});
 const EMPTY_ANCESTORS: ReadonlySet<string> = new Set();
+let lastActiveEditableContainer: HTMLElement | null = null;
 
 export interface ArcaBlockNodeProps {
   readonly blockId: string;
@@ -45,6 +47,7 @@ export interface ArcaBlockNodeProps {
   readonly localState: ArcaBlockLocalState;
   readonly actions: ArcaBlockActions;
   readonly isEditable: boolean;
+  readonly editorController?: ArcaEditorController | null;
   readonly focusedTextId?: string | null;
   readonly setFocusedTextId: (textId: string | null) => void;
   readonly onBlurText?: (textId: string) => void;
@@ -65,6 +68,7 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
   localState,
   actions,
   isEditable,
+  editorController = null,
   focusedTextId = null,
   setFocusedTextId,
   onBlurText,
@@ -104,6 +108,7 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
         localState,
         actions,
         isEditable,
+        editorController,
         focusedTextId,
         setFocusedTextId,
         onBlurText,
@@ -119,6 +124,7 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
       localState,
       actions,
       isEditable,
+      editorController,
       focusedTextId,
       setFocusedTextId,
       onBlurText,
@@ -139,6 +145,7 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
     localState,
     actions,
     isEditable,
+    editorController,
     focusedTextId,
     setFocusedTextId,
     onBlurText,
@@ -166,6 +173,7 @@ export interface ArcaDocumentViewProps {
   readonly isEditable?: boolean;
   readonly actions?: ArcaBlockActions;
   readonly localState?: ArcaBlockLocalState;
+  readonly controller?: ArcaEditorController;
   readonly className?: string;
   readonly style?: CSSProperties;
   readonly emptyState?: ReactNode;
@@ -191,6 +199,7 @@ export function ArcaDocumentView({
   isEditable = false,
   actions,
   localState: externalLocalState,
+  controller: externalController,
   className,
   style,
   emptyState,
@@ -199,9 +208,21 @@ export function ArcaDocumentView({
   const [ownedLocalState] = useState<ArcaBlockLocalState>(
     () => new ArcaBlockLocalState(),
   );
+  const [ownedController] = useState<ArcaEditorController>(
+    () => new ArcaEditorController(),
+  );
   const activeLocalState = externalLocalState ?? ownedLocalState;
+  const activeController = externalController ?? ownedController;
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const activeRegistry = registry ?? ArcaBlockRendererRegistry.standard;
   const activeActions = actions ?? EMPTY_ACTIONS;
+
+  useEffect(() => {
+    activeController.setContainer(containerRef.current);
+    return () => {
+      activeController.setContainer(null);
+    };
+  }, [activeController]);
 
   const resolvedTheme = useMemo(
     () => (theme ? mergeArcaBlockTheme(theme) : DEFAULT_ARCA_BLOCK_THEME),
@@ -242,6 +263,71 @@ export function ArcaDocumentView({
       ownedAdapter.detach();
     };
   }, [ownedAdapter]);
+
+  useEffect(() => {
+    if (!isEditable || !activeDataSource || typeof document === "undefined") {
+      return undefined;
+    }
+    const container = containerRef.current;
+    if (!container) {
+      return undefined;
+    }
+
+    const handleFocusIn = () => {
+      lastActiveEditableContainer = container;
+    };
+
+    const handleDocKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || lastActiveEditableContainer !== container) {
+        return;
+      }
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === "TEXTAREA" ||
+          (active.tagName === "INPUT" &&
+            !["checkbox", "radio", "button", "submit", "reset"].includes(
+              (active as HTMLInputElement).type.toLowerCase(),
+            )))
+      ) {
+        return;
+      }
+      const focusInsideOrBody =
+        active === null ||
+        active === document.body ||
+        active === document.documentElement ||
+        container.contains(active);
+      if (!focusInsideOrBody) {
+        return;
+      }
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod || event.altKey) {
+        return;
+      }
+      const lower = event.key.toLowerCase();
+      const isUndo = !event.shiftKey && lower === "z";
+      const isRedo =
+        (event.shiftKey && lower === "z") ||
+        (event.ctrlKey && !event.metaKey && !event.shiftKey && lower === "y");
+      if (isUndo && activeDataSource.canUndo()) {
+        event.preventDefault();
+        void activeDataSource.undo();
+      } else if (isRedo && activeDataSource.canRedo()) {
+        event.preventDefault();
+        void activeDataSource.redo();
+      }
+    };
+
+    container.addEventListener("focusin", handleFocusIn);
+    document.addEventListener("keydown", handleDocKeyDown);
+    return () => {
+      container.removeEventListener("focusin", handleFocusIn);
+      document.removeEventListener("keydown", handleDocKeyDown);
+      if (lastActiveEditableContainer === container) {
+        lastActiveEditableContainer = null;
+      }
+    };
+  }, [activeDataSource, isEditable]);
 
   const focusedTextIdRef = useRef<string | null>(null);
   const onFocusRef = useRef(onFocusTextChange);
@@ -299,6 +385,7 @@ export function ArcaDocumentView({
   return createElement(
     "div",
     {
+      ref: containerRef,
       "data-arca-document-view": "true",
       "data-arca-unstyled": unstyled ? "true" : undefined,
       "data-arca-editable": isEditable ? "true" : "false",
@@ -332,6 +419,7 @@ export function ArcaDocumentView({
             localState: activeLocalState,
             actions: activeActions,
             isEditable,
+            editorController: activeController,
             setFocusedTextId,
             onBlurText,
             ancestorIds: EMPTY_ANCESTORS,

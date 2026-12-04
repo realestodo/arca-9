@@ -93,6 +93,12 @@ export type ArcaRoomTicketProvider =
   | string
   | (() => string | Promise<string>);
 
+/** Schedules `retry` after `delayMs`; returns a function that cancels it. */
+export type ArcaRetryScheduler = (
+  retry: () => void,
+  delayMs: number,
+) => () => void;
+
 /**
  * Builds the `Sec-WebSocket-Protocol` offer list for connecting to an ArcaNine relay
  * (`SPEC-013`). When `ticket` is supplied, validates that it is a compact 3-segment

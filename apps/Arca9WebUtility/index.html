@@ -298,6 +298,212 @@
         flex-direction: column;
         gap: 8px;
       }
+
+      /* Rich-text contenteditable editor surface & empty placeholder */
+      [data-arca-rich-editor="true"] {
+        position: relative;
+        border-radius: 4px;
+        transition: box-shadow 120ms ease;
+      }
+
+      [data-arca-rich-editor="true"]:focus {
+        box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+      }
+
+      [data-arca-rich-editor="true"][data-arca-empty="true"][data-arca-placeholder]::before {
+        content: attr(data-arca-placeholder);
+        color: var(--studio-text-muted);
+        opacity: 0.55;
+        pointer-events: none;
+        position: absolute;
+        left: 0;
+        top: 0;
+      }
+
+      /* Compact active-block / table / column action bar */
+      .arca-block-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+        padding: 7px 14px;
+        border-bottom: 1px solid var(--studio-border);
+        background: var(--studio-surface);
+        font-size: 11px;
+      }
+
+      .arca-block-actions__badge {
+        font-family: var(--studio-font-mono);
+        font-size: 10.5px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: var(--studio-surface-muted);
+        border: 1px solid var(--studio-border);
+        color: var(--studio-text-muted);
+        margin-right: 4px;
+      }
+
+      .arca-action-btn {
+        appearance: none;
+        border: 1px solid var(--studio-border);
+        background: var(--studio-surface);
+        color: var(--studio-text);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 550;
+        padding: 3px 8px;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+
+      .arca-action-btn:hover:not(:disabled) {
+        background: var(--studio-surface-muted);
+      }
+
+      .arca-action-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+
+      .arca-action-btn--active {
+        border-color: var(--studio-accent);
+        background: rgba(37, 99, 235, 0.12);
+        color: var(--studio-accent);
+      }
+
+      .arca-action-btn--danger:hover:not(:disabled) {
+        border-color: rgba(220, 38, 38, 0.45);
+        color: #dc2626;
+      }
+
+      /* Floating rich-text mark toolbar */
+      .arca-floating-toolbar {
+        position: fixed;
+        z-index: 60;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 3px;
+        padding: 4px 6px;
+        border-radius: 8px;
+        background: var(--studio-surface);
+        border: 1px solid var(--studio-border);
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+      }
+
+      .arca-floating-toolbar__btn {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--studio-text);
+        font-family: inherit;
+        font-size: 12px;
+        line-height: 1.2;
+        min-width: 28px;
+        height: 26px;
+        padding: 0 7px;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+
+      .arca-floating-toolbar__btn:hover {
+        background: var(--studio-surface-muted);
+      }
+
+      .arca-floating-toolbar__btn--active {
+        background: rgba(37, 99, 235, 0.14);
+        border-color: var(--studio-accent);
+        color: var(--studio-accent);
+      }
+
+      .toolbar-btn--bold { font-weight: 700; }
+      .toolbar-btn--italic { font-style: italic; }
+      .toolbar-btn--underline { text-decoration: underline; }
+      .toolbar-btn--strike { text-decoration: line-through; }
+      .toolbar-btn--mono { font-family: var(--studio-font-mono); font-size: 11px; }
+
+      .arca-floating-toolbar__link-form {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        margin-left: 4px;
+        padding-left: 6px;
+        border-left: 1px solid var(--studio-border);
+      }
+
+      .arca-floating-toolbar__link-input {
+        width: 170px;
+        height: 26px;
+        padding: 2px 7px;
+        border-radius: 5px;
+        border: 1px solid var(--studio-border);
+        background: var(--studio-surface-muted);
+        color: var(--studio-text);
+        font-size: 12px;
+      }
+
+      /* Slash command & @ mention popover menus */
+      .arca-popover-menu {
+        position: fixed;
+        z-index: 70;
+        width: 248px;
+        max-height: 280px;
+        overflow-y: auto;
+        padding: 4px;
+        border-radius: 8px;
+        background: var(--studio-surface);
+        border: 1px solid var(--studio-border);
+        box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .arca-popover-menu__header {
+        font-size: 10.5px;
+        font-weight: 650;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--studio-text-muted);
+        padding: 4px 8px 3px;
+      }
+
+      .arca-popover-menu__item {
+        appearance: none;
+        border: none;
+        background: transparent;
+        color: var(--studio-text);
+        font-family: inherit;
+        font-size: 12.5px;
+        text-align: left;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+
+      .arca-popover-menu__item:hover {
+        background: var(--studio-surface-muted);
+      }
+
+      .arca-popover-menu__label {
+        font-weight: 550;
+      }
+
+      .arca-popover-menu__hint {
+        font-family: var(--studio-font-mono);
+        font-size: 10.5px;
+        color: var(--studio-text-muted);
+      }
+
+      .arca-popover-menu__empty {
+        padding: 8px;
+        font-size: 12px;
+        color: var(--studio-text-muted);
+      }
     </style>
   </head>
   <body>

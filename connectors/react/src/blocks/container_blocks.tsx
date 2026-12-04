@@ -224,15 +224,37 @@ function ArcaDetailsBlock({
 
   const handleSummaryClick = useCallback(
     (event: MouseEvent<HTMLElement>) => {
-      // Allow clicking summary text when not clicking an interactive editor inside summary.
+      // Allow clicking or editing inside rich-text editors in summary without toggling disclosure.
       const target = event.target as HTMLElement | null;
-      if (target && target.tagName === "TEXTAREA") {
+      if (
+        target &&
+        (target.tagName === "TEXTAREA" ||
+          target.isContentEditable ||
+          target.closest?.('[data-arca-rich-editor="true"], [contenteditable="true"]'))
+      ) {
+        event.preventDefault();
         return;
       }
       event.preventDefault();
       localState.toggleDetailsOpen(blockId, false);
     },
     [localState, blockId],
+  );
+
+  const handleSummaryKeyUp = useCallback(
+    (event: React.KeyboardEvent<HTMLElement>) => {
+      // Prevent browser default Space/Enter summary toggle while typing inside summary editor.
+      const target = event.target as HTMLElement | null;
+      if (
+        (event.key === " " || event.key === "Enter") &&
+        target &&
+        (target.isContentEditable ||
+          target.closest?.('[data-arca-rich-editor="true"], [contenteditable="true"]'))
+      ) {
+        event.preventDefault();
+      }
+    },
+    [],
   );
 
   return createElement(
@@ -254,6 +276,7 @@ function ArcaDetailsBlock({
       {
         "data-arca-details-summary": "true",
         onClick: handleSummaryClick,
+        onKeyUp: handleSummaryKeyUp,
         style: arcaStyled(unstyled, {
           display: "flex",
           alignItems: "flex-start",

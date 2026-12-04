@@ -1556,6 +1556,19 @@ export class ArcaDocumentSession {
     return this.runtime.executeCommand(txHandle, command);
   }
 
+  /**
+   * Runs one host step command (canonical CBOR in the closed `host-command` grammar; tag-14
+   * batches are refused) inside the open transaction `txHandle`. The result lists the identities
+   * created by the step so subsequent steps of the same transaction may reference them before
+   * `commitTransaction(txHandle)` emits a single canonical `ChangeBody`.
+   */
+  executeHostCommand(
+    txHandle: number | bigint,
+    command: Uint8Array,
+  ): CommandResult {
+    return this.runtime.executeHostCommand(txHandle, command);
+  }
+
   commitTransaction(txHandle: number | bigint): CommitResult {
     const normalizedHandle = BigInt(txHandle);
     const hadQueuedRemote = this.hadRemoteApplyWhileTxOpen;

@@ -138,6 +138,7 @@ import {
   type ArcaPatchStreamEvent,
   type ArcaPredecessorLink,
   type ArcaReapplyStep,
+  type ArcaRetryScheduler,
   type ArcaRoomTicketProvider,
   type ArcaScopeLineage,
   type ArcaSuccessorReapplyPlan,
@@ -169,6 +170,8 @@ import {
   importPlateDocumentToThinClient as clientImportPlate,
   manifestJsonToCborValue as clientManifestJsonToCborValue,
   nestClassicPlateLists as clientNestLists,
+  type ArcaRetryScheduler as ClientRetryScheduler,
+  type ArcaThinRefreshOptions as ClientThinRefreshOptions,
 } from "./thin_client";
 import type {
   CustomPlateBlockImportPlan,
@@ -16002,5 +16005,1226 @@ describe("WASM scalarIndex boundary validation (0..=0xFFFF_FFFF integer)", () =>
       [],
       `connectors/typescript/dist/ must not contain test artifacts: ${testArtifacts.join(", ")}`,
     );
+  });
+});
+
+describe("E1: Embedded executeHostCommand transactions & ArcaThinClient automatic reconnection + ticket refresh", () => {
+  test("E1.1: ArcaDocumentSession.executeHostCommand stages multi-step create+attach+insert+mark+delete as one canonical ChangeBody and one atomic undoSession step", () => {
+    const docA = ArcaDocumentSession.create(runtimeIds(0xf1, 0xf2, 0xf3));
+    const docB = ArcaDocumentSession.create(runtimeIds(0xf1, 0xf2, 0xf4));
+    const outboundChanges: Uint8Array[] = [];
+    const unsubOutbound = docA.subscribeOutboundChanges((bytes) => {
+      outboundChanges.push(bytes);
+    });
+
+    try {
+      const initialHash = docA.stateHashHex();
+      const tx = docA.beginTransaction(true);
+
+      // Step 1: create core.paragraph component (derives componentId + owned textId)
+      const createdRes = docA.executeHostCommand(
+        tx,
+        encodeHostStep(createParagraphStep(docA.registryKeys())),
+      );
+      const componentIdHex = createdRes.created.find((c) => c.kind === "component")?.idHex;
+      const textIdHex = createdRes.created.find((c) => c.kind === "text")?.idHex;
+      assert.ok(componentIdHex && componentIdHex.length === 32, "component identity created");
+      assert.ok(textIdHex && textIdHex.length === 32, "owned text identity created");
+
+      // Step 2: attach to scope root
+      docA.executeHostCommand(
+        tx,
+        encodeHostStep(attachToScopeRootStep(componentIdHex, { kind: "start" }, { kind: "end" })),
+      );
+      // Step 3: insert text
+      docA.executeHostCommand(
+        tx,
+        encodeHostStep({
+          kind: "insertText",
+          textIdHex,
+          scalarIndex: 0,
+          text: "Hello atomic world!",
+        }),
+      );
+      // Step 4: set bold mark on "atomic"
+      docA.executeHostCommand(
+        tx,
+        encodeHostStep({
+          kind: "setMark",
+          textIdHex,
+          startScalar: 6,
+          endScalar: 12,
+          key: "core.bold",
+          value: Cbor.bool(true),
+          boundaryMode: "Expanding",
+        }),
+      );
+      // Step 5: delete trailing "!"
+      docA.executeHostCommand(
+        tx,
+        encodeHostStep({
+          kind: "deleteText",
+          textIdHex,
+          startScalar: 18,
+          endScalar: 19,
+        }),
+      );
+
+      // Before commit: zero outbound changes emitted yet
+      assert.equal(outboundChanges.length, 0);
+
+      // Reject tag-14 batch inside executeHostCommand
+      assert.throws(
+        () =>
+          docA.executeHostCommand(
+            tx,
+            encodeHostTransaction([
+              { kind: "insertText", textIdHex, scalarIndex: 0, text: "x" },
+            ]),
+          ),
+        (err: unknown) => isArcaError(err) && err.code === "Structural",
+      );
+
+      const commit = docA.commitTransaction(tx);
+      assert.equal(outboundChanges.length, 1, "entire multi-step mutation commits as ONE ChangeBody");
+      assert.equal(docA.pendingOutboundChangeCount(), 1);
+      assert.deepEqual(docA.rootChildren(), [componentIdHex]);
+      assert.equal(docA.visibleText(textIdHex), "Hello atomic world");
+      const textView = docA.readText(textIdHex);
+      assert.equal(textView.visible, "Hello atomic world");
+      assert.equal(textView.marks.length, 1);
+      assert.equal(textView.marks[0]!.key, "core.bold");
+      assert.equal(textView.marks[0]!.start, 6);
+      assert.equal(textView.marks[0]!.end, 12);
+
+      // Replicate single outbound ChangeBody to docB -> bit-for-bit stateHash convergence
+      const applied = docB.applyChange(commit.outboundChange);
+      assert.equal(applied.acceptedChanges, 1);
+      assert.equal(docB.stateHashHex(), docA.stateHashHex());
+      assert.deepEqual(docB.rootChildren(), [componentIdHex]);
+      assert.equal(docB.visibleText(textIdHex), "Hello atomic world");
+
+      // Aborted transaction via executeHostCommand leaves committed state untouched
+      const abortTx = docA.beginTransaction(true);
+      docA.executeHostCommand(
+        abortTx,
+        encodeHostStep({
+          kind: "insertText",
+          textIdHex,
+          scalarIndex: 0,
+          text: "ABORTED ",
+        }),
+      );
+      docA.abortTransaction(abortTx);
+      assert.equal(docA.visibleText(textIdHex), "Hello atomic world");
+      assert.equal(docA.stateHashHex(), docB.stateHashHex());
+
+      // Single undoSession() reverts BOTH the created block and text/mark edits atomically!
+      assert.equal(docA.canUndo(), true);
+      const undoCommit = docA.undoSession();
+      assert.ok(undoCommit !== null, "undoSession produced one inverse change");
+      assert.equal(docA.canUndo(), false, "only ONE undo step existed for the whole transaction");
+      assert.deepEqual(docA.rootChildren(), []);
+      assert.equal(docA.visibleText(textIdHex), "");
+      assert.equal(docA.readText(textIdHex).marks.length, 0);
+      assert.notEqual(docA.stateHashHex(), initialHash); // tombstone/history advances hash
+
+      // Replicate undo to docB -> bit-for-bit convergence
+      docB.applyChange(undoCommit.outboundChange);
+      assert.equal(docB.stateHashHex(), docA.stateHashHex());
+      assert.deepEqual(docB.rootChildren(), []);
+
+      // Single redoSession() restores block + text + marks identically!
+      const redoCommit = docA.redoSession();
+      assert.ok(redoCommit !== null);
+      assert.deepEqual(docA.rootChildren(), [componentIdHex]);
+      assert.equal(docA.visibleText(textIdHex), "Hello atomic world");
+      assert.equal(docA.readText(textIdHex).marks.length, 1);
+      docB.applyChange(redoCommit.outboundChange);
+      assert.equal(docB.stateHashHex(), docA.stateHashHex());
+    } finally {
+      unsubOutbound();
+      docA.free();
+      docB.free();
+    }
+  });
+
+  type MockReconnectListener = (event: unknown) => void;
+  class MockReconnectWebSocket implements WebSocketLike {
+    binaryType = "arraybuffer";
+    readyState = 0;
+    readonly sentFrames: ArcaWireFrame[] = [];
+    readonly protocols: readonly string[];
+    private readonly listeners = {
+      open: new Set<MockReconnectListener>(),
+      message: new Set<MockReconnectListener>(),
+      error: new Set<MockReconnectListener>(),
+      close: new Set<MockReconnectListener>(),
+    };
+
+    constructor(
+      protocols: readonly string[] | undefined,
+      private readonly onSendFrame?: (
+        frame: ArcaWireFrame,
+        sock: MockReconnectWebSocket,
+      ) => void,
+    ) {
+      this.protocols = protocols ? [...protocols] : [];
+    }
+
+    addEventListener(
+      type: "open" | "message" | "error" | "close",
+      listener: MockReconnectListener,
+    ): void {
+      this.listeners[type].add(listener);
+    }
+
+    removeEventListener(
+      type: "open" | "message" | "error" | "close",
+      listener: MockReconnectListener,
+    ): void {
+      this.listeners[type].delete(listener);
+    }
+
+    send(data: Uint8Array | ArrayBuffer): void {
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      const frame = decodeWireFrame(bytes);
+      this.sentFrames.push(frame);
+      this.onSendFrame?.(frame, this);
+    }
+
+    close(): void {
+      if (this.readyState === 3) {
+        return;
+      }
+      this.readyState = 3;
+      for (const fn of [...this.listeners.close]) {
+        fn({});
+      }
+    }
+
+    open(): void {
+      if (this.readyState !== 0) {
+        return;
+      }
+      this.readyState = 1;
+      for (const fn of [...this.listeners.open]) {
+        fn({});
+      }
+    }
+
+    emitError(): void {
+      for (const fn of [...this.listeners.error]) {
+        fn({});
+      }
+    }
+
+    deliverFrame(frame: ArcaWireFrame): void {
+      const encoded = encodeWireFrame(frame);
+      for (const fn of [...this.listeners.message]) {
+        fn({ data: encoded });
+      }
+    }
+  }
+
+  function makeManualScheduler(): {
+    readonly scheduler: ArcaRetryScheduler;
+    readonly scheduledDelays: number[];
+    readonly pendingCount: () => number;
+    readonly cancelCount: () => number;
+    readonly flushNext: () => boolean;
+    readonly forceFireLast: () => void;
+  } {
+    const queue: Array<{
+      readonly fn: () => void;
+      cancelled: boolean;
+    }> = [];
+    const scheduledDelays: number[] = [];
+    let cancels = 0;
+    let lastEntry: { readonly fn: () => void; cancelled: boolean } | null = null;
+
+    const scheduler: ClientRetryScheduler = (retry, delayMs) => {
+      scheduledDelays.push(delayMs);
+      const entry = { fn: retry, cancelled: false };
+      queue.push(entry);
+      lastEntry = entry;
+      return () => {
+        if (!entry.cancelled) {
+          entry.cancelled = true;
+          cancels += 1;
+        }
+      };
+    };
+
+    return {
+      scheduler,
+      scheduledDelays,
+      pendingCount: () => queue.filter((e) => !e.cancelled).length,
+      cancelCount: () => cancels,
+      flushNext: () => {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          if (!next.cancelled) {
+            next.cancelled = true;
+            next.fn();
+            return true;
+          }
+        }
+        return false;
+      },
+      forceFireLast: () => {
+        lastEntry?.fn();
+      },
+    };
+  }
+
+  function serverOpenFrame(
+    documentIdHex: string,
+    scopeIdHex: string,
+    actorIdHex: string,
+    requestId: number | null,
+    stateHashHex = "11".repeat(32),
+  ): ArcaWireFrame {
+    return {
+      protocolVersion: WIRE_PROTOCOL_VERSION,
+      frameType: ArcaWireFrameType.ServerOpen,
+      sessionIdHex: actorIdHex,
+      documentIdHex,
+      scopeIdHex,
+      requestId,
+      payload: {
+        kind: "serverOpen",
+        maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,
+        presence: true,
+        stateHashHex,
+        registryKeysBytes: encodeCborValue(Cbor.array([])),
+      },
+      checksum: null,
+    };
+  }
+
+  function nackFrame(
+    documentIdHex: string,
+    scopeIdHex: string,
+    sessionIdHex: string,
+    requestId: number | null,
+    code: string,
+    diagnostic: string,
+  ): ArcaWireFrame {
+    return {
+      protocolVersion: WIRE_PROTOCOL_VERSION,
+      frameType: ArcaWireFrameType.Nack,
+      sessionIdHex,
+      documentIdHex,
+      scopeIdHex,
+      requestId,
+      payload: {
+        kind: "nack",
+        code,
+        diagnostic,
+        artifact: null,
+        offeredVersions: [],
+        supportedVersions: [],
+        requiredStateProfiles: [],
+        requiredOfficialRegistrySha256Hex: null,
+      },
+      checksum: null,
+    };
+  }
+
+  test("E1.2a: ArcaThinClient autoReconnect performs exponential backoff via retryScheduler, fetches fresh ticket, rejects in-flight requests without double-applying, and bounds maxReconnectAttempts", async () => {
+    const documentIdHex = idHex(0xd1);
+    const scopeIdHex = idHex(0xd2);
+    const manual = makeManualScheduler();
+    let ticketCalls = 0;
+    let socketIndex = 0;
+    const sockets: MockReconnectWebSocket[] = [];
+    const seenCommandRequests: number[] = [];
+
+    const client = new ArcaThinClient({
+      documentIdHex,
+      scopeIdHex,
+      autoReconnect: true,
+      reconnectBaseDelayMs: 50,
+      reconnectMaxDelayMs: 250,
+      retryScheduler: manual.scheduler,
+      ticket: async () => {
+        ticketCalls += 1;
+        return `hdr.payload.sig${ticketCalls}`;
+      },
+      webSocketFactory: (_url, protocols) => {
+        const idx = (socketIndex += 1);
+        const actorHex = idHex(0xa0 + idx);
+        const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+          if (frame.payload.kind === "clientOpen") {
+            if (idx === 1 || idx === 5) {
+              queueMicrotask(() => {
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, actorHex, frame.requestId),
+                );
+              });
+            } else if (idx === 2) {
+              queueMicrotask(() => s.emitError());
+            } else if (idx === 3) {
+              queueMicrotask(() => s.close());
+            } else if (idx === 4) {
+              queueMicrotask(() => {
+                s.deliverFrame(
+                  nackFrame(
+                    documentIdHex,
+                    scopeIdHex,
+                    "0".repeat(32),
+                    frame.requestId,
+                    "ProviderUnavailable",
+                    "transient storage hiccup",
+                  ),
+                );
+              });
+            }
+            return;
+          }
+          if (frame.payload.kind === "commandRequest") {
+            seenCommandRequests.push(idx);
+            if (idx === 5) {
+              queueMicrotask(() => {
+                s.deliverFrame({
+                  protocolVersion: WIRE_PROTOCOL_VERSION,
+                  frameType: ArcaWireFrameType.CommandResponse,
+                  sessionIdHex: actorHex,
+                  documentIdHex,
+                  scopeIdHex,
+                  requestId: frame.requestId,
+                  payload: {
+                    kind: "commandResponse",
+                    changeIdHex: "aa".repeat(32),
+                    stateHashHex: "bb".repeat(32),
+                    patchesBytes: encodeCborValue(Cbor.array([])),
+                    createdBytes: encodeCborValue(Cbor.array([])),
+                    canUndo: true,
+                    canRedo: false,
+                  },
+                  checksum: null,
+                });
+              });
+            }
+          } else if (frame.payload.kind === "readRequest") {
+            if (idx === 5) {
+              queueMicrotask(() => {
+                s.deliverFrame({
+                  protocolVersion: WIRE_PROTOCOL_VERSION,
+                  frameType: ArcaWireFrameType.ReadResponse,
+                  sessionIdHex: actorHex,
+                  documentIdHex,
+                  scopeIdHex,
+                  requestId: frame.requestId,
+                  payload: {
+                    kind: "readResponse",
+                    stateHashHex: "bb".repeat(32),
+                    viewBytes: encodeCborValue(Cbor.array([])),
+                  },
+                  checksum: null,
+                });
+              });
+            }
+          }
+        });
+        sockets.push(sock);
+        queueMicrotask(() => sock.open());
+        return sock;
+      },
+    });
+
+    try {
+      const initial = await client.connect("ws://mock.reconnect");
+      assert.equal(initial.status, "connected");
+      assert.equal(initial.reconnectCount, 0);
+      assert.equal(initial.isReconnecting, false);
+      assert.equal(initial.reconnectAttempt, 0);
+      assert.equal(ticketCalls, 1);
+      assert.deepEqual(sockets[0]!.protocols, [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}hdr.payload.sig1`,
+      ]);
+
+      // Start an in-flight command & read, then drop socket 1 unexpectedly
+      const droppedCmd = client.executeStep({ kind: "createRootText" });
+      const droppedRead = client.readRootTexts();
+      sockets[0]!.close();
+
+      await assert.rejects(
+        droppedCmd,
+        (err: unknown) => isArcaError(err) && err.code === "Disconnected",
+      );
+      await assert.rejects(
+        droppedRead,
+        (err: unknown) => isArcaError(err) && err.code === "Disconnected",
+      );
+
+      // Attempt 1 scheduled with base delay 50ms
+      assert.equal(client.getSnapshot().status, "connecting");
+      assert.equal(client.getSnapshot().isReconnecting, true);
+      assert.equal(client.getSnapshot().reconnectAttempt, 1);
+      assert.equal(client.getSnapshot().reconnectCount, 0);
+      assert.deepEqual(manual.scheduledDelays, [50]);
+
+      // Flush attempt 1 (socket 2 fails with transport error) -> schedules attempt 2 (100ms)
+      assert.equal(manual.flushNext(), true);
+      await waitForCondition(
+        () => manual.scheduledDelays.length === 2,
+        1000,
+        "attempt 2 scheduled after socket 2 error",
+      );
+      assert.deepEqual(manual.scheduledDelays, [50, 100]);
+      assert.equal(client.getSnapshot().reconnectAttempt, 2);
+      assert.equal(client.getSnapshot().isReconnecting, true);
+
+      // Flush attempt 2 (socket 3 closes before ServerOpen) -> schedules attempt 3 (200ms)
+      assert.equal(manual.flushNext(), true);
+      await waitForCondition(
+        () => manual.scheduledDelays.length === 3,
+        1000,
+        "attempt 3 scheduled after socket 3 close",
+      );
+      assert.deepEqual(manual.scheduledDelays, [50, 100, 200]);
+      assert.equal(client.getSnapshot().reconnectAttempt, 3);
+
+      // Flush attempt 3 (socket 4 gets transient ProviderUnavailable Nack) -> schedules attempt 4 clamped to 250ms
+      assert.equal(manual.flushNext(), true);
+      await waitForCondition(
+        () => manual.scheduledDelays.length === 4,
+        1000,
+        "attempt 4 scheduled with max delay cap",
+      );
+      assert.deepEqual(manual.scheduledDelays, [50, 100, 200, 250]);
+      assert.equal(client.getSnapshot().reconnectAttempt, 4);
+
+      // Flush attempt 4 (socket 5 completes ServerOpen!)
+      assert.equal(manual.flushNext(), true);
+      await waitForCondition(
+        () => client.getSnapshot().status === "connected",
+        1000,
+        "reconnected on socket 5",
+      );
+
+      const reconnected = client.getSnapshot();
+      assert.equal(reconnected.reconnectCount, 1);
+      assert.equal(reconnected.isReconnecting, false);
+      assert.equal(reconnected.reconnectAttempt, 0);
+      assert.equal(reconnected.lastError, null);
+      assert.equal(ticketCalls, 5);
+      assert.deepEqual(sockets[4]!.protocols, [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}hdr.payload.sig5`,
+      ]);
+      // Earlier rejected command MUST NOT have been silently re-sent on socket 5!
+      assert.deepEqual(seenCommandRequests, [1]);
+
+      // Commands & reads succeed cleanly on the reconnected session
+      const cmdOutcome = await client.executeStep({ kind: "createRootText" });
+      assert.equal(cmdOutcome.changeIdHex, "aa".repeat(32));
+      const rootTexts = await client.readRootTexts();
+      assert.deepEqual(rootTexts, []);
+      assert.deepEqual(seenCommandRequests, [1, 5]);
+    } finally {
+      client.dispose();
+    }
+
+    // Finite maxReconnectAttempts stops and transitions to "failed"
+    const boundedScheduler = makeManualScheduler();
+    let boundedSockets = 0;
+    let firstBoundedSocket!: MockReconnectWebSocket;
+    const boundedClient = new ArcaThinClient({
+      documentIdHex,
+      scopeIdHex,
+      autoReconnect: true,
+      maxReconnectAttempts: 2,
+      reconnectBaseDelayMs: 25,
+      reconnectMaxDelayMs: 100,
+      retryScheduler: boundedScheduler.scheduler,
+      webSocketFactory: (_url, protocols) => {
+        const idx = (boundedSockets += 1);
+        const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+          if (frame.payload.kind === "clientOpen") {
+            if (idx === 1) {
+              queueMicrotask(() =>
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, idHex(0xb1), frame.requestId),
+                ),
+              );
+            } else {
+              queueMicrotask(() => s.close());
+            }
+          }
+        });
+        if (idx === 1) {
+          firstBoundedSocket = sock;
+        }
+        queueMicrotask(() => sock.open());
+        return sock;
+      },
+    });
+    try {
+      await boundedClient.connect("ws://mock.bounded");
+      firstBoundedSocket.close();
+      assert.deepEqual(boundedScheduler.scheduledDelays, [25]);
+      assert.equal(boundedScheduler.flushNext(), true);
+      await waitForCondition(
+        () => boundedScheduler.scheduledDelays.length === 2,
+        1000,
+        "2nd bounded reconnect scheduled",
+      );
+      assert.deepEqual(boundedScheduler.scheduledDelays, [25, 50]);
+      assert.equal(boundedScheduler.flushNext(), true);
+      await waitForCondition(
+        () => boundedClient.getSnapshot().status === "failed",
+        1000,
+        "transitions to failed after exhausting maxReconnectAttempts",
+      );
+      assert.equal(boundedClient.getSnapshot().isReconnecting, false);
+      assert.equal(boundedScheduler.pendingCount(), 0);
+      assert.equal(boundedSockets, 3); // 1 initial + 2 retries
+    } finally {
+      boundedClient.dispose();
+    }
+  });
+
+  test("E1.2b: ArcaThinClient auto-refreshes ticket on mid-session TokenExpired (fake WS + bounded loop + static ticket + live arca9-relay)", async () => {
+    const documentIdHex = idHex(0xd3);
+    const scopeIdHex = idHex(0xd4);
+
+    // 1. Fake WS: default autoReconnect=false STILL refreshes on TokenExpired with function ticket provider!
+    {
+      let ticketCalls = 0;
+      let socketCalls = 0;
+      const client = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        ticket: async () => {
+          ticketCalls += 1;
+          return `tok.exp.v${ticketCalls}`;
+        },
+        webSocketFactory: (_url, protocols) => {
+          const idx = (socketCalls += 1);
+          const actorHex = idHex(0xc0 + idx);
+          const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              queueMicrotask(() =>
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, actorHex, frame.requestId),
+                ),
+              );
+              return;
+            }
+            if (frame.payload.kind === "commandRequest") {
+              if (idx === 1) {
+                queueMicrotask(() =>
+                  s.deliverFrame(
+                    nackFrame(
+                      documentIdHex,
+                      scopeIdHex,
+                      actorHex,
+                      frame.requestId,
+                      "TokenExpired",
+                      "room ticket has expired",
+                    ),
+                  ),
+                );
+              } else {
+                queueMicrotask(() =>
+                  s.deliverFrame({
+                    protocolVersion: WIRE_PROTOCOL_VERSION,
+                    frameType: ArcaWireFrameType.CommandResponse,
+                    sessionIdHex: actorHex,
+                    documentIdHex,
+                    scopeIdHex,
+                    requestId: frame.requestId,
+                    payload: {
+                      kind: "commandResponse",
+                      changeIdHex: "cc".repeat(32),
+                      stateHashHex: "dd".repeat(32),
+                      patchesBytes: encodeCborValue(Cbor.array([])),
+                      createdBytes: encodeCborValue(Cbor.array([])),
+                      canUndo: true,
+                      canRedo: false,
+                    },
+                    checksum: null,
+                  }),
+                );
+              }
+            }
+          });
+          queueMicrotask(() => sock.open());
+          return sock;
+        },
+      });
+      try {
+        await client.connect("ws://mock.token-expired");
+        assert.equal(ticketCalls, 1);
+        assert.equal(client.getSnapshot().reconnectCount, 0);
+
+        await assert.rejects(
+          () => client.executeStep({ kind: "createRootText" }),
+          (err: unknown) => isArcaError(err) && err.code === "TokenExpired",
+        );
+
+        await waitForCondition(
+          () =>
+            client.getSnapshot().status === "connected" &&
+            client.getSnapshot().reconnectCount === 1,
+          1000,
+          "automatic ticket refresh reconnect completes",
+        );
+        assert.equal(ticketCalls, 2);
+        assert.equal(socketCalls, 2);
+        assert.equal(client.getSnapshot().isReconnecting, false);
+        assert.equal(client.getSnapshot().reconnectAttempt, 0);
+
+        const ok = await client.executeStep({ kind: "createRootText" });
+        assert.equal(ok.changeIdHex, "cc".repeat(32));
+      } finally {
+        client.dispose();
+      }
+    }
+
+    // 2. Bounded TokenExpired loop stops cleanly after maxTokenRefreshAttempts (default 3)
+    {
+      const maxRefresh = 3;
+      let ticketCalls = 0;
+      let socketCalls = 0;
+      const client = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        maxTokenRefreshAttempts: maxRefresh,
+        ticket: async () => {
+          ticketCalls += 1;
+          return `loop.exp.v${ticketCalls}`;
+        },
+        webSocketFactory: (_url, protocols) => {
+          const idx = (socketCalls += 1);
+          const actorHex = idHex(0xd0 + idx);
+          const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              queueMicrotask(() => {
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, actorHex, frame.requestId),
+                );
+                // Immediately send unsolicited TokenExpired on every session -> must stop after maxRefresh
+                if (idx <= maxRefresh + 3) {
+                  queueMicrotask(() =>
+                    s.deliverFrame(
+                      nackFrame(
+                        documentIdHex,
+                        scopeIdHex,
+                        actorHex,
+                        null,
+                        "TokenExpired",
+                        "room ticket has expired",
+                      ),
+                    ),
+                  );
+                }
+              });
+            }
+          });
+          queueMicrotask(() => sock.open());
+          return sock;
+        },
+      });
+      try {
+        await client.connect("ws://mock.token-loop");
+        await waitForCondition(
+          () => client.getSnapshot().status === "failed" || socketCalls > maxRefresh + 2,
+          2000,
+          "bounded TokenExpired refresh terminates cleanly",
+        );
+        assert.equal(client.getSnapshot().status, "failed");
+        assert.equal(client.getSnapshot().isReconnecting, false);
+        assert.equal(client.getSnapshot().reconnectCount, maxRefresh);
+        assert.match(client.getSnapshot().lastError ?? "", /TokenExpired/);
+        assert.equal(ticketCalls, 1 + maxRefresh);
+        assert.equal(socketCalls, 1 + maxRefresh);
+      } finally {
+        client.dispose();
+      }
+    }
+
+    // 3. Static ticket receiving TokenExpired fails terminally without reconnect loop
+    {
+      let socketCalls = 0;
+      const client = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        autoReconnect: true,
+        ticket: "static.expired.ticket",
+        webSocketFactory: (_url, protocols) => {
+          socketCalls += 1;
+          const actorHex = idHex(0xe5);
+          const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              queueMicrotask(() =>
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, actorHex, frame.requestId),
+                ),
+              );
+            } else if (frame.payload.kind === "commandRequest") {
+              queueMicrotask(() =>
+                s.deliverFrame(
+                  nackFrame(
+                    documentIdHex,
+                    scopeIdHex,
+                    actorHex,
+                    frame.requestId,
+                    "TokenExpired",
+                    "room ticket has expired",
+                  ),
+                ),
+              );
+            }
+          });
+          queueMicrotask(() => sock.open());
+          return sock;
+        },
+      });
+      try {
+        await client.connect("ws://mock.static-expired");
+        await assert.rejects(
+          () => client.executeStep({ kind: "createRootText" }),
+          (err: unknown) => isArcaError(err) && err.code === "TokenExpired",
+        );
+        assert.equal(client.getSnapshot().status, "failed");
+        assert.equal(client.getSnapshot().isReconnecting, false);
+        assert.equal(socketCalls, 1);
+      } finally {
+        client.dispose();
+      }
+    }
+
+    // 4. Live arca9-relay with short-TTL JWT ticket expiring mid-session -> automatic refresh & reconnect!
+    const secret = "arcanine-e1-thin-live-refresh-secret-key-at-least-32-bytes";
+    const relay = await startLiveRelayServer(
+      documentIdHex,
+      scopeIdHex,
+      [
+        "--require-auth",
+        "--auth-hs256-secret-env",
+        "ARCANINE_TEST_THIN_E1_SECRET",
+        "--auth-clock-skew-secs",
+        "0",
+      ],
+      { ARCANINE_TEST_THIN_E1_SECRET: secret },
+    );
+    let liveTicketCalls = 0;
+    const liveThin = new ArcaThinClient({
+      documentIdHex,
+      scopeIdHex,
+      ticket: async () => {
+        liveTicketCalls += 1;
+        const nowSec = Math.floor(Date.now() / 1000);
+        return mintTestRoomTicketHs256(secret, {
+          sub: "thin-live-refresh",
+          doc: documentIdHex,
+          scope: scopeIdHex,
+          perms: ["read", "write"],
+          exp: liveTicketCalls === 1 ? nowSec + 1 : nowSec + 300,
+          jti: `thin-e1-${liveTicketCalls}`,
+        });
+      },
+    });
+    try {
+      const openSnap = await liveThin.connect(relay.url);
+      assert.equal(openSnap.status, "connected");
+      assert.equal(openSnap.reconnectCount, 0);
+      assert.equal(liveTicketCalls, 1);
+
+      const textIdHex = (await liveThin.executeStep({ kind: "createRootText" })).created[0]!.idHex;
+      await liveThin.executeStep({
+        kind: "insertText",
+        textIdHex,
+        scalarIndex: 0,
+        text: "before-expiry",
+      });
+
+      // Wait for arca9-relay's proactive TokenExpired Nack -> thin client auto-refreshes & reconnects!
+      await waitForCondition(
+        () =>
+          liveThin.getSnapshot().status === "connected" &&
+          liveThin.getSnapshot().reconnectCount === 1 &&
+          liveTicketCalls === 2,
+        5000,
+        "live thin client auto-reconnected with refreshed JWT on TokenExpired",
+      );
+      assert.equal(liveThin.getSnapshot().isReconnecting, false);
+      assert.equal(liveThin.getSnapshot().reconnectAttempt, 0);
+      assert.equal((await liveThin.readText(textIdHex)).visible, "before-expiry");
+      await liveThin.executeStep({
+        kind: "insertText",
+        textIdHex,
+        scalarIndex: 13,
+        text: "-refreshed",
+      });
+      assert.equal((await liveThin.readText(textIdHex)).visible, "before-expiry-refreshed");
+
+      // Static short-TTL ticket on live arca9-relay fails terminally without reconnect loop
+      let staticLiveSockets = 0;
+      const staticShortJwt = mintTestRoomTicketHs256(secret, {
+        sub: "thin-live-static-exp",
+        doc: documentIdHex,
+        scope: scopeIdHex,
+        perms: ["read", "write"],
+        exp: Math.floor(Date.now() / 1000) + 1,
+      });
+      const staticLiveThin = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        autoReconnect: true,
+        ticket: staticShortJwt,
+        webSocketFactory: (url, protocols) => {
+          staticLiveSockets += 1;
+          return defaultWebSocketFactory(url, protocols);
+        },
+      });
+      try {
+        await staticLiveThin.connect(relay.url);
+        await waitForCondition(
+          () => staticLiveThin.getSnapshot().status === "failed",
+          5000,
+          "live static short-TTL thin client fails terminally on TokenExpired",
+        );
+        assert.match(staticLiveThin.getSnapshot().lastError ?? "", /TokenExpired/);
+        assert.equal(staticLiveThin.getSnapshot().isReconnecting, false);
+        assert.equal(staticLiveSockets, 1);
+      } finally {
+        staticLiveThin.dispose();
+      }
+    } finally {
+      liveThin.dispose();
+      await relay.close();
+    }
+  });
+
+  test("E1.2c: ArcaThinClient.refreshAndReconnect() proactively rotates ticket, rejects in-flight requests cleanly, and increments reconnectCount", async () => {
+    const documentIdHex = idHex(0xd5);
+    const scopeIdHex = idHex(0xd6);
+    let ticketCalls = 0;
+    const seenProtocols: string[][] = [];
+    const seenCommandSockets: number[] = [];
+    let socketIndex = 0;
+
+    const client = new ArcaThinClient({
+      documentIdHex,
+      scopeIdHex,
+      ticket: async () => {
+        ticketCalls += 1;
+        return `proactive.jwt.v${ticketCalls}`;
+      },
+      webSocketFactory: (_url, protocols) => {
+        const idx = (socketIndex += 1);
+        seenProtocols.push(protocols ? [...protocols] : []);
+        const actorHex = idHex(0x90 + idx);
+        const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+          if (frame.payload.kind === "clientOpen") {
+            queueMicrotask(() =>
+              s.deliverFrame(
+                serverOpenFrame(documentIdHex, scopeIdHex, actorHex, frame.requestId),
+              ),
+            );
+          } else if (frame.payload.kind === "commandRequest") {
+            seenCommandSockets.push(idx);
+            if (idx >= 2) {
+              queueMicrotask(() =>
+                s.deliverFrame({
+                  protocolVersion: WIRE_PROTOCOL_VERSION,
+                  frameType: ArcaWireFrameType.CommandResponse,
+                  sessionIdHex: actorHex,
+                  documentIdHex,
+                  scopeIdHex,
+                  requestId: frame.requestId,
+                  payload: {
+                    kind: "commandResponse",
+                    changeIdHex: "ee".repeat(32),
+                    stateHashHex: "ff".repeat(32),
+                    patchesBytes: encodeCborValue(Cbor.array([])),
+                    createdBytes: encodeCborValue(Cbor.array([])),
+                    canUndo: true,
+                    canRedo: false,
+                  },
+                  checksum: null,
+                }),
+              );
+            }
+          }
+        });
+        queueMicrotask(() => sock.open());
+        return sock;
+      },
+    });
+
+    try {
+      // Calling refreshAndReconnect before connect() rejects with InvalidState
+      await assert.rejects(
+        () => client.refreshAndReconnect(),
+        (err: unknown) => isArcaError(err) && err.code === "InvalidState",
+      );
+
+      const s0 = await client.connect("ws://mock.proactive");
+      assert.equal(s0.reconnectCount, 0);
+      assert.equal(ticketCalls, 1);
+
+      // Start an in-flight command, then call refreshAndReconnect()
+      const inFlightCmd = client.executeStep({ kind: "createRootText" });
+      const refreshOpts: ClientThinRefreshOptions = {};
+      const s1 = await client.refreshAndReconnect(refreshOpts);
+
+      await assert.rejects(
+        inFlightCmd,
+        (err: unknown) => isArcaError(err) && err.code === "Disconnected",
+      );
+      assert.equal(s1.status, "connected");
+      assert.equal(s1.reconnectCount, 1);
+      assert.equal(s1.isReconnecting, false);
+      assert.equal(s1.reconnectAttempt, 0);
+      assert.equal(ticketCalls, 2);
+      assert.deepEqual(seenProtocols[1], [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}proactive.jwt.v2`,
+      ]);
+      // In-flight command from socket 1 was NOT re-sent on socket 2
+      assert.deepEqual(seenCommandSockets, [1]);
+
+      // Override ticket provider on refreshAndReconnect
+      const s2 = await client.refreshAndReconnect({
+        ticket: "override.jwt.v99",
+      });
+      assert.equal(s2.status, "connected");
+      assert.equal(s2.reconnectCount, 2);
+      assert.deepEqual(seenProtocols[2], [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}override.jwt.v99`,
+      ]);
+      const ok = await client.executeStep({ kind: "createRootText" });
+      assert.equal(ok.changeIdHex, "ee".repeat(32));
+    } finally {
+      client.dispose();
+    }
+  });
+
+  test("E1.2d: disconnect()/dispose() cancel pending reconnect timers cleanly, and Forbidden/DocumentSealed never loop-reconnect", async () => {
+    const documentIdHex = idHex(0xd7);
+    const scopeIdHex = idHex(0xd8);
+
+    // 1. disconnect() cancels pending reconnect timer and ignores stale callback
+    {
+      const manual = makeManualScheduler();
+      let socketCalls = 0;
+      let firstSock!: MockReconnectWebSocket;
+      const client = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        autoReconnect: true,
+        reconnectBaseDelayMs: 100,
+        retryScheduler: manual.scheduler,
+        webSocketFactory: (_url, protocols) => {
+          socketCalls += 1;
+          const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              queueMicrotask(() =>
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, idHex(0x81), frame.requestId),
+                ),
+              );
+            }
+          });
+          if (socketCalls === 1) {
+            firstSock = sock;
+          }
+          queueMicrotask(() => sock.open());
+          return sock;
+        },
+      });
+      await client.connect("ws://mock.cancel-disconnect");
+      firstSock.close();
+      assert.equal(manual.pendingCount(), 1);
+      assert.equal(client.getSnapshot().isReconnecting, true);
+
+      client.disconnect();
+      assert.equal(manual.pendingCount(), 0);
+      assert.equal(manual.cancelCount(), 1);
+      assert.equal(client.getSnapshot().status, "disconnected");
+      assert.equal(client.getSnapshot().isReconnecting, false);
+      assert.equal(client.getSnapshot().reconnectAttempt, 0);
+
+      // Even if a misbehaving scheduler fired the cancelled callback, no socket opens
+      manual.forceFireLast();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(socketCalls, 1);
+      assert.equal(client.getSnapshot().status, "disconnected");
+    }
+
+    // 2. dispose() cancels pending reconnect timer and clears listeners
+    {
+      const manual = makeManualScheduler();
+      let firstSock!: MockReconnectWebSocket;
+      const client = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        autoReconnect: true,
+        retryScheduler: manual.scheduler,
+        webSocketFactory: (_url, protocols) => {
+          const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              queueMicrotask(() =>
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, idHex(0x82), frame.requestId),
+                ),
+              );
+            }
+          });
+          firstSock = sock;
+          queueMicrotask(() => sock.open());
+          return sock;
+        },
+      });
+      let notifyCount = 0;
+      client.subscribe(() => {
+        notifyCount += 1;
+      });
+      await client.connect("ws://mock.cancel-dispose");
+      firstSock.close();
+      assert.equal(manual.pendingCount(), 1);
+      client.dispose();
+      assert.equal(manual.pendingCount(), 0);
+      assert.equal(manual.cancelCount(), 1);
+      const countAfterDispose = notifyCount;
+      client.disconnect();
+      assert.equal(notifyCount, countAfterDispose, "dispose() cleared state listeners");
+    }
+
+    // 3. Forbidden during reconnect handshake is terminal -> zero further retries!
+    {
+      const manual = makeManualScheduler();
+      let socketCalls = 0;
+      let firstSock!: MockReconnectWebSocket;
+      const client = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        autoReconnect: true,
+        retryScheduler: manual.scheduler,
+        webSocketFactory: (_url, protocols) => {
+          const idx = (socketCalls += 1);
+          const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              if (idx === 1) {
+                queueMicrotask(() =>
+                  s.deliverFrame(
+                    serverOpenFrame(documentIdHex, scopeIdHex, idHex(0x83), frame.requestId),
+                  ),
+                );
+              } else {
+                queueMicrotask(() =>
+                  s.deliverFrame(
+                    nackFrame(
+                      documentIdHex,
+                      scopeIdHex,
+                      "0".repeat(32),
+                      frame.requestId,
+                      "Forbidden",
+                      "room access revoked",
+                    ),
+                  ),
+                );
+              }
+            }
+          });
+          if (idx === 1) {
+            firstSock = sock;
+          }
+          queueMicrotask(() => sock.open());
+          return sock;
+        },
+      });
+      try {
+        await client.connect("ws://mock.forbidden");
+        firstSock.close();
+        assert.equal(manual.pendingCount(), 1);
+        assert.equal(manual.flushNext(), true);
+        await waitForCondition(
+          () => client.getSnapshot().status === "failed",
+          1000,
+          "Forbidden transitions to failed without re-scheduling",
+        );
+        assert.equal(client.getSnapshot().isReconnecting, false);
+        assert.equal(manual.pendingCount(), 0);
+        assert.equal(socketCalls, 2);
+      } finally {
+        client.dispose();
+      }
+    }
+
+    // 4. DocumentSealed during reconnect handshake is terminal and preserves lineage -> zero further retries!
+    {
+      const manual = makeManualScheduler();
+      let socketCalls = 0;
+      let firstSock!: MockReconnectWebSocket;
+      const succDoc = idHex(0x71);
+      const succScope = idHex(0x72);
+      const sealedHash = "99".repeat(32);
+      const client = new ArcaThinClient({
+        documentIdHex,
+        scopeIdHex,
+        autoReconnect: true,
+        retryScheduler: manual.scheduler,
+        webSocketFactory: (_url, protocols) => {
+          const idx = (socketCalls += 1);
+          const sock = new MockReconnectWebSocket(protocols, (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              if (idx === 1) {
+                queueMicrotask(() =>
+                  s.deliverFrame(
+                    serverOpenFrame(documentIdHex, scopeIdHex, idHex(0x84), frame.requestId),
+                  ),
+                );
+              } else {
+                queueMicrotask(() =>
+                  s.deliverFrame(
+                    nackFrame(
+                      documentIdHex,
+                      scopeIdHex,
+                      "0".repeat(32),
+                      frame.requestId,
+                      "DocumentSealed",
+                      `successor_document_id=${succDoc};successor_scope_id=${succScope};sealed_state_hash=${sealedHash}`,
+                    ),
+                  ),
+                );
+              }
+            }
+          });
+          if (idx === 1) {
+            firstSock = sock;
+          }
+          queueMicrotask(() => sock.open());
+          return sock;
+        },
+      });
+      try {
+        await client.connect("ws://mock.sealed");
+        firstSock.close();
+        assert.equal(manual.flushNext(), true);
+        await waitForCondition(
+          () => client.getSnapshot().status === "failed",
+          1000,
+          "DocumentSealed transitions to failed without re-scheduling",
+        );
+        assert.equal(client.getSnapshot().isReconnecting, false);
+        assert.equal(manual.pendingCount(), 0);
+        assert.equal(socketCalls, 2);
+        assert.equal(
+          client.getSnapshot().lineage?.seal?.successorDocumentIdHex,
+          succDoc,
+        );
+      } finally {
+        client.dispose();
+      }
+    }
   });
 });

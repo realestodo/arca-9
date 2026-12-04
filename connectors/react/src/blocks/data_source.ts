@@ -1,18 +1,31 @@
 import {
+  Cbor,
   encodeHostStep,
+  encodeHostTransaction,
+  type BlockRef,
   type CborValue,
   type CommentView,
   type ComponentLifecycleView,
   type ComponentView,
+  type CreatedIdentity,
   type FieldView,
   type HostStepCommand,
+  type InlineKind,
   type InlineView,
+  type MarkBoundaryMode,
   type MarkRangeView,
   type Patch,
   type PlacementTarget,
+  type RegistryKey,
   type TextView,
 } from "@arca9/collab/client";
 
+import {
+  createArcaSerialQueue,
+  createHostBackedBlockOps,
+  type ArcaAtomicTxSession,
+  type ArcaSerialQueue,
+} from "./data_source_ops";
 import {
   computeFlatListOrdinals,
   computeFootnoteIndex,
@@ -22,10 +35,47 @@ import {
   orderedTraversalSlotNames,
 } from "./derivations";
 import {
+  blockTypeIdForSpec,
+  computeMoveByDeltaNeighbors,
+  countUnicodeScalars,
+  inheritedSplitFields,
+  initialFieldsForBlockSpec,
+  isArcaMarkActiveAcrossRange,
+  isTableRowHeader,
+  resolveArcaPlacement,
+  textPolicyForBlockType,
+  withCellAttributeHeader,
+  type ArcaBlockCreateSpec,
+  type ArcaBlockPlacement,
+  type ArcaColumnResult,
+  type ArcaConvertBlockResult,
+  type ArcaCreatedBlockResult,
+  type ArcaDeleteBlockResult,
+  type ArcaMergeBlockResult,
+  type ArcaPendingMarkOp,
+  type ArcaSplitBlockOptions,
+  type ArcaSplitBlockResult,
+  type ArcaTableColumnResult,
+  type ArcaTableRowResult,
+} from "./editor_commands";
+import {
+  applyInMemoryClearMark,
+  applyInMemorySetMark,
+  concatInMemoryTextSnapshots,
+  makeInMemoryHeaderAttr,
+  sliceInMemoryTextSnapshot,
+  spliceInMemoryText,
+} from "./in_memory_ops";
+import {
   blockSnapshotFromComponentView,
+  getBlockSlotChildren,
   normalizeArcaHexId,
+  readBlockIntField,
+  readBlockMapField,
   readBlockOwnedTextId,
+  readBlockPrimaryOwnedTextId,
   readBlockReferenceField,
+  readBlockStringField,
   textSnapshotFromTextView,
   type ArcaBlockChartProjection,
   type ArcaBlockNodeSnapshot,
@@ -90,6 +140,80 @@ export interface ArcaBlockDataSource {
     deleteLenUtf16: number,
     insertedText: string,
   ): Promise<void>;
+  replaceTextUtf16RangeWithMarks(
+    textId: string,
+    startUtf16: number,
+    deleteLenUtf16: number,
+    insertedText: string,
+    markOps: readonly ArcaPendingMarkOp[],
+  ): Promise<void>;
+
+  setTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value: CborValue | boolean | string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<void>;
+  clearTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<void>;
+  toggleTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value?: CborValue | boolean | string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<boolean>;
+  insertTextInline(
+    textId: string,
+    scalarIndex: number,
+    inlineKind: InlineKind,
+    value: CborValue,
+    replaceEndScalar?: number,
+  ): Promise<void>;
+
+  createBlock(
+    spec: ArcaBlockCreateSpec,
+    placement?: ArcaBlockPlacement,
+  ): Promise<ArcaCreatedBlockResult>;
+  splitBlock(
+    blockId: string,
+    splitUtf16Offset: number,
+    options?: ArcaSplitBlockOptions,
+  ): Promise<ArcaSplitBlockResult>;
+  mergeWithPreviousBlock(blockId: string): Promise<ArcaMergeBlockResult>;
+  convertBlock(
+    blockId: string,
+    targetSpec: ArcaBlockCreateSpec,
+  ): Promise<ArcaConvertBlockResult>;
+  moveBlock(
+    blockId: string,
+    target: PlacementTarget,
+    before: BlockRef,
+    after: BlockRef,
+  ): Promise<void>;
+  moveBlockByDelta(blockId: string, delta: -1 | 1): Promise<boolean>;
+  deleteBlock(blockId: string): Promise<ArcaDeleteBlockResult>;
+  indentBlock(blockId: string, delta: -1 | 1): Promise<number>;
+
+  addTableRow(tableId: string, afterRowId?: string): Promise<ArcaTableRowResult>;
+  deleteTableRow(tableId: string, rowId: string): Promise<void>;
+  addTableColumn(
+    tableId: string,
+    afterColumnId?: string,
+  ): Promise<ArcaTableColumnResult>;
+  deleteTableColumn(tableId: string, columnId: string): Promise<void>;
+  toggleTableHeaderRow(tableId: string, rowId: string): Promise<boolean>;
+  addColumn(groupId: string, afterColumnId?: string): Promise<ArcaColumnResult>;
+  deleteColumn(groupId: string, columnId: string): Promise<void>;
+
   undo(): Promise<void>;
   redo(): Promise<void>;
   closeUndoGroup(): Promise<void>;
@@ -123,7 +247,18 @@ export interface ArcaEmbeddedStoreLike {
   readText(textIdHex: string): TextView;
   readCommentIds(): readonly string[];
   readComment(commentIdHex: string): CommentView;
-  transactHostCommand(undoable: boolean, command: Uint8Array): unknown;
+  registryKeys?(): readonly RegistryKey[];
+  beginTransaction?(undoable?: boolean): bigint;
+  executeHostCommand?(
+    txHandle: number | bigint,
+    command: Uint8Array,
+  ): { readonly created: readonly CreatedIdentity[] };
+  commitTransaction?(txHandle: number | bigint): unknown;
+  abortTransaction?(txHandle: number | bigint): void;
+  transactHostCommand(
+    undoable: boolean,
+    command: Uint8Array,
+  ): { readonly created?: readonly CreatedIdentity[] } | unknown;
   replaceUtf16Range(
     textIdHex: string,
     startUtf16: number,
@@ -142,12 +277,25 @@ export interface ArcaThinSnapshotLike {
   readonly status: string;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
+  readonly reconnectCount?: number;
+  readonly registryKeys?: readonly RegistryKey[];
 }
 
 /** Structural thin patch-event interface satisfied by `ArcaThinPatchEvent`. */
 export interface ArcaThinPatchEventLike {
   readonly patches: readonly Patch[];
   readonly resynchronize?: boolean;
+}
+
+/** Structural command options satisfied by `ArcaThinCommandOptions`. */
+export interface ArcaThinCommandOptionsLike {
+  readonly undoable?: boolean;
+  readonly undoGroup?: string | null;
+}
+
+/** Structural command outcome satisfied by `ArcaThinCommandOutcome`. */
+export interface ArcaThinCommandOutcomeLike {
+  readonly created?: readonly CreatedIdentity[];
 }
 
 /**
@@ -163,8 +311,15 @@ export interface ArcaThinStoreLike {
   readText(textIdHex: string): Promise<TextView>;
   readCommentIds(): Promise<readonly string[]>;
   readComment(commentIdHex: string): Promise<CommentView>;
-  executeStep(step: HostStepCommand): Promise<unknown>;
-  executeTransaction?(steps: readonly HostStepCommand[]): Promise<unknown>;
+  readRegistryKeys?(): Promise<readonly RegistryKey[]>;
+  executeStep(
+    step: HostStepCommand,
+    options?: ArcaThinCommandOptionsLike,
+  ): Promise<ArcaThinCommandOutcomeLike | unknown>;
+  executeTransaction?(
+    steps: readonly HostStepCommand[],
+    options?: ArcaThinCommandOptionsLike,
+  ): Promise<ArcaThinCommandOutcomeLike | unknown>;
   undo(): Promise<unknown>;
   redo(): Promise<unknown>;
   closeUndoGroup(): Promise<unknown>;
@@ -1025,6 +1180,8 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
   public readonly canEditInline: boolean;
   private readonly store: ArcaEmbeddedStoreLike;
   private readonly cache = new GranularBlockCache();
+  private readonly enqueueOp: ArcaSerialQueue = createArcaSerialQueue();
+  private readonly ops: ReturnType<typeof createHostBackedBlockOps>;
   private unsubPatches: (() => void) | null = null;
   private unsubState: (() => void) | null = null;
   private lastHandledPatchRevision: number | null = null;
@@ -1037,10 +1194,118 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
   ) {
     this.store = store;
     this.canEditInline = options?.canEditInline ?? true;
+    this.ops = createHostBackedBlockOps({
+      getRootChildren: () => this.cache.rootChildren,
+      getBlock: (id) => this.cache.getBlock(id),
+      getSlotChildren: (parentId, slot) => this.cache.getSlotChildren(parentId, slot),
+      getText: (tid) => this.cache.getText(tid),
+      getRegistryKeys: async () => this.store.registryKeys?.() ?? [],
+      runAtomic: async (fn) => this.runAtomicTransaction(fn),
+      enqueueOp: this.enqueueOp,
+    });
     this.fullSync(false);
     if (options?.autoAttach ?? true) {
       this.attach();
     }
+  }
+
+  private async runAtomicTransaction<T>(
+    fn: (tx: ArcaAtomicTxSession) => Promise<T>,
+  ): Promise<T> {
+    if (
+      typeof this.store.beginTransaction === "function" &&
+      typeof this.store.executeHostCommand === "function" &&
+      typeof this.store.commitTransaction === "function"
+    ) {
+      const txHandle = this.store.beginTransaction(true);
+      let stepCount = 0;
+      try {
+        const result = await fn({
+          step: async (cmd) => {
+            const res = this.store.executeHostCommand!(
+              txHandle,
+              encodeHostStep(cmd),
+            );
+            stepCount += 1;
+            return res?.created ?? [];
+          },
+          steps: async (cmds) => {
+            const allCreated: CreatedIdentity[] = [];
+            for (const cmd of cmds) {
+              const res = this.store.executeHostCommand!(
+                txHandle,
+                encodeHostStep(cmd),
+              );
+              stepCount += 1;
+              if (res?.created) {
+                allCreated.push(...res.created);
+              }
+            }
+            return allCreated;
+          },
+        });
+        if (stepCount === 0) {
+          this.store.abortTransaction?.(txHandle);
+        } else {
+          this.store.commitTransaction(txHandle);
+        }
+        return result;
+      } catch (error) {
+        try {
+          this.store.abortTransaction?.(txHandle);
+        } catch {
+          // Ignore secondary abort failure
+        }
+        throw error;
+      }
+    }
+
+    // Fallback when store does not expose executeHostCommand:
+    // Creating steps run with undoable:false to obtain runtime-derived IDs without
+    // pushing extra undo entries; all mutating steps buffer into ONE atomic undoable
+    // encodeHostTransaction batch so 1 undo() reverts the entire operation cleanly.
+    const buffered: HostStepCommand[] = [];
+    const createdOnly: CreatedIdentity[] = [];
+    const result = await fn({
+      step: async (cmd) => {
+        if (cmd.kind === "createComponent" || cmd.kind === "createRootText") {
+          const res = this.store.transactHostCommand(
+            false,
+            encodeHostStep(cmd),
+          ) as { readonly created?: readonly CreatedIdentity[] } | undefined;
+          const list = res?.created ?? [];
+          createdOnly.push(...list);
+          return list;
+        }
+        buffered.push(cmd);
+        return [];
+      },
+      steps: async (cmds) => {
+        const list: CreatedIdentity[] = [];
+        for (const cmd of cmds) {
+          if (cmd.kind === "createComponent" || cmd.kind === "createRootText") {
+            const res = this.store.transactHostCommand(
+              false,
+              encodeHostStep(cmd),
+            ) as { readonly created?: readonly CreatedIdentity[] } | undefined;
+            if (res?.created) {
+              list.push(...res.created);
+              createdOnly.push(...res.created);
+            }
+          } else {
+            buffered.push(cmd);
+          }
+        }
+        return list;
+      },
+    });
+    if (buffered.length === 1) {
+      this.store.transactHostCommand(true, encodeHostStep(buffered[0]!));
+    } else if (buffered.length > 1) {
+      this.store.transactHostCommand(true, encodeHostTransaction(buffered));
+    }
+    void createdOnly;
+    return result;
   }
 
   /**
@@ -1174,46 +1439,227 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
   subscribeComments = (textId: string, listener: () => void): ArcaUnsubscribe =>
     this.cache.subscribeComments(textId, listener);
 
-  async setBlockField(
+  setBlockField(
     componentId: string,
     field: string,
     key: string | null,
     value: CborValue | null,
   ): Promise<void> {
-    const stepBytes = encodeHostStep({
-      kind: "setField",
-      componentIdHex: normalizeArcaHexId(componentId),
-      field,
-      key,
-      value: value !== null ? { kind: "set", value } : { kind: "clear" },
+    return this.enqueueOp(() => {
+      const stepBytes = encodeHostStep({
+        kind: "setField",
+        componentIdHex: normalizeArcaHexId(componentId),
+        field,
+        key,
+        value: value !== null ? { kind: "set", value } : { kind: "clear" },
+      });
+      this.store.transactHostCommand(true, stepBytes);
     });
-    this.store.transactHostCommand(true, stepBytes);
   }
 
-  async replaceTextUtf16Range(
+  replaceTextUtf16Range(
     textId: string,
     startUtf16: number,
     deleteLenUtf16: number,
     insertedText: string,
   ): Promise<void> {
-    this.store.replaceUtf16Range(
-      normalizeArcaHexId(textId),
+    return this.enqueueOp(() => {
+      this.store.replaceUtf16Range(
+        normalizeArcaHexId(textId),
+        startUtf16,
+        deleteLenUtf16,
+        insertedText,
+      );
+    });
+  }
+
+  async replaceTextUtf16RangeWithMarks(
+    textId: string,
+    startUtf16: number,
+    deleteLenUtf16: number,
+    insertedText: string,
+    markOps: readonly ArcaPendingMarkOp[],
+  ): Promise<void> {
+    if (markOps.length === 0) {
+      await this.replaceTextUtf16Range(
+        textId,
+        startUtf16,
+        deleteLenUtf16,
+        insertedText,
+      );
+      return;
+    }
+    await this.ops.replaceTextUtf16RangeWithMarks(
+      textId,
       startUtf16,
       deleteLenUtf16,
       insertedText,
+      markOps,
     );
   }
 
-  async undo(): Promise<void> {
-    this.store.undoSession();
+  setTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value: CborValue | boolean | string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<void> {
+    return this.ops.setTextMark(
+      textId,
+      startScalar,
+      endScalar,
+      key,
+      value,
+      boundaryMode,
+    );
   }
 
-  async redo(): Promise<void> {
-    this.store.redoSession();
+  clearTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<void> {
+    return this.ops.clearTextMark(
+      textId,
+      startScalar,
+      endScalar,
+      key,
+      boundaryMode,
+    );
   }
 
-  async closeUndoGroup(): Promise<void> {
-    this.store.closeUndoGroup();
+  toggleTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value?: CborValue | boolean | string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<boolean> {
+    return this.ops.toggleTextMark(
+      textId,
+      startScalar,
+      endScalar,
+      key,
+      value,
+      boundaryMode,
+    );
+  }
+
+  insertTextInline(
+    textId: string,
+    scalarIndex: number,
+    inlineKind: InlineKind,
+    value: CborValue,
+    replaceEndScalar?: number,
+  ): Promise<void> {
+    return this.ops.insertTextInline(
+      textId,
+      scalarIndex,
+      inlineKind,
+      value,
+      replaceEndScalar,
+    );
+  }
+
+  createBlock(
+    spec: ArcaBlockCreateSpec,
+    placement?: ArcaBlockPlacement,
+  ): Promise<ArcaCreatedBlockResult> {
+    return this.ops.createBlock(spec, placement);
+  }
+
+  splitBlock(
+    blockId: string,
+    splitUtf16Offset: number,
+    options?: ArcaSplitBlockOptions,
+  ): Promise<ArcaSplitBlockResult> {
+    return this.ops.splitBlock(blockId, splitUtf16Offset, options);
+  }
+
+  mergeWithPreviousBlock(blockId: string): Promise<ArcaMergeBlockResult> {
+    return this.ops.mergeWithPreviousBlock(blockId);
+  }
+
+  convertBlock(
+    blockId: string,
+    targetSpec: ArcaBlockCreateSpec,
+  ): Promise<ArcaConvertBlockResult> {
+    return this.ops.convertBlock(blockId, targetSpec);
+  }
+
+  moveBlock(
+    blockId: string,
+    target: PlacementTarget,
+    before: BlockRef,
+    after: BlockRef,
+  ): Promise<void> {
+    return this.ops.moveBlock(blockId, target, before, after);
+  }
+
+  moveBlockByDelta(blockId: string, delta: -1 | 1): Promise<boolean> {
+    return this.ops.moveBlockByDelta(blockId, delta);
+  }
+
+  deleteBlock(blockId: string): Promise<ArcaDeleteBlockResult> {
+    return this.ops.deleteBlock(blockId);
+  }
+
+  indentBlock(blockId: string, delta: -1 | 1): Promise<number> {
+    return this.ops.indentBlock(blockId, delta);
+  }
+
+  addTableRow(tableId: string, afterRowId?: string): Promise<ArcaTableRowResult> {
+    return this.ops.addTableRow(tableId, afterRowId);
+  }
+
+  deleteTableRow(tableId: string, rowId: string): Promise<void> {
+    return this.ops.deleteTableRow(tableId, rowId);
+  }
+
+  addTableColumn(
+    tableId: string,
+    afterColumnId?: string,
+  ): Promise<ArcaTableColumnResult> {
+    return this.ops.addTableColumn(tableId, afterColumnId);
+  }
+
+  deleteTableColumn(tableId: string, columnId: string): Promise<void> {
+    return this.ops.deleteTableColumn(tableId, columnId);
+  }
+
+  toggleTableHeaderRow(tableId: string, rowId: string): Promise<boolean> {
+    return this.ops.toggleTableHeaderRow(tableId, rowId);
+  }
+
+  addColumn(groupId: string, afterColumnId?: string): Promise<ArcaColumnResult> {
+    return this.ops.addColumn(groupId, afterColumnId);
+  }
+
+  deleteColumn(groupId: string, columnId: string): Promise<void> {
+    return this.ops.deleteColumn(groupId, columnId);
+  }
+
+  undo(): Promise<void> {
+    return this.enqueueOp(() => {
+      this.store.undoSession();
+    });
+  }
+
+  redo(): Promise<void> {
+    return this.enqueueOp(() => {
+      this.store.redoSession();
+    });
+  }
+
+  closeUndoGroup(): Promise<void> {
+    return this.enqueueOp(() => {
+      this.store.closeUndoGroup();
+    });
   }
 
   dispose(): void {
@@ -1619,11 +2065,15 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
   private readonly store: ArcaThinStoreLike;
   private readonly autoHydrateOnConnect: boolean;
   private readonly cache = new GranularBlockCache();
+  private readonly ops: ReturnType<typeof createHostBackedBlockOps>;
   private unsubPatches: (() => void) | null = null;
   private unsubState: (() => void) | null = null;
   private lastStatus: string;
+  private lastReconnectCount: number;
+  private undoGroupSeq = 0;
   private hydrateGeneration = 0;
   private workQueue: Promise<void> = Promise.resolve();
+  private readonly enqueueOp: ArcaSerialQueue = createArcaSerialQueue();
   private attached = false;
   private disposed = false;
 
@@ -1634,9 +2084,108 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
     this.store = store;
     this.canEditInline = options?.canEditInline ?? true;
     this.autoHydrateOnConnect = options?.autoHydrateOnConnect ?? true;
-    this.lastStatus = store.getSnapshot().status;
+    const initSnap = store.getSnapshot();
+    this.lastStatus = initSnap.status;
+    this.lastReconnectCount = initSnap.reconnectCount ?? 0;
+    this.ops = createHostBackedBlockOps({
+      getRootChildren: () => this.cache.rootChildren,
+      getBlock: (id) => this.cache.getBlock(id),
+      getSlotChildren: (parentId, slot) => this.cache.getSlotChildren(parentId, slot),
+      getText: (tid) => this.cache.getText(tid),
+      getRegistryKeys: async () => {
+        const cached = this.store.getSnapshot().registryKeys;
+        if (cached && cached.length > 0) {
+          return cached;
+        }
+        return (await this.store.readRegistryKeys?.()) ?? [];
+      },
+      runAtomic: async (fn) => this.runAtomicThinGroup(fn),
+      enqueueOp: this.enqueueOp,
+      afterMutate: async () => {
+        await this.enqueueWork(async () => {});
+      },
+    });
     if (options?.autoAttach ?? true) {
       this.attach({ hydrateIfConnected: false });
+    }
+  }
+
+  private async runAtomicThinGroup<T>(
+    fn: (tx: ArcaAtomicTxSession) => Promise<T>,
+  ): Promise<T> {
+    const undoGroup = `arca-thin-op-${++this.undoGroupSeq}-${Date.now()}`;
+    const opts: ArcaThinCommandOptionsLike = { undoable: true, undoGroup };
+    await this.store.closeUndoGroup();
+    const buffered: HostStepCommand[] = [];
+
+    const flushBuffered = async (): Promise<readonly CreatedIdentity[]> => {
+      if (buffered.length === 0) {
+        return [];
+      }
+      const batch = buffered.splice(0, buffered.length);
+      if (batch.length === 1) {
+        const res = (await this.store.executeStep(batch[0]!, opts)) as
+          | ArcaThinCommandOutcomeLike
+          | undefined;
+        return res?.created ?? [];
+      }
+      if (this.store.executeTransaction) {
+        const res = (await this.store.executeTransaction(batch, opts)) as
+          | ArcaThinCommandOutcomeLike
+          | undefined;
+        return res?.created ?? [];
+      }
+      const created: CreatedIdentity[] = [];
+      for (const s of batch) {
+        const res = (await this.store.executeStep(s, opts)) as
+          | ArcaThinCommandOutcomeLike
+          | undefined;
+        if (res?.created) {
+          created.push(...res.created);
+        }
+      }
+      return created;
+    };
+
+    try {
+      const result = await fn({
+        step: async (cmd) => {
+          if (cmd.kind === "createComponent" || cmd.kind === "createRootText") {
+            await flushBuffered();
+            const res = (await this.store.executeStep(cmd, opts)) as
+              | ArcaThinCommandOutcomeLike
+              | undefined;
+            return res?.created ?? [];
+          }
+          buffered.push(cmd);
+          return [];
+        },
+        steps: async (cmds) => {
+          const created: CreatedIdentity[] = [];
+          for (const cmd of cmds) {
+            if (cmd.kind === "createComponent" || cmd.kind === "createRootText") {
+              await flushBuffered();
+              const res = (await this.store.executeStep(cmd, opts)) as
+                | ArcaThinCommandOutcomeLike
+                | undefined;
+              if (res?.created) {
+                created.push(...res.created);
+              }
+            } else {
+              buffered.push(cmd);
+            }
+          }
+          return created;
+        },
+      });
+      await flushBuffered();
+      return result;
+    } finally {
+      try {
+        await this.store.closeUndoGroup();
+      } catch {
+        // Ignore closeUndoGroup errors if disconnected
+      }
     }
   }
 
@@ -1649,7 +2198,9 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
       return;
     }
     this.attached = true;
-    this.lastStatus = this.store.getSnapshot().status;
+    const curSnap = this.store.getSnapshot();
+    this.lastStatus = curSnap.status;
+    this.lastReconnectCount = curSnap.reconnectCount ?? 0;
 
     this.unsubPatches = this.store.subscribePatches((event) => {
       if (this.disposed || !this.attached) {
@@ -1662,11 +2213,16 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
       if (this.disposed || !this.attached) {
         return;
       }
-      const nextStatus = this.store.getSnapshot().status;
+      const snap = this.store.getSnapshot();
+      const nextStatus = snap.status;
+      const nextReconnectCount = snap.reconnectCount ?? 0;
       const becameConnected =
         this.lastStatus !== "connected" && nextStatus === "connected";
+      const reconnected =
+        nextStatus === "connected" && nextReconnectCount > this.lastReconnectCount;
       this.lastStatus = nextStatus;
-      if (this.autoHydrateOnConnect && becameConnected) {
+      this.lastReconnectCount = nextReconnectCount;
+      if (this.autoHydrateOnConnect && (becameConnected || reconnected)) {
         void this.hydrate().catch(() => {});
       }
     });
@@ -1948,80 +2504,263 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
     this.cache.flush(notify);
   }
 
-  async setBlockField(
+  setBlockField(
     componentId: string,
     field: string,
     key: string | null,
     value: CborValue | null,
   ): Promise<void> {
-    const cid = normalizeArcaHexId(componentId);
-    await this.store.executeStep({
-      kind: "setField",
-      componentIdHex: cid,
-      field,
-      key,
-      value: value !== null ? { kind: "set", value } : { kind: "clear" },
+    return this.enqueueOp(async () => {
+      const cid = normalizeArcaHexId(componentId);
+      await this.store.executeStep({
+        kind: "setField",
+        componentIdHex: cid,
+        field,
+        key,
+        value: value !== null ? { kind: "set", value } : { kind: "clear" },
+      });
+      if (this.disposed) {
+        return;
+      }
+      await this.refreshComponent(cid);
     });
-    if (this.disposed) {
-      return;
-    }
-    await this.refreshComponent(cid);
   }
 
-  async replaceTextUtf16Range(
+  replaceTextUtf16Range(
     textId: string,
     startUtf16: number,
     deleteLenUtf16: number,
     insertedText: string,
   ): Promise<void> {
-    const tid = normalizeArcaHexId(textId);
-    const current = this.cache.getText(tid)?.visibleText ?? "";
-    const startScalar = utf16OffsetToScalarIndex(current, startUtf16);
-    const endScalar = utf16OffsetToScalarIndex(current, startUtf16 + deleteLenUtf16);
+    return this.enqueueOp(async () => {
+      const tid = normalizeArcaHexId(textId);
+      const current = this.cache.getText(tid)?.visibleText ?? "";
+      const startScalar = utf16OffsetToScalarIndex(current, startUtf16);
+      const endScalar = utf16OffsetToScalarIndex(current, startUtf16 + deleteLenUtf16);
 
-    const steps: HostStepCommand[] = [];
-    if (endScalar > startScalar) {
-      steps.push({
-        kind: "deleteText",
-        textIdHex: tid,
-        startScalar,
-        endScalar,
-      });
-    }
-    if (insertedText.length > 0) {
-      steps.push({
-        kind: "insertText",
-        textIdHex: tid,
-        scalarIndex: startScalar,
-        text: insertedText,
-      });
-    }
-    if (steps.length === 0) {
-      return;
-    }
-    if (steps.length > 1 && this.store.executeTransaction) {
-      await this.store.executeTransaction(steps);
-    } else {
-      for (const step of steps) {
-        await this.store.executeStep(step);
+      const steps: HostStepCommand[] = [];
+      if (endScalar > startScalar) {
+        steps.push({
+          kind: "deleteText",
+          textIdHex: tid,
+          startScalar,
+          endScalar,
+        });
       }
-    }
-    if (this.disposed) {
+      if (insertedText.length > 0) {
+        steps.push({
+          kind: "insertText",
+          textIdHex: tid,
+          scalarIndex: startScalar,
+          text: insertedText,
+        });
+      }
+      if (steps.length === 0) {
+        return;
+      }
+      if (steps.length > 1 && this.store.executeTransaction) {
+        await this.store.executeTransaction(steps);
+      } else {
+        for (const step of steps) {
+          await this.store.executeStep(step);
+        }
+      }
+      if (this.disposed) {
+        return;
+      }
+      await this.refreshText(tid);
+    });
+  }
+
+  async replaceTextUtf16RangeWithMarks(
+    textId: string,
+    startUtf16: number,
+    deleteLenUtf16: number,
+    insertedText: string,
+    markOps: readonly ArcaPendingMarkOp[],
+  ): Promise<void> {
+    if (markOps.length === 0) {
+      await this.replaceTextUtf16Range(
+        textId,
+        startUtf16,
+        deleteLenUtf16,
+        insertedText,
+      );
       return;
     }
-    await this.refreshText(tid);
+    await this.ops.replaceTextUtf16RangeWithMarks(
+      textId,
+      startUtf16,
+      deleteLenUtf16,
+      insertedText,
+      markOps,
+    );
   }
 
-  async undo(): Promise<void> {
-    await this.store.undo();
+  setTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value: CborValue | boolean | string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<void> {
+    return this.ops.setTextMark(
+      textId,
+      startScalar,
+      endScalar,
+      key,
+      value,
+      boundaryMode,
+    );
   }
 
-  async redo(): Promise<void> {
-    await this.store.redo();
+  clearTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<void> {
+    return this.ops.clearTextMark(
+      textId,
+      startScalar,
+      endScalar,
+      key,
+      boundaryMode,
+    );
   }
 
-  async closeUndoGroup(): Promise<void> {
-    await this.store.closeUndoGroup();
+  toggleTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value?: CborValue | boolean | string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<boolean> {
+    return this.ops.toggleTextMark(
+      textId,
+      startScalar,
+      endScalar,
+      key,
+      value,
+      boundaryMode,
+    );
+  }
+
+  insertTextInline(
+    textId: string,
+    scalarIndex: number,
+    inlineKind: InlineKind,
+    value: CborValue,
+    replaceEndScalar?: number,
+  ): Promise<void> {
+    return this.ops.insertTextInline(
+      textId,
+      scalarIndex,
+      inlineKind,
+      value,
+      replaceEndScalar,
+    );
+  }
+
+  createBlock(
+    spec: ArcaBlockCreateSpec,
+    placement?: ArcaBlockPlacement,
+  ): Promise<ArcaCreatedBlockResult> {
+    return this.ops.createBlock(spec, placement);
+  }
+
+  splitBlock(
+    blockId: string,
+    splitUtf16Offset: number,
+    options?: ArcaSplitBlockOptions,
+  ): Promise<ArcaSplitBlockResult> {
+    return this.ops.splitBlock(blockId, splitUtf16Offset, options);
+  }
+
+  mergeWithPreviousBlock(blockId: string): Promise<ArcaMergeBlockResult> {
+    return this.ops.mergeWithPreviousBlock(blockId);
+  }
+
+  convertBlock(
+    blockId: string,
+    targetSpec: ArcaBlockCreateSpec,
+  ): Promise<ArcaConvertBlockResult> {
+    return this.ops.convertBlock(blockId, targetSpec);
+  }
+
+  moveBlock(
+    blockId: string,
+    target: PlacementTarget,
+    before: BlockRef,
+    after: BlockRef,
+  ): Promise<void> {
+    return this.ops.moveBlock(blockId, target, before, after);
+  }
+
+  moveBlockByDelta(blockId: string, delta: -1 | 1): Promise<boolean> {
+    return this.ops.moveBlockByDelta(blockId, delta);
+  }
+
+  deleteBlock(blockId: string): Promise<ArcaDeleteBlockResult> {
+    return this.ops.deleteBlock(blockId);
+  }
+
+  indentBlock(blockId: string, delta: -1 | 1): Promise<number> {
+    return this.ops.indentBlock(blockId, delta);
+  }
+
+  addTableRow(tableId: string, afterRowId?: string): Promise<ArcaTableRowResult> {
+    return this.ops.addTableRow(tableId, afterRowId);
+  }
+
+  deleteTableRow(tableId: string, rowId: string): Promise<void> {
+    return this.ops.deleteTableRow(tableId, rowId);
+  }
+
+  addTableColumn(
+    tableId: string,
+    afterColumnId?: string,
+  ): Promise<ArcaTableColumnResult> {
+    return this.ops.addTableColumn(tableId, afterColumnId);
+  }
+
+  deleteTableColumn(tableId: string, columnId: string): Promise<void> {
+    return this.ops.deleteTableColumn(tableId, columnId);
+  }
+
+  toggleTableHeaderRow(tableId: string, rowId: string): Promise<boolean> {
+    return this.ops.toggleTableHeaderRow(tableId, rowId);
+  }
+
+  addColumn(groupId: string, afterColumnId?: string): Promise<ArcaColumnResult> {
+    return this.ops.addColumn(groupId, afterColumnId);
+  }
+
+  deleteColumn(groupId: string, columnId: string): Promise<void> {
+    return this.ops.deleteColumn(groupId, columnId);
+  }
+
+  undo(): Promise<void> {
+    return this.enqueueOp(async () => {
+      await this.store.undo();
+      await this.enqueueWork(async () => {});
+    });
+  }
+
+  redo(): Promise<void> {
+    return this.enqueueOp(async () => {
+      await this.store.redo();
+      await this.enqueueWork(async () => {});
+    });
+  }
+
+  closeUndoGroup(): Promise<void> {
+    return this.enqueueOp(async () => {
+      await this.store.closeUndoGroup();
+    });
   }
 
   dispose(): void {
@@ -2357,9 +3096,18 @@ export interface ArcaInMemoryBlockDataSourceInit {
   readonly canEditInline?: boolean;
 }
 
+interface InMemoryHistorySnapshot {
+  readonly rootChildren: readonly string[];
+  readonly blocks: ReadonlyMap<string, ArcaBlockNodeSnapshot>;
+  readonly texts: ReadonlyMap<string, ArcaTextNodeSnapshot>;
+}
+
 export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
   public readonly canEditInline: boolean;
   private readonly cache = new GranularBlockCache();
+  private idCounter = 0x1000_0000;
+  private readonly undoStack: InMemoryHistorySnapshot[] = [];
+  private readonly redoStack: InMemoryHistorySnapshot[] = [];
 
   constructor(init?: ArcaInMemoryBlockDataSourceInit) {
     this.canEditInline = init?.canEditInline ?? true;
@@ -2384,12 +3132,57 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     this.cache.recomputeDatasetProjections(silent);
   }
 
+  private nextHexId(): string {
+    this.idCounter += 1;
+    return this.idCounter.toString(16).padStart(32, "0");
+  }
+
+  private captureHistorySnapshot(): InMemoryHistorySnapshot {
+    return {
+      rootChildren: [...this.cache.rootChildren],
+      blocks: new Map(this.cache.blocks),
+      texts: new Map(this.cache.texts),
+    };
+  }
+
+  private pushUndoPoint(): void {
+    this.undoStack.push(this.captureHistorySnapshot());
+    if (this.undoStack.length > 200) {
+      this.undoStack.shift();
+    }
+    this.redoStack.length = 0;
+  }
+
+  private restoreHistorySnapshot(snap: InMemoryHistorySnapshot): void {
+    const notify = new Set<() => void>();
+    this.cache.setRootChildren(snap.rootChildren, notify);
+    for (const block of snap.blocks.values()) {
+      this.cache.upsertBlock(block, notify);
+    }
+    for (const id of Array.from(this.cache.blocks.keys())) {
+      if (!snap.blocks.has(id)) {
+        this.cache.removeBlock(id, notify);
+      }
+    }
+    for (const text of snap.texts.values()) {
+      this.cache.upsertText(text, notify);
+    }
+    for (const id of Array.from(this.cache.texts.keys())) {
+      if (!snap.texts.has(id)) {
+        this.cache.removeText(id, notify);
+      }
+    }
+    this.cache.recomputeDocumentDerivations(notify);
+    this.cache.recomputeDatasetProjections(notify);
+    this.cache.flush(notify);
+  }
+
   canUndo(): boolean {
-    return false;
+    return this.undoStack.length > 0;
   }
 
   canRedo(): boolean {
-    return false;
+    return this.redoStack.length > 0;
   }
 
   getRootChildren(): readonly string[] {
@@ -2513,6 +3306,360 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     this.cache.flush(notify);
   }
 
+  private getChildrenForTarget(target: PlacementTarget): readonly string[] {
+    return target.kind === "scopeRoot"
+      ? this.cache.rootChildren
+      : this.cache.getSlotChildren(target.parentIdHex, target.slot);
+  }
+
+  private setChildrenForTarget(
+    target: PlacementTarget,
+    nextChildren: readonly string[],
+    notify: Set<() => void>,
+  ): void {
+    const normalized = Object.freeze(nextChildren.map(normalizeArcaHexId));
+    if (target.kind === "scopeRoot") {
+      this.cache.setRootChildren(normalized, notify);
+    } else {
+      const parent = this.cache.getBlock(target.parentIdHex);
+      if (parent) {
+        const nextSlots = new Map(parent.slots);
+        if (normalized.length === 0) {
+          nextSlots.delete(target.slot);
+        } else {
+          nextSlots.set(target.slot, normalized);
+        }
+        this.cache.upsertBlock(
+          Object.freeze({ ...parent, slots: nextSlots }),
+          notify,
+        );
+      }
+    }
+    for (let i = 0; i < normalized.length; i += 1) {
+      const child = this.cache.getBlock(normalized[i]!);
+      if (child) {
+        this.cache.upsertBlock(
+          Object.freeze({
+            ...child,
+            lifecycle: Object.freeze({ state: "attached", target, index: i }),
+          }),
+          notify,
+        );
+      }
+    }
+  }
+
+  private attachInMemory(
+    blockId: string,
+    target: PlacementTarget,
+    before: BlockRef,
+    after: BlockRef,
+    notify: Set<() => void>,
+  ): void {
+    const bid = normalizeArcaHexId(blockId);
+    const current = [...this.getChildrenForTarget(target)].map(normalizeArcaHexId).filter((id) => id !== bid);
+    let insertIdx = current.length;
+    if (before.kind === "start") {
+      insertIdx = 0;
+    } else if (before.kind === "component") {
+      const idx = current.indexOf(normalizeArcaHexId(before.componentIdHex));
+      insertIdx = idx >= 0 ? idx + 1 : current.length;
+    } else if (after.kind === "component") {
+      const idx = current.indexOf(normalizeArcaHexId(after.componentIdHex));
+      insertIdx = idx >= 0 ? idx : current.length;
+    }
+    current.splice(insertIdx, 0, bid);
+    this.setChildrenForTarget(target, current, notify);
+  }
+
+  private detachAndRemoveInMemory(blockId: string, notify: Set<() => void>): void {
+    const bid = normalizeArcaHexId(blockId);
+    const existing = this.cache.getBlock(bid);
+    if (!existing) {
+      return;
+    }
+    if (existing.lifecycle.state === "attached") {
+      const target = existing.lifecycle.target;
+      const nextSiblings = this.getChildrenForTarget(target)
+        .map(normalizeArcaHexId)
+        .filter((id) => id !== bid);
+      this.setChildrenForTarget(target, nextSiblings, notify);
+    }
+    const queue: string[] = [bid];
+    while (queue.length > 0) {
+      const cid = queue.shift()!;
+      const block = this.cache.getBlock(cid);
+      if (!block) continue;
+      for (const children of block.slots.values()) {
+        for (const childId of children) {
+          queue.push(childId);
+        }
+      }
+      this.cache.removeBlock(cid, notify);
+    }
+  }
+
+  private createOwnedTextBlockInMemory(
+    typeId: string,
+    textFieldName: string | null,
+    fieldsList: ReadonlyArray<readonly [string, CborValue]>,
+    initialText: string | ArcaTextNodeSnapshot | null,
+    notify: Set<() => void>,
+    schemaVersion = 1,
+  ): { readonly blockId: string; readonly textId: string | null } {
+    const blockId = this.nextHexId();
+    const fields = new Map<string, FieldView>();
+    for (const [k, v] of fieldsList) {
+      fields.set(k, Object.freeze({ kind: "value", isSet: true, value: v }));
+    }
+    let textId: string | null = null;
+    if (textFieldName) {
+      textId = this.nextHexId();
+      fields.set(textFieldName, Object.freeze({ kind: "ownedText", textIdHex: textId }));
+      const plainOnly = textPolicyForBlockType(typeId) === "plain";
+      let textSnap: ArcaTextNodeSnapshot;
+      if (initialText && typeof initialText !== "string") {
+        textSnap = sliceInMemoryTextSnapshot(
+          initialText,
+          0,
+          countUnicodeScalars(initialText.visibleText),
+          textId,
+          0,
+          plainOnly,
+        );
+      } else {
+        textSnap = Object.freeze({
+          id: textId,
+          visibleText: typeof initialText === "string" ? initialText : "",
+          marks: Object.freeze([]),
+          inlines: Object.freeze([]),
+        });
+      }
+      this.cache.upsertText(textSnap, notify);
+    }
+    const block: ArcaBlockNodeSnapshot = Object.freeze({
+      id: blockId,
+      typeId,
+      schemaVersion,
+      lifecycle: Object.freeze({ state: "detached" }),
+      fields,
+      slots: new Map(),
+    });
+    this.cache.upsertBlock(block, notify);
+    return { blockId, textId };
+  }
+
+  private createSpecInMemory(
+    spec: ArcaBlockCreateSpec,
+    placement: { readonly target: PlacementTarget; readonly before: BlockRef; readonly after: BlockRef },
+    copyFrom: ArcaTextNodeSnapshot | null,
+    notify: Set<() => void>,
+  ): ArcaCreatedBlockResult {
+    const typeId = blockTypeIdForSpec(spec);
+    if (
+      spec.kind === "blockquote" ||
+      spec.kind === "callout" ||
+      spec.kind === "footnote-definition"
+    ) {
+      const container = this.createOwnedTextBlockInMemory(
+        typeId,
+        null,
+        initialFieldsForBlockSpec(spec),
+        null,
+        notify,
+      );
+      const child = this.createOwnedTextBlockInMemory(
+        "core.paragraph",
+        "text",
+        [],
+        copyFrom ?? spec.text ?? "",
+        notify,
+      );
+      this.attachInMemory(container.blockId, placement.target, placement.before, placement.after, notify);
+      this.attachInMemory(
+        child.blockId,
+        { kind: "slot", parentIdHex: container.blockId, slot: "content" },
+        { kind: "start" },
+        { kind: "end" },
+        notify,
+      );
+      return Object.freeze({
+        blockId: container.blockId,
+        textId: child.textId,
+        childBlockIds: Object.freeze([child.blockId]),
+      });
+    }
+
+    if (spec.kind === "details") {
+      const details = this.createOwnedTextBlockInMemory("core.details", null, [], null, notify);
+      const summary = this.createOwnedTextBlockInMemory(
+        "core.paragraph",
+        "text",
+        [],
+        copyFrom ?? spec.summaryText ?? "",
+        notify,
+      );
+      const content = this.createOwnedTextBlockInMemory(
+        "core.paragraph",
+        "text",
+        [],
+        spec.contentText ?? "",
+        notify,
+      );
+      this.attachInMemory(details.blockId, placement.target, placement.before, placement.after, notify);
+      this.attachInMemory(
+        summary.blockId,
+        { kind: "slot", parentIdHex: details.blockId, slot: "summary" },
+        { kind: "start" },
+        { kind: "end" },
+        notify,
+      );
+      this.attachInMemory(
+        content.blockId,
+        { kind: "slot", parentIdHex: details.blockId, slot: "content" },
+        { kind: "start" },
+        { kind: "end" },
+        notify,
+      );
+      return Object.freeze({
+        blockId: details.blockId,
+        textId: summary.textId,
+        secondaryTextId: content.textId,
+        childBlockIds: Object.freeze([summary.blockId, content.blockId]),
+      });
+    }
+
+    if (spec.kind === "column-group") {
+      const count = Math.max(1, Math.min(6, Math.trunc(spec.columnCount ?? 2)));
+      const group = this.createOwnedTextBlockInMemory("core.column-group", null, [], null, notify);
+      this.attachInMemory(group.blockId, placement.target, placement.before, placement.after, notify);
+      const colIds: string[] = [];
+      let firstTextId: string | null = null;
+      let prevCol: BlockRef = { kind: "start" };
+      for (let i = 0; i < count; i += 1) {
+        const explicitWidth = spec.widths?.[i]?.trim();
+        const widthStr = explicitWidth
+          ? (explicitWidth.endsWith("%") ? explicitWidth : `${explicitWidth}%`)
+          : `${(100 / count).toFixed(2).replace(/\.?0+$/, "")}%`;
+        const col = this.createOwnedTextBlockInMemory("core.column", null, [["width", Cbor.text(widthStr)]], null, notify);
+        const para = this.createOwnedTextBlockInMemory("core.paragraph", "text", [], i === 0 ? copyFrom ?? "" : "", notify);
+        this.attachInMemory(col.blockId, { kind: "slot", parentIdHex: group.blockId, slot: "columns" }, prevCol, { kind: "end" }, notify);
+        this.attachInMemory(para.blockId, { kind: "slot", parentIdHex: col.blockId, slot: "content" }, { kind: "start" }, { kind: "end" }, notify);
+        colIds.push(col.blockId);
+        if (i === 0) firstTextId = para.textId;
+        prevCol = { kind: "component", componentIdHex: col.blockId };
+      }
+      return Object.freeze({ blockId: group.blockId, textId: firstTextId, childBlockIds: Object.freeze(colIds) });
+    }
+
+    if (spec.kind === "table") {
+      const rowCount = Math.max(1, Math.min(50, Math.trunc(spec.rows ?? 2)));
+      const colCount = Math.max(1, Math.min(12, Math.trunc(spec.columns ?? 3)));
+      const headerRow = spec.headerRow ?? true;
+      const table = this.createOwnedTextBlockInMemory("core.table", null, [], null, notify);
+      this.attachInMemory(table.blockId, placement.target, placement.before, placement.after, notify);
+      const colIds: string[] = [];
+      let prevCol: BlockRef = { kind: "start" };
+      for (let c = 0; c < colCount; c += 1) {
+        const col = this.createOwnedTextBlockInMemory("core.table-column", null, [], null, notify);
+        this.attachInMemory(col.blockId, { kind: "slot", parentIdHex: table.blockId, slot: "columns" }, prevCol, { kind: "end" }, notify);
+        colIds.push(col.blockId);
+        prevCol = { kind: "component", componentIdHex: col.blockId };
+      }
+      const rowIds: string[] = [];
+      let firstTextId: string | null = null;
+      let prevRow: BlockRef = { kind: "start" };
+      for (let r = 0; r < rowCount; r += 1) {
+        const row = this.createOwnedTextBlockInMemory("core.table-row", null, [], null, notify);
+        this.attachInMemory(row.blockId, { kind: "slot", parentIdHex: table.blockId, slot: "rows" }, prevRow, { kind: "end" }, notify);
+        rowIds.push(row.blockId);
+        if (r === 0 && headerRow) {
+          const curRow = this.cache.getBlock(row.blockId)!;
+          const nextFields = new Map(curRow.fields);
+          const attrEntries = new Map<string, CborValue>();
+          for (const colId of colIds) {
+            attrEntries.set(colId, makeInMemoryHeaderAttr());
+          }
+          nextFields.set("cell_attributes", Object.freeze({ kind: "map", entries: attrEntries }));
+          this.cache.upsertBlock(Object.freeze({ ...curRow, fields: nextFields }), notify);
+        }
+        for (let c = 0; c < colIds.length; c += 1) {
+          const colId = colIds[c]!;
+          const cell = this.createOwnedTextBlockInMemory(
+            "core.paragraph",
+            "text",
+            [],
+            r === 0 && c === 0 ? copyFrom ?? "" : "",
+            notify,
+          );
+          this.attachInMemory(
+            cell.blockId,
+            { kind: "slot", parentIdHex: row.blockId, slot: `cell:${colId}` },
+            { kind: "start" },
+            { kind: "end" },
+            notify,
+          );
+          if (r === 0 && c === 0) firstTextId = cell.textId;
+        }
+        prevRow = { kind: "component", componentIdHex: row.blockId };
+      }
+      return Object.freeze({ blockId: table.blockId, textId: firstTextId, childBlockIds: Object.freeze(rowIds) });
+    }
+
+    const textFieldName =
+      typeId === "core.paragraph" || typeId === "core.heading"
+        ? "text"
+        : typeId === "core.code-block"
+          ? "code"
+          : typeId === "core.equation"
+            ? "tex"
+            : typeId === "core.image" ||
+                typeId === "core.video" ||
+                typeId === "core.audio" ||
+                typeId === "core.file" ||
+                typeId === "core.media-embed"
+              ? "caption"
+              : spec.kind === "custom" && spec.initialText !== undefined
+                ? "text"
+                : null;
+    const initStr =
+      spec.kind === "paragraph" ||
+      spec.kind === "heading" ||
+      spec.kind === "bulleted-list" ||
+      spec.kind === "numbered-list" ||
+      spec.kind === "task-list"
+        ? (spec.text ?? "")
+        : spec.kind === "code-block"
+          ? (spec.code ?? "")
+          : spec.kind === "equation"
+            ? (spec.tex ?? "")
+            : spec.kind === "image" ||
+                spec.kind === "video" ||
+                spec.kind === "audio" ||
+                spec.kind === "file" ||
+                spec.kind === "media-embed"
+              ? (spec.caption ?? "")
+              : spec.kind === "custom"
+                ? (spec.initialText ?? "")
+                : "";
+    const created = this.createOwnedTextBlockInMemory(
+      typeId,
+      textFieldName,
+      initialFieldsForBlockSpec(spec),
+      copyFrom ?? initStr,
+      notify,
+      spec.kind === "custom" ? (spec.schemaVersion ?? 1) : 1,
+    );
+    this.attachInMemory(created.blockId, placement.target, placement.before, placement.after, notify);
+    return Object.freeze({ blockId: created.blockId, textId: created.textId });
+  }
+
+  private finalizeInMemoryMutation(notify: Set<() => void>): void {
+    this.cache.recomputeDocumentDerivations(notify);
+    this.cache.recomputeDatasetProjections(notify);
+    this.cache.flush(notify);
+  }
+
   async setBlockField(
     componentId: string,
     field: string,
@@ -2523,6 +3670,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     if (!existing) {
       return;
     }
+    this.pushUndoPoint();
     const nextFields = new Map<string, FieldView>(existing.fields);
     if (key === null) {
       if (value === null) {
@@ -2560,25 +3708,683 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     if (!existing) {
       return;
     }
-    const start = Math.max(0, Math.min(startUtf16, existing.visibleText.length));
-    const end = Math.max(
-      start,
-      Math.min(start + deleteLenUtf16, existing.visibleText.length),
+    this.pushUndoPoint();
+    const startScalar = utf16OffsetToScalarIndex(existing.visibleText, startUtf16);
+    const endScalar = utf16OffsetToScalarIndex(
+      existing.visibleText,
+      startUtf16 + deleteLenUtf16,
     );
-    const nextVisible =
-      existing.visibleText.slice(0, start) +
-      insertedText +
-      existing.visibleText.slice(end);
+    this.upsertText(spliceInMemoryText(existing, startScalar, endScalar, insertedText));
+  }
+
+  async replaceTextUtf16RangeWithMarks(
+    textId: string,
+    startUtf16: number,
+    deleteLenUtf16: number,
+    insertedText: string,
+    markOps: readonly ArcaPendingMarkOp[],
+  ): Promise<void> {
+    const existing = this.cache.getText(textId);
+    if (!existing) {
+      return;
+    }
+    this.pushUndoPoint();
+    const startScalar = utf16OffsetToScalarIndex(existing.visibleText, startUtf16);
+    const endScalar = utf16OffsetToScalarIndex(
+      existing.visibleText,
+      startUtf16 + deleteLenUtf16,
+    );
+    let next = spliceInMemoryText(existing, startScalar, endScalar, insertedText);
+    const insertedScalars = countUnicodeScalars(insertedText);
+    let nextMarks = next.marks;
+    for (const op of markOps) {
+      const relStart = Math.max(0, Math.min(insertedScalars, op.startOffsetScalar ?? 0));
+      const relEnd = Math.max(
+        relStart,
+        Math.min(insertedScalars, op.endOffsetScalar ?? insertedScalars),
+      );
+      if (relEnd <= relStart) continue;
+      if (op.value === null) {
+        nextMarks = applyInMemoryClearMark(
+          nextMarks,
+          startScalar + relStart,
+          startScalar + relEnd,
+          op.key,
+        );
+      } else {
+        nextMarks = applyInMemorySetMark(
+          nextMarks,
+          startScalar + relStart,
+          startScalar + relEnd,
+          op.key,
+          op.value,
+        );
+      }
+    }
+    next = Object.freeze({ ...next, marks: nextMarks });
+    this.upsertText(next);
+  }
+
+  async setTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value: CborValue | boolean | string,
+    _boundaryMode?: MarkBoundaryMode,
+  ): Promise<void> {
+    const existing = this.cache.getText(textId);
+    if (!existing || endScalar <= startScalar) {
+      return;
+    }
+    this.pushUndoPoint();
     this.upsertText(
       Object.freeze({
         ...existing,
-        visibleText: nextVisible,
+        marks: applyInMemorySetMark(existing.marks, startScalar, endScalar, key, value),
       }),
     );
   }
 
-  async undo(): Promise<void> {}
-  async redo(): Promise<void> {}
+  async clearTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    _boundaryMode?: MarkBoundaryMode,
+  ): Promise<void> {
+    const existing = this.cache.getText(textId);
+    if (!existing || endScalar <= startScalar) {
+      return;
+    }
+    this.pushUndoPoint();
+    this.upsertText(
+      Object.freeze({
+        ...existing,
+        marks: applyInMemoryClearMark(existing.marks, startScalar, endScalar, key),
+      }),
+    );
+  }
+
+  async toggleTextMark(
+    textId: string,
+    startScalar: number,
+    endScalar: number,
+    key: string,
+    value?: CborValue | boolean | string,
+    boundaryMode?: MarkBoundaryMode,
+  ): Promise<boolean> {
+    const existing = this.cache.getText(textId);
+    if (!existing || endScalar <= startScalar) {
+      return false;
+    }
+    const active = isArcaMarkActiveAcrossRange(existing.marks, startScalar, endScalar, key);
+    if (active) {
+      await this.clearTextMark(textId, startScalar, endScalar, key, boundaryMode);
+      return false;
+    }
+    await this.setTextMark(textId, startScalar, endScalar, key, value ?? Cbor.bool(true), boundaryMode);
+    return true;
+  }
+
+  async insertTextInline(
+    textId: string,
+    scalarIndex: number,
+    inlineKind: InlineKind,
+    value: CborValue,
+    replaceEndScalar?: number,
+  ): Promise<void> {
+    const existing = this.cache.getText(textId);
+    if (!existing) {
+      return;
+    }
+    this.pushUndoPoint();
+    const endScalar =
+      replaceEndScalar !== undefined && replaceEndScalar > scalarIndex
+        ? replaceEndScalar
+        : scalarIndex;
+    this.upsertText(
+      spliceInMemoryText(existing, scalarIndex, endScalar, "", {
+        kind: inlineKind,
+        value,
+      }),
+    );
+  }
+
+  async createBlock(
+    spec: ArcaBlockCreateSpec,
+    placement?: ArcaBlockPlacement,
+  ): Promise<ArcaCreatedBlockResult> {
+    this.pushUndoPoint();
+    const resolved = resolveArcaPlacement(
+      placement,
+      (id) => this.cache.getBlock(id),
+      (target) => this.getChildrenForTarget(target),
+    );
+    const notify = new Set<() => void>();
+    const created = this.createSpecInMemory(spec, resolved, null, notify);
+    this.finalizeInMemoryMutation(notify);
+    return created;
+  }
+
+  async splitBlock(
+    blockId: string,
+    splitUtf16Offset: number,
+    options?: ArcaSplitBlockOptions,
+  ): Promise<ArcaSplitBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") {
+      return Object.freeze({
+        newBlockId: null,
+        newTextId: null,
+        focusBlockId: bid,
+        focusTextId: null,
+        focusUtf16Offset: 0,
+        action: "noop",
+      });
+    }
+    const textId = readBlockPrimaryOwnedTextId(block);
+    const textSnap = textId ? this.cache.getText(textId) : null;
+    const visible = textSnap?.visibleText ?? "";
+    const clampedUtf16 = Math.max(0, Math.min(visible.length, Math.trunc(splitUtf16Offset)));
+
+    if (block.typeId === "core.code-block" || block.typeId === "core.equation") {
+      if (!options?.exitCodeBlock && textId) {
+        await this.replaceTextUtf16Range(textId, clampedUtf16, 0, "\n");
+        return Object.freeze({
+          newBlockId: null,
+          newTextId: null,
+          focusBlockId: bid,
+          focusTextId: textId,
+          focusUtf16Offset: clampedUtf16 + 1,
+          action: "newline",
+        });
+      }
+      const created = await this.createBlock({ kind: "paragraph" }, { afterBlockId: bid });
+      return Object.freeze({
+        newBlockId: created.blockId,
+        newTextId: created.textId,
+        focusBlockId: created.blockId,
+        focusTextId: created.textId,
+        focusUtf16Offset: 0,
+        action: "split",
+      });
+    }
+
+    const listType = readBlockStringField(block, "list_type");
+    const indent = readBlockIntField(block, "indent") ?? 0;
+    if (visible.length === 0 && listType !== null) {
+      if (indent > 0) {
+        await this.indentBlock(bid, -1);
+        return Object.freeze({
+          newBlockId: null,
+          newTextId: null,
+          focusBlockId: bid,
+          focusTextId: textId,
+          focusUtf16Offset: 0,
+          action: "outdent",
+        });
+      }
+      this.pushUndoPoint();
+      const nextFields = new Map(block.fields);
+      for (const f of ["list_type", "checked", "list_id", "list_style"] as const) {
+        nextFields.set(f, Object.freeze({ kind: "value", isSet: false }));
+      }
+      this.upsertBlock(Object.freeze({ ...block, fields: nextFields }));
+      return Object.freeze({
+        newBlockId: null,
+        newTextId: null,
+        focusBlockId: bid,
+        focusTextId: textId,
+        focusUtf16Offset: 0,
+        action: "exit-list",
+      });
+    }
+
+    if (block.typeId === "core.heading" && clampedUtf16 >= visible.length) {
+      const created = await this.createBlock({ kind: "paragraph" }, { afterBlockId: bid });
+      return Object.freeze({
+        newBlockId: created.blockId,
+        newTextId: created.textId,
+        focusBlockId: created.blockId,
+        focusTextId: created.textId,
+        focusUtf16Offset: 0,
+        action: "paragraph-after-heading",
+      });
+    }
+
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => this.cache.getBlock(id),
+      (target) => this.getChildrenForTarget(target),
+    );
+    const splitScalar = utf16OffsetToScalarIndex(visible, clampedUtf16);
+    const totalScalars = countUnicodeScalars(visible);
+    const tailSnap =
+      textSnap && splitScalar < totalScalars
+        ? sliceInMemoryTextSnapshot(textSnap, splitScalar, totalScalars, "tmp", 0, false)
+        : null;
+    const created = this.createOwnedTextBlockInMemory(
+      "core.paragraph",
+      "text",
+      inheritedSplitFields(block),
+      tailSnap ?? "",
+      notify,
+    );
+    this.attachInMemory(created.blockId, resolved.target, resolved.before, resolved.after, notify);
+    if (textSnap && splitScalar < totalScalars) {
+      this.cache.upsertText(
+        sliceInMemoryTextSnapshot(textSnap, 0, splitScalar, textSnap.id, 0, false),
+        notify,
+      );
+    }
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({
+      newBlockId: created.blockId,
+      newTextId: created.textId,
+      focusBlockId: created.blockId,
+      focusTextId: created.textId,
+      focusUtf16Offset: 0,
+      action: "split",
+    });
+  }
+
+  async mergeWithPreviousBlock(blockId: string): Promise<ArcaMergeBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") {
+      return Object.freeze({
+        targetBlockId: bid,
+        targetTextId: null,
+        joinUtf16Offset: 0,
+        action: "noop",
+      });
+    }
+    const curTextId = readBlockPrimaryOwnedTextId(block);
+    const indent = readBlockIntField(block, "indent") ?? 0;
+    if (indent > 0) {
+      await this.indentBlock(bid, -1);
+      return Object.freeze({
+        targetBlockId: bid,
+        targetTextId: curTextId,
+        joinUtf16Offset: 0,
+        action: "outdent",
+      });
+    }
+    const listType = readBlockStringField(block, "list_type");
+    if (listType !== null) {
+      this.pushUndoPoint();
+      const nextFields = new Map(block.fields);
+      for (const f of ["list_type", "checked", "list_id", "list_style"] as const) {
+        nextFields.set(f, Object.freeze({ kind: "value", isSet: false }));
+      }
+      this.upsertBlock(Object.freeze({ ...block, fields: nextFields }));
+      return Object.freeze({
+        targetBlockId: bid,
+        targetTextId: curTextId,
+        joinUtf16Offset: 0,
+        action: "clear-list",
+      });
+    }
+    if (block.typeId === "core.heading") {
+      const converted = await this.convertBlock(bid, { kind: "paragraph" });
+      return Object.freeze({
+        targetBlockId: converted.blockId,
+        targetTextId: converted.textId,
+        joinUtf16Offset: 0,
+        action: "convert-heading",
+      });
+    }
+    const siblings = this.getChildrenForTarget(block.lifecycle.target).map(normalizeArcaHexId);
+    const idx = siblings.indexOf(bid);
+    if (idx > 0 && curTextId) {
+      const prevId = siblings[idx - 1]!;
+      const prevBlock = this.cache.getBlock(prevId);
+      const prevTextId = prevBlock ? readBlockPrimaryOwnedTextId(prevBlock) : null;
+      if (prevBlock && prevTextId) {
+        const prevText = this.cache.getText(prevTextId);
+        const curText = this.cache.getText(curTextId);
+        const joinUtf16Offset = prevText?.visibleText.length ?? 0;
+        this.pushUndoPoint();
+        const notify = new Set<() => void>();
+        if (prevText && curText && curText.visibleText.length > 0) {
+          const merged = concatInMemoryTextSnapshots(
+            prevText,
+            curText,
+            textPolicyForBlockType(prevBlock.typeId) === "plain",
+          );
+          this.cache.upsertText(merged, notify);
+        }
+        this.detachAndRemoveInMemory(bid, notify);
+        this.finalizeInMemoryMutation(notify);
+        return Object.freeze({
+          targetBlockId: prevId,
+          targetTextId: prevTextId,
+          joinUtf16Offset,
+          action: "merged",
+        });
+      }
+    }
+    return Object.freeze({
+      targetBlockId: bid,
+      targetTextId: curTextId,
+      joinUtf16Offset: 0,
+      action: "noop",
+    });
+  }
+
+  async convertBlock(
+    blockId: string,
+    targetSpec: ArcaBlockCreateSpec,
+  ): Promise<ArcaConvertBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") {
+      return Object.freeze({ blockId: bid, textId: null, replaced: false });
+    }
+    const targetTypeId = blockTypeIdForSpec(targetSpec);
+    if (block.typeId === targetTypeId) {
+      this.pushUndoPoint();
+      const nextFields = new Map(block.fields);
+      if (targetTypeId === "core.paragraph") {
+        let lt: string | null = null;
+        let chk: boolean | null = null;
+        if (targetSpec.kind === "bulleted-list") lt = "bulleted";
+        else if (targetSpec.kind === "numbered-list") lt = "numbered";
+        else if (targetSpec.kind === "task-list") {
+          lt = "task";
+          chk = targetSpec.checked ?? false;
+        } else if (targetSpec.kind === "paragraph") {
+          lt = targetSpec.listType ?? null;
+          chk = lt === "task" ? (targetSpec.checked ?? false) : null;
+        }
+        nextFields.set(
+          "list_type",
+          lt
+            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(lt) })
+            : Object.freeze({ kind: "value", isSet: false }),
+        );
+        nextFields.set(
+          "checked",
+          chk !== null
+            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.bool(chk) })
+            : Object.freeze({ kind: "value", isSet: false }),
+        );
+      } else if (targetTypeId === "core.heading" && targetSpec.kind === "heading") {
+        nextFields.set(
+          "level",
+          Object.freeze({ kind: "value", isSet: true, value: Cbor.int(targetSpec.level) }),
+        );
+      } else if (targetTypeId === "core.callout" && targetSpec.kind === "callout") {
+        if (targetSpec.icon !== undefined) {
+          nextFields.set(
+            "icon",
+            targetSpec.icon
+              ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.icon) })
+              : Object.freeze({ kind: "value", isSet: false }),
+          );
+        }
+        if (targetSpec.variant !== undefined) {
+          nextFields.set(
+            "variant",
+            targetSpec.variant
+              ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.variant) })
+              : Object.freeze({ kind: "value", isSet: false }),
+          );
+        }
+      } else if (targetTypeId === "core.code-block" && targetSpec.kind === "code-block") {
+        if (targetSpec.language !== undefined) {
+          nextFields.set(
+            "language",
+            targetSpec.language
+              ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.language) })
+              : Object.freeze({ kind: "value", isSet: false }),
+          );
+        }
+      }
+      this.upsertBlock(Object.freeze({ ...block, fields: nextFields }));
+      return Object.freeze({
+        blockId: bid,
+        textId: readBlockPrimaryOwnedTextId(block),
+        replaced: false,
+      });
+    }
+
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    const directTextId = readBlockPrimaryOwnedTextId(block);
+    const sourceText = directTextId ? this.cache.getText(directTextId) : null;
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => this.cache.getBlock(id),
+      (target) => this.getChildrenForTarget(target),
+    );
+    const created = this.createSpecInMemory(targetSpec, resolved, sourceText, notify);
+    this.detachAndRemoveInMemory(bid, notify);
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({
+      blockId: created.blockId,
+      textId: created.textId,
+      replaced: true,
+    });
+  }
+
+  async moveBlock(
+    blockId: string,
+    target: PlacementTarget,
+    before: BlockRef,
+    after: BlockRef,
+  ): Promise<void> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block) return;
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    if (block.lifecycle.state === "attached") {
+      const oldTarget = block.lifecycle.target;
+      const oldSiblings = this.getChildrenForTarget(oldTarget)
+        .map(normalizeArcaHexId)
+        .filter((id) => id !== bid);
+      this.setChildrenForTarget(oldTarget, oldSiblings, notify);
+    }
+    this.attachInMemory(bid, target, before, after, notify);
+    this.finalizeInMemoryMutation(notify);
+  }
+
+  async moveBlockByDelta(blockId: string, delta: -1 | 1): Promise<boolean> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") return false;
+    const target = block.lifecycle.target;
+    const neighbors = computeMoveByDeltaNeighbors(this.getChildrenForTarget(target), bid, delta);
+    if (!neighbors) return false;
+    await this.moveBlock(bid, target, neighbors.before, neighbors.after);
+    return true;
+  }
+
+  async deleteBlock(blockId: string): Promise<ArcaDeleteBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block) {
+      return Object.freeze({ deleted: false, focusBlockId: null, focusTextId: null });
+    }
+    let focusBlockId: string | null = null;
+    let focusTextId: string | null = null;
+    if (block.lifecycle.state === "attached") {
+      const siblings = this.getChildrenForTarget(block.lifecycle.target).map(normalizeArcaHexId);
+      const idx = siblings.indexOf(bid);
+      const candidate =
+        idx > 0
+          ? siblings[idx - 1]!
+          : idx + 1 < siblings.length
+            ? siblings[idx + 1]!
+            : null;
+      if (candidate) {
+        const candBlock = this.cache.getBlock(candidate);
+        focusBlockId = candidate;
+        focusTextId = candBlock ? readBlockPrimaryOwnedTextId(candBlock) : null;
+      }
+    }
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    this.detachAndRemoveInMemory(bid, notify);
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({ deleted: true, focusBlockId, focusTextId });
+  }
+
+  async indentBlock(blockId: string, delta: -1 | 1): Promise<number> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block) return 0;
+    const cur = readBlockIntField(block, "indent") ?? 0;
+    const next = Math.max(0, Math.min(8, cur + delta));
+    if (next === cur) return cur;
+    await this.setBlockField(bid, "indent", null, next > 0 ? Cbor.int(next) : null);
+    return next;
+  }
+
+  async addTableRow(tableId: string, afterRowId?: string): Promise<ArcaTableRowResult> {
+    const tid = normalizeArcaHexId(tableId);
+    const cols = this.cache.getSlotChildren(tid, "columns").map(normalizeArcaHexId);
+    const rows = this.cache.getSlotChildren(tid, "rows").map(normalizeArcaHexId);
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    const row = this.createOwnedTextBlockInMemory("core.table-row", null, [], null, notify);
+    const before: BlockRef = afterRowId
+      ? { kind: "component", componentIdHex: normalizeArcaHexId(afterRowId) }
+      : rows.length > 0
+        ? { kind: "component", componentIdHex: rows[rows.length - 1]! }
+        : { kind: "start" };
+    this.attachInMemory(row.blockId, { kind: "slot", parentIdHex: tid, slot: "rows" }, before, { kind: "end" }, notify);
+    const cellBlockIds: string[] = [];
+    let firstTextId: string | null = null;
+    for (let i = 0; i < cols.length; i += 1) {
+      const cell = this.createOwnedTextBlockInMemory("core.paragraph", "text", [], "", notify);
+      this.attachInMemory(cell.blockId, { kind: "slot", parentIdHex: row.blockId, slot: `cell:${cols[i]!}` }, { kind: "start" }, { kind: "end" }, notify);
+      cellBlockIds.push(cell.blockId);
+      if (i === 0) firstTextId = cell.textId;
+    }
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({ rowId: row.blockId, cellBlockIds: Object.freeze(cellBlockIds), firstTextId });
+  }
+
+  async deleteTableRow(tableId: string, rowId: string): Promise<void> {
+    const tid = normalizeArcaHexId(tableId);
+    const rid = normalizeArcaHexId(rowId);
+    if (!this.cache.getSlotChildren(tid, "rows").map(normalizeArcaHexId).includes(rid)) return;
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    this.detachAndRemoveInMemory(rid, notify);
+    this.finalizeInMemoryMutation(notify);
+  }
+
+  async addTableColumn(tableId: string, afterColumnId?: string): Promise<ArcaTableColumnResult> {
+    const tid = normalizeArcaHexId(tableId);
+    const cols = this.cache.getSlotChildren(tid, "columns").map(normalizeArcaHexId);
+    const rows = this.cache.getSlotChildren(tid, "rows").map(normalizeArcaHexId);
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    const col = this.createOwnedTextBlockInMemory("core.table-column", null, [], null, notify);
+    const before: BlockRef = afterColumnId
+      ? { kind: "component", componentIdHex: normalizeArcaHexId(afterColumnId) }
+      : cols.length > 0
+        ? { kind: "component", componentIdHex: cols[cols.length - 1]! }
+        : { kind: "start" };
+    this.attachInMemory(col.blockId, { kind: "slot", parentIdHex: tid, slot: "columns" }, before, { kind: "end" }, notify);
+    const cellBlockIds: string[] = [];
+    let firstTextId: string | null = null;
+    for (let i = 0; i < rows.length; i += 1) {
+      const rowId = rows[i]!;
+      const cell = this.createOwnedTextBlockInMemory("core.paragraph", "text", [], "", notify);
+      this.attachInMemory(cell.blockId, { kind: "slot", parentIdHex: rowId, slot: `cell:${col.blockId}` }, { kind: "start" }, { kind: "end" }, notify);
+      cellBlockIds.push(cell.blockId);
+      if (i === 0) firstTextId = cell.textId;
+    }
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({ columnId: col.blockId, cellBlockIds: Object.freeze(cellBlockIds), firstTextId });
+  }
+
+  async deleteTableColumn(tableId: string, columnId: string): Promise<void> {
+    const tid = normalizeArcaHexId(tableId);
+    const cid = normalizeArcaHexId(columnId);
+    if (!this.cache.getSlotChildren(tid, "columns").map(normalizeArcaHexId).includes(cid)) return;
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    for (const rowId of this.cache.getSlotChildren(tid, "rows").map(normalizeArcaHexId)) {
+      const rowBlock = this.cache.getBlock(rowId);
+      if (!rowBlock) continue;
+      for (const childId of getBlockSlotChildren(rowBlock, `cell:${cid}`)) {
+        this.detachAndRemoveInMemory(childId, notify);
+      }
+    }
+    this.detachAndRemoveInMemory(cid, notify);
+    this.finalizeInMemoryMutation(notify);
+  }
+
+  async toggleTableHeaderRow(tableId: string, rowId: string): Promise<boolean> {
+    const tid = normalizeArcaHexId(tableId);
+    const rid = normalizeArcaHexId(rowId);
+    const cols = this.cache.getSlotChildren(tid, "columns").map(normalizeArcaHexId);
+    const rowBlock = this.cache.getBlock(rid);
+    if (!rowBlock || cols.length === 0) return false;
+    const nextHeader = !isTableRowHeader(rowBlock, cols);
+    this.pushUndoPoint();
+    const attrs = new Map(readBlockMapField(rowBlock, "cell_attributes"));
+    for (const colId of cols) {
+      attrs.set(colId, withCellAttributeHeader(attrs.get(colId), nextHeader));
+    }
+    const nextFields = new Map(rowBlock.fields);
+    nextFields.set("cell_attributes", Object.freeze({ kind: "map", entries: attrs }));
+    this.upsertBlock(Object.freeze({ ...rowBlock, fields: nextFields }));
+    return nextHeader;
+  }
+
+  async addColumn(groupId: string, afterColumnId?: string): Promise<ArcaColumnResult> {
+    const gid = normalizeArcaHexId(groupId);
+    const cols = this.cache.getSlotChildren(gid, "columns").map(normalizeArcaHexId);
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    const widthStr = `${(100 / Math.max(1, cols.length + 1)).toFixed(2).replace(/\.?0+$/, "")}%`;
+    const col = this.createOwnedTextBlockInMemory("core.column", null, [["width", Cbor.text(widthStr)]], null, notify);
+    const para = this.createOwnedTextBlockInMemory("core.paragraph", "text", [], "", notify);
+    const before: BlockRef = afterColumnId
+      ? { kind: "component", componentIdHex: normalizeArcaHexId(afterColumnId) }
+      : cols.length > 0
+        ? { kind: "component", componentIdHex: cols[cols.length - 1]! }
+        : { kind: "start" };
+    this.attachInMemory(col.blockId, { kind: "slot", parentIdHex: gid, slot: "columns" }, before, { kind: "end" }, notify);
+    this.attachInMemory(para.blockId, { kind: "slot", parentIdHex: col.blockId, slot: "content" }, { kind: "start" }, { kind: "end" }, notify);
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({ columnId: col.blockId, contentBlockId: para.blockId, textId: para.textId });
+  }
+
+  async deleteColumn(groupId: string, columnId: string): Promise<void> {
+    const gid = normalizeArcaHexId(groupId);
+    const cid = normalizeArcaHexId(columnId);
+    if (!this.cache.getSlotChildren(gid, "columns").map(normalizeArcaHexId).includes(cid)) return;
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+    this.detachAndRemoveInMemory(cid, notify);
+    this.finalizeInMemoryMutation(notify);
+  }
+
+  async undo(): Promise<void> {
+    const prev = this.undoStack.pop();
+    if (!prev) return;
+    this.redoStack.push(this.captureHistorySnapshot());
+    this.restoreHistorySnapshot(prev);
+  }
+
+  async redo(): Promise<void> {
+    const next = this.redoStack.pop();
+    if (!next) return;
+    this.undoStack.push(this.captureHistorySnapshot());
+    this.restoreHistorySnapshot(next);
+  }
+
   async closeUndoGroup(): Promise<void> {}
 
   dispose(): void {

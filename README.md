@@ -1,6 +1,6 @@
 # Arca-9
 
-**Arca-9** (`v0.1.0-alpha.1`) is a deterministic, provider-agnostic,
+**Arca-9** (`v0.1.0-alpha.2`) is a deterministic, provider-agnostic,
 native-first collaborative backoffice engine paired with lightweight native and
 web clients so humans and AI agents collaborate over one canonical document
 graph.
@@ -23,7 +23,7 @@ component-specific semantics.
 
 ## Project status
 
-Arca-9 `0.1.0-alpha.1` is built on a single current contract (`ADR-0021`):
+Arca-9 `0.1.0-alpha.2` is built on a single current contract (`ADR-0021`):
 `change-body` `2`, `canonical-state` `4`, `snapshot-blob` `4`,
 `sync-protocol-frame` `4`, and `native-abi` `1.2` (`58` exports, `13` structs,
 `5` capability flags, including `arca_runtime_transact_host_command`,
@@ -94,7 +94,7 @@ Explicitly reserved or open items:
   (`arcanine.v4`, `arcanine.ticket.`, `arcanine+jwt`, `arcanine_ffi.h`,
   `arcanine-stress`, `arcanine-contract-bench`, `ARCANINE_DATABASE_URL`,
   `ARCANINE_RELAY_BIN`, `ARCANINE_TEST_DATABASE_URL`, and
-  `ARCANINE_RELAY_LISTENING`) remain stable in `0.1.0-alpha.1` to preserve
+  `ARCANINE_RELAY_LISTENING`) remain stable in `0.1.0-alpha.*` to preserve
   frozen canonical contracts and golden vectors.
 
 ## Security
@@ -175,7 +175,7 @@ ADR-0014.
 
 - `specs/`: normative behavior of the runtime.
 - `api/`: language-neutral public API sketches.
-- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.1`) for codec,
+- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.2`) for codec,
   history, runtime, durable authoring, snapshots, text, conformance,
   memory/filesystem/PostgreSQL providers, transport-independent relay room,
   native C ABI, WebAssembly binding, deterministic replay debugger
@@ -208,7 +208,7 @@ ADR-0014.
   `release-export-manifest.json`).
 - `adrs/`: architectural decisions and rationale.
 - `tests/conformance/`: provider, replica and semantic vector requirements.
-- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.1` usage guide
+- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.2` usage guide
   covering relay setup, Docker, Swift, TypeScript/React, custom `131` blocks,
   and AI agents.
 - `docs/auth-room-tickets.md`: provider-agnostic `SPEC-013` Room Ticket JWT v1

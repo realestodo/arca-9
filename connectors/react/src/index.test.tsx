@@ -59,6 +59,7 @@ import {
   createParagraphStep,
   decodeWireFrame,
   encodeCborValue,
+  encodeHostStep,
   encodeWireFrame,
   hexToFixedBytes,
   useArcaThinChildren,
@@ -77,7 +78,9 @@ import {
   parseDocumentSealedDiagnostic,
   type ArcaPatchStreamEvent,
   type ArcaRelaySyncSnapshot,
+  type ArcaRetryScheduler,
   type ArcaSelectionAnchorsHookResult,
+  type ArcaThinReactStoreSnapshot,
   type ArcaWireFrame,
   type CborValue,
   type ChartProjectionSnapshot,
@@ -3463,6 +3466,293 @@ describe("Packaging hygiene and scalarIndex validation", () => {
       assert.equal(store.visibleText(textIdHex), "Hello");
     } finally {
       store.free();
+    }
+  });
+});
+
+describe("E1: ArcaReactStore.executeHostCommand & ArcaThinReactStore reconnect/refresh", () => {
+  test("E1.1 React: ArcaReactStore.executeHostCommand commits create+attach+insert+mark as one ChangeBody and one atomic undoSession step", () => {
+    const storeA = ArcaReactStore.create(runtimeIds(0xf1, 0xf2, 0xf3));
+    const storeB = ArcaReactStore.create(runtimeIds(0xf1, 0xf2, 0xf4));
+    const outbound: Uint8Array[] = [];
+    const unsub = storeA.subscribeOutboundChanges((bytes) => {
+      outbound.push(bytes);
+    });
+
+    try {
+      const tx = storeA.beginTransaction(true);
+      const created = storeA.executeHostCommand(
+        tx,
+        encodeHostStep(createParagraphStep(storeA.registryKeys())),
+      );
+      const blockIdHex = created.created.find((c) => c.kind === "component")?.idHex;
+      const textIdHex = created.created.find((c) => c.kind === "text")?.idHex;
+      assert.ok(blockIdHex && textIdHex);
+
+      storeA.executeHostCommand(
+        tx,
+        encodeHostStep(attachToScopeRootStep(blockIdHex, { kind: "start" }, { kind: "end" })),
+      );
+      storeA.executeHostCommand(
+        tx,
+        encodeHostStep({
+          kind: "insertText",
+          textIdHex,
+          scalarIndex: 0,
+          text: "React atomic block",
+        }),
+      );
+      storeA.executeHostCommand(
+        tx,
+        encodeHostStep({
+          kind: "setMark",
+          textIdHex,
+          startScalar: 6,
+          endScalar: 12,
+          key: "core.italic",
+          value: Cbor.bool(true),
+          boundaryMode: "Expanding",
+        }),
+      );
+      assert.equal(outbound.length, 0);
+
+      const commit = storeA.commitTransaction(tx);
+      assert.equal(outbound.length, 1);
+      assert.deepEqual(storeA.rootChildren(), [blockIdHex]);
+      assert.equal(storeA.visibleText(textIdHex), "React atomic block");
+      assert.equal(storeA.readText(textIdHex).marks.length, 1);
+
+      storeB.applyChange(commit.outboundChange);
+      assert.equal(storeB.stateHashHex(), storeA.stateHashHex());
+      assert.deepEqual(storeB.rootChildren(), [blockIdHex]);
+
+      // One undoSession() reverts both block creation and text/mark edits atomically
+      const undoCommit = storeA.undoSession();
+      assert.ok(undoCommit !== null);
+      assert.equal(storeA.canUndo(), false);
+      assert.deepEqual(storeA.rootChildren(), []);
+      assert.equal(storeA.visibleText(textIdHex), "");
+
+      storeB.applyChange(undoCommit.outboundChange);
+      assert.equal(storeB.stateHashHex(), storeA.stateHashHex());
+      assert.deepEqual(storeB.rootChildren(), []);
+    } finally {
+      unsub();
+      storeA.free();
+      storeB.free();
+    }
+  });
+
+  test("E1.3 React: ArcaThinReactStore forwards reconnect options, surfaces isReconnecting -> reconnectCount === 1 in React UI, supports refreshAndReconnect, and cancels timers on dispose", async () => {
+    type Listener = (event: unknown) => void;
+    class MockReactThinWs implements WebSocketLike {
+      binaryType = "arraybuffer";
+      readyState = 0;
+      readonly protocols: readonly string[];
+      private readonly listeners = {
+        open: new Set<Listener>(),
+        message: new Set<Listener>(),
+        error: new Set<Listener>(),
+        close: new Set<Listener>(),
+      };
+
+      constructor(
+        protocols: readonly string[] | undefined,
+        private readonly onSend?: (frame: ArcaWireFrame, sock: MockReactThinWs) => void,
+      ) {
+        this.protocols = protocols ? [...protocols] : [];
+      }
+
+      addEventListener(type: "open" | "message" | "error" | "close", fn: Listener): void {
+        this.listeners[type].add(fn);
+      }
+
+      removeEventListener(type: "open" | "message" | "error" | "close", fn: Listener): void {
+        this.listeners[type].delete(fn);
+      }
+
+      send(data: Uint8Array | ArrayBuffer): void {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        this.onSend?.(decodeWireFrame(bytes), this);
+      }
+
+      open(): void {
+        this.readyState = 1;
+        for (const fn of [...this.listeners.open]) {
+          fn({});
+        }
+      }
+
+      close(): void {
+        if (this.readyState === 3) {
+          return;
+        }
+        this.readyState = 3;
+        for (const fn of [...this.listeners.close]) {
+          fn({});
+        }
+      }
+
+      deliver(frame: ArcaWireFrame): void {
+        const encoded = encodeWireFrame(frame);
+        for (const fn of [...this.listeners.message]) {
+          fn({ data: encoded });
+        }
+      }
+    }
+
+    const documentIdHex = idHex(0x91);
+    const scopeIdHex = idHex(0x92);
+    const scheduled: Array<{ readonly fn: () => void; cancelled: boolean }> = [];
+    const delays: number[] = [];
+    const retryScheduler: ArcaRetryScheduler = (retry, delayMs) => {
+      delays.push(delayMs);
+      const entry = { fn: retry, cancelled: false };
+      scheduled.push(entry);
+      return () => {
+        entry.cancelled = true;
+      };
+    };
+
+    let ticketCalls = 0;
+    let socketCount = 0;
+    const sockets: MockReactThinWs[] = [];
+
+    const store = ArcaThinReactStore.create({
+      documentIdHex,
+      scopeIdHex,
+      autoReconnect: true,
+      reconnectBaseDelayMs: 40,
+      reconnectMaxDelayMs: 200,
+      maxReconnectAttempts: 5,
+      maxTokenRefreshAttempts: 3,
+      retryScheduler,
+      ticket: async () => {
+        ticketCalls += 1;
+        return `react.jwt.v${ticketCalls}`;
+      },
+      webSocketFactory: (_url, protocols) => {
+        const idx = (socketCount += 1);
+        const actorHex = idHex(0xa0 + idx);
+        const sock = new MockReactThinWs(protocols, (frame, s) => {
+          if (frame.payload.kind === "clientOpen") {
+            queueMicrotask(() =>
+              s.deliver({
+                protocolVersion: WIRE_PROTOCOL_VERSION,
+                frameType: ArcaWireFrameType.ServerOpen,
+                sessionIdHex: actorHex,
+                documentIdHex,
+                scopeIdHex,
+                requestId: frame.requestId,
+                payload: {
+                  kind: "serverOpen",
+                  maxFrameBytes: DEFAULT_MAX_FRAME_BYTES,
+                  presence: true,
+                  stateHashHex: `${idx}`.repeat(64).slice(0, 64),
+                  registryKeysBytes: encodeCborValue(Cbor.array([])),
+                },
+                checksum: null,
+              }),
+            );
+          }
+        });
+        sockets.push(sock);
+        queueMicrotask(() => sock.open());
+        return sock;
+      },
+    });
+
+    function ReconnectStatusProbe(): React.ReactElement {
+      const snap: ArcaThinReactStoreSnapshot = useArcaThinSnapshot();
+      return (
+        <div
+          data-testid="thin-reconnect-probe"
+          data-status={snap.status}
+          data-reconnecting={String(snap.isReconnecting)}
+          data-attempt={String(snap.reconnectAttempt)}
+          data-reconnect-count={String(snap.reconnectCount)}
+        />
+      );
+    }
+
+    const mounted = mount();
+    try {
+      await act(async () => {
+        mounted.root.render(
+          <ArcaThinDocumentProvider store={store}>
+            <ReconnectStatusProbe />
+          </ArcaThinDocumentProvider>,
+        );
+      });
+
+      const probe = () =>
+        mounted.container.querySelector('[data-testid="thin-reconnect-probe"]')!;
+
+      await act(async () => {
+        await store.connect("ws://mock.react-reconnect");
+      });
+      assert.equal(probe().getAttribute("data-status"), "connected");
+      assert.equal(probe().getAttribute("data-reconnecting"), "false");
+      assert.equal(probe().getAttribute("data-attempt"), "0");
+      assert.equal(probe().getAttribute("data-reconnect-count"), "0");
+      assert.equal(ticketCalls, 1);
+
+      // Unexpected drop -> React renders isReconnecting=true, attempt=1
+      await act(async () => {
+        sockets[0]!.close();
+      });
+      assert.equal(probe().getAttribute("data-status"), "connecting");
+      assert.equal(probe().getAttribute("data-reconnecting"), "true");
+      assert.equal(probe().getAttribute("data-attempt"), "1");
+      assert.equal(probe().getAttribute("data-reconnect-count"), "0");
+      assert.deepEqual(delays, [40]);
+
+      // Flush scheduled reconnect -> fresh ticket, ServerOpen -> reconnectCount === 1
+      await act(async () => {
+        const next = scheduled.shift()!;
+        next.cancelled = true;
+        next.fn();
+        await waitForCondition(
+          () => store.getSnapshot().status === "connected",
+          1000,
+          "ArcaThinReactStore reconnected",
+        );
+      });
+      assert.equal(probe().getAttribute("data-status"), "connected");
+      assert.equal(probe().getAttribute("data-reconnecting"), "false");
+      assert.equal(probe().getAttribute("data-attempt"), "0");
+      assert.equal(probe().getAttribute("data-reconnect-count"), "1");
+      assert.equal(ticketCalls, 2);
+      assert.deepEqual(sockets[1]!.protocols, [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}react.jwt.v2`,
+      ]);
+
+      // Proactive refreshAndReconnect -> reconnectCount === 2 with rotated ticket
+      await act(async () => {
+        const snap = await store.refreshAndReconnect();
+        assert.equal(snap.reconnectCount, 2);
+      });
+      assert.equal(probe().getAttribute("data-reconnect-count"), "2");
+      assert.equal(ticketCalls, 3);
+      assert.deepEqual(sockets[2]!.protocols, [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}react.jwt.v3`,
+      ]);
+
+      // Drop again, then dispose() -> cancels pending reconnect timer cleanly
+      await act(async () => {
+        sockets[2]!.close();
+      });
+      assert.equal(scheduled.filter((e) => !e.cancelled).length, 1);
+      store.dispose();
+      assert.equal(scheduled.filter((e) => !e.cancelled).length, 0);
+    } finally {
+      store.dispose();
+      await act(async () => {
+        mounted.root.unmount();
+      });
+      mounted.container.remove();
     }
   });
 });

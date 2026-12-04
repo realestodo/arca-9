@@ -10,6 +10,7 @@ import type { CborValue } from "@arca9/collab/client";
 
 import type { ArcaBlockDataSource } from "./data_source";
 import { parseArcaBlockStyle, validateRemoteMediaUrl } from "./derivations";
+import type { ArcaEditorController } from "./editor_controller";
 import type { ArcaBlockRenderContext, ArcaBlockRendererRegistry } from "./registry";
 import { ArcaBlockTextEditor } from "./rich_text";
 import { arcaStyled, sanitizeCssColor } from "./theme";
@@ -174,9 +175,11 @@ export function resolveArcaMediaInfo(
 
 export interface ArcaMediaCaptionViewProps {
   readonly captionTextId: string;
+  readonly blockId?: string | null;
   readonly dataSource: ArcaBlockDataSource;
   readonly isEditable: boolean;
   readonly canEditInline: boolean;
+  readonly controller?: ArcaEditorController | null;
   readonly actions: ArcaBlockActions;
   readonly unstyled: boolean;
   readonly focusedTextId: string | null;
@@ -190,9 +193,11 @@ export interface ArcaMediaCaptionViewProps {
  */
 export const ArcaMediaCaptionView = memo(function ArcaMediaCaptionView({
   captionTextId,
+  blockId = null,
   dataSource,
   isEditable,
   canEditInline,
+  controller = null,
   actions,
   unstyled,
   focusedTextId,
@@ -226,8 +231,12 @@ export const ArcaMediaCaptionView = memo(function ArcaMediaCaptionView({
     },
     createElement(ArcaBlockTextEditor, {
       textId: normalizedId,
+      blockId,
       dataSource,
       isEditable,
+      textPolicy: "rich",
+      isCaption: true,
+      controller,
       actions,
       unstyled,
       placeholder: canEditInline ? "Add a caption…" : undefined,
@@ -281,9 +290,11 @@ function ArcaMediaFrame({
       captionTextId !== null
         ? createElement(ArcaMediaCaptionView, {
             captionTextId,
+            blockId: context.blockId,
             dataSource: context.dataSource,
             isEditable: context.isEditable,
             canEditInline: context.canEditInline,
+            controller: context.editorController ?? null,
             actions: context.actions,
             unstyled: context.unstyled,
             focusedTextId: context.focusedTextId,

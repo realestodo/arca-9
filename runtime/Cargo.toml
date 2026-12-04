@@ -29,21 +29,21 @@ rust-version = "1.89"
 [workspace.dependencies]
 base64 = "0.22"
 cddl-cat = { version = "=0.7.1", default-features = false, features = ["ciborium"] }
-collab-authoring = { path = "crates/collab-authoring", version = "0.1.0-alpha.1" }
-collab-codec = { path = "crates/collab-codec", version = "0.1.0-alpha.1" }
-collab-conformance = { path = "crates/collab-conformance", version = "0.1.0-alpha.1" }
-collab-debugger = { path = "crates/collab-debugger", version = "0.1.0-alpha.1" }
-collab-ffi = { path = "crates/collab-ffi", version = "0.1.0-alpha.1" }
-collab-history = { path = "crates/collab-history", version = "0.1.0-alpha.1" }
-collab-provider = { path = "crates/collab-provider", version = "0.1.0-alpha.1" }
-collab-relay = { path = "crates/collab-relay", version = "0.1.0-alpha.1" }
-collab-runtime = { path = "crates/collab-runtime", version = "0.1.0-alpha.1" }
-collab-snapshot = { path = "crates/collab-snapshot", version = "0.1.0-alpha.1" }
-collab-text = { path = "crates/collab-text", version = "0.1.0-alpha.1" }
-collab-text-oracle = { path = "crates/collab-text-oracle", version = "0.1.0-alpha.1" }
-collab-types = { path = "crates/collab-types", version = "0.1.0-alpha.1" }
-collab-wasm = { path = "crates/collab-wasm", version = "0.1.0-alpha.1" }
-collab-ws = { path = "crates/collab-ws", version = "0.1.0-alpha.1" }
+collab-authoring = { path = "crates/collab-authoring", version = "0.1.0-alpha.2" }
+collab-codec = { path = "crates/collab-codec", version = "0.1.0-alpha.2" }
+collab-conformance = { path = "crates/collab-conformance", version = "0.1.0-alpha.2" }
+collab-debugger = { path = "crates/collab-debugger", version = "0.1.0-alpha.2" }
+collab-ffi = { path = "crates/collab-ffi", version = "0.1.0-alpha.2" }
+collab-history = { path = "crates/collab-history", version = "0.1.0-alpha.2" }
+collab-provider = { path = "crates/collab-provider", version = "0.1.0-alpha.2" }
+collab-relay = { path = "crates/collab-relay", version = "0.1.0-alpha.2" }
+collab-runtime = { path = "crates/collab-runtime", version = "0.1.0-alpha.2" }
+collab-snapshot = { path = "crates/collab-snapshot", version = "0.1.0-alpha.2" }
+collab-text = { path = "crates/collab-text", version = "0.1.0-alpha.2" }
+collab-text-oracle = { path = "crates/collab-text-oracle", version = "0.1.0-alpha.2" }
+collab-types = { path = "crates/collab-types", version = "0.1.0-alpha.2" }
+collab-wasm = { path = "crates/collab-wasm", version = "0.1.0-alpha.2" }
+collab-ws = { path = "crates/collab-ws", version = "0.1.0-alpha.2" }
 futures-util = "0.3"
 postgres = "0.19"
 ring = "0.17"

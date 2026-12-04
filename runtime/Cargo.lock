@@ -225,7 +225,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "collab-authoring"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
  "collab-history",
@@ -238,14 +238,14 @@ dependencies = [
 
 [[package]]
 name = "collab-codec"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "collab-conformance"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "cddl-cat",
  "collab-codec",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "collab-debugger"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-history",
  "collab-provider",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "collab-ffi"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
  "collab-conformance",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "collab-history"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
  "collab-types",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "collab-provider"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-history",
  "collab-snapshot",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "collab-relay"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-history",
  "collab-provider",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "collab-runtime"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
  "collab-history",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "collab-snapshot"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
  "collab-history",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "collab-text"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
  "collab-types",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "collab-text-oracle"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
  "collab-text",
@@ -369,14 +369,14 @@ dependencies = [
 
 [[package]]
 name = "collab-types"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-codec",
 ]
 
 [[package]]
 name = "collab-wasm"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "collab-conformance",
  "collab-history",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "collab-ws"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64",
  "collab-codec",
