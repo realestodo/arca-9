@@ -6,6 +6,72 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Arca-9 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 during pre-release (`0.1.0-alpha.*`).
 
+## [0.1.0-alpha.3] - 2026-12-04
+
+Brings `Arca9Client`, `Arca9SwiftUI` (macOS 26 AppKit & iOS 26 UIKit), and
+`apps/Arca9Utility` to full 1:1 editing, headless host-hook, and thin-client
+resilience parity with `@arca9/collab` and `@arca9/react` (`v0.1.0-alpha.2`),
+with zero changes to frozen wire, snapshot, C ABI, `CArca9FFI.xcframework`, or
+golden-vector contracts.
+
+### Added
+
+#### Thin-Client Reconnection & JWT Refresh (`Arca9Client`, Foundation-only)
+- **Automatic backoff reconnection (`ArcaThinReconnectPolicy`, `ArcaThinClient`):**
+  Adds pure-Foundation `ArcaThinReconnectPolicy` (overflow-safe exponential
+  backoff, `.default` / `.disabled`, injectable `sleep`, `maxAttempts`,
+  `maxTokenRefreshAttempts`), automatic reconnection on unexpected drops when
+  enabled, mid-session `TokenExpired` JWT refresh-reconnect using async
+  `ticketProvider`, proactive `refreshAndReconnect(ticket:)`, terminal stop on
+  `Forbidden` / `DocumentSealed` / static expired tickets, clean reconnect task
+  cancellation on `disconnect()` / `deinit`, and `reconnectCount` /
+  `isReconnecting` / `reconnectAttempt` state on `ArcaThinClient.Snapshot` and
+  `ArcaThinDocumentStore`.
+- **Coalesced store re-hydration (`ArcaThinDocumentStore`):** Automatically
+  re-fetches canonical tree state (`refreshTree()`) after transparent reconnects
+  using monotonic task-token ownership and reference-counted suppression across
+  overlapping explicit `refreshAndReconnect(ticket:)` calls.
+- **Zero-FFI purity preserved:** `Arca9Client` remains 100% free of `SwiftUI`,
+  `AppKit`, `UIKit`, `CArca9FFI`, `arca_*` symbols, and `try?`.
+
+#### Atomic Block Commands & Native Rich-Text Editor Parity (`Arca9SwiftUI`, macOS 26 + iOS 26)
+- **Single-`ChangeBody` atomic host transactions (`ArcaDocumentActor`, `ArcaObservableDocument`, `ArcaRuntimeHandle`):**
+  Exposes `runAtomicHostTransaction` wrapping frozen C ABI 1.2
+  `beginTransaction` / `executeHostCommand` / `commitTransaction` so multi-step
+  block edits commit as one canonical `ChangeBody` and revert in a single
+  `UndoManager` step.
+- **Full atomic block, rich-text, table & column commands (`ArcaBlockDataSource`, `ArcaEditorCommands`):**
+  Adds `setTextMark`, `clearTextMark`, `toggleTextMark`, `insertTextInline`,
+  `createBlock`, `splitBlock` (preserving tail marks and inline atoms),
+  `mergeWithPreviousBlock`, `convertBlock`, `moveBlock` / `moveBlockByDelta`,
+  `deleteBlock`, `indentBlock`, and table/column primitives (`addTableRow`,
+  `deleteTableRow`, `addTableColumn`, `deleteTableColumn`,
+  `toggleTableHeaderRow`, `addColumn`, `deleteColumn`) across both
+  `ArcaEmbeddedBlockDataSource` (single `ChangeBody`) and
+  `ArcaThinBlockDataSource` (shared `undoGroup`).
+- **Plate/Notion keyboard ergonomics & headless host hooks across AppKit + UIKit (`ArcaNativeTextEditor`, `ArcaUIKitTextEditor`, `ArcaEditorController`, `ArcaDocumentView`):**
+  Adds `Return` block split, `Shift+Return` soft newline (`core.code-block`
+  aware), `Backspace` at offset `0` (outdent / clear list / convert heading /
+  merge with previous block), `Tab` / `Shift+Tab` indent/outdent,
+  `Option+ArrowUp/Down` block reorder, cross-block Arrow navigation,
+  `Cmd+B/I/U/E/Shift+S` formatting shortcuts with collapsed-caret
+  `pendingMarks`, Markdown shortcuts (`# `..`###### `, `- `, `1. `, `[] `,
+  `> `, `---`), rich HTML paste + URL-over-selection auto-link + file paste,
+  and headless hooks (`onSelectionChange`, `onSlashTrigger`, `onMentionTrigger`,
+  `onPasteFiles`, `onPasteUrl`, `onBeforeBlockDelete`), while keeping
+  standalone single-text editors backward-compatible.
+- **Upgraded `Arca-9 Utility.app` Studio & Cross-Platform Verification:** Wires
+  the live formatting bar, `/` slash popover, `@` mention popover, block lock /
+  move / delete, and table/column controls in `apps/Arca9Utility`
+  (`BlockLibraryStore`, `BlockLibraryStudioView`), verified on macOS 26
+  (`Arca9SwiftUITests`, `Arca9ClientTests`, `Arca9UtilityTests`, live
+  `Arca-9 Utility.app`) and live iOS 26 Simulator (`iPhone 18 Pro` UIKit
+  `xcodebuild test`).
+
+### Changed
+- Bumped workspace crates, npm packages (`@arca9/collab`, `@arca9/react`), and
+  macOS utility metadata from `0.1.0-alpha.2` to `0.1.0-alpha.3`.
+
 ## [0.1.0-alpha.2] - 2026-12-04
 
 Adds a headless Plate/Notion-class `contenteditable` rich-text editor in

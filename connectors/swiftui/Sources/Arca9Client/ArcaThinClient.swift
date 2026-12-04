@@ -87,6 +87,60 @@ public enum ArcaRoomTicket {
     }
 }
 
+/// Exponential-backoff reconnection and mid-session JWT room ticket refresh policy for
+/// `ArcaThinClient` and `ArcaThinDocumentStore`.
+public struct ArcaThinReconnectPolicy: Equatable, Sendable {
+    public var enabled: Bool
+    public var initialDelayNanoseconds: UInt64
+    public var maxDelayNanoseconds: UInt64
+    public var maxAttempts: Int?
+    public var maxTokenRefreshAttempts: Int
+
+    public init(
+        enabled: Bool = true,
+        initialDelayNanoseconds: UInt64 = 100_000_000,
+        maxDelayNanoseconds: UInt64 = 5_000_000_000,
+        maxAttempts: Int? = nil,
+        maxTokenRefreshAttempts: Int = 3
+    ) {
+        self.enabled = enabled
+        self.initialDelayNanoseconds = initialDelayNanoseconds
+        self.maxDelayNanoseconds = maxDelayNanoseconds
+        self.maxAttempts = maxAttempts
+        self.maxTokenRefreshAttempts = max(0, maxTokenRefreshAttempts)
+    }
+
+    /// Default policy: automatic exponential-backoff reconnect (`100ms` -> `5s`, unlimited attempts)
+    /// and up to `3` consecutive mid-session `TokenExpired` refreshes when a `ticketProvider` is set.
+    public static let `default` = ArcaThinReconnectPolicy(enabled: true)
+
+    /// Disabled policy: no automatic reconnect on unexpected socket close (mid-session `TokenExpired`
+    /// Nacks still refresh up to `maxTokenRefreshAttempts` when a `ticketProvider` is configured).
+    public static let disabled = ArcaThinReconnectPolicy(enabled: false)
+
+    /// Computes overflow-safe exponential backoff delay `min(maxDelay, initialDelay * 2^(attempt - 1))`.
+    public func delayNanoseconds(forAttempt attempt: Int) -> UInt64 {
+        guard initialDelayNanoseconds > 0 else {
+            return 0
+        }
+        guard attempt > 1 else {
+            return min(initialDelayNanoseconds, maxDelayNanoseconds)
+        }
+        var delay = initialDelayNanoseconds
+        for _ in 1..<attempt {
+            if delay >= maxDelayNanoseconds {
+                return maxDelayNanoseconds
+            }
+            let (doubled, overflow) = delay.multipliedReportingOverflow(by: 2)
+            if overflow || doubled >= maxDelayNanoseconds {
+                return maxDelayNanoseconds
+            }
+            delay = doubled
+        }
+        return min(delay, maxDelayNanoseconds)
+    }
+}
+
 /// Pure-Swift (`Foundation`-only) thin client session speaking `sync-protocol-frame@4`
 /// tags `14..=25` (`ClientOpen`, `ServerOpen`, `CommandRequest`, `CommandResponse`,
 /// `ReadRequest`, `ReadResponse`, `PatchPush`, `SealRequest`, `LineageRequest`,
@@ -111,6 +165,9 @@ public actor ArcaThinClient {
         public let peerPresence: [ArcaId: Data]
         public let lineage: ArcaScopeLineage?
         public let refusedCommands: [Data]
+        public let reconnectCount: Int
+        public let isReconnecting: Bool
+        public let reconnectAttempt: Int
 
         public init(
             status: ConnectionStatus,
@@ -123,7 +180,10 @@ public actor ArcaThinClient {
             canRedo: Bool,
             peerPresence: [ArcaId: Data],
             lineage: ArcaScopeLineage? = nil,
-            refusedCommands: [Data] = []
+            refusedCommands: [Data] = [],
+            reconnectCount: Int = 0,
+            isReconnecting: Bool = false,
+            reconnectAttempt: Int = 0
         ) {
             self.status = status
             self.actorId = actorId
@@ -136,6 +196,9 @@ public actor ArcaThinClient {
             self.peerPresence = peerPresence
             self.lineage = lineage
             self.refusedCommands = refusedCommands
+            self.reconnectCount = reconnectCount
+            self.isReconnecting = isReconnecting
+            self.reconnectAttempt = reconnectAttempt
         }
     }
 
@@ -245,11 +308,16 @@ public actor ArcaThinClient {
 
     public let documentId: ArcaId
     public let scopeId: ArcaId
+    public let reconnectPolicy: ArcaThinReconnectPolicy
 
     private let maxFrameBytes: UInt64
     private let presenceEnabled: Bool
     private let sessionConfiguration: URLSessionConfiguration
     private let ticketProvider: ArcaRoomTicketProvider?
+    private let sleepFunction: @Sendable (UInt64) async throws -> Void
+
+    private var lastURL: URL?
+    private var lastExplicitTicket: String?
 
     private var status: ConnectionStatus = .disconnected
     private var actorId: ArcaId?
@@ -261,10 +329,19 @@ public actor ArcaThinClient {
     private var peerPresenceSequences: [ArcaId: UInt64] = [:]
     private var lineage: ArcaScopeLineage?
     private var refusedCommandList: [Data] = []
+    private var reconnectCount: Int = 0
+    private var isReconnecting: Bool = false
+    private var reconnectAttempt: Int = 0
+    private var tokenRefreshAttempts: Int = 0
+    private var isRefreshingToken: Bool = false
+    private var isExplicitlyDisconnected: Bool = false
 
     private var urlSession: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var activeReconnectLoopToken: UInt64?
+    private var nextReconnectLoopToken: UInt64 = 1
     private var connectionGeneration: UInt64 = 0
     private var nextRequestId: UInt64 = 1
     private var nextPresenceSequence: UInt64 = 1
@@ -281,7 +358,9 @@ public actor ArcaThinClient {
         maxFrameBytes: UInt64 = ArcaWireFrame.defaultMaxFrameBytes,
         presence: Bool = true,
         sessionConfiguration: URLSessionConfiguration = .ephemeral,
-        ticketProvider: ArcaRoomTicketProvider? = nil
+        ticketProvider: ArcaRoomTicketProvider? = nil,
+        reconnectPolicy: ArcaThinReconnectPolicy = .disabled,
+        sleep: (@Sendable (UInt64) async throws -> Void)? = nil
     ) {
         self.documentId = documentId
         self.scopeId = scopeId
@@ -289,9 +368,12 @@ public actor ArcaThinClient {
         self.presenceEnabled = presence
         self.sessionConfiguration = sessionConfiguration
         self.ticketProvider = ticketProvider
+        self.reconnectPolicy = reconnectPolicy
+        self.sleepFunction = sleep ?? { try await Task.sleep(nanoseconds: $0) }
     }
 
     deinit {
+        reconnectTask?.cancel()
         receiveTask?.cancel()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         urlSession?.invalidateAndCancel()
@@ -320,7 +402,10 @@ public actor ArcaThinClient {
             canRedo: canRedo,
             peerPresence: peerPresence,
             lineage: lineage,
-            refusedCommands: refusedCommandList
+            refusedCommands: refusedCommandList,
+            reconnectCount: reconnectCount,
+            isReconnecting: isReconnecting,
+            reconnectAttempt: reconnectAttempt
         )
     }
 
@@ -361,11 +446,16 @@ public actor ArcaThinClient {
     }
 
     public func connect(url: URL, ticket: String? = nil) async throws -> Snapshot {
+        cancelReconnect()
         tearDownSession(
             finalStatus: .disconnected,
             pendingError: .disconnected("Thin client reconnecting"),
             emitSnapshotUpdate: false
         )
+        lastURL = url
+        lastExplicitTicket = ticket
+        isExplicitlyDisconnected = false
+
         connectionGeneration &+= 1
         let generation = connectionGeneration
 
@@ -376,116 +466,68 @@ public actor ArcaThinClient {
         peerPresence = [:]
         peerPresenceSequences = [:]
         lineage = nil
+        isReconnecting = false
+        reconnectAttempt = 0
+        tokenRefreshAttempts = 0
+        isRefreshingToken = false
         emitSnapshot()
 
-        let request: URLRequest
-        do {
-            let resolvedTicket: String?
-            if let explicitTicket = ticket {
-                resolvedTicket = explicitTicket
-            } else if let provider = ticketProvider {
-                resolvedTicket = try await provider()
-            } else {
-                resolvedTicket = nil
-            }
-            guard connectionGeneration == generation else {
-                throw ArcaError.disconnected("Thin client disconnected while resolving room ticket")
-            }
-            request = try ArcaRoomTicket.makeWebSocketRequest(url: url, ticket: resolvedTicket)
-        } catch {
-            if connectionGeneration != generation || status == .disconnected {
-                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
-            }
-            let mappedError: Error = (error is ArcaError)
-                ? error
-                : ArcaError.disconnected("Room ticket resolution failed: \(error.localizedDescription)")
-            tearDownSession(
-                finalStatus: .failed(String(describing: mappedError)),
-                pendingError: .disconnected("Room ticket resolution failed")
-            )
-            throw mappedError
-        }
-
-        let session = URLSession(configuration: sessionConfiguration)
-        let task = session.webSocketTask(with: request)
-        let cappedMax = maxFrameBytes > UInt64(Int.max) ? Int.max : Int(maxFrameBytes)
-        task.maximumMessageSize = max(cappedMax, 1024)
-        self.urlSession = session
-        self.webSocketTask = task
-        task.resume()
-
-        let openRequestId = allocateRequestId()
-        let clientOpen = ArcaWireFrame.clientOpen(
-            documentId: documentId,
-            scopeId: scopeId,
-            requestId: openRequestId,
-            maxFrameBytes: maxFrameBytes,
-            presence: presenceEnabled
+        return try await performOpenAndHandshake(
+            url: url,
+            explicitTicket: ticket,
+            generation: generation,
+            isReconnect: false,
+            suppressFailureStateUpdate: false
         )
+    }
 
-        do {
-            try await task.send(.data(try clientOpen.encode()))
-            guard connectionGeneration == generation, webSocketTask === task else {
-                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
-            }
-
-            let firstMessage = try await task.receive()
-            guard connectionGeneration == generation, webSocketTask === task else {
-                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
-            }
-
-            guard case .data(let responseBytes) = firstMessage else {
-                throw ArcaError.invalidCbor("RelayHandshakeFailed: Relay returned non-binary WebSocket message during ServerOpen handshake")
-            }
-
-            let responseFrame = try ArcaWireFrame.decode(responseBytes)
-            if case .nack(let nack) = responseFrame.payload {
-                if nack.code == "DocumentSealed" {
-                    _ = applyDocumentSealedDiagnostic(nack.diagnostic)
-                }
-                throw ArcaError.relayRejected(nack)
-            }
-            guard case .serverOpen(_, _, let serverStateHash, let registryKeysBytes) = responseFrame.payload else {
-                throw ArcaError.invalidCbor("RelayHandshakeFailed: Expected ServerOpen frame, got \(responseFrame.frameType)")
-            }
-            guard responseFrame.documentId == documentId,
-                  responseFrame.scopeId == scopeId,
-                  responseFrame.requestId == openRequestId,
-                  responseFrame.sessionId != .zero else {
-                throw ArcaError.invalidCbor("RelayHandshakeFailed: ServerOpen headers do not match ClientOpen request")
-            }
-
-            let decodedKeys = try ArcaHostCommandCodec.decodeRegistryKeys(registryKeysBytes)
-            self.status = .connected
-            self.actorId = responseFrame.sessionId
-            self.stateHash = serverStateHash
-            self.registryKeys = decodedKeys
-            self.canUndo = false
-            self.canRedo = false
-            emitSnapshot()
-            startReceiveLoop(task: task, generation: generation)
-            return snapshot()
-        } catch {
-            if connectionGeneration != generation || status == .disconnected {
-                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
-            }
-            let mappedError: Error
-            if error is ArcaError {
-                mappedError = error
-            } else if let httpAuthError = ArcaRoomTicket.mapUpgradeHttpError(response: task.response) {
-                mappedError = httpAuthError
-            } else {
-                mappedError = ArcaError.disconnected("WebSocket handshake failed: \(error.localizedDescription)")
-            }
-            tearDownSession(
-                finalStatus: .failed(String(describing: mappedError)),
-                pendingError: .disconnected("WebSocket handshake failed")
+    /// Proactively rotates the room ticket and reconnects before TTL expiry.
+    /// Tears down the current socket, fails any in-flight requests cleanly with
+    /// `ArcaError.disconnected` so non-idempotent commands are never double-submitted,
+    /// invokes `ticketProvider` (or uses the explicit replacement `ticket`), completes
+    /// `ClientOpen`/`ServerOpen`, and increments `reconnectCount`.
+    public func refreshAndReconnect(ticket: String? = nil) async throws -> Snapshot {
+        guard let url = lastURL else {
+            throw ArcaError.conformanceFailure(
+                "InvalidState: Cannot call refreshAndReconnect() before connect(url:)"
             )
-            throw mappedError
         }
+        if let explicit = ticket {
+            lastExplicitTicket = explicit
+        } else if ticketProvider != nil {
+            lastExplicitTicket = nil
+        }
+        let effectiveExplicitTicket = lastExplicitTicket
+
+        cancelReconnect()
+        isExplicitlyDisconnected = false
+        tearDownSocketOnly(
+            sendClose: true,
+            pendingError: .disconnected("Thin client reconnecting with refreshed room ticket")
+        )
+        let generation = connectionGeneration
+
+        status = .connecting
+        isReconnecting = true
+        reconnectAttempt = 1
+        isRefreshingToken = true
+        tokenRefreshAttempts = 0
+        emitSnapshot()
+
+        return try await performOpenAndHandshake(
+            url: url,
+            explicitTicket: effectiveExplicitTicket,
+            generation: generation,
+            isReconnect: true,
+            suppressFailureStateUpdate: false
+        )
     }
 
     public func disconnect() async {
+        isExplicitlyDisconnected = true
+        cancelReconnect()
+        tokenRefreshAttempts = 0
+        isRefreshingToken = false
         if status == .connected, let task = webSocketTask, let sessionId = actorId {
             let closeFrame = ArcaWireFrame.close(
                 sessionId: sessionId,
@@ -915,11 +957,283 @@ public actor ArcaThinClient {
         }
     }
 
+    private var hasDynamicTicketProvider: Bool {
+        lastExplicitTicket == nil && ticketProvider != nil
+    }
+
+    private func allocateReconnectLoopToken() -> UInt64 {
+        let token = nextReconnectLoopToken
+        nextReconnectLoopToken &+= 1
+        return token
+    }
+
+    private func cancelReconnect() {
+        activeReconnectLoopToken = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+    }
+
+    private static let terminalReconnectErrorCodes: Set<String> = [
+        "Forbidden",
+        "Unauthorized",
+        "DocumentSealed",
+        "InvalidRoomTicket",
+        "UnsupportedVersion",
+        "UnsupportedArtifactVersion",
+        "UnsupportedStateProfile",
+        "ComponentRegistryMismatch",
+        "RegistryMismatch",
+        "InvalidFrame",
+        "InvalidCbor",
+        "DocumentScopeMismatch",
+        "SessionMismatch",
+        "SlowConsumer",
+        "LimitExceeded",
+        "UnexpectedFrame",
+        "ProtocolError",
+        "RelayHandshakeFailed",
+        "StateHashDiverged",
+    ]
+
+    private enum ReconnectFailureDisposition {
+        case retry
+        case terminal
+    }
+
+    private func consumeReconnectFailureDisposition(for error: Error) -> ReconnectFailureDisposition {
+        if let arcaError = error as? ArcaError {
+            switch arcaError {
+            case .relayRejected(let nack):
+                if ArcaNackClass(code: nack.code) == .transient {
+                    return .retry
+                }
+                if nack.code == "TokenExpired" {
+                    if hasDynamicTicketProvider && tokenRefreshAttempts < reconnectPolicy.maxTokenRefreshAttempts {
+                        tokenRefreshAttempts += 1
+                        return .retry
+                    }
+                    return .terminal
+                }
+                return .terminal
+            case .runtimeDisposed, .abiVersionMismatch, .abiLayoutMismatch,
+                 .definitionKeyConflict, .unsupportedComponentVersion:
+                return .terminal
+            default:
+                let code = arcaError.code
+                if Self.terminalReconnectErrorCodes.contains(code) {
+                    return .terminal
+                }
+                if code == "TokenExpired" {
+                    if hasDynamicTicketProvider && tokenRefreshAttempts < reconnectPolicy.maxTokenRefreshAttempts {
+                        tokenRefreshAttempts += 1
+                        return .retry
+                    }
+                    return .terminal
+                }
+                return .retry
+            }
+        }
+        return .retry
+    }
+
+    private func performOpenAndHandshake(
+        url: URL,
+        explicitTicket: String?,
+        generation: UInt64,
+        isReconnect: Bool,
+        suppressFailureStateUpdate: Bool
+    ) async throws -> Snapshot {
+        let request: URLRequest
+        do {
+            let resolvedTicket: String?
+            if let explicitTicket {
+                resolvedTicket = explicitTicket
+            } else if let provider = ticketProvider {
+                resolvedTicket = try await provider()
+            } else {
+                resolvedTicket = nil
+            }
+            guard connectionGeneration == generation else {
+                throw ArcaError.disconnected("Thin client disconnected while resolving room ticket")
+            }
+            request = try ArcaRoomTicket.makeWebSocketRequest(url: url, ticket: resolvedTicket)
+        } catch {
+            if connectionGeneration != generation || isExplicitlyDisconnected {
+                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
+            }
+            let mappedError: Error = (error is ArcaError)
+                ? error
+                : ArcaError.disconnected("Room ticket resolution failed: \(error.localizedDescription)")
+            if !suppressFailureStateUpdate {
+                tearDownSession(
+                    finalStatus: .failed(String(describing: mappedError)),
+                    pendingError: .disconnected("Room ticket resolution failed")
+                )
+            }
+            throw mappedError
+        }
+
+        let session = URLSession(configuration: sessionConfiguration)
+        let task = session.webSocketTask(with: request)
+        let cappedMax = maxFrameBytes > UInt64(Int.max) ? Int.max : Int(maxFrameBytes)
+        task.maximumMessageSize = max(cappedMax, 1024)
+        self.urlSession = session
+        self.webSocketTask = task
+        task.resume()
+
+        let openRequestId = allocateRequestId()
+        let clientOpen = ArcaWireFrame.clientOpen(
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: openRequestId,
+            maxFrameBytes: maxFrameBytes,
+            presence: presenceEnabled
+        )
+
+        do {
+            try await task.send(.data(try clientOpen.encode()))
+            guard connectionGeneration == generation, webSocketTask === task else {
+                if webSocketTask !== task {
+                    task.cancel(with: .normalClosure, reason: nil)
+                }
+                if urlSession !== session {
+                    session.invalidateAndCancel()
+                }
+                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
+            }
+
+            let firstMessage = try await task.receive()
+            guard connectionGeneration == generation, webSocketTask === task else {
+                if webSocketTask !== task {
+                    task.cancel(with: .normalClosure, reason: nil)
+                }
+                if urlSession !== session {
+                    session.invalidateAndCancel()
+                }
+                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
+            }
+
+            guard case .data(let responseBytes) = firstMessage else {
+                throw ArcaError.invalidCbor("RelayHandshakeFailed: Relay returned non-binary WebSocket message during ServerOpen handshake")
+            }
+
+            let responseFrame = try ArcaWireFrame.decode(responseBytes)
+            if case .nack(let nack) = responseFrame.payload {
+                if nack.code == "DocumentSealed" {
+                    _ = applyDocumentSealedDiagnostic(nack.diagnostic)
+                }
+                throw ArcaError.relayRejected(nack)
+            }
+            guard case .serverOpen(_, _, let serverStateHash, let registryKeysBytes) = responseFrame.payload else {
+                throw ArcaError.invalidCbor("RelayHandshakeFailed: Expected ServerOpen frame, got \(responseFrame.frameType)")
+            }
+            guard responseFrame.documentId == documentId,
+                  responseFrame.scopeId == scopeId,
+                  responseFrame.requestId == openRequestId,
+                  responseFrame.sessionId != .zero else {
+                throw ArcaError.invalidCbor("RelayHandshakeFailed: ServerOpen headers do not match ClientOpen request")
+            }
+
+            let decodedKeys = try ArcaHostCommandCodec.decodeRegistryKeys(registryKeysBytes)
+            self.status = .connected
+            self.actorId = responseFrame.sessionId
+            self.stateHash = serverStateHash
+            self.registryKeys = decodedKeys
+            self.canUndo = false
+            self.canRedo = false
+            self.isReconnecting = false
+            self.reconnectAttempt = 0
+            self.isRefreshingToken = false
+            if isReconnect {
+                self.reconnectCount += 1
+            }
+            if suppressFailureStateUpdate {
+                self.activeReconnectLoopToken = nil
+                self.reconnectTask = nil
+            }
+            emitSnapshot()
+            startReceiveLoop(task: task, generation: generation)
+            return snapshot()
+        } catch {
+            if connectionGeneration != generation || isExplicitlyDisconnected {
+                if webSocketTask !== task {
+                    task.cancel(with: .normalClosure, reason: nil)
+                }
+                if urlSession !== session {
+                    session.invalidateAndCancel()
+                }
+                throw ArcaError.disconnected("Thin client disconnected before ServerOpen handshake")
+            }
+            let mappedError: Error
+            if error is ArcaError {
+                mappedError = error
+            } else if let httpAuthError = ArcaRoomTicket.mapUpgradeHttpError(response: task.response) {
+                mappedError = httpAuthError
+            } else {
+                mappedError = ArcaError.disconnected("WebSocket handshake failed: \(error.localizedDescription)")
+            }
+            if suppressFailureStateUpdate {
+                if webSocketTask === task {
+                    webSocketTask = nil
+                }
+                task.cancel(with: .normalClosure, reason: nil)
+                if urlSession === session {
+                    urlSession = nil
+                }
+                session.invalidateAndCancel()
+            } else {
+                tearDownSession(
+                    finalStatus: .failed(String(describing: mappedError)),
+                    pendingError: .disconnected("WebSocket handshake failed")
+                )
+            }
+            throw mappedError
+        }
+    }
+
+    private func tearDownSocketOnly(sendClose: Bool, pendingError: ArcaError) {
+        if sendClose, status == .connected, let task = webSocketTask, let sessionId = actorId {
+            let closeFrame = ArcaWireFrame.close(
+                sessionId: sessionId,
+                documentId: documentId,
+                scopeId: scopeId
+            )
+            do {
+                let encoded = try closeFrame.encode()
+                task.send(.data(encoded)) { _ in }
+            } catch {
+                // Proceed directly to socket teardown if Close frame encoding fails.
+            }
+        }
+        connectionGeneration &+= 1
+        receiveTask?.cancel()
+        receiveTask = nil
+        if let task = webSocketTask {
+            task.cancel(with: .normalClosure, reason: nil)
+        }
+        webSocketTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        actorId = nil
+        canUndo = false
+        canRedo = false
+        peerPresence.removeAll()
+        peerPresenceSequences.removeAll()
+        nextPresenceSequence = 1
+
+        let pending = Array(pendingRequests.values)
+        pendingRequests.removeAll()
+        for item in pending {
+            item.fail(with: pendingError)
+        }
+    }
+
     private func tearDownSession(
         finalStatus: ConnectionStatus,
         pendingError: ArcaError,
         emitSnapshotUpdate: Bool = true
     ) {
+        cancelReconnect()
         connectionGeneration &+= 1
         receiveTask?.cancel()
         receiveTask = nil
@@ -935,6 +1249,9 @@ public actor ArcaThinClient {
         }
         canUndo = false
         canRedo = false
+        isReconnecting = false
+        reconnectAttempt = 0
+        isRefreshingToken = false
         peerPresence.removeAll()
         peerPresenceSequences.removeAll()
         nextPresenceSequence = 1
@@ -946,6 +1263,305 @@ public actor ArcaThinClient {
         }
         if emitSnapshotUpdate {
             emitSnapshot()
+        }
+    }
+
+    private func handleUnexpectedDrop(reason: String, pendingError: ArcaError) {
+        guard !isExplicitlyDisconnected else { return }
+        if case .failed = status { return }
+        guard reconnectTask == nil else { return }
+
+        tearDownSocketOnly(sendClose: false, pendingError: pendingError)
+
+        guard reconnectPolicy.enabled, lastURL != nil else {
+            status = .disconnected
+            isReconnecting = false
+            reconnectAttempt = 0
+            isRefreshingToken = false
+            emitSnapshot()
+            return
+        }
+
+        if let maxAttempts = reconnectPolicy.maxAttempts, maxAttempts <= 0 {
+            status = .failed("Disconnected: reconnect attempts exhausted (0): \(reason)")
+            isReconnecting = false
+            reconnectAttempt = 0
+            isRefreshingToken = false
+            emitSnapshot()
+            return
+        }
+
+        let loopToken = allocateReconnectLoopToken()
+        activeReconnectLoopToken = loopToken
+        status = .connecting
+        isReconnecting = true
+        reconnectAttempt = 1
+        emitSnapshot()
+
+        spawnBackoffReconnectLoop(
+            loopToken: loopToken,
+            startingAttempt: 1,
+            allowOnlyTokenExpiredRetries: false
+        )
+    }
+
+    private func handleTokenExpiredNack(_ nack: ArcaWireNack, matchingPending: PendingRequest?) {
+        let rejected = ArcaError.relayRejected(nack)
+        let canRefresh = hasDynamicTicketProvider
+            && lastURL != nil
+            && !isRefreshingToken
+            && !isExplicitlyDisconnected
+            && tokenRefreshAttempts < reconnectPolicy.maxTokenRefreshAttempts
+
+        guard canRefresh else {
+            tearDownSession(
+                finalStatus: .failed(nack.description),
+                pendingError: .disconnected("Session terminated by relay Nack: \(nack.description)")
+            )
+            matchingPending?.fail(with: rejected)
+            return
+        }
+
+        tokenRefreshAttempts += 1
+        cancelReconnect()
+        let loopToken = allocateReconnectLoopToken()
+        activeReconnectLoopToken = loopToken
+        isRefreshingToken = true
+        isReconnecting = true
+        reconnectAttempt = tokenRefreshAttempts
+        tearDownSocketOnly(
+            sendClose: false,
+            pendingError: .disconnected("Thin client reconnecting after TokenExpired")
+        )
+        status = .connecting
+        emitSnapshot()
+        matchingPending?.fail(with: rejected)
+
+        let sleepFn = self.sleepFunction
+        reconnectTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            guard let initialOutcome = await self?.attemptTokenRefreshReconnect(loopToken: loopToken) else {
+                return
+            }
+            switch initialOutcome {
+            case .connected, .stop:
+                return
+            case .retryWithBackoff(let allowOnlyTokenExpiredRetries):
+                await Self.driveBackoffLoop(
+                    client: { [weak self] in self },
+                    sleepFn: sleepFn,
+                    loopToken: loopToken,
+                    startingAttempt: 1,
+                    allowOnlyTokenExpiredRetries: allowOnlyTokenExpiredRetries
+                )
+            }
+        }
+    }
+
+    private enum TokenRefreshAttemptOutcome: Sendable {
+        case connected
+        case stop
+        case retryWithBackoff(allowOnlyTokenExpiredRetries: Bool)
+    }
+
+    private enum BackoffPreparation: Sendable {
+        case sleep(UInt64)
+        case stop
+    }
+
+    private enum ScheduledAttemptOutcome: Sendable {
+        case connected
+        case retry
+        case stop
+    }
+
+    private func spawnBackoffReconnectLoop(
+        loopToken: UInt64,
+        startingAttempt: Int,
+        allowOnlyTokenExpiredRetries: Bool
+    ) {
+        let sleepFn = self.sleepFunction
+        reconnectTask = Task { [weak self] in
+            await Self.driveBackoffLoop(
+                client: { [weak self] in self },
+                sleepFn: sleepFn,
+                loopToken: loopToken,
+                startingAttempt: startingAttempt,
+                allowOnlyTokenExpiredRetries: allowOnlyTokenExpiredRetries
+            )
+        }
+    }
+
+    private static func driveBackoffLoop(
+        client clientProvider: @escaping @Sendable () -> ArcaThinClient?,
+        sleepFn: @escaping @Sendable (UInt64) async throws -> Void,
+        loopToken: UInt64,
+        startingAttempt: Int,
+        allowOnlyTokenExpiredRetries: Bool
+    ) async {
+        var attempt = startingAttempt
+        while !Task.isCancelled {
+            guard let step = await clientProvider()?.prepareBackoffStep(
+                loopToken: loopToken,
+                attempt: attempt,
+                startingAttempt: startingAttempt,
+                allowOnlyTokenExpiredRetries: allowOnlyTokenExpiredRetries
+            ) else {
+                return
+            }
+            switch step {
+            case .stop:
+                return
+            case .sleep(let delayNs):
+                do {
+                    try await sleepFn(delayNs)
+                } catch {
+                    if !Task.isCancelled {
+                        await clientProvider()?.handleReconnectSleepFailure(loopToken: loopToken, error: error)
+                    }
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            guard let outcome = await clientProvider()?.attemptScheduledReconnect(
+                loopToken: loopToken,
+                allowOnlyTokenExpiredRetries: allowOnlyTokenExpiredRetries
+            ) else {
+                return
+            }
+            switch outcome {
+            case .connected, .stop:
+                return
+            case .retry:
+                attempt += 1
+            }
+        }
+    }
+
+    private func attemptTokenRefreshReconnect(loopToken: UInt64) async -> TokenRefreshAttemptOutcome {
+        guard !Task.isCancelled,
+              !isExplicitlyDisconnected,
+              activeReconnectLoopToken == loopToken,
+              let url = lastURL else {
+            return .stop
+        }
+        connectionGeneration &+= 1
+        let attemptGeneration = connectionGeneration
+        do {
+            _ = try await performOpenAndHandshake(
+                url: url,
+                explicitTicket: lastExplicitTicket,
+                generation: attemptGeneration,
+                isReconnect: true,
+                suppressFailureStateUpdate: true
+            )
+            return .connected
+        } catch {
+            guard !Task.isCancelled,
+                  !isExplicitlyDisconnected,
+                  activeReconnectLoopToken == loopToken else {
+                return .stop
+            }
+            isRefreshingToken = false
+            let disposition = consumeReconnectFailureDisposition(for: error)
+            let isTokenExpiredError = (error as? ArcaError)?.code == "TokenExpired"
+            if disposition == .retry && (reconnectPolicy.enabled || isTokenExpiredError) {
+                return .retryWithBackoff(allowOnlyTokenExpiredRetries: !reconnectPolicy.enabled)
+            }
+            activeReconnectLoopToken = nil
+            reconnectTask = nil
+            isReconnecting = false
+            reconnectAttempt = 0
+            status = .failed(String(describing: error))
+            emitSnapshot()
+            return .stop
+        }
+    }
+
+    private func prepareBackoffStep(
+        loopToken: UInt64,
+        attempt: Int,
+        startingAttempt: Int,
+        allowOnlyTokenExpiredRetries: Bool
+    ) -> BackoffPreparation {
+        guard !isExplicitlyDisconnected, activeReconnectLoopToken == loopToken else {
+            return .stop
+        }
+        if !allowOnlyTokenExpiredRetries,
+           let maxAttempts = reconnectPolicy.maxAttempts,
+           attempt > maxAttempts {
+            activeReconnectLoopToken = nil
+            reconnectTask = nil
+            isReconnecting = false
+            reconnectAttempt = 0
+            isRefreshingToken = false
+            status = .failed("Disconnected: reconnect attempts exhausted after \(maxAttempts) attempts")
+            emitSnapshot()
+            return .stop
+        }
+        let displayAttempt = allowOnlyTokenExpiredRetries ? tokenRefreshAttempts : attempt
+        if attempt > startingAttempt || status != .connecting || !isReconnecting || reconnectAttempt != displayAttempt {
+            status = .connecting
+            isReconnecting = true
+            reconnectAttempt = displayAttempt
+            emitSnapshot()
+        }
+        return .sleep(reconnectPolicy.delayNanoseconds(forAttempt: attempt))
+    }
+
+    private func handleReconnectSleepFailure(loopToken: UInt64, error: Error) {
+        guard !isExplicitlyDisconnected, activeReconnectLoopToken == loopToken else {
+            return
+        }
+        activeReconnectLoopToken = nil
+        reconnectTask = nil
+        isReconnecting = false
+        reconnectAttempt = 0
+        isRefreshingToken = false
+        status = .failed("Reconnect sleep interrupted: \(error.localizedDescription)")
+        emitSnapshot()
+    }
+
+    private func attemptScheduledReconnect(
+        loopToken: UInt64,
+        allowOnlyTokenExpiredRetries: Bool
+    ) async -> ScheduledAttemptOutcome {
+        guard !Task.isCancelled,
+              !isExplicitlyDisconnected,
+              activeReconnectLoopToken == loopToken,
+              let url = lastURL else {
+            return .stop
+        }
+        connectionGeneration &+= 1
+        let attemptGeneration = connectionGeneration
+        do {
+            _ = try await performOpenAndHandshake(
+                url: url,
+                explicitTicket: lastExplicitTicket,
+                generation: attemptGeneration,
+                isReconnect: true,
+                suppressFailureStateUpdate: true
+            )
+            return .connected
+        } catch {
+            guard !Task.isCancelled,
+                  !isExplicitlyDisconnected,
+                  activeReconnectLoopToken == loopToken else {
+                return .stop
+            }
+            let disposition = consumeReconnectFailureDisposition(for: error)
+            let isTokenExpiredError = (error as? ArcaError)?.code == "TokenExpired"
+            if disposition == .terminal || (allowOnlyTokenExpiredRetries && !isTokenExpiredError) {
+                activeReconnectLoopToken = nil
+                reconnectTask = nil
+                isReconnecting = false
+                reconnectAttempt = 0
+                isRefreshingToken = false
+                status = .failed(String(describing: error))
+                emitSnapshot()
+                return .stop
+            }
+            return .retry
         }
     }
 
@@ -970,6 +1586,12 @@ public actor ArcaThinClient {
 
     private func handleTransportClosed(generation: UInt64, error: Error) {
         guard connectionGeneration == generation else { return }
+        guard !isExplicitlyDisconnected else { return }
+        if status == .connected && reconnectPolicy.enabled && lastURL != nil {
+            let reason = "WebSocket closed before receiving response: \(error.localizedDescription)"
+            handleUnexpectedDrop(reason: reason, pendingError: .disconnected(reason))
+            return
+        }
         let nextStatus: ConnectionStatus
         if case .failed = status {
             nextStatus = status
@@ -1019,6 +1641,7 @@ public actor ArcaThinClient {
             do {
                 let patches = try ArcaCborCodec.decodePatchListV1(patchesCbor)
                 let created = try ArcaHostCommandCodec.decodeCreatedIdentities(createdCbor)
+                self.tokenRefreshAttempts = 0
                 self.stateHash = newStateHash
                 self.canUndo = newCanUndo
                 self.canRedo = newCanRedo
@@ -1085,6 +1708,7 @@ public actor ArcaThinClient {
                 if isRegistryKeys {
                     self.registryKeys = try ArcaHostCommandCodec.decodeRegistryKeys(viewBytes)
                 }
+                self.tokenRefreshAttempts = 0
                 self.stateHash = newStateHash
                 if isRegistryKeys || stateHashChanged {
                     emitSnapshot()
@@ -1142,6 +1766,7 @@ public actor ArcaThinClient {
             guard case .lineage(let continuation) = pendingRequests.removeValue(forKey: requestId) else {
                 return
             }
+            self.tokenRefreshAttempts = 0
             self.lineage = nextLineage
             emitSnapshot()
             continuation.resume(returning: nextLineage)
@@ -1161,6 +1786,7 @@ public actor ArcaThinClient {
             do {
                 let normalizedBytes = Data(planBytes)
                 let decodedPlan = try ArcaReapplyPlanCodec.decodePlan(normalizedBytes)
+                self.tokenRefreshAttempts = 0
                 continuation.resume(returning: (plan: decodedPlan, planBytes: normalizedBytes))
             } catch {
                 continuation.resume(throwing: error)
@@ -1176,17 +1802,25 @@ public actor ArcaThinClient {
             if nack.code == "DocumentSealed" {
                 mutatedState = applyDocumentSealedDiagnostic(nack.diagnostic)
             }
+            var matchingPending: PendingRequest? = nil
             if let requestId = frame.requestId,
                let pending = pendingRequests.removeValue(forKey: requestId) {
+                matchingPending = pending
                 if case .command(_, let candidate?, _) = pending,
                    nack.code == "LimitExceeded" || nack.code == "DocumentSealed" {
                     refusedCommandList.append(Data(candidate))
                     mutatedState = true
                 }
+            }
+            if nack.code == "TokenExpired" {
+                handleTokenExpiredNack(nack, matchingPending: matchingPending)
+                return
+            }
+            if let matchingPending {
                 if mutatedState {
                     emitSnapshot()
                 }
-                pending.fail(with: rejected)
+                matchingPending.fail(with: rejected)
                 return
             }
             tearDownSession(
@@ -1222,6 +1856,13 @@ public actor ArcaThinClient {
             }
 
         case .close:
+            if status == .connected && reconnectPolicy.enabled && lastURL != nil && !isExplicitlyDisconnected {
+                handleUnexpectedDrop(
+                    reason: "Relay closed thin client session",
+                    pendingError: .disconnected("Relay closed thin client session")
+                )
+                return
+            }
             let nextStatus: ConnectionStatus
             if case .failed = status {
                 nextStatus = status

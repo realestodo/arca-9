@@ -212,4 +212,195 @@ final class BlockLibraryStoreTests: XCTestCase {
             throw error
         }
     }
+
+    @MainActor
+    func testS4StudioEditorHooksFormattingLockMoveTableColumnsAndSlashMention() async throws {
+        let store = BlockLibraryStore()
+        do {
+            await store.start()
+            XCTAssertTrue(store.isRelayRunning)
+            let replicaA = try XCTUnwrap(store.replicaA)
+            let replicaB = try XCTUnwrap(store.replicaB)
+
+            try await waitUntil {
+                store.converged && !replicaB.rootChildren.isEmpty && replicaA.blocks.count == replicaB.blocks.count
+            }
+
+            // 1. Slash & Mention catalogs + query filtering
+            XCTAssertGreaterThanOrEqual(BlockLibraryStore.slashCatalog.count, 14)
+            XCTAssertTrue(store.filteredSlashItems(query: "head").contains { $0.id == "h1" })
+            XCTAssertTrue(store.filteredSlashItems(query: "table").contains { $0.id == "table" })
+            XCTAssertTrue(store.filteredMentions(query: "ada").contains { $0.ref == "user:ada" })
+
+            // 2. Append paragraph (single atomic ChangeBody) & select it in editorControllerA
+            let initialRootCount = replicaA.rootChildren.count
+            await store.appendParagraph()
+            try await waitUntil {
+                store.converged && replicaB.rootChildren.count == initialRootCount + 1
+            }
+            let paraId = try XCTUnwrap(replicaA.rootChildren.last)
+            let paraTextId = try XCTUnwrap(replicaA.blockSnapshot(id: paraId)?.primaryOwnedTextId)
+
+            // Select "Live" [0..<4] in replicaA and notify editorControllerA
+            try await replicaA.updateSelection(textId: paraTextId, scalarRange: ArcaScalarRange(start: 0, end: 4))
+            store.editorControllerA.updateSelection(
+                ArcaEditorSelectionState(
+                    blockId: paraId,
+                    textId: paraTextId,
+                    utf16Range: ArcaUtf16Range(start: 0, len: 4),
+                    scalarRange: ArcaScalarRange(start: 0, end: 4),
+                    isCollapsed: false,
+                    activeMarks: replicaA.activeMarksSnapshot(for: paraTextId),
+                    activeLinkHref: nil
+                )
+            )
+            XCTAssertEqual(store.selectedBlockId, paraId)
+
+            // 3. Live formatting bar: toggle bold & link -> reflected in activeMarks & converged to Replica B
+            await store.toggleActiveMark("core.bold")
+            XCTAssertTrue(store.activeMarks.bold)
+            await store.toggleActiveLink(urlString: "https://arca9.dev/studio")
+            XCTAssertEqual(store.activeMarks.linkUrl, "https://arca9.dev/studio")
+            try await waitUntil {
+                guard store.converged, let marksB = replicaB.textSnapshot(id: paraTextId)?.marks else { return false }
+                return ArcaEditorCommands.isMarkActiveAcrossRange(marksB, startScalar: 0, endScalar: 4, key: "core.bold")
+                    && ArcaEditorCommands.isMarkActiveAcrossRange(marksB, startScalar: 0, endScalar: 4, key: "core.link")
+            }
+            XCTAssertTrue(store.converged)
+
+            // Toggle link off clears it cleanly
+            await store.toggleActiveLink()
+            XCTAssertNil(store.activeMarks.linkUrl)
+
+            // 4. Move selected block up and back down
+            let idxBeforeMove = try XCTUnwrap(replicaA.rootChildren.firstIndex(of: paraId))
+            await store.moveSelectedBlock(delta: -1)
+            try await waitUntil {
+                store.converged && replicaB.rootChildren.firstIndex(of: paraId) == idxBeforeMove - 1
+            }
+            XCTAssertEqual(replicaA.rootChildren.firstIndex(of: paraId), idxBeforeMove - 1)
+            await store.moveSelectedBlock(delta: 1)
+            try await waitUntil {
+                store.converged && replicaB.rootChildren.firstIndex(of: paraId) == idxBeforeMove
+            }
+            XCTAssertEqual(replicaA.rootChildren.firstIndex(of: paraId), idxBeforeMove)
+
+            // 5. Lock toggle wired to onBeforeBlockDelete blocks deletion until unlocked
+            store.toggleLockSelectedBlock()
+            XCTAssertTrue(store.isSelectedBlockLocked)
+            let blockedDelete = await store.deleteSelectedBlock()
+            XCTAssertFalse(blockedDelete)
+            XCTAssertNotNil(replicaA.blockSnapshot(id: paraId))
+            XCTAssertTrue(store.lastActionBanner.lowercased().contains("locked"))
+
+            store.toggleLockSelectedBlock()
+            XCTAssertFalse(store.isSelectedBlockLocked)
+            let allowedDelete = await store.deleteSelectedBlock()
+            XCTAssertTrue(allowedDelete)
+            try await waitUntil {
+                store.converged && replicaB.blockSnapshot(id: paraId) == nil
+            }
+            XCTAssertNil(replicaA.blockSnapshot(id: paraId))
+            XCTAssertNil(replicaB.blockSnapshot(id: paraId))
+
+            // 6. Table & Column controls converge to Replica B
+            let tableId = try XCTUnwrap(replicaA.rootChildren.first { replicaA.blockSnapshot(id: $0)?.typeId == "core.table" })
+            let rowsBefore = replicaA.slotChildren(parent: tableId, slot: "rows").count
+            let colsBefore = replicaA.slotChildren(parent: tableId, slot: "columns").count
+
+            await store.addRowToActiveTable()
+            try await waitUntil {
+                store.converged && replicaB.slotChildren(parent: tableId, slot: "rows").count == rowsBefore + 1
+            }
+            XCTAssertTrue(store.converged)
+            XCTAssertEqual(replicaA.slotChildren(parent: tableId, slot: "rows").count, rowsBefore + 1)
+            XCTAssertEqual(replicaB.slotChildren(parent: tableId, slot: "rows").count, rowsBefore + 1)
+
+            await store.addColumnToActiveTable()
+            try await waitUntil {
+                store.converged && replicaB.slotChildren(parent: tableId, slot: "columns").count == colsBefore + 1
+            }
+            XCTAssertTrue(store.converged)
+            XCTAssertEqual(replicaA.slotChildren(parent: tableId, slot: "columns").count, colsBefore + 1)
+            XCTAssertEqual(replicaB.slotChildren(parent: tableId, slot: "columns").count, colsBefore + 1)
+
+            await store.toggleHeaderOnActiveTable()
+            try await waitUntil { store.converged }
+            XCTAssertTrue(store.converged)
+
+            await store.removeLastRowFromActiveTable()
+            try await waitUntil {
+                store.converged && replicaB.slotChildren(parent: tableId, slot: "rows").count == rowsBefore
+            }
+            XCTAssertTrue(store.converged)
+            XCTAssertEqual(replicaA.slotChildren(parent: tableId, slot: "rows").count, rowsBefore)
+            XCTAssertEqual(replicaB.slotChildren(parent: tableId, slot: "rows").count, rowsBefore)
+
+            await store.removeLastColumnFromActiveTable()
+            try await waitUntil {
+                store.converged && replicaB.slotChildren(parent: tableId, slot: "columns").count == colsBefore
+            }
+            XCTAssertTrue(store.converged)
+            XCTAssertEqual(replicaA.slotChildren(parent: tableId, slot: "columns").count, colsBefore)
+            XCTAssertEqual(replicaB.slotChildren(parent: tableId, slot: "columns").count, colsBefore)
+
+            let colGroupId = try XCTUnwrap(replicaA.rootChildren.first { replicaA.blockSnapshot(id: $0)?.typeId == "core.column-group" })
+            let layoutColsBefore = replicaA.slotChildren(parent: colGroupId, slot: "columns").count
+            await store.addColumnToActiveColumnGroup()
+            try await waitUntil {
+                store.converged && replicaB.slotChildren(parent: colGroupId, slot: "columns").count == layoutColsBefore + 1
+            }
+            XCTAssertTrue(store.converged)
+            XCTAssertEqual(replicaA.slotChildren(parent: colGroupId, slot: "columns").count, layoutColsBefore + 1)
+            XCTAssertEqual(replicaB.slotChildren(parent: colGroupId, slot: "columns").count, layoutColsBefore + 1)
+
+            // 7. Apply Slash & Mention commands cleanly
+            let rootBeforeSlash = replicaA.rootChildren.count
+            let calloutSlash = try XCTUnwrap(BlockLibraryStore.slashCatalog.first { $0.id == "callout" })
+            await store.applySlashCommand(calloutSlash)
+            try await waitUntil {
+                store.converged && replicaB.rootChildren.count == rootBeforeSlash + 1
+            }
+            XCTAssertTrue(store.converged)
+            XCTAssertEqual(replicaA.rootChildren.count, rootBeforeSlash + 1)
+            XCTAssertEqual(replicaB.rootChildren.count, rootBeforeSlash + 1)
+
+            // Select an editable paragraph and apply a mention
+            let mentionTargetPara = try XCTUnwrap(replicaA.rootChildren.first { replicaA.blockSnapshot(id: $0)?.typeId == "core.paragraph" })
+            let mentionTargetText = try XCTUnwrap(replicaA.blockSnapshot(id: mentionTargetPara)?.primaryOwnedTextId)
+            let mentionInlinesBefore = replicaA.textSnapshot(id: mentionTargetText)?.inlines.count ?? 0
+            let mentionEnd = UInt64(replicaA.visibleText(for: mentionTargetText).unicodeScalars.count)
+            store.editorControllerA.updateSelection(
+                ArcaEditorSelectionState(
+                    blockId: mentionTargetPara,
+                    textId: mentionTargetText,
+                    utf16Range: ArcaUtf16Range(start: UInt64(replicaA.visibleText(for: mentionTargetText).utf16.count), len: 0),
+                    scalarRange: ArcaScalarRange(start: mentionEnd, end: mentionEnd),
+                    isCollapsed: true,
+                    activeMarks: .empty,
+                    activeLinkHref: nil
+                )
+            )
+            let ada = try XCTUnwrap(BlockLibraryStore.mentionCatalog.first { $0.ref == "user:ada" })
+            await store.applyMention(ada)
+            try await waitUntil {
+                store.converged && (replicaB.textSnapshot(id: mentionTargetText)?.inlines.count ?? 0) == mentionInlinesBefore + 1
+            }
+            XCTAssertTrue(store.converged)
+            XCTAssertEqual(replicaA.textSnapshot(id: mentionTargetText)?.inlines.count, mentionInlinesBefore + 1)
+            XCTAssertEqual(replicaB.textSnapshot(id: mentionTargetText)?.inlines.count, mentionInlinesBefore + 1)
+
+            // 8. Verify M8 invariants: 0 main-thread FFI turns and 1 patchObserver per replica before unmount
+            XCTAssertEqual(replicaA.patchObserverCount, 1)
+            XCTAssertEqual(replicaB.patchObserverCount, 1)
+            XCTAssertEqual(store.mainThreadTurnCount, 0)
+
+            await store.stop()
+            XCTAssertEqual(replicaA.patchObserverCount, 0)
+            XCTAssertEqual(replicaB.patchObserverCount, 0)
+        } catch {
+            await store.stop()
+            throw error
+        }
+    }
 }

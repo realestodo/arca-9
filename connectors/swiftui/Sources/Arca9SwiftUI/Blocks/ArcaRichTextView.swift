@@ -444,10 +444,14 @@ private struct ArcaObservedBlockTextField: View {
                 ArcaNativeTextEditor(
                     document: document,
                     textId: textProjection.id,
+                    blockId: context.blockId,
                     font: font,
                     isEditable: true,
                     isEmbeddedInBlock: true,
                     minHeight: minHeight,
+                    editorController: context.editorController,
+                    blockActions: context.actions,
+                    blockDataSource: context.dataSource,
                     onFocusChange: { isFocused in
                         if isFocused {
                             context.focusedTextId.wrappedValue = textProjection.id

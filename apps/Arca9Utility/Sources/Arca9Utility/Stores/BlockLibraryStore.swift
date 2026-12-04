@@ -23,6 +23,11 @@ final class BlockLibraryStore {
 
     let localStateA = ArcaBlockLocalState()
     let localStateB = ArcaBlockLocalState()
+    let editorControllerA = ArcaEditorController()
+    let editorControllerB = ArcaEditorController()
+
+    private(set) var lockedBlockIds: Set<ArcaId> = []
+    var activeLinkDraft: String = "https://arca9.dev"
 
     private(set) var relayURLString: String = "Offline"
     private(set) var isRelayRunning: Bool = false
@@ -34,6 +39,94 @@ final class BlockLibraryStore {
     private var appendedParagraphCount: Int = 0
     private var appendedCalloutCount: Int = 0
     private var appendedMentionCardCount: Int = 0
+
+    struct SlashCommandItem: Identifiable, Equatable, Sendable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let symbolName: String
+        let keywords: [String]
+        let spec: ArcaBlockCreationSpec
+    }
+
+    struct MentionItem: Identifiable, Equatable, Sendable {
+        let id: String
+        let ref: String
+        let label: String
+        let role: String
+    }
+
+    static let slashCatalog: [SlashCommandItem] = [
+        SlashCommandItem(id: "paragraph", title: "Paragraph", subtitle: "Plain rich-text paragraph", symbolName: "text.alignleft", keywords: ["text", "p", "paragraph"], spec: .paragraph()),
+        SlashCommandItem(id: "h1", title: "Heading 1", subtitle: "Large section heading", symbolName: "textformat.size.larger", keywords: ["h1", "heading", "title"], spec: .heading(level: 1)),
+        SlashCommandItem(id: "h2", title: "Heading 2", subtitle: "Medium section heading", symbolName: "textformat.size", keywords: ["h2", "heading", "subtitle"], spec: .heading(level: 2)),
+        SlashCommandItem(id: "h3", title: "Heading 3", subtitle: "Compact subsection heading", symbolName: "textformat.size.smaller", keywords: ["h3", "heading"], spec: .heading(level: 3)),
+        SlashCommandItem(id: "bulleted", title: "Bulleted List", subtitle: "Unordered list item", symbolName: "list.bullet", keywords: ["bullet", "ul", "list"], spec: .bulletedList()),
+        SlashCommandItem(id: "numbered", title: "Numbered List", subtitle: "Ordered list item", symbolName: "list.number", keywords: ["number", "ol", "list"], spec: .numberedList()),
+        SlashCommandItem(id: "task", title: "Task List", subtitle: "Checkable to-do item", symbolName: "checklist", keywords: ["todo", "task", "check", "checkbox"], spec: .taskList(checked: false)),
+        SlashCommandItem(id: "quote", title: "Quote", subtitle: "Indented blockquote container", symbolName: "text.quote", keywords: ["quote", "blockquote"], spec: .blockquote()),
+        SlashCommandItem(id: "callout", title: "Callout", subtitle: "Highlighted callout box", symbolName: "lightbulb.min", keywords: ["callout", "note", "tip"], spec: .callout(icon: "💡", tone: "info", backgroundColor: "#eff6ff")),
+        SlashCommandItem(id: "toggle", title: "Toggle", subtitle: "Collapsible details disclosure", symbolName: "chevron.right.square", keywords: ["toggle", "details", "collapse"], spec: .details(summary: "Toggle summary")),
+        SlashCommandItem(id: "code", title: "Code Block", subtitle: "Monospace code snippet", symbolName: "chevron.left.forwardslash.chevron.right", keywords: ["code", "snippet", "pre"], spec: .codeBlock(language: "swift")),
+        SlashCommandItem(id: "columns", title: "Columns", subtitle: "Side-by-side column layout", symbolName: "rectangle.split.2x1", keywords: ["columns", "grid", "layout"], spec: .columnGroup(columnCount: 2)),
+        SlashCommandItem(id: "table", title: "Table", subtitle: "Structured multi-cell table", symbolName: "tablecells", keywords: ["table", "rows", "cells"], spec: .table(rows: 2, columns: 3, hasHeaderRow: true)),
+        SlashCommandItem(id: "divider", title: "Divider", subtitle: "Horizontal section rule", symbolName: "minus", keywords: ["divider", "hr", "rule", "line"], spec: .horizontalRule),
+    ]
+
+    static let mentionCatalog: [MentionItem] = [
+        MentionItem(id: "user:ada", ref: "user:ada", label: "Ada Lovelace", role: "Runtime Architect"),
+        MentionItem(id: "user:grace", ref: "user:grace", label: "Grace Hopper", role: "Compiler Lead"),
+        MentionItem(id: "user:alan", ref: "user:alan", label: "Alan Turing", role: "Protocol Verification"),
+        MentionItem(id: "user:margaret", ref: "user:margaret", label: "Margaret Hamilton", role: "Flight Systems"),
+    ]
+
+    var selectedBlockId: ArcaId? {
+        guard let blockId = editorControllerA.selection?.blockId else { return nil }
+        guard let docA = replicaA, docA.blockSnapshot(id: blockId) != nil else { return nil }
+        return blockId
+    }
+
+    var isSelectedBlockLocked: Bool {
+        guard let blockId = resolvedTargetBlockId else { return false }
+        return lockedBlockIds.contains(blockId)
+    }
+
+    var activeMarks: ArcaActiveMarksSnapshot {
+        editorControllerA.selection?.activeMarks ?? .empty
+    }
+
+    var hasActiveSelection: Bool {
+        editorControllerA.selection != nil
+    }
+
+    private var resolvedTargetBlockId: ArcaId? {
+        guard let docA = replicaA else { return nil }
+        if let selected = editorControllerA.selection?.blockId, docA.blockSnapshot(id: selected) != nil {
+            return selected
+        }
+        return docA.rootChildren.last
+    }
+
+    func filteredSlashItems(query: String) -> [SlashCommandItem] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return Self.slashCatalog }
+        return Self.slashCatalog.filter { item in
+            item.title.lowercased().contains(needle)
+                || item.subtitle.lowercased().contains(needle)
+                || item.id.lowercased().contains(needle)
+                || item.keywords.contains(where: { $0.contains(needle) })
+        }
+    }
+
+    func filteredMentions(query: String) -> [MentionItem] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return Self.mentionCatalog }
+        return Self.mentionCatalog.filter { item in
+            item.label.lowercased().contains(needle)
+                || item.ref.lowercased().contains(needle)
+                || item.role.lowercased().contains(needle)
+        }
+    }
 
     var converged: Bool {
         guard let replicaA, let replicaB else { return false }
@@ -93,8 +186,59 @@ final class BlockLibraryStore {
             onOpenMedia: { [weak self] blockId, url in
                 let target = url?.absoluteString ?? blockId.hex.prefix(8).description
                 self?.lastActionBanner = "Opened media asset: \(target)"
+            },
+            onSelectionChange: { [weak self] selection in
+                if let link = selection?.activeLinkHref, !link.isEmpty {
+                    self?.activeLinkDraft = link
+                }
+            },
+            onSlashTrigger: { [weak self] event in
+                if let event {
+                    self?.lastActionBanner = "Slash menu: /\(event.query)"
+                }
+            },
+            onMentionTrigger: { [weak self] event in
+                if let event {
+                    self?.lastActionBanner = "Mention menu: @\(event.query)"
+                }
+            },
+            onPasteFiles: { [weak self] urls, location in
+                guard let self, let docA = self.replicaA, let sessA = self.sessionA else { return false }
+                let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg"]
+                var placement: ArcaBlockPlacement = location.blockId.map(ArcaBlockPlacement.afterBlock) ?? .endOfRoot
+                do {
+                    for url in urls {
+                        let ext = url.pathExtension.lowercased()
+                        let spec: ArcaBlockCreationSpec = imageExts.contains(ext)
+                            ? .image(url: url.absoluteString, caption: url.lastPathComponent)
+                            : .file(url: url.absoluteString, name: url.lastPathComponent)
+                        let created = try await docA.createBlock(spec, placement: placement)
+                        placement = .afterBlock(created.blockId)
+                    }
+                    await sessA.flushOutboundChanges()
+                    await self.refreshTelemetry()
+                    self.lastActionBanner = "Pasted \(urls.count) file block(s) via onPasteFiles hook."
+                    return true
+                } catch {
+                    self.lastActionBanner = "Paste files error: \(String(describing: error))"
+                    return false
+                }
+            },
+            onPasteUrl: { [weak self] url, _ in
+                self?.lastActionBanner = "Pasted URL: \(url.absoluteString)"
+                return false
+            },
+            onBeforeBlockDelete: { [weak self] blockId in
+                guard let self else { return true }
+                if self.lockedBlockIds.contains(blockId) {
+                    self.lastActionBanner = "Deletion blocked: block \(blockId.hex.prefix(8))… is locked."
+                    return false
+                }
+                return true
             }
         )
+        self.editorControllerA.actions = self.actions
+        self.editorControllerB.actions = self.actions
     }
 
     // MARK: - Extensible Custom 131 Renderer Registry
@@ -152,6 +296,13 @@ final class BlockLibraryStore {
             self.sessionB = nil
             self.replicaA = nil
             self.replicaB = nil
+            self.editorControllerA.dismissTriggers()
+            self.editorControllerA.updateSelection(nil)
+            self.editorControllerA.activeDataSource = nil
+            self.editorControllerB.dismissTriggers()
+            self.editorControllerB.updateSelection(nil)
+            self.editorControllerB.activeDataSource = nil
+            self.lockedBlockIds.removeAll()
             self.relayServer = nil
             self.isRelayRunning = false
             self.relayURLString = "Offline"
@@ -221,6 +372,8 @@ final class BlockLibraryStore {
             self.patchObserverIdB = createdObserverB
             self.replicaA = docA
             self.replicaB = docB
+            self.editorControllerA.activeDataSource = docA
+            self.editorControllerB.activeDataSource = docB
             self.sessionA = sessA
             self.sessionB = sessB
             self.relayServer = server
@@ -249,6 +402,13 @@ final class BlockLibraryStore {
     func stop() async {
         telemetryRefreshTask?.cancel()
         telemetryRefreshTask = nil
+        editorControllerA.dismissTriggers()
+        editorControllerA.updateSelection(nil)
+        editorControllerA.activeDataSource = nil
+        editorControllerB.dismissTriggers()
+        editorControllerB.updateSelection(nil)
+        editorControllerB.activeDataSource = nil
+        lockedBlockIds.removeAll()
         if let obsA = patchObserverIdA, let docA = replicaA {
             docA.removePatchObserver(obsA)
         }
@@ -292,31 +452,15 @@ final class BlockLibraryStore {
         do {
             appendedParagraphCount += 1
             let index = appendedParagraphCount
-            let def = try await docA.engine.resolveDefinition(typeId: "core.paragraph", schemaVersion: 1)
-            let created = try await docA.transactHostStep(
-                .createComponent(definition: def, initialFields: [], references: []),
-                undoable: false
-            )
-            guard let compId = created.created.first(where: { $0.kind == .component })?.id,
-                  let textId = created.created.first(where: { $0.kind == .text })?.id else {
-                return
-            }
-            let beforeRef: ArcaBlockRef = docA.rootChildren.last.map(ArcaBlockRef.component) ?? .start
-            let batch = try ArcaHostCommandCodec.encodeTransaction([
-                .insertText(
-                    textId: textId,
-                    scalarIndex: 0,
+            let created = try await docA.createBlock(
+                .paragraph(
                     text: "Live collaborative paragraph #\(index) — committed locally and synced to Replica B."
                 ),
-                .place(
-                    kind: .attach,
-                    componentId: compId,
-                    target: .scopeRoot,
-                    before: beforeRef,
-                    after: .end
-                ),
-            ])
-            _ = try await docA.transactHostCommand(undoable: true, command: batch)
+                placement: .endOfRoot
+            )
+            if let textId = created.textId {
+                editorControllerA.focusText(textId: textId, target: .end)
+            }
             await sessA.flushOutboundChanges()
             await refreshTelemetry()
             lastActionBanner = "Appended paragraph #\(index) on Replica A."
@@ -330,54 +474,18 @@ final class BlockLibraryStore {
         do {
             appendedCalloutCount += 1
             let index = appendedCalloutCount
-            let calloutDef = try await docA.engine.resolveDefinition(typeId: "core.callout", schemaVersion: 1)
-            let paraDef = try await docA.engine.resolveDefinition(typeId: "core.paragraph", schemaVersion: 1)
-
-            let createdCallout = try await docA.transactHostStep(
-                .createComponent(
-                    definition: calloutDef,
-                    initialFields: [
-                        ("background_color", .text("#eff6ff")),
-                        ("icon", .text("🚀")),
-                        ("variant", .text("info")),
-                    ],
-                    references: []
-                ),
-                undoable: false
-            )
-            let createdBody = try await docA.transactHostStep(
-                .createComponent(definition: paraDef, initialFields: [], references: []),
-                undoable: false
-            )
-            guard let calloutId = createdCallout.created.first(where: { $0.kind == .component })?.id,
-                  let bodyId = createdBody.created.first(where: { $0.kind == .component })?.id,
-                  let bodyTextId = createdBody.created.first(where: { $0.kind == .text })?.id else {
-                return
-            }
-
-            let beforeRef: ArcaBlockRef = docA.rootChildren.last.map(ArcaBlockRef.component) ?? .start
-            let batch = try ArcaHostCommandCodec.encodeTransaction([
-                .place(
-                    kind: .attach,
-                    componentId: calloutId,
-                    target: .scopeRoot,
-                    before: beforeRef,
-                    after: .end
-                ),
-                .place(
-                    kind: .attach,
-                    componentId: bodyId,
-                    target: .slot(parent: calloutId, slot: "content"),
-                    before: .start,
-                    after: .end
-                ),
-                .insertText(
-                    textId: bodyTextId,
-                    scalarIndex: 0,
+            let created = try await docA.createBlock(
+                .callout(
+                    icon: "🚀",
+                    tone: "info",
+                    backgroundColor: "#eff6ff",
                     text: "Live callout #\(index): nested container slots render recursively across both replicas."
                 ),
-            ])
-            _ = try await docA.transactHostCommand(undoable: true, command: batch)
+                placement: .endOfRoot
+            )
+            if let textId = created.textId {
+                editorControllerA.focusText(textId: textId, target: .end)
+            }
             await sessA.flushOutboundChanges()
             await refreshTelemetry()
             lastActionBanner = "Appended callout #\(index) on Replica A."
@@ -391,39 +499,305 @@ final class BlockLibraryStore {
         do {
             appendedMentionCardCount += 1
             let index = appendedMentionCardCount
-            let cardDef = try await docA.engine.resolveDefinition(typeId: "irrumpe.mention-card", schemaVersion: 1)
-            let created = try await docA.transactHostStep(
-                .createComponent(
-                    definition: cardDef,
+            _ = try await docA.createBlock(
+                .custom(
+                    typeId: "irrumpe.mention-card",
+                    schemaVersion: 1,
                     initialFields: [
                         ("kind", .text("CUSTOM 131")),
                         ("ref", .text("irrumpe://card/\(index)")),
                         ("subtitle", .text("Rendered purely via ArcaBlockRendererRegistry without runtime enums.")),
                         ("title", .text("Irrumpe Reference Card #\(index)")),
-                    ],
-                    references: []
+                    ]
                 ),
-                undoable: false
-            )
-            guard let cardId = created.created.first(where: { $0.kind == .component })?.id else {
-                return
-            }
-            let beforeRef: ArcaBlockRef = docA.rootChildren.last.map(ArcaBlockRef.component) ?? .start
-            _ = try await docA.transactHostStep(
-                .place(
-                    kind: .attach,
-                    componentId: cardId,
-                    target: .scopeRoot,
-                    before: beforeRef,
-                    after: .end
-                ),
-                undoable: true
+                placement: .endOfRoot
             )
             await sessA.flushOutboundChanges()
             await refreshTelemetry()
             lastActionBanner = "Appended custom 131 irrumpe.mention-card@1 #\(index)."
         } catch {
             lastActionBanner = "Append mention card error: \(String(describing: error))"
+        }
+    }
+
+    // MARK: - Formatting, Slash, Mention, Block & Table Studio Controls
+
+    func toggleActiveMark(_ key: String, value: ArcaMarkValue? = nil) async {
+        guard let sessA = sessionA else { return }
+        guard editorControllerA.selection != nil else {
+            lastActionBanner = "Place the caret in Replica A before formatting."
+            return
+        }
+        do {
+            let active = try await editorControllerA.toggleMarkOnActiveSelection(key, value: value)
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            let label = ArcaEditorCommands.normalizeMarkKey(key).replacingOccurrences(of: "core.", with: "")
+            lastActionBanner = "\(active ? "Enabled" : "Cleared") \(label) mark."
+        } catch {
+            lastActionBanner = "Format mark error: \(String(describing: error))"
+        }
+    }
+
+    func toggleActiveLink(urlString: String? = nil) async {
+        guard let sessA = sessionA else { return }
+        guard editorControllerA.selection != nil else {
+            lastActionBanner = "Select text in Replica A before toggling a link."
+            return
+        }
+        do {
+            if activeMarks.linkUrl != nil {
+                try await editorControllerA.clearMarkOnActiveSelection("core.link")
+                await sessA.flushOutboundChanges()
+                await refreshTelemetry()
+                lastActionBanner = "Removed link mark."
+                return
+            }
+            let raw = (urlString ?? activeLinkDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let safeURL = ArcaRichPasteParser.validatedSafeLinkURL(from: raw) else {
+                lastActionBanner = "Invalid link URL (use http://, https://, or mailto:)."
+                return
+            }
+            let normalized = safeURL.absoluteString
+            activeLinkDraft = normalized
+            try await editorControllerA.setMarkOnActiveSelection(
+                "core.link",
+                value: .map([("url", .text(normalized))])
+            )
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Applied link: \(normalized)"
+        } catch {
+            lastActionBanner = "Link mark error: \(String(describing: error))"
+        }
+    }
+
+    func applySlashCommand(_ item: SlashCommandItem) async {
+        guard let docA = replicaA, let sessA = sessionA else { return }
+        do {
+            if let trigger = editorControllerA.slashTrigger {
+                _ = try await trigger.replaceTriggerWithBlock(item.spec)
+            } else {
+                let placement: ArcaBlockPlacement = selectedBlockId.map(ArcaBlockPlacement.afterBlock) ?? .endOfRoot
+                let created = try await docA.createBlock(item.spec, placement: placement)
+                if let textId = created.textId {
+                    editorControllerA.focusText(textId: textId, target: .start)
+                }
+            }
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Inserted \(item.title) via slash command."
+        } catch {
+            lastActionBanner = "Slash command error: \(String(describing: error))"
+        }
+    }
+
+    func applyMention(_ item: MentionItem) async {
+        guard let docA = replicaA, let sessA = sessionA else { return }
+        do {
+            if let trigger = editorControllerA.mentionTrigger {
+                try await trigger.insertMention(ref: item.ref, label: item.label)
+            } else if let sel = editorControllerA.selection {
+                try await docA.insertTextInline(
+                    textId: sel.textId,
+                    scalarIndex: sel.scalarRange.end,
+                    kind: .mention,
+                    value: ArcaHostCommandCodec.mentionValue(ref: item.ref, label: item.label)
+                )
+            } else {
+                lastActionBanner = "Place the caret in Replica A to insert a mention."
+                return
+            }
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Inserted mention @\(item.label) (\(item.ref))."
+        } catch {
+            lastActionBanner = "Mention error: \(String(describing: error))"
+        }
+    }
+
+    func dismissEditorTriggers() {
+        editorControllerA.dismissTriggers()
+    }
+
+    func moveSelectedBlock(delta: Int) async {
+        guard let docA = replicaA, let sessA = sessionA, let blockId = resolvedTargetBlockId else { return }
+        do {
+            let moved = try await docA.moveBlockByDelta(blockId: blockId, delta: delta)
+            if moved {
+                await sessA.flushOutboundChanges()
+                await refreshTelemetry()
+                lastActionBanner = "Moved block \(delta < 0 ? "up" : "down") in its parent slot."
+            } else {
+                lastActionBanner = "Block is already at the \(delta < 0 ? "top" : "bottom") boundary."
+            }
+        } catch {
+            lastActionBanner = "Move block error: \(String(describing: error))"
+        }
+    }
+
+    func toggleLockBlock(_ blockId: ArcaId) {
+        if lockedBlockIds.contains(blockId) {
+            lockedBlockIds.remove(blockId)
+            lastActionBanner = "Unlocked block \(blockId.hex.prefix(8))… for deletion."
+        } else {
+            lockedBlockIds.insert(blockId)
+            lastActionBanner = "Locked block \(blockId.hex.prefix(8))… (onBeforeBlockDelete guard active)."
+        }
+    }
+
+    func toggleLockSelectedBlock() {
+        guard let blockId = resolvedTargetBlockId else {
+            lastActionBanner = "No block available to lock."
+            return
+        }
+        toggleLockBlock(blockId)
+    }
+
+    @discardableResult
+    func deleteSelectedBlock() async -> Bool {
+        guard let docA = replicaA, let sessA = sessionA, let blockId = resolvedTargetBlockId else { return false }
+        do {
+            let result = try await editorControllerA.deleteBlock(blockId, in: docA)
+            if result.deleted {
+                lockedBlockIds.remove(blockId)
+                await sessA.flushOutboundChanges()
+                await refreshTelemetry()
+                lastActionBanner = "Deleted block \(blockId.hex.prefix(8))…."
+                return true
+            }
+            return false
+        } catch {
+            lastActionBanner = "Delete block error: \(String(describing: error))"
+            return false
+        }
+    }
+
+    private func findActiveAncestorOrFirst(typeId: String, in doc: ArcaObservableDocument) -> ArcaId? {
+        var cursor = selectedBlockId
+        var guardDepth = 0
+        while let currentId = cursor, guardDepth < 16 {
+            guardDepth += 1
+            guard let block = doc.blockSnapshot(id: currentId) else { break }
+            if block.typeId == typeId {
+                return currentId
+            }
+            if case .attached(.slot(let parent, _), _) = block.lifecycle {
+                cursor = parent
+            } else {
+                cursor = nil
+            }
+        }
+        if let rootMatch = doc.rootChildren.first(where: { doc.blockSnapshot(id: $0)?.typeId == typeId }) {
+            return rootMatch
+        }
+        return doc.blocks.values.first(where: { $0.typeId == typeId })?.id
+    }
+
+    func addRowToActiveTable() async {
+        guard let docA = replicaA, let sessA = sessionA,
+              let tableId = findActiveAncestorOrFirst(typeId: "core.table", in: docA) else {
+            lastActionBanner = "No table block found."
+            return
+        }
+        do {
+            _ = try await docA.addTableRow(tableId: tableId)
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Added row to table \(tableId.hex.prefix(8))…."
+        } catch {
+            lastActionBanner = "Add table row error: \(String(describing: error))"
+        }
+    }
+
+    func removeLastRowFromActiveTable() async {
+        guard let docA = replicaA, let sessA = sessionA,
+              let tableId = findActiveAncestorOrFirst(typeId: "core.table", in: docA) else {
+            lastActionBanner = "No table block found."
+            return
+        }
+        let rows = docA.slotChildren(parent: tableId, slot: "rows")
+        guard rows.count > 1, let lastRowId = rows.last else {
+            lastActionBanner = "Table must retain at least 1 row."
+            return
+        }
+        do {
+            try await docA.deleteTableRow(tableId: tableId, rowId: lastRowId)
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Removed last table row."
+        } catch {
+            lastActionBanner = "Remove table row error: \(String(describing: error))"
+        }
+    }
+
+    func addColumnToActiveTable() async {
+        guard let docA = replicaA, let sessA = sessionA,
+              let tableId = findActiveAncestorOrFirst(typeId: "core.table", in: docA) else {
+            lastActionBanner = "No table block found."
+            return
+        }
+        do {
+            _ = try await docA.addTableColumn(tableId: tableId)
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Added column to table \(tableId.hex.prefix(8))…."
+        } catch {
+            lastActionBanner = "Add table column error: \(String(describing: error))"
+        }
+    }
+
+    func removeLastColumnFromActiveTable() async {
+        guard let docA = replicaA, let sessA = sessionA,
+              let tableId = findActiveAncestorOrFirst(typeId: "core.table", in: docA) else {
+            lastActionBanner = "No table block found."
+            return
+        }
+        let cols = docA.slotChildren(parent: tableId, slot: "columns")
+        guard cols.count > 1, let lastColId = cols.last else {
+            lastActionBanner = "Table must retain at least 1 column."
+            return
+        }
+        do {
+            try await docA.deleteTableColumn(tableId: tableId, columnId: lastColId)
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Removed last table column."
+        } catch {
+            lastActionBanner = "Remove table column error: \(String(describing: error))"
+        }
+    }
+
+    func toggleHeaderOnActiveTable() async {
+        guard let docA = replicaA, let sessA = sessionA,
+              let tableId = findActiveAncestorOrFirst(typeId: "core.table", in: docA),
+              let firstRowId = docA.slotChildren(parent: tableId, slot: "rows").first else {
+            lastActionBanner = "No table header row found."
+            return
+        }
+        do {
+            let isHeader = try await docA.toggleTableHeaderRow(tableId: tableId, rowId: firstRowId)
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Table header row is now \(isHeader ? "ON" : "OFF")."
+        } catch {
+            lastActionBanner = "Toggle table header error: \(String(describing: error))"
+        }
+    }
+
+    func addColumnToActiveColumnGroup() async {
+        guard let docA = replicaA, let sessA = sessionA,
+              let groupId = findActiveAncestorOrFirst(typeId: "core.column-group", in: docA) else {
+            lastActionBanner = "No column group found."
+            return
+        }
+        do {
+            _ = try await docA.addColumn(groupId: groupId)
+            await sessA.flushOutboundChanges()
+            await refreshTelemetry()
+            lastActionBanner = "Added column to layout group \(groupId.hex.prefix(8))…."
+        } catch {
+            lastActionBanner = "Add column error: \(String(describing: error))"
         }
     }
 

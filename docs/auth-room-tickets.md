@@ -11,7 +11,7 @@ uses existing `sync-protocol-frame` v4 `Nack` frames (`Forbidden`,
 `TokenExpired`) for post-upgrade denials, so the CBOR wire grammar
 (`SPEC-007`) remains unchanged.
 
-> **Wire-stable tokens in `0.1.0-alpha.2`:** To preserve frozen canonical wire
+> **Wire-stable tokens in `0.1.0-alpha.3`:** To preserve frozen canonical wire
 > compatibility, the WebSocket subprotocol (`arcanine.v4`), browser ticket
 > subprotocol prefix (`arcanine.ticket.`), optional JWT header `typ`
 > (`"arcanine+jwt"`), and relay database environment variable fallback

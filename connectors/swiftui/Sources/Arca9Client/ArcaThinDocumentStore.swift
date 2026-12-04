@@ -20,6 +20,9 @@ public final class ArcaThinDocumentStore {
     public private(set) var peerPresence: [ArcaId: Data] = [:]
     public private(set) var lineage: ArcaScopeLineage? = nil
     public private(set) var refusedCommands: [Data] = []
+    public private(set) var reconnectCount: Int = 0
+    public private(set) var isReconnecting: Bool = false
+    public private(set) var reconnectAttempt: Int = 0
     public private(set) var revision: UInt64 = 0
     public private(set) var lastPatchEvent: ArcaThinClient.PatchEvent? = nil
     public private(set) var lastError: String? = nil
@@ -41,10 +44,31 @@ public final class ArcaThinDocumentStore {
     private nonisolated(unsafe) var patchListenerTask: Task<Void, Never>?
 
     @ObservationIgnored
+    private nonisolated(unsafe) var reconnectRehydrationTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var nextRehydrationTaskToken: UInt64 = 1
+
+    @ObservationIgnored
+    private var activeRehydrationTaskToken: UInt64? = nil
+
+    @ObservationIgnored
     private var refreshTailTask: Task<Void, Never>?
 
     @ObservationIgnored
     private var listenersActiveForGeneration: UInt64? = nil
+
+    @ObservationIgnored
+    private var lastObservedReconnectCount: Int? = nil
+
+    @ObservationIgnored
+    private var desiredRehydrationReconnectCount: Int = 0
+
+    @ObservationIgnored
+    private var completedRehydrationReconnectCount: Int = 0
+
+    @ObservationIgnored
+    private var activeExplicitRefreshCount: Int = 0
 
     @ObservationIgnored
     private var appliedChangeIds: Set<ArcaStateHash> = []
@@ -68,7 +92,9 @@ public final class ArcaThinDocumentStore {
         maxFrameBytes: UInt64 = ArcaWireFrame.defaultMaxFrameBytes,
         presence: Bool = true,
         sessionConfiguration: URLSessionConfiguration = .ephemeral,
-        ticketProvider: ArcaRoomTicketProvider? = nil
+        ticketProvider: ArcaRoomTicketProvider? = nil,
+        reconnectPolicy: ArcaThinReconnectPolicy = .disabled,
+        sleep: (@Sendable (UInt64) async throws -> Void)? = nil
     ) {
         let thinClient = ArcaThinClient(
             documentId: documentId,
@@ -76,7 +102,9 @@ public final class ArcaThinDocumentStore {
             maxFrameBytes: maxFrameBytes,
             presence: presence,
             sessionConfiguration: sessionConfiguration,
-            ticketProvider: ticketProvider
+            ticketProvider: ticketProvider,
+            reconnectPolicy: reconnectPolicy,
+            sleep: sleep
         )
         self.init(client: thinClient)
     }
@@ -84,6 +112,7 @@ public final class ArcaThinDocumentStore {
     deinit {
         snapshotListenerTask?.cancel()
         patchListenerTask?.cancel()
+        reconnectRehydrationTask?.cancel()
     }
 
     // MARK: - Synchronous SwiftUI View Readers
@@ -132,6 +161,10 @@ public final class ArcaThinDocumentStore {
         clearDocumentCaches()
         lastPatchEvent = nil
         lastError = nil
+        lastObservedReconnectCount = nil
+        desiredRehydrationReconnectCount = 0
+        completedRehydrationReconnectCount = 0
+        activeExplicitRefreshCount = 0
 
         let snapshotStream = await client.snapshotEvents()
         let patchStream = await client.patchEvents()
@@ -150,6 +183,18 @@ public final class ArcaThinDocumentStore {
             guard storeGeneration == generation else {
                 throw ArcaError.disconnected("Store generation changed during connection handshake")
             }
+            lastObservedReconnectCount = max(
+                lastObservedReconnectCount ?? connectedSnapshot.reconnectCount,
+                connectedSnapshot.reconnectCount
+            )
+            desiredRehydrationReconnectCount = max(
+                desiredRehydrationReconnectCount,
+                connectedSnapshot.reconnectCount
+            )
+            completedRehydrationReconnectCount = max(
+                completedRehydrationReconnectCount,
+                connectedSnapshot.reconnectCount
+            )
             applySnapshot(connectedSnapshot, includeStateHash: !preloadTree)
             if preloadTree {
                 try await refreshTree()
@@ -167,6 +212,65 @@ public final class ArcaThinDocumentStore {
         }
     }
 
+    /// Proactively rotates the room ticket and reconnects the underlying `ArcaThinClient`,
+    /// then rehydrates the cached document tree via `refreshTree()`.
+    @discardableResult
+    public func refreshAndReconnect(ticket: String? = nil) async throws -> ArcaThinClient.Snapshot {
+        let generation = storeGeneration
+        lastError = nil
+        cancelReconnectRehydration()
+        if listenersActiveForGeneration != generation {
+            let snapshotStream = await client.snapshotEvents()
+            let patchStream = await client.patchEvents()
+            guard storeGeneration == generation else {
+                throw ArcaError.disconnected("Store generation changed before refreshAndReconnect")
+            }
+            attachListeners(
+                for: generation,
+                snapshotStream: snapshotStream,
+                patchStream: patchStream
+            )
+        }
+        activeExplicitRefreshCount += 1
+        var didReleaseExplicitRefresh = false
+        let releaseExplicitRefresh: () -> Void = {
+            guard !didReleaseExplicitRefresh else { return }
+            didReleaseExplicitRefresh = true
+            if self.storeGeneration == generation {
+                self.activeExplicitRefreshCount = max(0, self.activeExplicitRefreshCount - 1)
+            }
+        }
+        defer {
+            releaseExplicitRefresh()
+        }
+        do {
+            let reconnectedSnapshot = try await client.refreshAndReconnect(ticket: ticket)
+            releaseExplicitRefresh()
+            guard storeGeneration == generation else {
+                throw ArcaError.disconnected("Store generation changed during refreshAndReconnect")
+            }
+            let targetCount = reconnectedSnapshot.reconnectCount
+            lastObservedReconnectCount = max(lastObservedReconnectCount ?? targetCount, targetCount)
+            desiredRehydrationReconnectCount = max(desiredRehydrationReconnectCount, targetCount)
+            applySnapshot(reconnectedSnapshot, includeStateHash: false)
+            try await refreshTree()
+            guard storeGeneration == generation else {
+                throw ArcaError.disconnected("Store generation changed during refreshAndReconnect rehydration")
+            }
+            completedRehydrationReconnectCount = max(completedRehydrationReconnectCount, targetCount)
+            return reconnectedSnapshot
+        } catch {
+            releaseExplicitRefresh()
+            if storeGeneration == generation {
+                let latest = await client.snapshot()
+                applySnapshot(latest, includeStateHash: latest.status == .connected)
+                lastError = String(describing: error)
+                revision &+= 1
+            }
+            throw error
+        }
+    }
+
     public func disconnect() async {
         storeGeneration &+= 1
         cancelListenersAndWaiters()
@@ -176,6 +280,8 @@ public final class ArcaThinDocumentStore {
         canUndo = false
         canRedo = false
         peerPresence = [:]
+        isReconnecting = false
+        reconnectAttempt = 0
         revision &+= 1
     }
 
@@ -1157,6 +1263,9 @@ public final class ArcaThinDocumentStore {
             || peerPresence != snap.peerPresence
             || lineage != snap.lineage
             || refusedCommands != snap.refusedCommands
+            || reconnectCount != snap.reconnectCount
+            || isReconnecting != snap.isReconnecting
+            || reconnectAttempt != snap.reconnectAttempt
         guard changed else { return }
 
         status = snap.status
@@ -1170,7 +1279,72 @@ public final class ArcaThinDocumentStore {
         peerPresence = snap.peerPresence
         lineage = snap.lineage
         refusedCommands = snap.refusedCommands
+        reconnectCount = snap.reconnectCount
+        isReconnecting = snap.isReconnecting
+        reconnectAttempt = snap.reconnectAttempt
         revision &+= 1
+    }
+
+    private func cancelReconnectRehydration() {
+        activeRehydrationTaskToken = nil
+        reconnectRehydrationTask?.cancel()
+        reconnectRehydrationTask = nil
+    }
+
+    private func scheduleReconnectRehydration(targetReconnectCount: Int, generation: UInt64) {
+        desiredRehydrationReconnectCount = max(desiredRehydrationReconnectCount, targetReconnectCount)
+        guard reconnectRehydrationTask == nil else {
+            return
+        }
+        let token = nextRehydrationTaskToken
+        nextRehydrationTaskToken &+= 1
+        activeRehydrationTaskToken = token
+        reconnectRehydrationTask = Task { @MainActor [weak self] in
+            defer {
+                if let self,
+                   self.storeGeneration == generation,
+                   self.activeRehydrationTaskToken == token {
+                    self.activeRehydrationTaskToken = nil
+                    self.reconnectRehydrationTask = nil
+                }
+            }
+            while let self,
+                  !Task.isCancelled,
+                  self.storeGeneration == generation,
+                  self.activeRehydrationTaskToken == token,
+                  self.completedRehydrationReconnectCount < self.desiredRehydrationReconnectCount {
+                let target = self.desiredRehydrationReconnectCount
+                do {
+                    try await self.refreshTree()
+                    guard !Task.isCancelled,
+                          self.storeGeneration == generation,
+                          self.activeRehydrationTaskToken == token else {
+                        return
+                    }
+                    self.completedRehydrationReconnectCount = max(
+                        self.completedRehydrationReconnectCount,
+                        target
+                    )
+                } catch {
+                    guard !Task.isCancelled,
+                          self.storeGeneration == generation,
+                          self.activeRehydrationTaskToken == token else {
+                        return
+                    }
+                    if case ArcaError.disconnected = error {
+                        if self.desiredRehydrationReconnectCount > target {
+                            continue
+                        }
+                        return
+                    }
+                    self.recordBackgroundRefreshError(error, generation: generation)
+                    self.completedRehydrationReconnectCount = max(
+                        self.completedRehydrationReconnectCount,
+                        target
+                    )
+                }
+            }
+        }
     }
 
     private func recordBackgroundRefreshError(_ error: Error, generation: UInt64) {
@@ -1214,6 +1388,27 @@ public final class ArcaThinDocumentStore {
             for await snap in stream {
                 guard let self, self.storeGeneration == generation, !Task.isCancelled else { break }
                 self.applySnapshot(snap, includeStateHash: self.stateHash == nil && snap.status == .connected)
+                if let prevCount = self.lastObservedReconnectCount {
+                    if snap.status == .connected && snap.reconnectCount > prevCount {
+                        self.lastObservedReconnectCount = snap.reconnectCount
+                        if self.activeExplicitRefreshCount == 0 {
+                            self.scheduleReconnectRehydration(
+                                targetReconnectCount: snap.reconnectCount,
+                                generation: generation
+                            )
+                        }
+                    }
+                } else {
+                    self.lastObservedReconnectCount = snap.reconnectCount
+                    self.desiredRehydrationReconnectCount = max(
+                        self.desiredRehydrationReconnectCount,
+                        snap.reconnectCount
+                    )
+                    self.completedRehydrationReconnectCount = max(
+                        self.completedRehydrationReconnectCount,
+                        snap.reconnectCount
+                    )
+                }
             }
         }
         patchListenerTask = Task { @MainActor [weak self] in
@@ -1317,10 +1512,12 @@ public final class ArcaThinDocumentStore {
 
     private func cancelListenersAndWaiters() {
         listenersActiveForGeneration = nil
+        activeExplicitRefreshCount = 0
         snapshotListenerTask?.cancel()
         snapshotListenerTask = nil
         patchListenerTask?.cancel()
         patchListenerTask = nil
+        cancelReconnectRehydration()
         refreshTailTask = nil
         drainAllChangeRefreshWaiters()
     }

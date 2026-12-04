@@ -299,6 +299,24 @@ public actor ArcaDocumentActor {
     }
 
     @discardableResult
+    public func executeHostCommand(
+        txHandle: UInt64,
+        command: Data
+    ) throws -> ArcaCommandOutcome {
+        recordTurn()
+        return try requireRuntime().executeHostCommand(txHandle: txHandle, command: command)
+    }
+
+    @discardableResult
+    public func executeHostStep(
+        txHandle: UInt64,
+        _ step: ArcaHostStepCommand
+    ) throws -> ArcaCommandOutcome {
+        recordTurn()
+        return try requireRuntime().executeHostStep(txHandle: txHandle, step)
+    }
+
+    @discardableResult
     public func commitTransaction(txHandle: UInt64) throws -> ArcaCommitOutcome {
         recordTurn()
         return try requireRuntime().commitTransaction(txHandle: txHandle)
@@ -307,6 +325,28 @@ public actor ArcaDocumentActor {
     public func abortTransaction(txHandle: UInt64) throws {
         recordTurn()
         try requireRuntime().abortTransaction(txHandle: txHandle)
+    }
+
+    /// Runs a multi-step host-command closure inside ONE atomic runtime transaction, automatically
+    /// aborting on any thrown error and returning the closure result alongside the committed outcome.
+    @discardableResult
+    public func runAtomicHostTransaction<T: Sendable>(
+        undoable: Bool = true,
+        _ body: @Sendable (ArcaRuntimeHandle, UInt64) throws -> T
+    ) throws -> (value: T, outcome: ArcaCommitOutcome) {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let txHandle = try runtime.beginTransaction(undoable: undoable)
+        var committed = false
+        defer {
+            if !committed {
+                do { try runtime.abortTransaction(txHandle: txHandle) } catch {}
+            }
+        }
+        let value = try body(runtime, txHandle)
+        let outcome = try runtime.commitTransaction(txHandle: txHandle)
+        committed = true
+        return (value: value, outcome: outcome)
     }
 
     public func insertText(
@@ -1221,6 +1261,48 @@ public actor ArcaDocumentActor {
             context: context
         )
         return ArcaEngineCommitBundle(outcome: outcome, delta: delta)
+    }
+
+    /// Executes a multi-step host transaction atomically on `ArcaEngineExecutor` and computes the
+    /// complete projection delta in ONE off-main-thread actor turn. Automatically aborts on throw.
+    public func commitAtomicHostTransaction<T: Sendable>(
+        undoable: Bool = true,
+        closeUndoGroupBefore: Bool = false,
+        closeUndoGroupAfter: Bool = false,
+        desiredSelectionAfterCommit: ArcaScalarRange? = nil,
+        desiredSelectionTextId: ArcaId? = nil,
+        context: ArcaEngineSyncContext,
+        _ body: @Sendable (ArcaRuntimeHandle, UInt64) throws -> T
+    ) throws -> (value: T, bundle: ArcaEngineCommitBundle) {
+        recordTurn()
+        let runtime = try requireRuntime()
+        if closeUndoGroupBefore {
+            try runtime.closeUndoGroup()
+        }
+        let txHandle = try runtime.beginTransaction(undoable: undoable)
+        var committed = false
+        defer {
+            if !committed {
+                do { try runtime.abortTransaction(txHandle: txHandle) } catch {}
+            }
+        }
+        let value = try body(runtime, txHandle)
+        let outcome = try runtime.commitTransaction(txHandle: txHandle)
+        committed = true
+        if closeUndoGroupAfter {
+            try runtime.closeUndoGroup()
+        }
+        let delta = try Self.buildDelta(
+            in: runtime,
+            patches: outcome.patches,
+            patchDecodeFailure: outcome.patchDecodeFailure,
+            newStateHash: outcome.stateHash,
+            created: outcome.created,
+            desiredSelectionAfterCommit: desiredSelectionAfterCommit,
+            desiredSelectionTextId: desiredSelectionTextId,
+            context: context
+        )
+        return (value: value, bundle: ArcaEngineCommitBundle(outcome: outcome, delta: delta))
     }
 
     public func commitUndo(context: ArcaEngineSyncContext) throws -> ArcaEngineCommitBundle? {

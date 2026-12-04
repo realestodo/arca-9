@@ -1,7 +1,7 @@
-# Getting Started with Arca-9 (`v0.1.0-alpha.2`)
+# Getting Started with Arca-9 (`v0.1.0-alpha.3`)
 
 **Arca-9** is a deterministic, provider-agnostic, native-first collaborative
-backoffice engine (`v0.1.0-alpha.2`, MIT License) paired with lightweight native
+backoffice engine (`v0.1.0-alpha.3`, MIT License) paired with lightweight native
 and web clients so humans and AI agents collaborate over the same canonical
 document graph.
 
@@ -40,7 +40,7 @@ Arca-9 separates collaborative document semantics from storage and identity:
   records only. Authentication uses provider-agnostic **`SPEC-013` v1 JWT Room
   Tickets** (`EdDSA` Ed25519 or `HS256`) minted by your own backend.
 
-### Wire-stable tokens in `0.1.0-alpha.2`
+### Wire-stable tokens in `0.1.0-alpha.3`
 
 To preserve bit-for-bit canonical wire and golden-vector compatibility across
 alpha releases, a small set of internal protocol, header, benchmark, and
@@ -172,19 +172,19 @@ non-root (`USER arca9`) multi-stage image optimized for Linux ARM64:
 # Portable Linux ARM64 (default: `-C target-feature=+outline-atomics` + runtime ARMv8 SHA-256)
 docker build --platform linux/arm64 \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.2 .
+  -t arca9-relay:0.1.0-alpha.3 .
 
 # Controlled cloud fleet example (AWS Graviton3):
 docker build --platform linux/arm64 \
   --build-arg RUSTFLAGS="-C target-cpu=neoverse-v1" \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.2-graviton3 .
+  -t arca9-relay:0.1.0-alpha.3-graviton3 .
 
 # Run with PostgreSQL + mounted keyring:
 docker run --rm -p 8080:8080 \
   -e ARCANINE_DATABASE_URL="$ARCANINE_DATABASE_URL" \
   -v /etc/arca9/room-ticket-keyring.json:/etc/arca9/keyring.json:ro \
-  arca9-relay:0.1.0-alpha.2 \
+  arca9-relay:0.1.0-alpha.3 \
   --bind 0.0.0.0:8080 \
   --multi-room \
   --provider postgres \

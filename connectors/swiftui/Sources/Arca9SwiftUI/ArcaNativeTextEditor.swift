@@ -22,11 +22,43 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
     static let logger = Logger(subsystem: "dev.arca9.swiftui", category: "editor")
     public private(set) var document: ArcaObservableDocument?
     public private(set) var boundTextId: ArcaId?
+    public private(set) var boundBlockId: ArcaId?
+    public weak var editorController: ArcaEditorController?
+    public var blockActions: ArcaBlockActions = .none
+    public weak var blockDataSource: (any ArcaBlockDataSource)?
+    nonisolated(unsafe) private var controllerUnregister: (@MainActor @Sendable () -> Void)?
+    private var suppressedTriggerOffset: Int?
     private var patchObserverId: UInt64?
     public private(set) var isApplyingRuntimePatches: Bool = false
 
     public var effectiveTextId: ArcaId? {
         boundTextId ?? document?.primaryTextId
+    }
+
+    private var isBlockBound: Bool {
+        boundBlockId != nil
+    }
+
+    private var resolvedDataSource: (any ArcaBlockDataSource)? {
+        blockDataSource ?? editorController?.activeDataSource ?? document
+    }
+
+    private var effectiveActions: ArcaBlockActions {
+        let ctrl = editorController?.actions
+        return ArcaBlockActions(
+            onSelectHeading: blockActions.onSelectHeading ?? ctrl?.onSelectHeading,
+            onActivateLink: blockActions.onActivateLink ?? ctrl?.onActivateLink,
+            onActivateMention: blockActions.onActivateMention ?? ctrl?.onActivateMention,
+            onActivateFootnote: blockActions.onActivateFootnote ?? ctrl?.onActivateFootnote,
+            onOpenMedia: blockActions.onOpenMedia ?? ctrl?.onOpenMedia,
+            resolveBlobURL: blockActions.resolveBlobURL ?? ctrl?.resolveBlobURL,
+            onSelectionChange: blockActions.onSelectionChange ?? ctrl?.onSelectionChange,
+            onSlashTrigger: blockActions.onSlashTrigger ?? ctrl?.onSlashTrigger,
+            onMentionTrigger: blockActions.onMentionTrigger ?? ctrl?.onMentionTrigger,
+            onPasteFiles: blockActions.onPasteFiles ?? ctrl?.onPasteFiles,
+            onPasteUrl: blockActions.onPasteUrl ?? ctrl?.onPasteUrl,
+            onBeforeBlockDelete: blockActions.onBeforeBlockDelete ?? ctrl?.onBeforeBlockDelete
+        )
     }
 
     public var onFocusChange: (@MainActor (Bool) -> Void)?
@@ -64,6 +96,11 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
     }
 
     deinit {
+        if let unregister = controllerUnregister {
+            Task { @MainActor in
+                unregister()
+            }
+        }
         if let id = observerTokenForDeinit, let doc = observerDocumentRef {
             Task { @MainActor in
                 doc.removePatchObserver(id)
@@ -147,6 +184,7 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         let accepted = super.becomeFirstResponder()
         if accepted {
             onFocusChange?(true)
+            publishSelectionStateAndTriggers()
         }
         return accepted
     }
@@ -159,13 +197,34 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         return resigned
     }
 
-    public func attach(to newDocument: ArcaObservableDocument, textId: ArcaId? = nil) {
+    public func attach(
+        to newDocument: ArcaObservableDocument,
+        textId: ArcaId? = nil,
+        blockId: ArcaId? = nil,
+        editorController: ArcaEditorController? = nil,
+        blockActions: ArcaBlockActions = .none,
+        blockDataSource: (any ArcaBlockDataSource)? = nil
+    ) {
         if document === newDocument, boundTextId == textId, patchObserverId != nil {
+            let needsReregister = (self.boundBlockId != blockId) || (self.editorController !== editorController)
+            self.boundBlockId = blockId
+            self.blockActions = blockActions
+            self.blockDataSource = blockDataSource
+            if needsReregister {
+                controllerUnregister?()
+                controllerUnregister = nil
+                self.editorController = editorController
+                registerWithControllerIfNeeded(textId: textId ?? newDocument.primaryTextId)
+            }
             return
         }
         detach()
         self.document = newDocument
         self.boundTextId = textId
+        self.boundBlockId = blockId
+        self.editorController = editorController
+        self.blockActions = blockActions
+        self.blockDataSource = blockDataSource
         self.delegate = self
         _ = newDocument.activeUndoManager
 
@@ -202,10 +261,13 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         patchObserverId = token
         observerDocumentRef = newDocument
         observerTokenForDeinit = token
+        registerWithControllerIfNeeded(textId: targetId)
         notifyEmbeddedMetricsIfNeeded(deferToNextTurn: true)
     }
 
     public func detach() {
+        controllerUnregister?()
+        controllerUnregister = nil
         if let doc = document {
             let oldTextId = boundTextId ?? doc.primaryTextId
             if doc.imeState(for: oldTextId).isComposing {
@@ -220,6 +282,10 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         observerTokenForDeinit = nil
         document = nil
         boundTextId = nil
+        boundBlockId = nil
+        editorController = nil
+        blockDataSource = nil
+        suppressedTriggerOffset = nil
         if delegate === self {
             delegate = nil
         }
@@ -228,6 +294,76 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         preMarkedUnderlyingText = ""
         lastReportedHeight = nil
         lastReportedIsEmpty = nil
+    }
+
+    private func registerWithControllerIfNeeded(textId: ArcaId) {
+        guard let controller = editorController else { return }
+        let handle = ArcaMountedEditorHandle(
+            blockId: boundBlockId,
+            textId: textId,
+            focusAt: { [weak self] target in
+                guard let self else { return false }
+                let len = self.textStorage?.length ?? 0
+                let offset: Int
+                switch target {
+                case .start: offset = 0
+                case .end: offset = len
+                case .offset(let requested): offset = max(0, min(len, requested))
+                }
+                self.window?.makeFirstResponder(self)
+                self.setSelectedRange(NSRange(location: offset, length: 0))
+                if let doc = self.document {
+                    let utf16Sel = ArcaUtf16Range(start: UInt64(offset), len: 0)
+                    self.enqueueInput("focusSelect", on: doc) { [weak self] document in
+                        try await document.updateSelection(textId: textId, utf16Range: utf16Sel)
+                        self?.publishSelectionStateAndTriggers()
+                    }
+                }
+                return true
+            },
+            toggleMark: { [weak self] key, value, boundary in
+                guard let self, let doc = self.document else { return false }
+                let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+                let normalizedVal = ArcaEditorCommands.normalizeMarkValue(key: canonicalKey, value: value)
+                let resolvedBoundary = boundary ?? ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
+                _ = try await doc.toggleMarkAtSelection(
+                    textId: textId,
+                    key: canonicalKey,
+                    value: normalizedVal,
+                    boundary: resolvedBoundary
+                )
+                self.publishSelectionStateAndTriggers()
+                return doc.activeMarksSnapshot(for: textId).isActive(canonicalKey)
+            },
+            setMark: { [weak self] key, value, boundary in
+                guard let self, let doc = self.document else { return }
+                let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+                let normalizedVal = ArcaEditorCommands.normalizeMarkValue(key: canonicalKey, value: value)
+                let resolvedBoundary = boundary ?? ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
+                _ = try await doc.setMarkAtSelection(
+                    textId: textId,
+                    key: canonicalKey,
+                    value: normalizedVal,
+                    boundary: resolvedBoundary
+                )
+                self.publishSelectionStateAndTriggers()
+            },
+            clearMark: { [weak self] key, boundary in
+                guard let self, let doc = self.document else { return }
+                let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+                let resolvedBoundary = boundary ?? ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
+                _ = try await doc.clearMarkAtSelection(
+                    textId: textId,
+                    key: canonicalKey,
+                    boundary: resolvedBoundary
+                )
+                self.publishSelectionStateAndTriggers()
+            },
+            dismissTriggers: { [weak self] in
+                self?.dismissActiveTriggers()
+            }
+        )
+        controllerUnregister = controller.registerEditor(handle)
     }
 
     // MARK: - Incremental UTF-16 Patch Application
@@ -372,6 +508,9 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         }
         needsDisplay = true
         notifyEmbeddedMetricsIfNeeded(deferToNextTurn: false)
+        if window?.firstResponder === self {
+            publishSelectionStateAndTriggers()
+        }
     }
 
     /// Enqueues one ordered UI input operation onto `document` without blocking `@MainActor`
@@ -664,11 +803,381 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
             return
         }
 
-        enqueueInput("insertTextAtSelection", on: doc) { document in
+        let isBlockBoundSnapshot = isBlockBound
+        let blockIdSnapshot = boundBlockId
+        let dsSnapshot = resolvedDataSource
+
+        enqueueInput("insertTextAtSelection", on: doc) { [weak self] document in
             if let targetUtf16 = explicitReplacement {
                 try await document.updateSelection(textId: targetId, utf16Range: targetUtf16)
             }
+            // Markdown block autoformat on Space evaluated against live queued document state
+            if isBlockBoundSnapshot,
+               let bid = blockIdSnapshot,
+               let ds = dsSnapshot,
+               plainText == " " {
+                let curUtf16 = document.selectionUtf16Range(for: targetId)
+                if curUtf16.len == 0 {
+                    let visible = document.visibleText(for: targetId)
+                    let clampedCaret = max(0, min(visible.utf16.count, Int(curUtf16.start)))
+                    if clampedCaret > 0, let block = document.untrackedBlockSnapshot(id: bid) {
+                        let prefix = (visible as NSString).substring(to: clampedCaret)
+                        if let match = ArcaMarkdownShortcut.match(
+                            textBeforeSpace: prefix,
+                            blockTypeId: block.typeId,
+                            hasListType: block.stringField("list_type") != nil
+                        ) {
+                            let created = try await ds.applyMarkdownShortcut(blockId: bid, match: match)
+                            self?.dismissActiveTriggers()
+                            if let focusTextId = created.textId {
+                                self?.editorController?.focusText(textId: focusTextId, utf16Offset: 0)
+                            } else {
+                                self?.editorController?.focusBlock(blockId: created.blockId, utf16Offset: 0)
+                            }
+                            return
+                        }
+                    }
+                }
+            }
             _ = try await document.insertTextAtSelection(textId: targetId, plainText)
+            self?.publishSelectionStateAndTriggers()
+        }
+    }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, handleKeyEvent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        if handleKeyEvent(event) {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    public override func cancelOperation(_ sender: Any?) {
+        if hasActiveTriggerOnSelf {
+            dismissActiveTriggers()
+            return
+        }
+        super.cancelOperation(sender)
+    }
+
+    /// Handles Plate/Notion formatting and block-manipulation keyboard shortcuts on macOS.
+    /// Returns `true` if handled.
+    @discardableResult
+    public func handleKeyEvent(_ event: NSEvent) -> Bool {
+        guard document != nil, !hasMarkedText() else { return false }
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let chars = (event.charactersIgnoringModifiers ?? "").lowercased()
+
+        // Mark shortcuts: Cmd+B, Cmd+I, Cmd+U, Cmd+E / Cmd+`, Cmd+Shift+S / Cmd+Shift+X
+        if flags == [.command] {
+            switch chars {
+            case "b":
+                toggleFormattingMark("core.bold")
+                return true
+            case "i":
+                toggleFormattingMark("core.italic")
+                return true
+            case "u":
+                toggleFormattingMark("core.underline")
+                return true
+            case "e", "`":
+                toggleFormattingMark("core.code")
+                return true
+            default:
+                break
+            }
+        }
+        if flags == [.command, .shift] && (chars == "s" || chars == "x") {
+            toggleFormattingMark("core.strikethrough")
+            return true
+        }
+
+        guard isBlockBound else { return false }
+
+        let isReturnKey = event.keyCode == 36 || event.keyCode == 76 || chars == "\r" || chars == "\n"
+        if isReturnKey {
+            if flags == [.shift] {
+                performBlockReturn(shiftPressed: true, commandPressed: false)
+                return true
+            }
+            if flags == [.command] {
+                performBlockReturn(shiftPressed: false, commandPressed: true)
+                return true
+            }
+        }
+
+        if flags == [.option] {
+            if event.keyCode == 126 {
+                performBlockMoveByDelta(-1)
+                return true
+            }
+            if event.keyCode == 125 {
+                performBlockMoveByDelta(1)
+                return true
+            }
+        }
+
+        if (event.keyCode == 53 || chars == "\u{1B}") && hasActiveTriggerOnSelf {
+            dismissActiveTriggers()
+            return true
+        }
+
+        return false
+    }
+
+    private var hasActiveTriggerOnSelf: Bool {
+        guard let targetId = effectiveTextId else { return false }
+        if let controller = editorController {
+            return controller.slashTrigger?.textId == targetId || controller.mentionTrigger?.textId == targetId
+        }
+        return false
+    }
+
+    public func toggleFormattingMark(
+        _ key: String,
+        value: ArcaMarkValue? = nil,
+        boundary: ArcaMarkBoundaryMode? = nil
+    ) {
+        guard let doc = document else { return }
+        let targetId = boundTextId ?? doc.primaryTextId
+        let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+        let normalizedVal = ArcaEditorCommands.normalizeMarkValue(key: canonicalKey, value: value)
+        let resolvedBoundary = boundary ?? ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
+        let explicitSel = pendingViewSelectionIfDiverged(doc: doc, textId: targetId)
+
+        enqueueInput("toggleMark.\(canonicalKey)", on: doc) { [weak self] document in
+            if let sel = explicitSel {
+                try await document.updateSelection(textId: targetId, utf16Range: sel)
+            }
+            _ = try await document.toggleMarkAtSelection(
+                textId: targetId,
+                key: canonicalKey,
+                value: normalizedVal,
+                boundary: resolvedBoundary
+            )
+            self?.publishSelectionStateAndTriggers()
+        }
+    }
+
+    public func performBlockReturn(shiftPressed: Bool = false, commandPressed: Bool = false) {
+        guard let doc = document else { return }
+        guard isBlockBound, let bid = boundBlockId, let ds = resolvedDataSource else {
+            insertText("\n", replacementRange: NSRange(location: NSNotFound, length: 0))
+            return
+        }
+        if shiftPressed {
+            insertText("\n", replacementRange: NSRange(location: NSNotFound, length: 0))
+            return
+        }
+        let targetId = boundTextId ?? doc.primaryTextId
+        let explicitSel = pendingViewSelectionIfDiverged(doc: doc, textId: targetId)
+        enqueueInput("splitBlock", on: doc) { [weak self] document in
+            if let sel = explicitSel {
+                try await document.updateSelection(textId: targetId, utf16Range: sel)
+            }
+            var curSel = document.selectionUtf16Range(for: targetId)
+            if curSel.len > 0 {
+                _ = try await document.deleteBackwardByGrapheme(textId: targetId)
+                curSel = document.selectionUtf16Range(for: targetId)
+            }
+            let res = try await ds.splitBlock(
+                blockId: bid,
+                splitUtf16Offset: Int(curSel.start),
+                forceParagraphExit: commandPressed
+            )
+            self?.dismissActiveTriggers()
+            if res.action == .newline {
+                if let focusTextId = res.focusTextId {
+                    let sel = ArcaUtf16Range(start: UInt64(res.focusUtf16Offset), len: 0)
+                    try await document.updateSelection(textId: focusTextId, utf16Range: sel)
+                }
+                self?.publishSelectionStateAndTriggers()
+            } else if let focusTextId = res.focusTextId {
+                self?.editorController?.focusText(textId: focusTextId, utf16Offset: res.focusUtf16Offset)
+            } else {
+                self?.editorController?.focusBlock(blockId: res.focusBlockId, utf16Offset: res.focusUtf16Offset)
+            }
+        }
+    }
+
+    public func performBlockTab(isShift: Bool = false) {
+        guard let doc = document else { return }
+        guard isBlockBound, let bid = boundBlockId, let ds = resolvedDataSource else {
+            if !isShift {
+                insertText("    ", replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
+            return
+        }
+        let block = doc.untrackedBlockSnapshot(id: bid)
+        if block?.typeId == "core.code-block" || block?.typeId == "core.equation" {
+            if !isShift {
+                insertText("\t", replacementRange: NSRange(location: NSNotFound, length: 0))
+            }
+            return
+        }
+        let delta = isShift ? -1 : 1
+        enqueueInput("indentBlock", on: doc) { _ in
+            _ = try await ds.indentBlock(blockId: bid, delta: delta)
+        }
+    }
+
+    public func performBlockMoveByDelta(_ delta: Int) {
+        guard let doc = document, isBlockBound, let bid = boundBlockId, let ds = resolvedDataSource else {
+            return
+        }
+        enqueueInput("moveBlockByDelta", on: doc) { _ in
+            _ = try await ds.moveBlockByDelta(blockId: bid, delta: delta)
+        }
+    }
+
+    private func performMergeWithPreviousInsideQueue(
+        document: ArcaObservableDocument,
+        blockId: ArcaId,
+        dataSource: any ArcaBlockDataSource,
+        actions: ArcaBlockActions
+    ) async throws {
+        if ArcaBlockEditorBehavior.wouldMergeTombstoneBlock(blockId: blockId, in: dataSource),
+           let guardFn = actions.onBeforeBlockDelete,
+           !guardFn(blockId) {
+            return
+        }
+        let res = try await dataSource.mergeWithPreviousBlock(blockId: blockId)
+        guard res.action != .noop else { return }
+        dismissActiveTriggers()
+        if let targetTextId = res.targetTextId {
+            let targetUtf16 = ArcaUtf16Range(start: UInt64(res.joinUtf16Offset), len: 0)
+            try await document.updateSelection(textId: targetTextId, utf16Range: targetUtf16)
+            editorController?.focusText(textId: targetTextId, utf16Offset: res.joinUtf16Offset)
+        } else {
+            editorController?.focusBlock(blockId: res.targetBlockId, utf16Offset: res.joinUtf16Offset)
+        }
+    }
+
+    public func performBlockBackspaceAtStart() {
+        guard let doc = document, isBlockBound, let bid = boundBlockId, let ds = resolvedDataSource else {
+            return
+        }
+        let actions = effectiveActions
+        enqueueInput("mergeWithPreviousBlock", on: doc) { [weak self] document in
+            try await self?.performMergeWithPreviousInsideQueue(
+                document: document,
+                blockId: bid,
+                dataSource: ds,
+                actions: actions
+            )
+        }
+    }
+
+    public func dismissActiveTriggers() {
+        guard let doc = document else { return }
+        let targetId = boundTextId ?? doc.primaryTextId
+        let caretUtf16 = clampRange(selectedRange(), maxLength: textStorage?.length ?? 0).location
+        if let match = ArcaInlineTriggerDetector.detect(text: doc.visibleText(for: targetId), caretUtf16: caretUtf16) {
+            suppressedTriggerOffset = match.triggerStartUtf16
+        }
+        if let controller = editorController {
+            if controller.slashTrigger?.textId == targetId {
+                controller.updateSlashTrigger(nil)
+            }
+            if controller.mentionTrigger?.textId == targetId {
+                controller.updateMentionTrigger(nil)
+            }
+        } else {
+            let actions = effectiveActions
+            actions.onSlashTrigger?(nil)
+            actions.onMentionTrigger?(nil)
+        }
+    }
+
+    /// Executes the full Arca-9 paste pipeline (`onPasteFiles` -> `onPasteUrl` / auto-link -> rich HTML marks -> plain text).
+    public func performPaste(plainText: String?, html: String?, fileURLs: [URL]) {
+        guard let doc = document else { return }
+        let targetId = boundTextId ?? doc.primaryTextId
+        let ds = resolvedDataSource ?? doc
+        let actions = effectiveActions
+        let explicitSel = pendingViewSelectionIfDiverged(doc: doc, textId: targetId)
+        let blockType = boundBlockId.flatMap { doc.untrackedBlockSnapshot(id: $0)?.typeId } ?? "core.paragraph"
+        let isRichPolicy = ArcaEditorCommands.textPolicy(forBlockType: blockType) == .rich
+
+        // Fast path for plain-text-only paste when no URL/file/HTML hooks apply
+        let hasPlain = plainText.map { !$0.isEmpty } ?? false
+        let hasHtml = html.map { !$0.isEmpty } ?? false
+        let hasFiles = !fileURLs.isEmpty
+        guard hasPlain || hasHtml || hasFiles else { return }
+
+        enqueueInput("paste", on: doc) { [weak self] document in
+            if let targetSel = explicitSel {
+                try await document.updateSelection(textId: targetId, utf16Range: targetSel)
+            }
+            let selUtf16 = document.selectionUtf16Range(for: targetId)
+            let selScalar = document.selectionScalarRange(for: targetId)
+            let location = ArcaBlockPasteLocation(
+                blockId: self?.boundBlockId,
+                textId: targetId,
+                utf16Range: selUtf16,
+                scalarRange: selScalar
+            )
+
+            if !fileURLs.isEmpty, let onPasteFiles = actions.onPasteFiles {
+                if await onPasteFiles(fileURLs, location) {
+                    return
+                }
+            }
+
+            if let plain = plainText, let pastedUrl = ArcaRichPasteParser.autoLinkURL(from: plain) {
+                if let onPasteUrl = actions.onPasteUrl, await onPasteUrl(pastedUrl, location) {
+                    return
+                }
+                if isRichPolicy && selScalar.end > selScalar.start {
+                    try await ds.setTextMark(
+                        textId: targetId,
+                        startScalar: selScalar.start,
+                        endScalar: selScalar.end,
+                        key: "core.link",
+                        value: .map([("url", .text(pastedUrl.absoluteString))]),
+                        boundaryMode: .fixed
+                    )
+                    self?.publishSelectionStateAndTriggers()
+                    return
+                }
+            }
+
+            let parsedHTML: ArcaParsedRichPaste? = (html?.isEmpty == false)
+                ? ArcaRichPasteParser.parseHTML(html!)
+                : nil
+
+            if isRichPolicy, let parsed = parsedHTML, !parsed.text.isEmpty && !parsed.marks.isEmpty {
+                let insertedScalars = UInt64(parsed.text.unicodeScalars.count)
+                try await ds.replaceTextUtf16Range(
+                    textId: targetId,
+                    startUtf16: Int(selUtf16.start),
+                    lengthUtf16: Int(selUtf16.len),
+                    insertedText: parsed.text,
+                    marks: parsed.marks
+                )
+                let nextCaret = selScalar.start + insertedScalars
+                try await document.updateSelection(
+                    textId: targetId,
+                    scalarRange: ArcaScalarRange(start: nextCaret, end: nextCaret)
+                )
+                self?.syncTextViewSelectionFromDocument(document, textId: targetId)
+                self?.publishSelectionStateAndTriggers()
+                return
+            }
+
+            if let plain = plainText, !plain.isEmpty {
+                _ = try await document.insertTextAtSelection(textId: targetId, plain)
+                self?.publishSelectionStateAndTriggers()
+            } else if let parsed = parsedHTML, !parsed.text.isEmpty {
+                _ = try await document.insertTextAtSelection(textId: targetId, parsed.text)
+                self?.publishSelectionStateAndTriggers()
+            }
         }
     }
 
@@ -677,13 +1186,24 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
             super.paste(sender)
             return
         }
-        if let pasted = NSPasteboard.general.string(forType: .string), !pasted.isEmpty {
-            self.insertText(pasted, replacementRange: NSRange(location: NSNotFound, length: 0))
-        }
+        let pb = NSPasteboard.general
+        let fileURLs = (pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL]) ?? []
+        let html = pb.string(forType: .html)
+        let plain = pb.string(forType: .string)
+        performPaste(plainText: plain, html: html, fileURLs: fileURLs)
     }
 
     public override func pasteAsPlainText(_ sender: Any?) {
-        paste(sender)
+        guard document != nil else {
+            super.pasteAsPlainText(sender)
+            return
+        }
+        if let pasted = NSPasteboard.general.string(forType: .string), !pasted.isEmpty {
+            self.insertText(pasted, replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
     }
 
     public override func cut(_ sender: Any?) {
@@ -733,19 +1253,37 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
             doc.cancelIMEComposition(textId: targetId)
             return
         }
+        let clamped = clampRange(self.selectedRange(), maxLength: storage.length)
         let explicitSel: ArcaUtf16Range?
         if pendingEditCount == 0 {
-            let clamped = clampRange(self.selectedRange(), maxLength: storage.length)
             let viewSel = ArcaUtf16Range(start: UInt64(clamped.location), len: UInt64(clamped.length))
             explicitSel = (viewSel != doc.selectionUtf16Range(for: targetId)) ? viewSel : nil
         } else {
             explicitSel = nil
         }
-        enqueueInput("deleteBackwardByGrapheme", on: doc) { document in
+        let isBlockBoundSnapshot = isBlockBound
+        let blockIdSnapshot = boundBlockId
+        let dsSnapshot = resolvedDataSource
+        let actionsSnapshot = effectiveActions
+        enqueueInput("deleteBackwardByGrapheme", on: doc) { [weak self] document in
             if let targetSel = explicitSel {
                 try await document.updateSelection(textId: targetId, utf16Range: targetSel)
             }
+            let curSel = document.selectionUtf16Range(for: targetId)
+            if isBlockBoundSnapshot,
+               let bid = blockIdSnapshot,
+               let ds = dsSnapshot,
+               curSel.start == 0 && curSel.len == 0 {
+                try await self?.performMergeWithPreviousInsideQueue(
+                    document: document,
+                    blockId: bid,
+                    dataSource: ds,
+                    actions: actionsSnapshot
+                )
+                return
+            }
             _ = try await document.deleteBackwardByGrapheme(textId: targetId)
+            self?.publishSelectionStateAndTriggers()
         }
     }
 
@@ -770,11 +1308,12 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         } else {
             explicitSel = nil
         }
-        enqueueInput("deleteForwardByGrapheme", on: doc) { document in
+        enqueueInput("deleteForwardByGrapheme", on: doc) { [weak self] document in
             if let targetSel = explicitSel {
                 try await document.updateSelection(textId: targetId, utf16Range: targetSel)
             }
             _ = try await document.deleteForwardByGrapheme(textId: targetId)
+            self?.publishSelectionStateAndTriggers()
         }
     }
 
@@ -788,9 +1327,16 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
             super.moveLeft(sender)
             return
         }
+        let curSel = clampRange(selectedRange(), maxLength: textStorage?.length ?? 0)
+        if isBlockBound && curSel.location == 0 && curSel.length == 0,
+           let ds = resolvedDataSource,
+           editorController?.focusAdjacentEditor(fromTextId: targetId, direction: -1, caretPosition: .end, in: ds) == true {
+            return
+        }
         enqueueInput("moveCaretBackwardByGrapheme", on: doc) { [weak self] document in
             try await document.moveCaretBackwardByGrapheme(textId: targetId)
             self?.syncTextViewSelectionFromDocument(document, textId: targetId)
+            self?.publishSelectionStateAndTriggers()
         }
     }
 
@@ -804,18 +1350,68 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
             super.moveRight(sender)
             return
         }
+        let len = textStorage?.length ?? 0
+        let curSel = clampRange(selectedRange(), maxLength: len)
+        if isBlockBound && curSel.location == len && curSel.length == 0,
+           let ds = resolvedDataSource,
+           editorController?.focusAdjacentEditor(fromTextId: targetId, direction: 1, caretPosition: .start, in: ds) == true {
+            return
+        }
         enqueueInput("moveCaretForwardByGrapheme", on: doc) { [weak self] document in
             try await document.moveCaretForwardByGrapheme(textId: targetId)
             self?.syncTextViewSelectionFromDocument(document, textId: targetId)
+            self?.publishSelectionStateAndTriggers()
         }
     }
 
+    public override func moveUp(_ sender: Any?) {
+        if isBlockBound,
+           let targetId = effectiveTextId,
+           let ds = resolvedDataSource,
+           isCaretOnFirstVisualLine(),
+           editorController?.focusAdjacentEditor(fromTextId: targetId, direction: -1, caretPosition: .end, in: ds) == true {
+            return
+        }
+        super.moveUp(sender)
+    }
+
+    public override func moveDown(_ sender: Any?) {
+        if isBlockBound,
+           let targetId = effectiveTextId,
+           let ds = resolvedDataSource,
+           isCaretOnLastVisualLine(),
+           editorController?.focusAdjacentEditor(fromTextId: targetId, direction: 1, caretPosition: .start, in: ds) == true {
+            return
+        }
+        super.moveDown(sender)
+    }
+
     public override func insertNewline(_ sender: Any?) {
+        if isBlockBound {
+            performBlockReturn(shiftPressed: false, commandPressed: false)
+        } else {
+            insertText("\n", replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+    }
+
+    public override func insertNewlineIgnoringFieldEditor(_ sender: Any?) {
         insertText("\n", replacementRange: NSRange(location: NSNotFound, length: 0))
     }
 
     public override func insertTab(_ sender: Any?) {
-        insertText("    ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        if isBlockBound {
+            performBlockTab(isShift: false)
+        } else {
+            insertText("    ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+    }
+
+    public override func insertBacktab(_ sender: Any?) {
+        if isBlockBound {
+            performBlockTab(isShift: true)
+        } else {
+            super.insertBacktab(sender)
+        }
     }
 
     // MARK: - NSTextViewDelegate
@@ -836,12 +1432,109 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
             start: UInt64(max(0, nsSel.location)),
             len: UInt64(max(0, nsSel.length))
         )
-        enqueueInput("updateSelection", on: doc) { document in
+        enqueueInput("updateSelection", on: doc) { [weak self] document in
             try await document.updateSelection(textId: targetId, utf16Range: utf16Sel)
+            self?.publishSelectionStateAndTriggers()
         }
     }
 
     // MARK: - Helpers
+
+    private func pendingViewSelectionIfDiverged(
+        doc: ArcaObservableDocument,
+        textId: ArcaId
+    ) -> ArcaUtf16Range? {
+        guard pendingEditCount == 0, let storage = textStorage else { return nil }
+        let clamped = clampRange(selectedRange(), maxLength: storage.length)
+        let viewSel = ArcaUtf16Range(start: UInt64(clamped.location), len: UInt64(clamped.length))
+        return (viewSel != doc.selectionUtf16Range(for: textId)) ? viewSel : nil
+    }
+
+    private func currentSelectionAnchorRect() -> CGRect? {
+        guard let lm = layoutManager, let tc = textContainer, window != nil else { return nil }
+        let sel = clampRange(selectedRange(), maxLength: textStorage?.length ?? 0)
+        let glyphRange = lm.glyphRange(forCharacterRange: sel, actualCharacterRange: nil)
+        let rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+        return rect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    }
+
+    private func isCaretOnFirstVisualLine() -> Bool {
+        let sel = clampRange(selectedRange(), maxLength: textStorage?.length ?? 0)
+        guard sel.length == 0 else { return false }
+        if sel.location == 0 { return true }
+        guard let lm = layoutManager, let tc = textContainer, let storage = textStorage, storage.length > 0 else {
+            return true
+        }
+        lm.ensureLayout(for: tc)
+        let firstRect = lm.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
+        let glyphIdx = min(lm.glyphIndexForCharacter(at: min(sel.location, storage.length - 1)), max(0, lm.numberOfGlyphs - 1))
+        let curRect = lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+        return abs(curRect.minY - firstRect.minY) < 1.0
+    }
+
+    private func isCaretOnLastVisualLine() -> Bool {
+        let len = textStorage?.length ?? 0
+        let sel = clampRange(selectedRange(), maxLength: len)
+        guard sel.length == 0 else { return false }
+        if sel.location >= len { return true }
+        guard let lm = layoutManager, let tc = textContainer, lm.numberOfGlyphs > 0 else {
+            return true
+        }
+        lm.ensureLayout(for: tc)
+        let lastRect = lm.lineFragmentRect(forGlyphAt: lm.numberOfGlyphs - 1, effectiveRange: nil)
+        let glyphIdx = min(lm.glyphIndexForCharacter(at: min(sel.location, max(0, len - 1))), lm.numberOfGlyphs - 1)
+        let curRect = lm.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+        return abs(curRect.minY - lastRect.minY) < 1.0
+    }
+
+    private func publishSelectionStateAndTriggers() {
+        guard let doc = document else { return }
+        let targetId = boundTextId ?? doc.primaryTextId
+        let actions = effectiveActions
+        let hasListeners = editorController != nil
+            || actions.onSelectionChange != nil
+            || actions.onSlashTrigger != nil
+            || actions.onMentionTrigger != nil
+        guard hasListeners else { return }
+
+        let utf16Sel = doc.selectionUtf16Range(for: targetId)
+        let scalarSel = doc.selectionScalarRange(for: targetId)
+        let activeMarks = doc.activeMarksSnapshot(for: targetId)
+        let anchorRect = currentSelectionAnchorRect()
+        let state = ArcaEditorSelectionState(
+            blockId: boundBlockId,
+            textId: targetId,
+            utf16Range: utf16Sel,
+            scalarRange: scalarSel,
+            isCollapsed: scalarSel.start == scalarSel.end,
+            activeMarks: activeMarks,
+            activeLinkHref: activeMarks.linkUrl,
+            anchorRect: anchorRect
+        )
+        if let controller = editorController {
+            controller.updateSelection(state)
+        } else {
+            actions.onSelectionChange?(state)
+        }
+
+        if isBlockBound, let ds = resolvedDataSource {
+            ArcaBlockEditorBehavior.evaluateTriggers(
+                document: doc,
+                dataSource: ds,
+                blockId: boundBlockId,
+                textId: targetId,
+                caretUtf16: Int(utf16Sel.start),
+                isCollapsed: scalarSel.start == scalarSel.end,
+                anchorRect: anchorRect,
+                suppressedTriggerOffset: suppressedTriggerOffset,
+                onSuppress: { [weak self] offset in
+                    self?.suppressedTriggerOffset = offset
+                },
+                controller: editorController,
+                actions: actions
+            )
+        }
+    }
 
     private func syncTextViewSelectionFromDocument(_ doc: ArcaObservableDocument, textId: ArcaId) {
         guard let storage = textStorage else { return }
@@ -949,29 +1642,41 @@ internal final class ArcaPassThroughScrollView: NSScrollView {
 public struct ArcaNativeTextEditor: NSViewRepresentable {
     public var document: ArcaObservableDocument
     public var textId: ArcaId?
+    public var blockId: ArcaId?
     public var font: NSFont?
     public var isEditable: Bool
     public var isEmbeddedInBlock: Bool
     public var minHeight: CGFloat
+    public var editorController: ArcaEditorController?
+    public var blockActions: ArcaBlockActions
+    public var blockDataSource: (any ArcaBlockDataSource)?
     public var onFocusChange: (@MainActor (Bool) -> Void)?
     public var onContentMetricsChange: (@MainActor (CGFloat, Bool) -> Void)?
 
     public init(
         document: ArcaObservableDocument,
         textId: ArcaId? = nil,
+        blockId: ArcaId? = nil,
         font: NSFont? = nil,
         isEditable: Bool = true,
         isEmbeddedInBlock: Bool = false,
         minHeight: CGFloat = 24,
+        editorController: ArcaEditorController? = nil,
+        blockActions: ArcaBlockActions = .none,
+        blockDataSource: (any ArcaBlockDataSource)? = nil,
         onFocusChange: (@MainActor (Bool) -> Void)? = nil,
         onContentMetricsChange: (@MainActor (CGFloat, Bool) -> Void)? = nil
     ) {
         self.document = document
         self.textId = textId
+        self.blockId = blockId
         self.font = font
         self.isEditable = isEditable
         self.isEmbeddedInBlock = isEmbeddedInBlock
         self.minHeight = minHeight
+        self.editorController = editorController
+        self.blockActions = blockActions
+        self.blockDataSource = blockDataSource
         self.onFocusChange = onFocusChange
         self.onContentMetricsChange = onContentMetricsChange
     }
@@ -1030,7 +1735,14 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         textView.onContentMetricsChange = onContentMetricsChange
 
         scrollView.documentView = textView
-        textView.attach(to: document, textId: textId)
+        textView.attach(
+            to: document,
+            textId: textId,
+            blockId: blockId,
+            editorController: editorController,
+            blockActions: blockActions,
+            blockDataSource: blockDataSource
+        )
         return scrollView
     }
 
@@ -1053,7 +1765,14 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
             : NSSize(width: 12, height: 12)
         textView.onFocusChange = onFocusChange
         textView.onContentMetricsChange = onContentMetricsChange
-        textView.attach(to: document, textId: textId)
+        textView.attach(
+            to: document,
+            textId: textId,
+            blockId: blockId,
+            editorController: editorController,
+            blockActions: blockActions,
+            blockDataSource: blockDataSource
+        )
         if let font, textView.editorFont != font {
             textView.editorFont = font
         }

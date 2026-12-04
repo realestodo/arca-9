@@ -194,6 +194,8 @@ public final class ArcaObservableDocument {
     @ObservationIgnored
     private var typingMarksByTextId: [ArcaId: [String: ArcaMarkValue]] = [:]
     @ObservationIgnored
+    private var pendingClearedTypingMarksByTextId: [ArcaId: Set<String>] = [:]
+    @ObservationIgnored
     private var nextObserverId: UInt64 = 1
     @ObservationIgnored
     private var patchObservers: [UInt64: @MainActor (ArcaEditorPatchEvent) -> Void] = [:]
@@ -461,6 +463,28 @@ public final class ArcaObservableDocument {
         return typingMarksByTextId[textId] ?? [:]
     }
 
+    public func pendingClearedTypingMarks(for textId: ArcaId) -> Set<String> {
+        pendingClearedTypingMarksByTextId[textId] ?? []
+    }
+
+    private func setPendingClearedTypingMarks(_ keys: Set<String>, for textId: ArcaId) {
+        if keys.isEmpty {
+            pendingClearedTypingMarksByTextId.removeValue(forKey: textId)
+        } else {
+            pendingClearedTypingMarksByTextId[textId] = keys
+        }
+    }
+
+    /// Computes active formatting marks at the current selection or collapsed caret for `textId`.
+    public func activeMarksSnapshot(for textId: ArcaId) -> ArcaActiveMarksSnapshot {
+        ArcaEditorCommands.activeMarks(
+            in: untrackedTextSnapshot(id: textId),
+            selectionScalar: selectionScalarRange(for: textId),
+            typingMarks: typingMarks(for: textId),
+            clearedTypingMarks: pendingClearedTypingMarks(for: textId)
+        )
+    }
+
     /// Synchronously updates local uncommitted IME state for `textId` without emitting CRDT ops.
     public func setLocalIMEMarkedText(
         textId: ArcaId,
@@ -632,6 +656,11 @@ public final class ArcaObservableDocument {
 
     public func snapshot() async throws -> ArcaSnapshotOutcome {
         try await engine.snapshot()
+    }
+
+    /// Returns all effective component definition keys registered in this document scope.
+    public func registryKeys() async throws -> [ArcaRegistryKey] {
+        try await engine.registryKeys()
     }
 
     /// Reads `(actor_max, heads)` from the runtime's current canonical state for SPEC-007 `VersionSummary`.
@@ -882,6 +911,10 @@ public final class ArcaObservableDocument {
                 try await closeUndoGroupLocked()
             }
         }
+        let previousRange = selectionScalarRange(for: textId)
+        if previousRange != snappedRange {
+            setPendingClearedTypingMarks([], for: textId)
+        }
         setSelectionScalarRange(snappedRange, for: textId)
         let anchor = await engine.captureSelectionAnchors(
             textId: textId,
@@ -1055,26 +1088,42 @@ public final class ArcaObservableDocument {
         }
 
         let activeTypingMarks = typingMarks(for: textId)
+        let clearedTypingMarks = pendingClearedTypingMarks(for: textId)
         let insertedScalars = UInt64(finalText.unicodeScalars.count)
-        if insertedScalars > 0 && !activeTypingMarks.isEmpty {
+        if insertedScalars > 0 {
             for key in activeTypingMarks.keys.sorted() {
                 if let val = activeTypingMarks[key] {
+                    let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
                     commands.append(
                         .setMark(
                             textId: textId,
                             startScalar: insertStart,
                             endScalar: insertStart + insertedScalars,
-                            key: key,
-                            value: val,
-                            boundary: .expanding
+                            key: canonicalKey,
+                            value: ArcaEditorCommands.normalizeMarkValue(key: canonicalKey, value: val),
+                            boundary: ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
                         )
                     )
                 }
             }
+            for key in clearedTypingMarks.sorted() {
+                let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+                commands.append(
+                    .clearMark(
+                        textId: textId,
+                        startScalar: insertStart,
+                        endScalar: insertStart + insertedScalars,
+                        key: canonicalKey,
+                        boundary: ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
+                    )
+                )
+            }
         }
 
         let newCaret = insertStart + insertedScalars
-        let isPureInsert = (resolvedRange?.end ?? insertStart) == insertStart && activeTypingMarks.isEmpty
+        let isPureInsert = (resolvedRange?.end ?? insertStart) == insertStart
+            && activeTypingMarks.isEmpty
+            && clearedTypingMarks.isEmpty
         let shouldCloseBefore = isPureInsert
             ? needsTypingGroupCloseBefore(kind: .insert, textId: textId, atScalar: insertStart)
             : hasOpenTypingUndoGroup
@@ -1121,11 +1170,12 @@ public final class ArcaObservableDocument {
             }
             let range = selectionScalarRange(for: textId)
             let activeTypingMarks = typingMarks(for: textId)
+            let clearedTypingMarks = pendingClearedTypingMarks(for: textId)
             let insertedScalars = UInt64(text.unicodeScalars.count)
             let newCaret = range.start + insertedScalars
             let desiredSelection = ArcaScalarRange(start: newCaret, end: newCaret)
 
-            if range.start == range.end && activeTypingMarks.isEmpty {
+            if range.start == range.end && activeTypingMarks.isEmpty && clearedTypingMarks.isEmpty {
                 let closeBefore = needsTypingGroupCloseBefore(
                     kind: .insert,
                     textId: textId,
@@ -1174,17 +1224,30 @@ public final class ArcaObservableDocument {
                     )
                     for key in activeTypingMarks.keys.sorted() {
                         if let val = activeTypingMarks[key] {
+                            let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
                             cmds.append(
                                 .setMark(
                                     textId: textId,
                                     startScalar: range.start,
                                     endScalar: range.start + insertedScalars,
-                                    key: key,
-                                    value: val,
-                                    boundary: .expanding
+                                    key: canonicalKey,
+                                    value: ArcaEditorCommands.normalizeMarkValue(key: canonicalKey, value: val),
+                                    boundary: ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
                                 )
                             )
                         }
+                    }
+                    for key in clearedTypingMarks.sorted() {
+                        let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+                        cmds.append(
+                            .clearMark(
+                                textId: textId,
+                                startScalar: range.start,
+                                endScalar: range.start + insertedScalars,
+                                key: canonicalKey,
+                                boundary: ArcaEditorCommands.defaultMarkBoundaryMode(for: canonicalKey)
+                            )
+                        )
                     }
                 }
                 let bundle = try await engine.commitTransact(
@@ -1437,25 +1500,105 @@ public final class ArcaObservableDocument {
     ) async throws -> ArcaCommitOutcome? {
         try await performSerializedMutation {
             let range = selectionScalarRange(for: textId)
+            let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+            let normalizedValue = ArcaEditorCommands.normalizeMarkValue(key: canonicalKey, value: value)
             if range.start == range.end {
                 if hasOpenTypingUndoGroup {
                     try await closeUndoGroupLocked()
                 }
                 var marks = typingMarks(for: textId)
-                if marks[key] == value {
-                    marks.removeValue(forKey: key)
+                var cleared = pendingClearedTypingMarks(for: textId)
+                let underlyingActive = ArcaEditorCommands.activeMarks(
+                    in: untrackedTextSnapshot(id: textId),
+                    selectionScalar: range
+                ).isActive(canonicalKey)
+                let currentlyActive: Bool
+                if marks[canonicalKey] != nil || marks[key] != nil {
+                    currentlyActive = true
+                } else if cleared.contains(canonicalKey) {
+                    currentlyActive = false
                 } else {
-                    marks[key] = value
+                    currentlyActive = underlyingActive
+                }
+
+                if currentlyActive {
+                    marks.removeValue(forKey: canonicalKey)
+                    marks.removeValue(forKey: key)
+                    if underlyingActive {
+                        cleared.insert(canonicalKey)
+                    }
+                } else {
+                    cleared.remove(canonicalKey)
+                    marks[canonicalKey] = normalizedValue
                 }
                 setTypingMarks(marks, for: textId)
+                setPendingClearedTypingMarks(cleared, for: textId)
+                return nil
+            }
+            let existingMarks = untrackedTextSnapshot(id: textId)?.marks ?? []
+            if ArcaEditorCommands.isMarkActiveAcrossRange(
+                existingMarks,
+                startScalar: range.start,
+                endScalar: range.end,
+                key: canonicalKey
+            ) {
+                return try await clearMarkLocked(
+                    textId: textId,
+                    startScalar: range.start,
+                    endScalar: range.end,
+                    key: canonicalKey,
+                    boundary: boundary
+                )
+            }
+            return try await setMarkLocked(
+                textId: textId,
+                startScalar: range.start,
+                endScalar: range.end,
+                key: canonicalKey,
+                value: normalizedValue,
+                boundary: boundary
+            )
+        }
+    }
+
+    @discardableResult
+    public func setMarkAtSelection(
+        key: String,
+        value: ArcaMarkValue = .bool(true),
+        boundary: ArcaMarkBoundaryMode = .expanding
+    ) async throws -> ArcaCommitOutcome? {
+        try await setMarkAtSelection(textId: primaryTextId, key: key, value: value, boundary: boundary)
+    }
+
+    @discardableResult
+    public func setMarkAtSelection(
+        textId: ArcaId,
+        key: String,
+        value: ArcaMarkValue = .bool(true),
+        boundary: ArcaMarkBoundaryMode = .expanding
+    ) async throws -> ArcaCommitOutcome? {
+        try await performSerializedMutation {
+            let range = selectionScalarRange(for: textId)
+            let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
+            let normalizedValue = ArcaEditorCommands.normalizeMarkValue(key: canonicalKey, value: value)
+            if range.start == range.end {
+                if hasOpenTypingUndoGroup {
+                    try await closeUndoGroupLocked()
+                }
+                var marks = typingMarks(for: textId)
+                var cleared = pendingClearedTypingMarks(for: textId)
+                cleared.remove(canonicalKey)
+                marks[canonicalKey] = normalizedValue
+                setTypingMarks(marks, for: textId)
+                setPendingClearedTypingMarks(cleared, for: textId)
                 return nil
             }
             return try await setMarkLocked(
                 textId: textId,
                 startScalar: range.start,
                 endScalar: range.end,
-                key: key,
-                value: value,
+                key: canonicalKey,
+                value: normalizedValue,
                 boundary: boundary
             )
         }
@@ -1477,20 +1620,31 @@ public final class ArcaObservableDocument {
     ) async throws -> ArcaCommitOutcome? {
         try await performSerializedMutation {
             let range = selectionScalarRange(for: textId)
+            let canonicalKey = ArcaEditorCommands.normalizeMarkKey(key)
             if range.start == range.end {
                 if hasOpenTypingUndoGroup {
                     try await closeUndoGroupLocked()
                 }
                 var marks = typingMarks(for: textId)
+                var cleared = pendingClearedTypingMarks(for: textId)
+                marks.removeValue(forKey: canonicalKey)
                 marks.removeValue(forKey: key)
+                let underlyingActive = ArcaEditorCommands.activeMarks(
+                    in: untrackedTextSnapshot(id: textId),
+                    selectionScalar: range
+                ).isActive(canonicalKey)
+                if underlyingActive {
+                    cleared.insert(canonicalKey)
+                }
                 setTypingMarks(marks, for: textId)
+                setPendingClearedTypingMarks(cleared, for: textId)
                 return nil
             }
             return try await clearMarkLocked(
                 textId: textId,
                 startScalar: range.start,
                 endScalar: range.end,
-                key: key,
+                key: canonicalKey,
                 boundary: boundary
             )
         }
@@ -2103,6 +2257,34 @@ public final class ArcaObservableDocument {
             undoable: undoable,
             command: try ArcaHostCommandCodec.encodeStep(step)
         )
+    }
+
+    /// Runs a multi-step host-command transaction inside ONE canonical `ChangeBody` and ONE
+    /// `UndoManager` undo step, aborting automatically if `body` throws and refreshing all
+    /// `@Observable` projections, patch observers, and outbound observers cleanly on commit.
+    @discardableResult
+    public func runAtomicHostTransaction<T: Sendable>(
+        undoable: Bool = true,
+        _ body: @Sendable (ArcaRuntimeHandle, UInt64) throws -> T
+    ) async throws -> (value: T, outcome: ArcaCommitOutcome) {
+        try await performSerializedMutation {
+            let closeBefore = hasOpenTypingUndoGroup
+            let (value, bundle) = try await engine.commitAtomicHostTransaction(
+                undoable: undoable,
+                closeUndoGroupBefore: closeBefore,
+                closeUndoGroupAfter: undoable,
+                context: makeSyncContext(),
+                body
+            )
+            if undoable {
+                recordLocalUndoableCommit(openedNewGroup: true, delta: bundle.delta)
+            }
+            try applyCommitBundle(bundle, recordsUndo: false)
+            if undoable {
+                cancelTypingUndoGroupTracking()
+            }
+            return (value: value, outcome: bundle.outcome)
+        }
     }
 
     /// Executes an anchor-safe `SuccessorReapplyPlan` against this successor document, recording

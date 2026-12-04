@@ -34,6 +34,7 @@ public struct ArcaBlockRenderContext {
     public let actions: ArcaBlockActions
     public let isEditable: Bool
     public let focusedTextId: Binding<ArcaId?>
+    public let editorController: ArcaEditorController?
 
     public init(
         blockId: ArcaId,
@@ -45,7 +46,8 @@ public struct ArcaBlockRenderContext {
         localState: ArcaBlockLocalState,
         actions: ArcaBlockActions = .none,
         isEditable: Bool = false,
-        focusedTextId: Binding<ArcaId?> = .constant(nil)
+        focusedTextId: Binding<ArcaId?> = .constant(nil),
+        editorController: ArcaEditorController? = nil
     ) {
         self.blockId = blockId
         self.block = block
@@ -57,6 +59,7 @@ public struct ArcaBlockRenderContext {
         self.actions = actions
         self.isEditable = isEditable
         self.focusedTextId = focusedTextId
+        self.editorController = editorController
     }
 
     public init(
@@ -69,7 +72,8 @@ public struct ArcaBlockRenderContext {
         localState: ArcaBlockLocalState,
         actions: ArcaBlockActions = .none,
         isEditable: Bool = false,
-        focusedTextId: Binding<ArcaId?> = .constant(nil)
+        focusedTextId: Binding<ArcaId?> = .constant(nil),
+        editorController: ArcaEditorController? = nil
     ) {
         self.init(
             blockId: blockId,
@@ -81,7 +85,8 @@ public struct ArcaBlockRenderContext {
             localState: localState,
             actions: actions,
             isEditable: isEditable,
-            focusedTextId: focusedTextId
+            focusedTextId: focusedTextId,
+            editorController: editorController
         )
     }
 
@@ -125,7 +130,8 @@ public struct ArcaBlockRenderContext {
                 localState: localState,
                 actions: actions,
                 isEditable: isEditable,
-                focusedTextId: focusedTextId
+                focusedTextId: focusedTextId,
+                editorController: editorController
             )
         )
     }

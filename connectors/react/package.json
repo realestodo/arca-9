@@ -1,6 +1,6 @@
 {
   "name": "@arca9/react",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "private": true,
   "description": "React connector and 24-block library for the Arca-9 collaborative document runtime.",
   "license": "MIT",

@@ -17,6 +17,7 @@ public struct ArcaBlockNodeView: View {
     public let actions: ArcaBlockActions
     public let isEditable: Bool
     public let focusedTextId: Binding<ArcaId?>
+    public let editorController: ArcaEditorController?
 
     public init(
         blockId: ArcaId,
@@ -27,7 +28,8 @@ public struct ArcaBlockNodeView: View {
         localState: ArcaBlockLocalState,
         actions: ArcaBlockActions = .none,
         isEditable: Bool = false,
-        focusedTextId: Binding<ArcaId?> = .constant(nil)
+        focusedTextId: Binding<ArcaId?> = .constant(nil),
+        editorController: ArcaEditorController? = nil
     ) {
         self.blockId = blockId
         self.dataSource = dataSource
@@ -38,6 +40,7 @@ public struct ArcaBlockNodeView: View {
         self.actions = actions
         self.isEditable = isEditable
         self.focusedTextId = focusedTextId
+        self.editorController = editorController
     }
 
     public init(
@@ -49,7 +52,8 @@ public struct ArcaBlockNodeView: View {
         localState: ArcaBlockLocalState,
         actions: ArcaBlockActions = .none,
         isEditable: Bool = false,
-        focusedTextId: Binding<ArcaId?> = .constant(nil)
+        focusedTextId: Binding<ArcaId?> = .constant(nil),
+        editorController: ArcaEditorController? = nil
     ) {
         self.init(
             blockId: blockId,
@@ -60,7 +64,8 @@ public struct ArcaBlockNodeView: View {
             localState: localState,
             actions: actions,
             isEditable: isEditable,
-            focusedTextId: focusedTextId
+            focusedTextId: focusedTextId,
+            editorController: editorController
         )
     }
 
@@ -100,7 +105,8 @@ public struct ArcaBlockNodeView: View {
                 localState: localState,
                 actions: actions,
                 isEditable: isEditable,
-                focusedTextId: focusedTextId
+                focusedTextId: focusedTextId,
+                editorController: editorController
             )
             registry.render(context)
         }
@@ -120,8 +126,10 @@ public struct ArcaDocumentView: View {
 
     private let externalLocalState: ArcaBlockLocalState?
     private let externalDerivedStore: ArcaDocumentDerivedStore?
+    private let externalEditorController: ArcaEditorController?
     @State private var ownedLocalState = ArcaBlockLocalState()
     @State private var ownedDerivedStore = ArcaDocumentDerivedStore()
+    @State private var ownedEditorController = ArcaEditorController()
     @State private var focusedTextId: ArcaId? = nil
 
     public init(
@@ -131,7 +139,8 @@ public struct ArcaDocumentView: View {
         isEditable: Bool = true,
         actions: ArcaBlockActions = .none,
         localState: ArcaBlockLocalState? = nil,
-        derivedStore: ArcaDocumentDerivedStore? = nil
+        derivedStore: ArcaDocumentDerivedStore? = nil,
+        editorController: ArcaEditorController? = nil
     ) {
         self.dataSource = document
         self.registry = registry
@@ -140,6 +149,7 @@ public struct ArcaDocumentView: View {
         self.actions = actions
         self.externalLocalState = localState
         self.externalDerivedStore = derivedStore
+        self.externalEditorController = editorController
     }
 
     public init(
@@ -149,7 +159,8 @@ public struct ArcaDocumentView: View {
         isEditable: Bool = false,
         actions: ArcaBlockActions = .none,
         localState: ArcaBlockLocalState? = nil,
-        derivedStore: ArcaDocumentDerivedStore? = nil
+        derivedStore: ArcaDocumentDerivedStore? = nil,
+        editorController: ArcaEditorController? = nil
     ) {
         self.dataSource = thinStore
         self.registry = registry
@@ -158,6 +169,7 @@ public struct ArcaDocumentView: View {
         self.actions = actions
         self.externalLocalState = localState
         self.externalDerivedStore = derivedStore
+        self.externalEditorController = editorController
     }
 
     public init(
@@ -167,7 +179,8 @@ public struct ArcaDocumentView: View {
         isEditable: Bool = false,
         actions: ArcaBlockActions = .none,
         localState: ArcaBlockLocalState? = nil,
-        derivedStore: ArcaDocumentDerivedStore? = nil
+        derivedStore: ArcaDocumentDerivedStore? = nil,
+        editorController: ArcaEditorController? = nil
     ) {
         self.dataSource = dataSource
         self.registry = registry
@@ -176,6 +189,7 @@ public struct ArcaDocumentView: View {
         self.actions = actions
         self.externalLocalState = localState
         self.externalDerivedStore = derivedStore
+        self.externalEditorController = editorController
     }
 
     private var activeLocalState: ArcaBlockLocalState {
@@ -186,9 +200,19 @@ public struct ArcaDocumentView: View {
         externalDerivedStore ?? ownedDerivedStore
     }
 
+    private var activeEditorController: ArcaEditorController? {
+        if let external = externalEditorController {
+            return external
+        }
+        return isEditable ? ownedEditorController : nil
+    }
+
     public var body: some View {
         let rootIds = dataSource.rootChildren
         let store = activeDerivedStore
+        let controller = activeEditorController
+        controller?.actions = actions
+        controller?.activeDataSource = dataSource
         if let document = dataSource.observableDocument {
             store.bindIfNeeded(to: document)
         } else {
@@ -213,7 +237,8 @@ public struct ArcaDocumentView: View {
                         localState: activeLocalState,
                         actions: actions,
                         isEditable: isEditable,
-                        focusedTextId: $focusedTextId
+                        focusedTextId: $focusedTextId,
+                        editorController: controller
                     )
                 }
             }

@@ -950,6 +950,18 @@ public final class ArcaRuntimeHandle {
         )
     }
 
+    /// Convenience wrapper encoding one `ArcaHostStepCommand` and executing it inside `txHandle`.
+    @discardableResult
+    public func executeHostStep(
+        txHandle: UInt64,
+        _ step: ArcaHostStepCommand
+    ) throws -> ArcaCommandOutcome {
+        try executeHostCommand(
+            txHandle: txHandle,
+            command: try ArcaHostCommandCodec.encodeStep(step)
+        )
+    }
+
     // MARK: - Anchor-Accurate Successor Re-Application Plan Execution (ADR-0026, RM10d)
 
     @discardableResult

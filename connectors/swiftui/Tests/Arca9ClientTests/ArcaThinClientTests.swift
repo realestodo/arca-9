@@ -4266,4 +4266,1781 @@ final class ArcaThinClientTests: XCTestCase {
         await roClient.disconnect()
     }
     #endif
+
+    // MARK: - S1: Automatic Backoff Reconnection, JWT Room Ticket Refresh & Store Auto-Rehydration
+
+    private final class AtomicBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: Value
+
+        init(_ initial: Value) {
+            self.storage = initial
+        }
+
+        func read<T>(_ body: (Value) -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(storage)
+        }
+
+        func mutate<T>(_ body: (inout Value) -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&storage)
+        }
+    }
+
+    private final class LocalMultiConnectionWebSocketServer: @unchecked Sendable {
+        let url: URL
+        private let listener: NWListener
+        private let acceptTask: Task<Void, Never>
+        private let headersBox: AtomicBox<[String?]>
+        private let connectionCountBox: AtomicBox<Int>
+
+        private init(
+            url: URL,
+            listener: NWListener,
+            acceptTask: Task<Void, Never>,
+            headersBox: AtomicBox<[String?]>,
+            connectionCountBox: AtomicBox<Int>
+        ) {
+            self.url = url
+            self.listener = listener
+            self.acceptTask = acceptTask
+            self.headersBox = headersBox
+            self.connectionCountBox = connectionCountBox
+        }
+
+        deinit {
+            stop()
+        }
+
+        var authorizationHeaders: [String?] {
+            headersBox.read { $0 }
+        }
+
+        var acceptedConnectionCount: Int {
+            connectionCountBox.read { $0 }
+        }
+
+        func stop() {
+            acceptTask.cancel()
+            listener.cancel()
+        }
+
+        static func start(
+            handler: @escaping @Sendable (Int, ScriptedWebSocketConnection) async -> Void
+        ) async throws -> LocalMultiConnectionWebSocketServer {
+            let queue = DispatchQueue(label: "dev.arca9.thinclient.multimockws.\(UUID().uuidString)")
+            let parameters = NWParameters.tcp
+            let wsOptions = NWProtocolWebSocket.Options()
+            wsOptions.autoReplyPing = true
+            let headersBox = AtomicBox<[String?]>([])
+            wsOptions.setClientRequestHandler(queue) { subprotocols, headers in
+                let authHeader = headers.first { $0.0.lowercased() == "authorization" }?.1
+                headersBox.mutate { $0.append(authHeader) }
+                return NWProtocolWebSocket.Response(
+                    status: .accept,
+                    subprotocol: subprotocols.first,
+                    additionalHeaders: nil
+                )
+            }
+            parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+            let listener = try NWListener(using: parameters, on: .any)
+
+            let (connStream, connContinuation) = AsyncStream<ScriptedWebSocketConnection>.makeStream()
+            listener.newConnectionHandler = { nwConn in
+                connContinuation.yield(ScriptedWebSocketConnection(nwConn, queue: queue))
+            }
+
+            let resumedGate = AtomicBox(false)
+            let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+                listener.stateUpdateHandler = { state in
+                    let shouldResume = resumedGate.mutate { already -> Bool in
+                        if already { return false }
+                        switch state {
+                        case .ready:
+                            if let p = listener.port?.rawValue, p > 0 {
+                                already = true
+                                return true
+                            }
+                            return false
+                        case .failed:
+                            already = true
+                            return true
+                        default:
+                            return false
+                        }
+                    }
+                    guard shouldResume else { return }
+                    switch state {
+                    case .ready:
+                        if let p = listener.port?.rawValue, p > 0 {
+                            continuation.resume(returning: p)
+                        }
+                    case .failed(let err):
+                        continuation.resume(throwing: err)
+                    default:
+                        break
+                    }
+                }
+                listener.start(queue: queue)
+            }
+
+            let url = try XCTUnwrap(URL(string: "ws://127.0.0.1:\(port)"))
+            let connectionCountBox = AtomicBox(0)
+            let acceptTask = Task {
+                for await conn in connStream {
+                    if Task.isCancelled { break }
+                    let idx = connectionCountBox.mutate { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    Task {
+                        await handler(idx, conn)
+                    }
+                }
+            }
+            return LocalMultiConnectionWebSocketServer(
+                url: url,
+                listener: listener,
+                acceptTask: acceptTask,
+                headersBox: headersBox,
+                connectionCountBox: connectionCountBox
+            )
+        }
+    }
+
+    private static func emptyRegistryKeysBytes() -> Data {
+        ArcaCborCodec.encodeValue(.array([]))
+    }
+
+    private static func encodeVisibleTextViewBytes(
+        textId: ArcaId,
+        visible: String
+    ) -> Data {
+        ArcaCborCodec.encodeValue(.array([
+            .bytes(textId.data),
+            .text(visible),
+            .array([]),
+            .array([]),
+        ]))
+    }
+
+    private static func encodeEmptyArrayBytes() -> Data {
+        ArcaCborCodec.encodeValue(.array([]))
+    }
+
+    private static func encodeIdListBytes(_ ids: [ArcaId]) -> Data {
+        ArcaCborCodec.encodeValue(.array(ids.map { .bytes($0.data) }))
+    }
+
+    private static func makeCommandResponseFrame(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        changeId: ArcaStateHash?,
+        stateHash: ArcaStateHash,
+        patchesCbor: Data,
+        createdCbor: Data,
+        canUndo: Bool,
+        canRedo: Bool
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .commandResponse,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .commandResponse(
+                changeId: changeId,
+                stateHash: stateHash,
+                patches: patchesCbor,
+                created: createdCbor,
+                canUndo: canUndo,
+                canRedo: canRedo
+            )
+        )
+    }
+
+    private static func makeReadResponseFrame(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        stateHash: ArcaStateHash,
+        viewBytes: Data
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .readResponse,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .readResponse(stateHash: stateHash, viewBytes: viewBytes)
+        )
+    }
+
+    private static func makeNackFrame(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64?,
+        code: String,
+        diagnostic: String
+    ) throws -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .nack,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .nack(try ArcaWireNack(code: code, diagnostic: diagnostic))
+        )
+    }
+
+    private static func acceptServerOpen(
+        on conn: ScriptedWebSocketConnection,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        sessionId: ArcaId,
+        stateHash: ArcaStateHash
+    ) async throws -> ArcaWireFrame {
+        let openBytes = try await conn.receiveBinary()
+        let openFrame = try ArcaWireFrame.decode(openBytes)
+        let reqId = try XCTUnwrap(openFrame.requestId)
+        let serverOpen = ArcaWireFrame(
+            frameType: .serverOpen,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: reqId,
+            payload: .serverOpen(
+                maxFrameBytes: ArcaWireFrame.defaultMaxFrameBytes,
+                presence: true,
+                stateHash: stateHash,
+                registryKeys: emptyRegistryKeysBytes()
+            )
+        )
+        try await conn.sendBinary(try serverOpen.encode())
+        return openFrame
+    }
+
+    func testS1ReconnectPolicyExponentialBackoffAndOverflowSafety() {
+        let defaultPolicy = ArcaThinReconnectPolicy.default
+        XCTAssertTrue(defaultPolicy.enabled)
+        XCTAssertEqual(defaultPolicy.initialDelayNanoseconds, 100_000_000)
+        XCTAssertEqual(defaultPolicy.maxDelayNanoseconds, 5_000_000_000)
+        XCTAssertNil(defaultPolicy.maxAttempts)
+        XCTAssertEqual(defaultPolicy.maxTokenRefreshAttempts, 3)
+
+        let disabledPolicy = ArcaThinReconnectPolicy.disabled
+        XCTAssertFalse(disabledPolicy.enabled)
+        XCTAssertEqual(disabledPolicy.maxTokenRefreshAttempts, 3)
+
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 0), 100_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 1), 100_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 2), 200_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 3), 400_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 4), 800_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 5), 1_600_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 6), 3_200_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 7), 5_000_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: 100), 5_000_000_000)
+        XCTAssertEqual(defaultPolicy.delayNanoseconds(forAttempt: Int.max), 5_000_000_000)
+
+        let overflowPolicy = ArcaThinReconnectPolicy(
+            enabled: true,
+            initialDelayNanoseconds: UInt64.max / 2 + 10,
+            maxDelayNanoseconds: UInt64.max - 1,
+            maxAttempts: 5,
+            maxTokenRefreshAttempts: -4
+        )
+        XCTAssertEqual(overflowPolicy.maxTokenRefreshAttempts, 0)
+        XCTAssertEqual(overflowPolicy.delayNanoseconds(forAttempt: 1), UInt64.max / 2 + 10)
+        XCTAssertEqual(overflowPolicy.delayNanoseconds(forAttempt: 2), UInt64.max - 1)
+        XCTAssertEqual(overflowPolicy.delayNanoseconds(forAttempt: 64), UInt64.max - 1)
+
+        let zeroDelayPolicy = ArcaThinReconnectPolicy(
+            enabled: true,
+            initialDelayNanoseconds: 0,
+            maxDelayNanoseconds: 1_000_000_000
+        )
+        XCTAssertEqual(zeroDelayPolicy.delayNanoseconds(forAttempt: 1), 0)
+        XCTAssertEqual(zeroDelayPolicy.delayNanoseconds(forAttempt: 10_000), 0)
+
+        let invertedCapPolicy = ArcaThinReconnectPolicy(
+            enabled: true,
+            initialDelayNanoseconds: 500_000_000,
+            maxDelayNanoseconds: 100_000_000
+        )
+        XCTAssertEqual(invertedCapPolicy.delayNanoseconds(forAttempt: 1), 100_000_000)
+        XCTAssertEqual(invertedCapPolicy.delayNanoseconds(forAttempt: 3), 100_000_000)
+    }
+
+    func testS1UnexpectedDropAutoReconnectBackoffFreshTicketAndNoDoubleSubmit() async throws {
+        let docId = ArcaId(repeating: 0xc1)
+        let scopeId = ArcaId(repeating: 0xc2)
+        let textId = ArcaId(repeating: 0xc3)
+        let session1 = try ArcaId(repeatingNonZero: 0x11)
+        let session4 = try ArcaId(repeatingNonZero: 0x44)
+        let hash1 = try ArcaStateHash(bytes: [UInt8](repeating: 0x11, count: 32))
+        let hash2 = try ArcaStateHash(bytes: [UInt8](repeating: 0x22, count: 32))
+        let changeId2 = try ArcaStateHash(bytes: [UInt8](repeating: 0x33, count: 32))
+
+        let receivedCommandsOnConn = AtomicBox<[(Int, Data)]>([])
+        let server = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                if idx == 1 {
+                    _ = try await Self.acceptServerOpen(
+                        on: conn,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        sessionId: session1,
+                        stateHash: hash1
+                    )
+                    // Receive the in-flight command, record it, then drop the socket without replying.
+                    let cmdBytes = try await conn.receiveBinary()
+                    let cmdFrame = try ArcaWireFrame.decode(cmdBytes)
+                    if case .commandRequest(.execute(let payload, _, _)) = cmdFrame.payload {
+                        receivedCommandsOnConn.mutate { $0.append((idx, payload)) }
+                    }
+                    await conn.close()
+                } else if idx == 2 || idx == 3 {
+                    // Fail reconnect attempts 1 and 2 before ServerOpen to exercise exponential backoff.
+                    _ = try await conn.receiveBinary()
+                    await conn.close()
+                } else if idx == 4 {
+                    _ = try await Self.acceptServerOpen(
+                        on: conn,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        sessionId: session4,
+                        stateHash: hash1
+                    )
+                    // Serve one command and one read on the reconnected session.
+                    while !Task.isCancelled {
+                        let reqBytes = try await conn.receiveBinary()
+                        let reqFrame = try ArcaWireFrame.decode(reqBytes)
+                        let reqId = reqFrame.requestId ?? 0
+                        switch reqFrame.payload {
+                        case .commandRequest(.execute(let payload, _, _)):
+                            receivedCommandsOnConn.mutate { $0.append((idx, payload)) }
+                            let resp = Self.makeCommandResponseFrame(
+                                sessionId: session4,
+                                documentId: docId,
+                                scopeId: scopeId,
+                                requestId: reqId,
+                                changeId: changeId2,
+                                stateHash: hash2,
+                                patchesCbor: Self.encodeEmptyArrayBytes(),
+                                createdCbor: Self.encodeEmptyArrayBytes(),
+                                canUndo: true,
+                                canRedo: false
+                            )
+                            try await conn.sendBinary(try resp.encode())
+                        case .readRequest:
+                            let resp = Self.makeReadResponseFrame(
+                                sessionId: session4,
+                                documentId: docId,
+                                scopeId: scopeId,
+                                requestId: reqId,
+                                stateHash: hash2,
+                                viewBytes: Self.encodeVisibleTextViewBytes(
+                                    textId: textId,
+                                    visible: "reconnected-ok"
+                                )
+                            )
+                            try await conn.sendBinary(try resp.encode())
+                        case .close:
+                            await conn.close()
+                            return
+                        default:
+                            break
+                        }
+                    }
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { server.stop() }
+
+        let ticketCalls = AtomicBox(0)
+        let sleepDelays = AtomicBox<[UInt64]>([])
+        let policy = ArcaThinReconnectPolicy(
+            enabled: true,
+            initialDelayNanoseconds: 100_000_000,
+            maxDelayNanoseconds: 350_000_000,
+            maxAttempts: 5
+        )
+        let client = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let n = ticketCalls.mutate { count -> Int in
+                    count += 1
+                    return count
+                }
+                return "hdr\(n).pay\(n).sig\(n)"
+            },
+            reconnectPolicy: policy,
+            sleep: { delayNs in
+                sleepDelays.mutate { $0.append(delayNs) }
+            }
+        )
+
+        let collector = SnapshotCollector()
+        let stream = await client.snapshotEvents()
+        let collectorTask = Task {
+            for await snap in stream {
+                await collector.append(snap)
+            }
+        }
+        defer { collectorTask.cancel() }
+
+        let initialSnap = try await client.connect(url: server.url)
+        XCTAssertEqual(initialSnap.status, .connected)
+        XCTAssertEqual(initialSnap.reconnectCount, 0)
+        XCTAssertFalse(initialSnap.isReconnecting)
+        XCTAssertEqual(initialSnap.reconnectAttempt, 0)
+
+        // Issue a non-idempotent command right as connection 1 drops: must reject cleanly, never double-submit!
+        do {
+            _ = try await client.executeStep(.insertText(textId: textId, scalarIndex: 0, text: "lost-in-flight"))
+            XCTFail("Expected in-flight command to fail with disconnected when socket drops")
+        } catch let err as ArcaError {
+            XCTAssertEqual(err.code, "Disconnected")
+        }
+
+        // Wait for automatic reconnect to succeed on connection 4.
+        let deadline = Date().addingTimeInterval(5.0)
+        var reconnectedSnap = await client.snapshot()
+        while (reconnectedSnap.status != .connected || reconnectedSnap.reconnectCount < 1) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            reconnectedSnap = await client.snapshot()
+        }
+
+        XCTAssertEqual(reconnectedSnap.status, .connected)
+        XCTAssertEqual(reconnectedSnap.actorId, session4)
+        XCTAssertEqual(reconnectedSnap.reconnectCount, 1)
+        XCTAssertFalse(reconnectedSnap.isReconnecting)
+        XCTAssertEqual(reconnectedSnap.reconnectAttempt, 0)
+
+        // Verify exponential backoff delays (100ms, 200ms, capped at 350ms).
+        XCTAssertEqual(sleepDelays.read { $0 }, [100_000_000, 200_000_000, 350_000_000])
+        // Verify fresh ticket fetched on every connect/reconnect attempt (1 initial + 3 reconnect attempts).
+        XCTAssertEqual(ticketCalls.read { $0 }, 4)
+        XCTAssertEqual(server.authorizationHeaders.last ?? nil, "Bearer hdr4.pay4.sig4")
+
+        // Verify snapshot stream observed reconnecting states.
+        let allSnaps = await collector.all()
+        XCTAssertTrue(allSnaps.contains { $0.isReconnecting && $0.reconnectAttempt == 1 })
+        XCTAssertTrue(allSnaps.contains { $0.isReconnecting && $0.reconnectAttempt == 2 })
+        XCTAssertTrue(allSnaps.contains { $0.isReconnecting && $0.reconnectAttempt == 3 })
+
+        // Verify the dropped in-flight command was NOT silently double-submitted on connection 4.
+        let cmdsBeforeNewEdit = receivedCommandsOnConn.read { $0 }
+        XCTAssertEqual(cmdsBeforeNewEdit.count, 1)
+        XCTAssertEqual(cmdsBeforeNewEdit.first?.0, 1)
+
+        // Verify new commands and reads succeed cleanly on the reconnected session.
+        let postCmd = try await client.executeStep(.insertText(textId: textId, scalarIndex: 0, text: "after-reconnect"))
+        XCTAssertEqual(postCmd.stateHash, hash2)
+        let readView = try await client.readText(textId)
+        XCTAssertEqual(readView.visible, "reconnected-ok")
+
+        await client.disconnect()
+    }
+
+    func testS1MaxAttemptsExhaustionFailsCleanly() async throws {
+        let docId = ArcaId(repeating: 0xc4)
+        let scopeId = ArcaId(repeating: 0xc5)
+        let session1 = try ArcaId(repeatingNonZero: 0x12)
+        let hash1 = try ArcaStateHash(bytes: [UInt8](repeating: 0x12, count: 32))
+
+        let server = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                if idx == 1 {
+                    _ = try await Self.acceptServerOpen(
+                        on: conn,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        sessionId: session1,
+                        stateHash: hash1
+                    )
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                    await conn.close()
+                } else {
+                    _ = try await conn.receiveBinary()
+                    await conn.close()
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { server.stop() }
+
+        let sleepDelays = AtomicBox<[UInt64]>([])
+        let client = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            reconnectPolicy: ArcaThinReconnectPolicy(
+                enabled: true,
+                initialDelayNanoseconds: 50_000_000,
+                maxDelayNanoseconds: 500_000_000,
+                maxAttempts: 2
+            ),
+            sleep: { delayNs in
+                sleepDelays.mutate { $0.append(delayNs) }
+            }
+        )
+
+        _ = try await client.connect(url: server.url)
+
+        let deadline = Date().addingTimeInterval(5.0)
+        var snap = await client.snapshot()
+        while Date() < deadline {
+            if case .failed = snap.status { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snap = await client.snapshot()
+        }
+
+        guard case .failed = snap.status else {
+            return XCTFail("Expected .failed after exhausting maxAttempts, got \(snap.status)")
+        }
+        XCTAssertFalse(snap.isReconnecting)
+        XCTAssertEqual(snap.reconnectAttempt, 0)
+        XCTAssertEqual(snap.reconnectCount, 0)
+        XCTAssertEqual(sleepDelays.read { $0 }, [50_000_000, 100_000_000])
+        XCTAssertEqual(server.acceptedConnectionCount, 3)
+
+        await client.disconnect()
+    }
+
+    func testS1MidSessionTokenExpiredNackAutoRefreshesAndEnforcesMaxTokenRefreshAttempts() async throws {
+        let docId = ArcaId(repeating: 0xc6)
+        let scopeId = ArcaId(repeating: 0xc7)
+        let textId = ArcaId(repeating: 0xc8)
+        let hash1 = try ArcaStateHash(bytes: [UInt8](repeating: 0x21, count: 32))
+
+        // Part A: Mid-session TokenExpired with reconnectPolicy = .disabled still auto-refreshes via ticketProvider.
+        let serverA = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: hash1
+                )
+                if idx == 1 {
+                    let cmdBytes = try await conn.receiveBinary()
+                    let cmdFrame = try ArcaWireFrame.decode(cmdBytes)
+                    let nack = try Self.makeNackFrame(
+                        sessionId: sessionId,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        requestId: cmdFrame.requestId,
+                        code: "TokenExpired",
+                        diagnostic: "room ticket has expired"
+                    )
+                    try await conn.sendBinary(try nack.encode())
+                    let closeFrame = ArcaWireFrame.close(
+                        sessionId: sessionId,
+                        documentId: docId,
+                        scopeId: scopeId
+                    )
+                    try await conn.sendBinary(try closeFrame.encode())
+                    await conn.close()
+                } else {
+                    while !Task.isCancelled {
+                        let reqBytes = try await conn.receiveBinary()
+                        let reqFrame = try ArcaWireFrame.decode(reqBytes)
+                        switch reqFrame.payload {
+                        case .readRequest:
+                            let resp = Self.makeReadResponseFrame(
+                                sessionId: sessionId,
+                                documentId: docId,
+                                scopeId: scopeId,
+                                requestId: reqFrame.requestId ?? 0,
+                                stateHash: hash1,
+                                viewBytes: Self.encodeVisibleTextViewBytes(
+                                    textId: textId,
+                                    visible: idx == 2 ? "refreshed-1" : "refreshed-2"
+                                )
+                            )
+                            try await conn.sendBinary(try resp.encode())
+                        case .commandRequest:
+                            let nack = try Self.makeNackFrame(
+                                sessionId: sessionId,
+                                documentId: docId,
+                                scopeId: scopeId,
+                                requestId: reqFrame.requestId,
+                                code: "TokenExpired",
+                                diagnostic: "second expiry after healthy response"
+                            )
+                            try await conn.sendBinary(try nack.encode())
+                            await conn.close()
+                            return
+                        case .close:
+                            await conn.close()
+                            return
+                        default:
+                            break
+                        }
+                    }
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverA.stop() }
+
+        let callsA = AtomicBox(0)
+        let clientA = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let n = callsA.mutate { c -> Int in c += 1; return c }
+                return "tokA\(n).body.sig\(n)"
+            },
+            reconnectPolicy: ArcaThinReconnectPolicy(enabled: false, maxTokenRefreshAttempts: 1),
+            sleep: { _ in }
+        )
+
+        _ = try await clientA.connect(url: serverA.url)
+        do {
+            _ = try await clientA.executeStep(.insertText(textId: textId, scalarIndex: 0, text: "expired-cmd"))
+            XCTFail("Expected TokenExpired Nack on in-flight command")
+        } catch let err as ArcaError {
+            XCTAssertEqual(err.code, "TokenExpired")
+        }
+
+        let deadlineA = Date().addingTimeInterval(5.0)
+        var snapA = await clientA.snapshot()
+        while (snapA.status != .connected || snapA.reconnectCount < 1) && Date() < deadlineA {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapA = await clientA.snapshot()
+        }
+        XCTAssertEqual(snapA.status, .connected)
+        XCTAssertEqual(snapA.reconnectCount, 1)
+        XCTAssertFalse(snapA.isReconnecting)
+        XCTAssertEqual(callsA.read { $0 }, 2)
+        XCTAssertEqual(serverA.authorizationHeaders, ["Bearer tokA1.body.sig1", "Bearer tokA2.body.sig2"])
+        let viewA = try await clientA.readText(textId)
+        XCTAssertEqual(viewA.visible, "refreshed-1")
+
+        // Authenticated readResponse above must have reset tokenRefreshAttempts to 0 so even with
+        // maxTokenRefreshAttempts == 1, a later mid-session TokenExpired refreshes cleanly again.
+        do {
+            _ = try await clientA.executeStep(.insertText(textId: textId, scalarIndex: 0, text: "expired-cmd-2"))
+            XCTFail("Expected second TokenExpired Nack")
+        } catch let err as ArcaError {
+            XCTAssertEqual(err.code, "TokenExpired")
+        }
+        let deadlineA2 = Date().addingTimeInterval(5.0)
+        var snapA2 = await clientA.snapshot()
+        while (snapA2.status != .connected || snapA2.reconnectCount < 2) && Date() < deadlineA2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapA2 = await clientA.snapshot()
+        }
+        XCTAssertEqual(snapA2.status, .connected)
+        XCTAssertEqual(snapA2.reconnectCount, 2)
+        XCTAssertEqual(callsA.read { $0 }, 3)
+        let viewA2 = try await clientA.readText(textId)
+        XCTAssertEqual(viewA2.visible, "refreshed-2")
+        await clientA.disconnect()
+
+        // Part B: Bounded failure after maxTokenRefreshAttempts when provider keeps returning expired tickets.
+        let serverB = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(min(idx, 250)))
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: hash1
+                )
+                let nack = try Self.makeNackFrame(
+                    sessionId: sessionId,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    requestId: nil,
+                    code: "TokenExpired",
+                    diagnostic: "still expired"
+                )
+                try await conn.sendBinary(try nack.encode())
+                let closeFrame = ArcaWireFrame.close(
+                    sessionId: sessionId,
+                    documentId: docId,
+                    scopeId: scopeId
+                )
+                try await conn.sendBinary(try closeFrame.encode())
+                await conn.close()
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverB.stop() }
+
+        let callsB = AtomicBox(0)
+        let clientB = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let n = callsB.mutate { c -> Int in c += 1; return c }
+                return "expB\(n).body.sig\(n)"
+            },
+            reconnectPolicy: ArcaThinReconnectPolicy(
+                enabled: true,
+                initialDelayNanoseconds: 10_000_000,
+                maxDelayNanoseconds: 50_000_000,
+                maxTokenRefreshAttempts: 2
+            ),
+            sleep: { _ in }
+        )
+        _ = try await clientB.connect(url: serverB.url)
+
+        let deadlineB = Date().addingTimeInterval(5.0)
+        var snapB = await clientB.snapshot()
+        while Date() < deadlineB {
+            if case .failed = snapB.status { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapB = await clientB.snapshot()
+        }
+        guard case .failed(let failReasonB) = snapB.status else {
+            return XCTFail("Expected .failed after exhausting maxTokenRefreshAttempts, got \(snapB.status)")
+        }
+        XCTAssertTrue(failReasonB.contains("TokenExpired"))
+        XCTAssertFalse(snapB.isReconnecting)
+        XCTAssertEqual(snapB.reconnectAttempt, 0)
+        XCTAssertEqual(snapB.reconnectCount, 2)
+        XCTAssertEqual(callsB.read { $0 }, 3)
+        await clientB.disconnect()
+
+        // Part C: Static expired ticket with NO ticketProvider NEVER loop-reconnects.
+        let serverC = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: hash1
+                )
+                let nack = try Self.makeNackFrame(
+                    sessionId: sessionId,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    requestId: nil,
+                    code: "TokenExpired",
+                    diagnostic: "static token expired"
+                )
+                try await conn.sendBinary(try nack.encode())
+                await conn.close()
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverC.stop() }
+
+        let clientC = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            reconnectPolicy: .default,
+            sleep: { _ in }
+        )
+        _ = try await clientC.connect(url: serverC.url, ticket: "static.exp.sig")
+        let deadlineC = Date().addingTimeInterval(5.0)
+        var snapC = await clientC.snapshot()
+        while Date() < deadlineC {
+            if case .failed = snapC.status { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapC = await clientC.snapshot()
+        }
+        guard case .failed = snapC.status else {
+            return XCTFail("Expected static TokenExpired to fail without reconnecting, got \(snapC.status)")
+        }
+        XCTAssertEqual(snapC.reconnectCount, 0)
+        XCTAssertFalse(snapC.isReconnecting)
+        XCTAssertEqual(serverC.acceptedConnectionCount, 1)
+        await clientC.disconnect()
+    }
+
+    func testS1ProactiveRefreshAndReconnectRotatesTicketAndFailsInFlightRequests() async throws {
+        let docId = ArcaId(repeating: 0xc9)
+        let scopeId = ArcaId(repeating: 0xca)
+        let textId = ArcaId(repeating: 0xcb)
+        let hash1 = try ArcaStateHash(bytes: [UInt8](repeating: 0x41, count: 32))
+
+        // Calling refreshAndReconnect() before connect(url:) must throw InvalidState.
+        let unconnected = ArcaThinClient(documentId: docId, scopeId: scopeId)
+        do {
+            _ = try await unconnected.refreshAndReconnect()
+            XCTFail("Expected refreshAndReconnect() before connect(url:) to throw InvalidState")
+        } catch let err as ArcaError {
+            XCTAssertEqual(err.code, "InvalidState")
+        }
+
+        let inFlightArrived = AtomicBox(false)
+        let server = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: hash1
+                )
+                if idx == 1 {
+                    // Hold the first request open without responding until client calls refreshAndReconnect.
+                    _ = try await conn.receiveBinary()
+                    inFlightArrived.mutate { $0 = true }
+                    // Wait until client closes.
+                    _ = try await conn.receiveBinary()
+                    await conn.close()
+                } else {
+                    while !Task.isCancelled {
+                        let reqBytes = try await conn.receiveBinary()
+                        let reqFrame = try ArcaWireFrame.decode(reqBytes)
+                        switch reqFrame.payload {
+                        case .readRequest:
+                            let resp = Self.makeReadResponseFrame(
+                                sessionId: sessionId,
+                                documentId: docId,
+                                scopeId: scopeId,
+                                requestId: reqFrame.requestId ?? 0,
+                                stateHash: hash1,
+                                viewBytes: Self.encodeVisibleTextViewBytes(textId: textId, visible: "conn-\(idx)")
+                            )
+                            try await conn.sendBinary(try resp.encode())
+                        case .close:
+                            await conn.close()
+                            return
+                        default:
+                            break
+                        }
+                    }
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { server.stop() }
+
+        let providerCalls = AtomicBox(0)
+        let client = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let n = providerCalls.mutate { c -> Int in c += 1; return c }
+                return "rot\(n).payload.sig\(n)"
+            }
+        )
+
+        let snap0 = try await client.connect(url: server.url)
+        XCTAssertEqual(snap0.reconnectCount, 0)
+
+        let pendingTask = Task { () -> Result<ArcaThinClient.CommandOutcome, Error> in
+            do {
+                return .success(try await client.executeStep(.insertText(textId: textId, scalarIndex: 0, text: "pending")))
+            } catch {
+                return .failure(error)
+            }
+        }
+        let waitDeadline = Date().addingTimeInterval(5.0)
+        while !inFlightArrived.read({ $0 }) && Date() < waitDeadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(inFlightArrived.read { $0 })
+
+        // Proactively rotate via ticketProvider.
+        let snap1 = try await client.refreshAndReconnect()
+        XCTAssertEqual(snap1.status, .connected)
+        XCTAssertEqual(snap1.reconnectCount, 1)
+        XCTAssertFalse(snap1.isReconnecting)
+        XCTAssertEqual(snap1.reconnectAttempt, 0)
+
+        // Previously in-flight command must have failed cleanly with Disconnected.
+        let pendingResult = await pendingTask.value
+        switch pendingResult {
+        case .success:
+            XCTFail("Expected in-flight command to fail cleanly during refreshAndReconnect()")
+        case .failure(let err):
+            XCTAssertEqual((err as? ArcaError)?.code, "Disconnected")
+        }
+
+        let view2 = try await client.readText(textId)
+        XCTAssertEqual(view2.visible, "conn-2")
+
+        // Proactively rotate with an explicit replacement ticket.
+        let snap2 = try await client.refreshAndReconnect(ticket: "explicit3.payload.sig3")
+        XCTAssertEqual(snap2.status, .connected)
+        XCTAssertEqual(snap2.reconnectCount, 2)
+        let view3 = try await client.readText(textId)
+        XCTAssertEqual(view3.visible, "conn-3")
+
+        XCTAssertEqual(providerCalls.read { $0 }, 2)
+        XCTAssertEqual(
+            server.authorizationHeaders,
+            [
+                "Bearer rot1.payload.sig1",
+                "Bearer rot2.payload.sig2",
+                "Bearer explicit3.payload.sig3",
+            ]
+        )
+
+        await client.disconnect()
+    }
+
+    func testS1DisconnectCancelsPendingReconnectAndTerminalRefusalsNeverLoop() async throws {
+        let docId = ArcaId(repeating: 0xcc)
+        let scopeId = ArcaId(repeating: 0xcd)
+        let succDocId = ArcaId(repeating: 0xce)
+        let succScopeId = ArcaId(repeating: 0xcf)
+        let hash1 = try ArcaStateHash(bytes: [UInt8](repeating: 0x51, count: 32))
+
+        // Part A: disconnect() cancels an active reconnect backoff sleep cleanly.
+        let serverCancel = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: hash1
+                )
+                try await Task.sleep(nanoseconds: 15_000_000)
+                await conn.close()
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverCancel.stop() }
+
+        let sleepStarted = AtomicBox(false)
+        let sleepCancelled = AtomicBox(false)
+        let clientCancel = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            reconnectPolicy: ArcaThinReconnectPolicy(
+                enabled: true,
+                initialDelayNanoseconds: 60_000_000_000,
+                maxDelayNanoseconds: 60_000_000_000
+            ),
+            sleep: { _ in
+                sleepStarted.mutate { $0 = true }
+                do {
+                    try await Task.sleep(nanoseconds: 60_000_000_000)
+                } catch is CancellationError {
+                    sleepCancelled.mutate { $0 = true }
+                    throw CancellationError()
+                }
+            }
+        )
+        _ = try await clientCancel.connect(url: serverCancel.url)
+        let waitSleepDeadline = Date().addingTimeInterval(5.0)
+        while !sleepStarted.read({ $0 }) && Date() < waitSleepDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(sleepStarted.read { $0 })
+        let reconnectingSnap = await clientCancel.snapshot()
+        XCTAssertTrue(reconnectingSnap.isReconnecting)
+        XCTAssertEqual(reconnectingSnap.reconnectAttempt, 1)
+
+        await clientCancel.disconnect()
+        let waitCancelDeadline = Date().addingTimeInterval(5.0)
+        while !sleepCancelled.read({ $0 }) && Date() < waitCancelDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(sleepCancelled.read { $0 })
+        let finalCancelSnap = await clientCancel.snapshot()
+        XCTAssertEqual(finalCancelSnap.status, .disconnected)
+        XCTAssertFalse(finalCancelSnap.isReconnecting)
+        XCTAssertEqual(finalCancelSnap.reconnectAttempt, 0)
+        XCTAssertEqual(serverCancel.acceptedConnectionCount, 1)
+
+        // Part B: Forbidden on reconnect handshake aborts immediately without looping.
+        let serverForbidden = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                if idx == 1 {
+                    _ = try await Self.acceptServerOpen(
+                        on: conn,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        sessionId: sessionId,
+                        stateHash: hash1
+                    )
+                    try await Task.sleep(nanoseconds: 15_000_000)
+                    await conn.close()
+                } else {
+                    let openBytes = try await conn.receiveBinary()
+                    let openFrame = try ArcaWireFrame.decode(openBytes)
+                    let nack = try Self.makeNackFrame(
+                        sessionId: .zero,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        requestId: openFrame.requestId,
+                        code: "Forbidden",
+                        diagnostic: "ticket lacks read permission"
+                    )
+                    try await conn.sendBinary(try nack.encode())
+                    await conn.close()
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverForbidden.stop() }
+
+        let clientForbidden = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            reconnectPolicy: .default,
+            sleep: { _ in }
+        )
+        _ = try await clientForbidden.connect(url: serverForbidden.url)
+        let deadlineForb = Date().addingTimeInterval(5.0)
+        var snapForb = await clientForbidden.snapshot()
+        while Date() < deadlineForb {
+            if case .failed = snapForb.status { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapForb = await clientForbidden.snapshot()
+        }
+        guard case .failed(let forbMsg) = snapForb.status else {
+            return XCTFail("Expected Forbidden reconnect rejection to fail immediately, got \(snapForb.status)")
+        }
+        XCTAssertTrue(forbMsg.contains("Forbidden"))
+        XCTAssertFalse(snapForb.isReconnecting)
+        XCTAssertEqual(snapForb.reconnectAttempt, 0)
+        XCTAssertEqual(serverForbidden.acceptedConnectionCount, 2)
+        await clientForbidden.disconnect()
+
+        // Part C: DocumentSealed on reconnect handshake aborts immediately and records lineage seal.
+        let serverSealed = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                if idx == 1 {
+                    _ = try await Self.acceptServerOpen(
+                        on: conn,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        sessionId: sessionId,
+                        stateHash: hash1
+                    )
+                    try await Task.sleep(nanoseconds: 15_000_000)
+                    await conn.close()
+                } else {
+                    let openBytes = try await conn.receiveBinary()
+                    let openFrame = try ArcaWireFrame.decode(openBytes)
+                    let diag = "successor_document_id=\(succDocId.hex);successor_scope_id=\(succScopeId.hex);sealed_state_hash=\(hash1.hex)"
+                    let nack = try Self.makeNackFrame(
+                        sessionId: .zero,
+                        documentId: docId,
+                        scopeId: scopeId,
+                        requestId: openFrame.requestId,
+                        code: "DocumentSealed",
+                        diagnostic: diag
+                    )
+                    try await conn.sendBinary(try nack.encode())
+                    await conn.close()
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverSealed.stop() }
+
+        let clientSealed = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            reconnectPolicy: .default,
+            sleep: { _ in }
+        )
+        _ = try await clientSealed.connect(url: serverSealed.url)
+        let deadlineSealed = Date().addingTimeInterval(5.0)
+        var snapSealed = await clientSealed.snapshot()
+        while Date() < deadlineSealed {
+            if case .failed = snapSealed.status { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapSealed = await clientSealed.snapshot()
+        }
+        guard case .failed(let sealedMsg) = snapSealed.status else {
+            return XCTFail("Expected DocumentSealed reconnect rejection to fail immediately, got \(snapSealed.status)")
+        }
+        XCTAssertTrue(sealedMsg.contains("DocumentSealed"))
+        XCTAssertEqual(snapSealed.lineage?.seal?.successorDocumentId, succDocId)
+        XCTAssertEqual(snapSealed.lineage?.seal?.successorScopeId, succScopeId)
+        XCTAssertFalse(snapSealed.isReconnecting)
+        XCTAssertEqual(serverSealed.acceptedConnectionCount, 2)
+        await clientSealed.disconnect()
+
+        // Part D: Unsolicited mid-session Forbidden Nack while connected with reconnectPolicy=.default never loops.
+        let serverMidForbidden = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: hash1
+                )
+                let nack = try Self.makeNackFrame(
+                    sessionId: sessionId,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    requestId: nil,
+                    code: "Forbidden",
+                    diagnostic: "access revoked mid-session"
+                )
+                try await conn.sendBinary(try nack.encode())
+                let closeFrame = ArcaWireFrame.close(
+                    sessionId: sessionId,
+                    documentId: docId,
+                    scopeId: scopeId
+                )
+                try await conn.sendBinary(try closeFrame.encode())
+                await conn.close()
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverMidForbidden.stop() }
+
+        let clientMidForbidden = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            reconnectPolicy: .default,
+            sleep: { _ in }
+        )
+        _ = try await clientMidForbidden.connect(url: serverMidForbidden.url)
+        let deadlineMidForb = Date().addingTimeInterval(5.0)
+        var snapMidForb = await clientMidForbidden.snapshot()
+        while Date() < deadlineMidForb {
+            if case .failed = snapMidForb.status { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            snapMidForb = await clientMidForbidden.snapshot()
+        }
+        guard case .failed(let midForbMsg) = snapMidForb.status else {
+            return XCTFail("Expected unsolicited mid-session Forbidden to fail without reconnecting")
+        }
+        XCTAssertTrue(midForbMsg.contains("Forbidden"))
+        XCTAssertFalse(snapMidForb.isReconnecting)
+        XCTAssertEqual(serverMidForbidden.acceptedConnectionCount, 1)
+        await clientMidForbidden.disconnect()
+
+        // Part E: deinit cancels pending reconnect backoff sleep cleanly even without explicit disconnect().
+        let serverDeinit = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: hash1
+                )
+                try await Task.sleep(nanoseconds: 15_000_000)
+                await conn.close()
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { serverDeinit.stop() }
+
+        let deinitSleepStarted = AtomicBox(false)
+        let deinitSleepCancelled = AtomicBox(false)
+        do {
+            var transientClient: ArcaThinClient? = ArcaThinClient(
+                documentId: docId,
+                scopeId: scopeId,
+                reconnectPolicy: ArcaThinReconnectPolicy(
+                    enabled: true,
+                    initialDelayNanoseconds: 60_000_000_000,
+                    maxDelayNanoseconds: 60_000_000_000
+                ),
+                sleep: { _ in
+                    deinitSleepStarted.mutate { $0 = true }
+                    do {
+                        try await Task.sleep(nanoseconds: 60_000_000_000)
+                    } catch is CancellationError {
+                        deinitSleepCancelled.mutate { $0 = true }
+                        throw CancellationError()
+                    }
+                }
+            )
+            _ = try await XCTUnwrap(transientClient).connect(url: serverDeinit.url)
+            let waitDeinitStart = Date().addingTimeInterval(5.0)
+            while !deinitSleepStarted.read({ $0 }) && Date() < waitDeinitStart {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertTrue(deinitSleepStarted.read { $0 })
+            // Drop last reference without calling disconnect(): deinit must cancel reconnectTask immediately.
+            transientClient = nil
+            XCTAssertNil(transientClient)
+        }
+        let waitDeinitCancel = Date().addingTimeInterval(5.0)
+        while !deinitSleepCancelled.read({ $0 }) && Date() < waitDeinitCancel {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(deinitSleepCancelled.read { $0 })
+        XCTAssertEqual(serverDeinit.acceptedConnectionCount, 1)
+    }
+
+    @MainActor
+    func testS1DocumentStoreAutoRefreshTreeRecoversMissedRemoteEditsOnReconnect() async throws {
+        let docId = ArcaId(repeating: 0xd1)
+        let scopeId = ArcaId(repeating: 0xd2)
+        let textId = ArcaId(repeating: 0xd3)
+        let hash1 = try ArcaStateHash(bytes: [UInt8](repeating: 0x61, count: 32))
+        let hash2 = try ArcaStateHash(bytes: [UInt8](repeating: 0x62, count: 32))
+        let hash3 = try ArcaStateHash(bytes: [UInt8](repeating: 0x63, count: 32))
+
+        let conn1Ref = AtomicBox<ScriptedWebSocketConnection?>(nil)
+        let server = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                let activeHash = idx == 1 ? hash1 : (idx == 2 ? hash2 : hash3)
+                let activeVisible = idx == 1
+                    ? "before-drop"
+                    : (idx == 2 ? "remote-edit-while-offline" : "after-proactive-rotate")
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: activeHash
+                )
+                if idx == 1 {
+                    conn1Ref.mutate { $0 = conn }
+                }
+                while !Task.isCancelled {
+                    let reqBytes = try await conn.receiveBinary()
+                    let reqFrame = try ArcaWireFrame.decode(reqBytes)
+                    let reqId = reqFrame.requestId ?? 0
+                    switch reqFrame.payload {
+                    case .readRequest(.query(let queryBytes)):
+                        let decoded = try ArcaCborCodec.decodeRoot(queryBytes)
+                        var viewBytes = Self.encodeEmptyArrayBytes()
+                        if case .array(let items) = decoded,
+                           case .uint(let tag) = items.first {
+                            switch tag {
+                            case 2: // children
+                                viewBytes = Self.encodeEmptyArrayBytes()
+                            case 3: // text
+                                viewBytes = Self.encodeVisibleTextViewBytes(textId: textId, visible: activeVisible)
+                            case 4: // commentIds
+                                viewBytes = Self.encodeEmptyArrayBytes()
+                            case 6: // rootTexts
+                                viewBytes = Self.encodeIdListBytes([textId])
+                            default:
+                                break
+                            }
+                        }
+                        let resp = Self.makeReadResponseFrame(
+                            sessionId: sessionId,
+                            documentId: docId,
+                            scopeId: scopeId,
+                            requestId: reqId,
+                            stateHash: activeHash,
+                            viewBytes: viewBytes
+                        )
+                        try await conn.sendBinary(try resp.encode())
+                    case .close:
+                        await conn.close()
+                        return
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { server.stop() }
+
+        let store = ArcaThinDocumentStore(
+            documentId: docId,
+            scopeId: scopeId,
+            reconnectPolicy: ArcaThinReconnectPolicy(
+                enabled: true,
+                initialDelayNanoseconds: 10_000_000,
+                maxDelayNanoseconds: 100_000_000
+            ),
+            sleep: { _ in }
+        )
+
+        _ = try await store.connect(url: server.url, preloadTree: true)
+        XCTAssertEqual(store.status, .connected)
+        XCTAssertEqual(store.reconnectCount, 0)
+        XCTAssertFalse(store.isReconnecting)
+        XCTAssertEqual(store.reconnectAttempt, 0)
+        XCTAssertEqual(store.text(textId)?.visible, "before-drop")
+
+        // Force server-side drop on connection 1; remote edit is served on connection 2 without PatchPush.
+        let conn1 = try XCTUnwrap(conn1Ref.read { $0 })
+        await conn1.close()
+
+        try await waitUntil(description: "store auto-rehydrates missed remote edit after reconnect") {
+            store.status == .connected
+                && store.reconnectCount == 1
+                && !store.isReconnecting
+                && store.text(textId)?.visible == "remote-edit-while-offline"
+        }
+        XCTAssertEqual(store.stateHash, hash2)
+        XCTAssertEqual(store.reconnectAttempt, 0)
+
+        // Proactive store.refreshAndReconnect() increments reconnectCount and rehydrates automatically.
+        try await store.refreshAndReconnect()
+        XCTAssertEqual(store.status, .connected)
+        XCTAssertEqual(store.reconnectCount, 2)
+        XCTAssertFalse(store.isReconnecting)
+        XCTAssertEqual(store.text(textId)?.visible, "after-proactive-rotate")
+        XCTAssertEqual(store.stateHash, hash3)
+
+        await store.disconnect()
+    }
+
+    @MainActor
+    func testS1DocumentStoreOverlappingRefreshAndReconnectMaintainsRehydrationInvariants() async throws {
+        let docId = ArcaId(repeating: 0xd6)
+        let scopeId = ArcaId(repeating: 0xd7)
+        let textId = ArcaId(repeating: 0xd8)
+        let hash1 = try ArcaStateHash(bytes: [UInt8](repeating: 0x71, count: 32))
+        let hash2 = try ArcaStateHash(bytes: [UInt8](repeating: 0x72, count: 32))
+        let hash3 = try ArcaStateHash(bytes: [UInt8](repeating: 0x73, count: 32))
+
+        let latestConnRef = AtomicBox<ScriptedWebSocketConnection?>(nil)
+        let textReadsByConn = AtomicBox<[Int: Int]>([:])
+        let server = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(min(idx, 250)))
+                let activeHash = idx == 1 ? hash1 : (idx == 2 ? hash2 : hash3)
+                let activeVisible = "conn-\(idx)"
+                _ = try await Self.acceptServerOpen(
+                    on: conn,
+                    documentId: docId,
+                    scopeId: scopeId,
+                    sessionId: sessionId,
+                    stateHash: activeHash
+                )
+                latestConnRef.mutate { $0 = conn }
+                while !Task.isCancelled {
+                    let reqBytes = try await conn.receiveBinary()
+                    let reqFrame = try ArcaWireFrame.decode(reqBytes)
+                    let reqId = reqFrame.requestId ?? 0
+                    switch reqFrame.payload {
+                    case .readRequest(.query(let queryBytes)):
+                        let decoded = try ArcaCborCodec.decodeRoot(queryBytes)
+                        var viewBytes = Self.encodeEmptyArrayBytes()
+                        if case .array(let items) = decoded,
+                           case .uint(let tag) = items.first {
+                            switch tag {
+                            case 2:
+                                viewBytes = Self.encodeEmptyArrayBytes()
+                            case 3:
+                                textReadsByConn.mutate { $0[idx, default: 0] += 1 }
+                                viewBytes = Self.encodeVisibleTextViewBytes(textId: textId, visible: activeVisible)
+                            case 4:
+                                viewBytes = Self.encodeEmptyArrayBytes()
+                            case 6:
+                                viewBytes = Self.encodeIdListBytes([textId])
+                            default:
+                                break
+                            }
+                        }
+                        let resp = Self.makeReadResponseFrame(
+                            sessionId: sessionId,
+                            documentId: docId,
+                            scopeId: scopeId,
+                            requestId: reqId,
+                            stateHash: activeHash,
+                            viewBytes: viewBytes
+                        )
+                        try await conn.sendBinary(try resp.encode())
+                    case .close:
+                        await conn.close()
+                        return
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { server.stop() }
+
+        let ticketCallCount = AtomicBox(0)
+        let firstRefreshEnteredProvider = AtomicBox(false)
+        let store = ArcaThinDocumentStore(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let n = ticketCallCount.mutate { c -> Int in c += 1; return c }
+                if n == 2 {
+                    firstRefreshEnteredProvider.mutate { $0 = true }
+                    try await Task.sleep(nanoseconds: 60_000_000)
+                }
+                return "ov\(n).payload.sig\(n)"
+            },
+            reconnectPolicy: ArcaThinReconnectPolicy(
+                enabled: true,
+                initialDelayNanoseconds: 10_000_000,
+                maxDelayNanoseconds: 50_000_000
+            ),
+            sleep: { _ in }
+        )
+
+        _ = try await store.connect(url: server.url, preloadTree: true)
+        XCTAssertEqual(store.text(textId)?.visible, "conn-1")
+
+        // Launch two overlapping refreshAndReconnect() calls: call 1 pauses in ticketProvider while call 2 supersedes it.
+        let firstTask = Task { @MainActor () -> Result<ArcaThinClient.Snapshot, Error> in
+            do {
+                return .success(try await store.refreshAndReconnect())
+            } catch {
+                return .failure(error)
+            }
+        }
+        try await waitUntil(description: "first refreshAndReconnect entered ticketProvider") {
+            firstRefreshEnteredProvider.read { $0 }
+        }
+        let secondSnap = try await store.refreshAndReconnect()
+        let firstResult = await firstTask.value
+
+        switch firstResult {
+        case .success:
+            XCTFail("Expected superseded first refreshAndReconnect() to fail with Disconnected")
+        case .failure(let err):
+            XCTAssertEqual((err as? ArcaError)?.code, "Disconnected")
+        }
+        XCTAssertEqual(secondSnap.status, .connected)
+        XCTAssertEqual(secondSnap.reconnectCount, 1)
+        XCTAssertEqual(store.reconnectCount, 1)
+        XCTAssertEqual(store.text(textId)?.visible, "conn-2")
+        // Verify activeExplicitRefreshCount prevented any duplicate background refreshTree on connection 2.
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(textReadsByConn.read { $0[2] ?? 0 }, 1)
+
+        // Subsequent unexpected drop must STILL trigger automatic rehydration (proving activeExplicitRefreshCount returned to 0).
+        let conn2 = try XCTUnwrap(latestConnRef.read { $0 })
+        await conn2.close()
+        try await waitUntil(description: "auto-rehydration works after overlapping explicit refreshes") {
+            store.status == .connected
+                && store.reconnectCount == 2
+                && !store.isReconnecting
+                && store.text(textId)?.visible == "conn-3"
+        }
+        XCTAssertEqual(store.stateHash, hash3)
+
+        await store.disconnect()
+    }
+
+    #if os(macOS)
+    private final class LocalDropProxy: @unchecked Sendable {
+        let wsURL: URL
+        private let listener: NWListener
+        private let queue: DispatchQueue
+        private let blockedBox = AtomicBox(false)
+        private let activeConnectionsBox = AtomicBox<[NWConnection]>([])
+
+        private init(wsURL: URL, listener: NWListener, queue: DispatchQueue) {
+            self.wsURL = wsURL
+            self.listener = listener
+            self.queue = queue
+        }
+
+        deinit {
+            stop()
+        }
+
+        func dropAndBlock() {
+            blockedBox.mutate { $0 = true }
+            let conns = activeConnectionsBox.mutate { list -> [NWConnection] in
+                let copy = list
+                list.removeAll()
+                return copy
+            }
+            for c in conns {
+                c.cancel()
+            }
+        }
+
+        func unblock() {
+            blockedBox.mutate { $0 = false }
+        }
+
+        func stop() {
+            dropAndBlock()
+            listener.cancel()
+        }
+
+        private static func pipe(_ src: NWConnection, _ dst: NWConnection) {
+            src.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                if let data, !data.isEmpty {
+                    dst.send(content: data, completion: .contentProcessed { sendErr in
+                        if sendErr != nil {
+                            src.cancel()
+                            dst.cancel()
+                        } else if !isComplete && error == nil {
+                            Self.pipe(src, dst)
+                        } else {
+                            src.cancel()
+                            dst.cancel()
+                        }
+                    })
+                    return
+                }
+                src.cancel()
+                dst.cancel()
+            }
+        }
+
+        static func start(forwardingTo targetURL: URL) async throws -> LocalDropProxy {
+            guard let targetPortInt = targetURL.port,
+                  let targetPort = NWEndpoint.Port(rawValue: UInt16(targetPortInt)) else {
+                throw ArcaError.conformanceFailure("Target relay URL missing numeric port: \(targetURL)")
+            }
+            let queue = DispatchQueue(label: "dev.arca9.dropproxy.\(UUID().uuidString)")
+            let listener = try NWListener(using: .tcp, on: .any)
+            let proxyBox = AtomicBox<LocalDropProxy?>(nil)
+
+            listener.newConnectionHandler = { clientConn in
+                guard let proxy = proxyBox.read({ $0 }) else {
+                    clientConn.cancel()
+                    return
+                }
+                if proxy.blockedBox.read({ $0 }) {
+                    clientConn.cancel()
+                    return
+                }
+                let serverConn = NWConnection(host: "127.0.0.1", port: targetPort, using: .tcp)
+                proxy.activeConnectionsBox.mutate {
+                    $0.append(clientConn)
+                    $0.append(serverConn)
+                }
+                clientConn.start(queue: queue)
+                serverConn.start(queue: queue)
+                Self.pipe(clientConn, serverConn)
+                Self.pipe(serverConn, clientConn)
+            }
+
+            let resumed = AtomicBox(false)
+            let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+                listener.stateUpdateHandler = { state in
+                    let shouldResume = resumed.mutate { flag -> Bool in
+                        if flag { return false }
+                        switch state {
+                        case .ready:
+                            if let p = listener.port?.rawValue, p > 0 {
+                                flag = true
+                                return true
+                            }
+                            return false
+                        case .failed:
+                            flag = true
+                            return true
+                        default:
+                            return false
+                        }
+                    }
+                    guard shouldResume else { return }
+                    switch state {
+                    case .ready:
+                        if let p = listener.port?.rawValue, p > 0 {
+                            continuation.resume(returning: p)
+                        }
+                    case .failed(let err):
+                        continuation.resume(throwing: err)
+                    default:
+                        break
+                    }
+                }
+                listener.start(queue: queue)
+            }
+
+            let wsURL = try XCTUnwrap(URL(string: "ws://127.0.0.1:\(port)"))
+            let proxy = LocalDropProxy(wsURL: wsURL, listener: listener, queue: queue)
+            proxyBox.mutate { $0 = proxy }
+            return proxy
+        }
+    }
+
+    @MainActor
+    func testS1LiveRelayTokenExpiredAutoRefreshAndStoreDropRehydration() async throws {
+        let docId = ArcaId(repeating: 0xd4)
+        let scopeId = ArcaId(repeating: 0xd5)
+        let secret = "arcanine-s1-live-relay-reconnect-secret-32bytes!!"
+
+        let relay = try LiveRelayProcess.start(
+            documentId: docId,
+            scopeId: scopeId,
+            extraArguments: [
+                "--require-auth",
+                "--auth-hs256-secret-env", "ARCANINE_TEST_S1_SECRET",
+                "--auth-clock-skew-secs", "0",
+            ],
+            environment: ["ARCANINE_TEST_S1_SECRET": secret]
+        )
+        defer { relay.stop() }
+
+        // 1. Mid-session TokenExpired on live arca9-relay automatically refreshes ticket & reconnects.
+        let tokenCallCount = AtomicBox(0)
+        let expiringClient = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let n = tokenCallCount.mutate { c -> Int in c += 1; return c }
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                let exp = (n == 1) ? (nowSec + 1) : (nowSec + 300)
+                return try Self.mintTestRoomTicketHS256(
+                    secret: secret,
+                    subject: "swift-s1-expiring",
+                    documentId: docId,
+                    scopeId: scopeId,
+                    perms: ["read", "write"],
+                    expiresAt: exp,
+                    tokenId: "jti-\(n)"
+                )
+            },
+            reconnectPolicy: .disabled
+        )
+
+        let snap0 = try await expiringClient.connect(url: relay.url)
+        XCTAssertEqual(snap0.status, .connected)
+        XCTAssertEqual(tokenCallCount.read { $0 }, 1)
+
+        let created = try await expiringClient.executeStep(.createRootText)
+        let rootTextId = try XCTUnwrap(created.created.first?.id)
+        _ = try await expiringClient.executeStep(.insertText(textId: rootTextId, scalarIndex: 0, text: "before-expiry"))
+
+        // Wait for live relay's ticket_expiry_deadline to trigger TokenExpired Nack -> automatic refresh.
+        let expiryDeadline = Date().addingTimeInterval(6.0)
+        var postExpirySnap = await expiringClient.snapshot()
+        while (postExpirySnap.status != .connected || postExpirySnap.reconnectCount < 1) && Date() < expiryDeadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            postExpirySnap = await expiringClient.snapshot()
+        }
+        XCTAssertEqual(postExpirySnap.status, .connected)
+        XCTAssertEqual(postExpirySnap.reconnectCount, 1)
+        XCTAssertFalse(postExpirySnap.isReconnecting)
+        XCTAssertGreaterThanOrEqual(tokenCallCount.read { $0 }, 2)
+
+        _ = try await expiringClient.executeStep(
+            .insertText(textId: rootTextId, scalarIndex: 13, text: "+after-refresh")
+        )
+        let refreshedText = try await expiringClient.readText(rootTextId)
+        XCTAssertEqual(refreshedText.visible, "before-expiry+after-refresh")
+        await expiringClient.disconnect()
+
+        // 2. Live relay TCP drop + missed remote edits from peer -> ArcaThinDocumentStore auto-refreshTree().
+        let proxy = try await LocalDropProxy.start(forwardingTo: relay.url)
+        defer { proxy.stop() }
+
+        let storeTicketCalls = AtomicBox(0)
+        let store = ArcaThinDocumentStore(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let n = storeTicketCalls.mutate { c -> Int in c += 1; return c }
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                return try Self.mintTestRoomTicketHS256(
+                    secret: secret,
+                    subject: "swift-s1-store",
+                    documentId: docId,
+                    scopeId: scopeId,
+                    perms: ["read", "write"],
+                    expiresAt: nowSec + 300,
+                    tokenId: "store-jti-\(n)"
+                )
+            },
+            reconnectPolicy: ArcaThinReconnectPolicy(
+                enabled: true,
+                initialDelayNanoseconds: 40_000_000,
+                maxDelayNanoseconds: 160_000_000
+            )
+        )
+        _ = try await store.connect(url: proxy.wsURL, preloadTree: true)
+        let (p1CompId, _) = try await store.appendParagraph(text: "initial-block")
+        XCTAssertEqual(store.visibleText(of: p1CompId), "initial-block")
+
+        let peer = ArcaThinClient(
+            documentId: docId,
+            scopeId: scopeId,
+            ticketProvider: {
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                return try Self.mintTestRoomTicketHS256(
+                    secret: secret,
+                    subject: "swift-s1-peer",
+                    documentId: docId,
+                    scopeId: scopeId,
+                    perms: ["read", "write"],
+                    expiresAt: nowSec + 300
+                )
+            }
+        )
+        _ = try await peer.connect(url: relay.url)
+
+        // Sever store's proxy connection and keep it blocked while peer edits the live relay.
+        proxy.dropAndBlock()
+        try await waitUntil(description: "store enters reconnecting state after proxy drop") {
+            store.isReconnecting
+        }
+
+        let peerDef = try ArcaHostCommandCodec.resolveDefinition(
+            keys: await peer.snapshot().registryKeys,
+            typeId: "core.paragraph",
+            schemaVersion: 1
+        )
+        let createPeerBlock = try await peer.executeStep(
+            .createComponent(definition: peerDef, initialFields: [], references: [])
+        )
+        let p2CompId = try XCTUnwrap(createPeerBlock.created.first(where: { $0.kind == .component })?.id)
+        let p2TextId = try XCTUnwrap(createPeerBlock.created.first(where: { $0.kind == .text })?.id)
+        _ = try await peer.executeTransaction([
+            .place(
+                kind: .attach,
+                componentId: p2CompId,
+                target: .scopeRoot,
+                before: .component(p1CompId),
+                after: .end
+            ),
+            .insertText(textId: p2TextId, scalarIndex: 0, text: "missed-while-offline"),
+        ])
+
+        // Re-enable network path: store automatically reconnects and runs refreshTree()!
+        proxy.unblock()
+        try await waitUntil(description: "store reconnects and auto-rehydrates missed peer paragraph") {
+            store.status == .connected
+                && store.reconnectCount >= 1
+                && !store.isReconnecting
+                && store.visibleText(of: p2CompId) == "missed-while-offline"
+        }
+        let peerHash = await peer.snapshot().stateHash
+        XCTAssertEqual(store.stateHash, peerHash)
+        XCTAssertGreaterThanOrEqual(storeTicketCalls.read { $0 }, 2)
+
+        // Proactive store.refreshAndReconnect() rotates ticket cleanly against live relay.
+        let countBeforeProactive = store.reconnectCount
+        let callsBeforeProactive = storeTicketCalls.read { $0 }
+        try await store.refreshAndReconnect()
+        XCTAssertEqual(store.status, .connected)
+        XCTAssertEqual(store.reconnectCount, countBeforeProactive + 1)
+        XCTAssertGreaterThan(storeTicketCalls.read { $0 }, callsBeforeProactive)
+        XCTAssertEqual(store.visibleText(of: p2CompId), "missed-while-offline")
+
+        await peer.disconnect()
+        await store.disconnect()
+    }
+    #endif
 }

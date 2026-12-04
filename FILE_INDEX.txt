@@ -128,6 +128,8 @@ connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaBlockRendererRegistry.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaBlockTheme.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaContainerBlocks.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaDocumentView.swift
+connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaEditorCommands.swift
+connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaEditorController.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaMediaAndCanvasBlocks.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaRichTextView.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaTableAndDataBlocks.swift
@@ -136,6 +138,7 @@ connectors/swiftui/Sources/Arca9TestSupport/ArcaConformanceRunner.swift
 connectors/swiftui/Sources/Arca9TestSupport/ArcaEditorLatencyBench.swift
 connectors/swiftui/Sources/Arca9TestSupport/ArcaManagedRelayServer.swift
 connectors/swiftui/Tests/Arca9ClientTests/ArcaThinClientTests.swift
+connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockEditorParityTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockLibraryAdversarialTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockLibraryFoundationTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockRendererTests.swift
