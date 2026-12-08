@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use collab_ffi::arca_abi_version;
 
@@ -54,26 +55,26 @@ fn find_built_library() -> (PathBuf, PathBuf) {
 
     let current_exe = env::current_exe().expect("current_exe");
     let executable_dir = current_exe.parent().expect("executable dir");
-    let build_profile = current_exe
-        .ancestors()
-        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
-        .and_then(|build| {
-            let profile = build.parent()?;
-            let in_out_tree = executable_dir
-                .strip_prefix(build)
-                .ok()?
-                .components()
-                .any(|component| component.as_os_str() == "out");
-            (in_out_tree && profile.join("deps").is_dir()).then_some(profile)
-        });
-    let (deps_dir, profile_dir) = if let Some(profile) = build_profile {
-        (profile.join("deps"), profile.to_path_buf())
-    } else {
-        (
-            executable_dir.to_path_buf(),
-            executable_dir.parent().expect("profile dir").to_path_buf(),
-        )
-    };
+    // Cargo's build-dir layout places this test at
+    // <profile>/build/collab-ffi/<unit>/out/<executable>.
+    let out_layout_profile = executable_dir
+        .parent()
+        .and_then(Path::parent)
+        .filter(|package| package.file_name().is_some_and(|name| name == "collab-ffi"))
+        .and_then(Path::parent)
+        .filter(|build| build.file_name().is_some_and(|name| name == "build"))
+        .and_then(Path::parent)
+        .filter(|_| executable_dir.file_name().is_some_and(|name| name == "out"));
+    if let Some(profile) = out_layout_profile {
+        static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
+        let library = LIBRARY.get_or_init(|| cargo_test_library(profile));
+        return (
+            library.parent().expect("library parent").to_path_buf(),
+            library.clone(),
+        );
+    }
+    let deps_dir = executable_dir.to_path_buf();
+    let profile_dir = executable_dir.parent().expect("profile dir").to_path_buf();
 
     let dynamic_candidates = [
         deps_dir.join("libcollab_ffi.dylib"),
@@ -119,6 +120,92 @@ fn find_built_library() -> (PathBuf, PathBuf) {
         profile_dir.display(),
         deps_dir.display()
     );
+}
+
+fn cargo_test_library(profile_dir: &Path) -> PathBuf {
+    let profile = profile_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("profile name");
+    let profile = match profile {
+        "debug" => "test",
+        "release" => "release",
+        custom => custom,
+    };
+    let parent = profile_dir.parent().expect("profile parent");
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let targets = Command::new(rustc)
+        .args(["--print", "target-list"])
+        .output()
+        .expect("rustc target list");
+    assert!(
+        targets.status.success(),
+        "rustc target-list failed: {}",
+        String::from_utf8_lossy(&targets.stderr)
+    );
+    let target_name = parent.file_name().and_then(|name| name.to_str());
+    let target = target_name.filter(|name| {
+        String::from_utf8_lossy(&targets.stdout)
+            .lines()
+            .any(|entry| entry == *name)
+    });
+    let target_dir = if target.is_some() {
+        parent.parent().expect("target root")
+    } else {
+        parent
+    };
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
+        .args([
+            "test",
+            "--locked",
+            "--no-run",
+            "--test",
+            "c_consumer",
+            "-p",
+            "collab-ffi",
+            "--message-format=json",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target_dir)
+        .arg("--profile")
+        .arg(profile);
+    if let Some(target) = target {
+        cargo.arg("--target").arg(target);
+    }
+    let output = cargo
+        .output()
+        .expect("run cargo test --no-run for C consumer library");
+    assert!(
+        output.status.success(),
+        "cargo library discovery failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let suffix = if cfg!(target_os = "macos") {
+        ".dylib"
+    } else {
+        ".so"
+    };
+    let libraries: BTreeSet<PathBuf> = String::from_utf8(output.stdout)
+        .expect("cargo output UTF-8")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == "collab_ffi"
+        })
+        .flat_map(|message| message["filenames"].as_array().cloned().unwrap_or_default())
+        .filter_map(|filename| filename.as_str().map(PathBuf::from))
+        .filter(|path| path.to_string_lossy().ends_with(suffix) && path.is_file())
+        .collect();
+    assert_eq!(
+        libraries.len(),
+        1,
+        "expected one Cargo-reported dynamic library, got {libraries:?}"
+    );
+    libraries.into_iter().next().expect("one library")
 }
 
 /// The expected values of the C consumer, read from the golden files at run time (RM4.4 run 6):

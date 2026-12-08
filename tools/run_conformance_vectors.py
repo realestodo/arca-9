@@ -5,11 +5,11 @@ Drives the abstract text vectors (`tests/conformance/vectors/text-v1-cases.json`
 abstract replication vectors (`tests/conformance/vectors/replication-v1-cases.json`),
 binary goldens (`tests/conformance/vectors/binary-v1-goldens.json`), all 54 items
 of `tests/conformance/vectors/block-kernel-v4-goldens.json` (16 snapshot cases,
-22 snapshot rejections, 7 changes, and 9 sync frames), and all 49 multi-actor
-families (618 `N!` delivery permutations) of
+22 snapshot rejections, 7 changes, and 9 sync frames), and all multi-actor
+families and their delivery permutations from
 `tests/conformance/vectors/catalog-parity-v1-goldens.json` sequentially across all 6 surfaces:
   1. Rust reference (`collab-conformance`)
-  2. Native C ABI v1.2 (`collab-ffi` + C11/C++17 consumer)
+  2. Native C ABI (`collab-ffi` + C11/C++17 consumer)
   3. Rust WASM bindings (`collab-wasm`)
   4. WASM / TypeScript (`connectors/typescript`: Node CJS, Browser ESM, Web Worker)
   5. React (`connectors/react`: `ArcaReactStore`)
@@ -168,6 +168,9 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     env = build_env(root)
     pinned = load_pin(root)
+    catalog_family_count = len(json.loads(
+        (root / "tests/conformance/vectors/catalog-parity-v1-goldens.json").read_text()
+    )["families"])
 
     surfaces_verified: list[str] = []
 
@@ -380,7 +383,7 @@ def main() -> int:
         env,
         required_substrings=(
             "RM6d: block-kernel-v4-goldens.json verifies all 54 items across Node ArcaRuntime, Browser ESM bundle, Web Worker client, and wire frames",
-            "RM8c: catalog-parity-v1-goldens.json converges all 49 families across Node ArcaRuntime, Browser ESM bundle, and Web Worker client",
+            f"RM8c: catalog-parity-v1-goldens.json converges all {catalog_family_count} families across Node ArcaRuntime, Browser ESM bundle, and Web Worker client",
             "RM8c: plate_bridge preserves high-precision canonical decimals, scientific notation, classic/indent lists, table M1-M3 merge/split, and Irrumpe 24-construct parity",
         ),
     )
@@ -408,7 +411,7 @@ def main() -> int:
             env,
             required_substrings=(
                 "RM6d: block-kernel-v4-goldens.json verifies all 54 items across ArcaReactStore and wire frames",
-                "RM8c: catalog-parity-v1-goldens.json converges all 49 families across ArcaReactStore",
+                f"RM8c: catalog-parity-v1-goldens.json converges all {catalog_family_count} families across ArcaReactStore",
             ),
         )
         compare_digests(
@@ -535,7 +538,7 @@ def main() -> int:
     else:
         print(
             f"conformance vector runner ok: {len(rust_digests)} F1 digests + 54 block-kernel-v4-goldens items "
-            f"+ 49 catalog-parity-v1-goldens families "
+            f"+ {catalog_family_count} catalog-parity-v1-goldens families "
             f"verified across {', '.join(surfaces_verified)}; every surface equals {PIN_RELATIVE_PATH.as_posix()} by value"
         )
 
