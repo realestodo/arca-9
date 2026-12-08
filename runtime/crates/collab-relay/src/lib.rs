@@ -6438,8 +6438,8 @@ mod tests {
                     other => panic!("invalid hex digit {other}"),
                 }
             };
-            for pair in raw.chunks_exact(2) {
-                out.push((nibble(pair[0]) << 4) | nibble(pair[1]));
+            for &[hi, lo] in raw.as_chunks::<2>().0 {
+                out.push((nibble(hi) << 4) | nibble(lo));
             }
             out
         }

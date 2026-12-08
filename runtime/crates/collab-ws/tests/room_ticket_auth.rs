@@ -170,14 +170,14 @@ async fn connect_with_bearer(
         ClientWs,
         tokio_tungstenite::tungstenite::handshake::client::Response,
     ),
-    WsError,
+    Box<WsError>,
 > {
     let mut req = url.into_client_request().unwrap();
     req.headers_mut().insert(
         "Authorization",
         HeaderValue::from_str(&format!("Bearer {ticket}")).unwrap(),
     );
-    connect_async(req).await
+    connect_async(req).await.map_err(Box::new)
 }
 
 async fn connect_with_subprotocol(
@@ -188,14 +188,14 @@ async fn connect_with_subprotocol(
         ClientWs,
         tokio_tungstenite::tungstenite::handshake::client::Response,
     ),
-    WsError,
+    Box<WsError>,
 > {
     let mut req = url.into_client_request().unwrap();
     req.headers_mut().insert(
         "Sec-WebSocket-Protocol",
         HeaderValue::from_str(protocols).unwrap(),
     );
-    connect_async(req).await
+    connect_async(req).await.map_err(Box::new)
 }
 
 async fn send_frame(ws: &mut ClientWs, frame: &WireFrame) {
@@ -282,7 +282,7 @@ async fn single_room_upgrade_enforces_401_dual_carriers_and_never_echoes_ticket(
     let err = connect_with_bearer(&url, &expired_ticket)
         .await
         .unwrap_err();
-    assert_http_401_no_token_leak(err, Some(&expired_ticket));
+    assert_http_401_no_token_leak(*err, Some(&expired_ticket));
 
     // 4. Conflicting dual carriers -> HTTP 401
     let mut conflict_req = url.as_str().into_client_request().unwrap();

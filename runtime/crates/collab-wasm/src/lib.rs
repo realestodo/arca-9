@@ -4980,9 +4980,7 @@ fn runtime_from_snapshot(
     let blob_hash = snapshot.snapshot_blob_hash()?;
     mix_id_entropy(actor_id.as_bytes());
     ProjectionInstance::mix_agent_entropy(snapshot_bytes.len() as u64);
-    for lane in blob_hash.as_bytes().chunks_exact(8) {
-        let mut word = [0_u8; 8];
-        word.copy_from_slice(lane);
+    for &word in blob_hash.as_bytes().as_chunks::<8>().0 {
         ProjectionInstance::mix_agent_entropy(u64::from_be_bytes(word));
     }
     DocumentRuntime::from_snapshot(snapshot, actor_id)
