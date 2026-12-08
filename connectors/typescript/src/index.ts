@@ -1,24 +1,27 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import {
-  abiCapabilities as nodeWasmAbiCapabilities,
-  abiLayout as nodeWasmAbiLayout,
-  abiVersion as nodeWasmAbiVersion,
-  ArcaRuntime as NodeWasmRuntime,
-  checkAbiVersion as nodeWasmCheckAbiVersion,
-  Command as NodeWasmCommand,
-  CommandBatch as NodeWasmCommandBatch,
-  validatePatchBatch as nodeWasmValidatePatchBatch,
-} from "../generated/collab_wasm";
-import { registerDefaultWasmBindings } from "./runtime_core";
+  registerDefaultWasmBindings,
+  type WasmRuntimeBindings,
+} from "./runtime_core";
+
+const localNodeWasmPath = join(__dirname, "collab_wasm_node.js");
+const nodeWasmModulePath = existsSync(localNodeWasmPath)
+  ? "./collab_wasm_node"
+  : "../dist/collab_wasm_node";
+const nodeWasmBindings = require(nodeWasmModulePath) as WasmRuntimeBindings;
 
 registerDefaultWasmBindings({
-  abiLayout: nodeWasmAbiLayout,
-  abiVersion: nodeWasmAbiVersion,
-  checkAbiVersion: nodeWasmCheckAbiVersion,
-  abiCapabilities: nodeWasmAbiCapabilities,
-  validatePatchBatch: nodeWasmValidatePatchBatch,
-  ArcaRuntime: NodeWasmRuntime,
-  Command: NodeWasmCommand,
-  CommandBatch: NodeWasmCommandBatch,
+  abiLayout: nodeWasmBindings.abiLayout,
+  abiVersion: nodeWasmBindings.abiVersion,
+  checkAbiVersion: nodeWasmBindings.checkAbiVersion,
+  abiCapabilities: nodeWasmBindings.abiCapabilities,
+  validatePatchBatch: nodeWasmBindings.validatePatchBatch,
+  decodeSuccessorIdMap: nodeWasmBindings.decodeSuccessorIdMap,
+  seedAgentEntropy: nodeWasmBindings.seedAgentEntropy,
+  ArcaRuntime: nodeWasmBindings.ArcaRuntime,
+  Command: nodeWasmBindings.Command,
+  CommandBatch: nodeWasmBindings.CommandBatch,
 });
 
 export * from "./browser";

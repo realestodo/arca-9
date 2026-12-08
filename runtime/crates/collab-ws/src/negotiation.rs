@@ -37,6 +37,9 @@ pub struct ClientHello {
     pub official_registry: ComponentRegistryIdentity,
     /// The state profiles the client executes, sorted and unique (rule H1).
     pub state_profiles: Vec<String>,
+    /// Optional 8th options map key `0 => device-id` (1..=128 UTF-8 bytes) requesting a
+    /// relay-managed exclusive embedded actor slot (`ServerHello` optional 9th element).
+    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +54,9 @@ pub struct ServerHello {
     pub official_registry: ComponentRegistryIdentity,
     /// The state profiles the room uses, sorted and unique (rule H5).
     pub state_profiles: Vec<String>,
+    /// Optional 9th element carrying the relay-managed exclusive embedded actor slot assigned
+    /// when `ClientHello` supplied `device_id`. Omitted on wire when `None`.
+    pub assigned_actor_id: Option<ActorId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,7 +211,14 @@ pub(super) fn client_hello_to_cbor(hello: &ClientHello) -> WsResult<CborValue> {
         false,
         "snapshot-blob-versions",
     )?;
-    Ok(CborValue::Array(vec![
+    if let Some(ref dev) = hello.device_id {
+        if dev.is_empty() || dev.len() > 128 {
+            return Err(WsRelayError::Protocol(
+                "client-hello device_id must be 1..=128 UTF-8 bytes".into(),
+            ));
+        }
+    }
+    let mut array = vec![
         CborValue::Int(hello.max_frame_bytes as i128),
         CborValue::Bool(hello.presence),
         versions_to_cbor(&hello.change_body_versions),
@@ -213,25 +226,74 @@ pub(super) fn client_hello_to_cbor(hello: &ClientHello) -> WsResult<CborValue> {
         versions_to_cbor(&hello.snapshot_blob_versions),
         registry_to_cbor(hello.official_registry),
         state_profiles_to_cbor(&hello.state_profiles, false, "state-profiles")?,
-    ]))
+    ];
+    if let Some(ref dev) = hello.device_id {
+        array.push(
+            canonical_map(vec![(CborValue::Int(0), CborValue::Text(dev.clone()))])
+                .map_err(WsRelayError::from)?,
+        );
+    }
+    Ok(CborValue::Array(array))
 }
 
 pub(super) fn client_hello_from_cbor(value: CborValue) -> WsResult<ClientHello> {
-    let mut items = expect_array(value, 7, "client-hello")?.into_iter();
-    let mut next = || items.next().expect("fixed length checked");
+    let items = expect_array_any(value, "client-hello")?;
+    if items.len() != 7 && items.len() != 8 {
+        return Err(WsRelayError::Codec(format!(
+            "client-hello expects 7 or 8 elements, got {}",
+            items.len()
+        )));
+    }
+    let mut items = items.into_iter();
+    let mut next = || items.next().expect("length checked");
+    let max_frame_bytes = expect_u64(next(), "max-frame-bytes")?;
+    let presence = expect_bool(next(), "presence")?;
+    let change_body_versions = versions_from_cbor(next(), false, "change-body-versions")?;
+    let canonical_state_epochs = versions_from_cbor(next(), false, "canonical-state-epochs")?;
+    let snapshot_blob_versions = versions_from_cbor(next(), false, "snapshot-blob-versions")?;
+    let official_registry = registry_from_cbor(next())?;
+    let state_profiles = state_profiles_from_cbor(next(), false, "state-profiles")?;
+    let mut device_id = None;
+    if let Some(options_val) = items.next() {
+        let CborValue::Map(entries) = options_val else {
+            return Err(WsRelayError::Codec(
+                "client-hello options must be a map".into(),
+            ));
+        };
+        for (key, val) in entries {
+            let k = expect_u64(key, "client-hello-option-key")?;
+            match k {
+                0 => {
+                    let dev = expect_text(val, "client-device-id")?;
+                    if dev.is_empty() || dev.len() > 128 {
+                        return Err(WsRelayError::Protocol(
+                            "client-hello device_id must be 1..=128 UTF-8 bytes".into(),
+                        ));
+                    }
+                    device_id = Some(dev);
+                }
+                other => {
+                    return Err(WsRelayError::Codec(format!(
+                        "unknown client-hello option key {other}"
+                    )));
+                }
+            }
+        }
+    }
     Ok(ClientHello {
-        max_frame_bytes: expect_u64(next(), "max-frame-bytes")?,
-        presence: expect_bool(next(), "presence")?,
-        change_body_versions: versions_from_cbor(next(), false, "change-body-versions")?,
-        canonical_state_epochs: versions_from_cbor(next(), false, "canonical-state-epochs")?,
-        snapshot_blob_versions: versions_from_cbor(next(), false, "snapshot-blob-versions")?,
-        official_registry: registry_from_cbor(next())?,
-        state_profiles: state_profiles_from_cbor(next(), false, "state-profiles")?,
+        max_frame_bytes,
+        presence,
+        change_body_versions,
+        canonical_state_epochs,
+        snapshot_blob_versions,
+        official_registry,
+        state_profiles,
+        device_id,
     })
 }
 
 pub(super) fn server_hello_to_cbor(hello: &ServerHello) -> WsResult<CborValue> {
-    Ok(CborValue::Array(vec![
+    let mut array = vec![
         CborValue::Int(hello.max_frame_bytes as i128),
         CborValue::Bool(hello.presence),
         CborValue::Int(hello.change_body_version as i128),
@@ -240,22 +302,45 @@ pub(super) fn server_hello_to_cbor(hello: &ServerHello) -> WsResult<CborValue> {
         hello.state_hash.to_cbor(),
         registry_to_cbor(hello.official_registry),
         state_profiles_to_cbor(&hello.state_profiles, false, "state-profiles")?,
-    ]))
+    ];
+    if let Some(assigned) = hello.assigned_actor_id {
+        array.push(assigned.to_cbor());
+    }
+    Ok(CborValue::Array(array))
 }
 
 pub(super) fn server_hello_from_cbor(value: CborValue) -> WsResult<ServerHello> {
-    let mut items = expect_array(value, 8, "server-hello")?.into_iter();
-    let mut next = || items.next().expect("fixed length checked");
+    let items = expect_array_any(value, "server-hello")?;
+    if items.len() != 8 && items.len() != 9 {
+        return Err(WsRelayError::Codec(format!(
+            "server-hello expects 8 or 9 elements, got {}",
+            items.len()
+        )));
+    }
+    let mut items = items.into_iter();
+    let mut next = || items.next().expect("length checked");
+    let max_frame_bytes = expect_u64(next(), "max-frame-bytes")?;
+    let presence = expect_bool(next(), "presence")?;
+    let change_body_version = version_from_cbor(next(), "change-body version")?;
+    let canonical_state_epoch = version_from_cbor(next(), "canonical-state epoch")?;
+    let snapshot_blob_version = version_from_cbor(next(), "snapshot-blob version")?;
+    let state_hash = decode_ws_id::<KernelStateHash>(next(), "state-hash")?;
+    let official_registry = registry_from_cbor(next())?;
+    let state_profiles = state_profiles_from_cbor(next(), false, "state-profiles")?;
+    let assigned_actor_id = match items.next() {
+        Some(raw) => Some(decode_ws_id::<ActorId>(raw, "assigned-actor-id")?),
+        None => None,
+    };
     Ok(ServerHello {
-        max_frame_bytes: expect_u64(next(), "max-frame-bytes")?,
-        presence: expect_bool(next(), "presence")?,
-        change_body_version: version_from_cbor(next(), "change-body version")?,
-        canonical_state_epoch: version_from_cbor(next(), "canonical-state epoch")?,
-        snapshot_blob_version: version_from_cbor(next(), "snapshot-blob version")?,
-        state_hash: KernelStateHash::try_from_slice(expect_bytes(next(), "state-hash")?.as_slice())
-            .map_err(|error| WsRelayError::Protocol(error.to_string()))?,
-        official_registry: registry_from_cbor(next())?,
-        state_profiles: state_profiles_from_cbor(next(), false, "state-profiles")?,
+        max_frame_bytes,
+        presence,
+        change_body_version,
+        canonical_state_epoch,
+        snapshot_blob_version,
+        state_hash,
+        official_registry,
+        state_profiles,
+        assigned_actor_id,
     })
 }
 
@@ -315,6 +400,26 @@ impl WireFrame {
         max_frame_bytes: u64,
         registry: ComponentRegistryIdentity,
     ) -> Self {
+        Self::client_hello_with_device(
+            session_id,
+            document_id,
+            scope_id,
+            max_frame_bytes,
+            registry,
+            None,
+        )
+    }
+
+    /// A ClientHello optionally requesting a relay-managed exclusive embedded actor slot
+    /// via `options[0] = device_id`.
+    pub fn client_hello_with_device(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        max_frame_bytes: u64,
+        registry: ComponentRegistryIdentity,
+        device_id: Option<String>,
+    ) -> Self {
         let (change_body, canonical_state, snapshot_blob) = EXECUTABLE_ARTIFACT_TUPLE;
         Self {
             protocol_version: WIRE_PROTOCOL_VERSION,
@@ -331,6 +436,7 @@ impl WireFrame {
                 snapshot_blob_versions: vec![snapshot_blob],
                 official_registry: registry,
                 state_profiles: supported_state_profiles(),
+                device_id,
             }),
             checksum: None,
         }

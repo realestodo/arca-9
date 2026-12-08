@@ -91,6 +91,8 @@ public final class ArcaThinDocumentStore {
         scopeId: ArcaId,
         maxFrameBytes: UInt64 = ArcaWireFrame.defaultMaxFrameBytes,
         presence: Bool = true,
+        deviceId: String? = nil,
+        actorMode: ArcaThinActorMode = .session,
         sessionConfiguration: URLSessionConfiguration = .ephemeral,
         ticketProvider: ArcaRoomTicketProvider? = nil,
         reconnectPolicy: ArcaThinReconnectPolicy = .disabled,
@@ -101,6 +103,8 @@ public final class ArcaThinDocumentStore {
             scopeId: scopeId,
             maxFrameBytes: maxFrameBytes,
             presence: presence,
+            deviceId: deviceId,
+            actorMode: actorMode,
             sessionConfiguration: sessionConfiguration,
             ticketProvider: ticketProvider,
             reconnectPolicy: reconnectPolicy,
@@ -617,6 +621,248 @@ public final class ArcaThinDocumentStore {
             revision &+= 1
         }
         return outcome
+    }
+
+    // MARK: - Wave 1, 3 & 4 Thin Store Parity
+
+    public func setScopePolicy(
+        _ policy: ArcaScopePolicyV1,
+        undoable: Bool = false,
+        undoGroup: String? = nil
+    ) async throws -> ArcaThinClient.CommandOutcome {
+        try await executeStep(.setScopePolicy(policy), undoable: undoable, undoGroup: undoGroup)
+    }
+
+    public func readScopePolicy() async throws -> ArcaScopePolicyState? {
+        try await client.readScopePolicy()
+    }
+
+    public func readSubtree(
+        _ componentId: ArcaId,
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        maxDepth: UInt32? = nil
+    ) async throws -> ArcaSubtreeView {
+        try await client.readSubtree(
+            componentId,
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            maxDepth: maxDepth
+        )
+    }
+
+    public func readDocument(
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        includeDetached: Bool = false,
+        includeRegistry: Bool = false
+    ) async throws -> ArcaDocumentView {
+        try await client.readDocument(
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            includeDetached: includeDetached,
+            includeRegistry: includeRegistry
+        )
+    }
+
+    public func readBatch(_ queries: [ArcaReadQuery]) async throws -> ArcaReadBatchView {
+        try await client.readBatch(queries)
+    }
+
+    public func readPlacementDiagnostics() async throws -> [ArcaPlacementDiagnosticView] {
+        try await client.readPlacementDiagnostics()
+    }
+
+    public func readBudgetReport() async throws -> ArcaBudgetReportView {
+        try await client.readBudgetReport()
+    }
+
+    public func executeConditionalTransaction(
+        preconditions: [ArcaHostPrecondition],
+        steps: [ArcaHostStepCommand],
+        undoable: Bool = true,
+        undoGroup: String? = nil
+    ) async throws -> ArcaThinClient.CommandOutcome {
+        let generation = storeGeneration
+        do {
+            let outcome = try await client.executeConditionalTransaction(
+                preconditions: preconditions,
+                steps: steps,
+                undoable: undoable,
+                undoGroup: undoGroup
+            )
+            try await finalizeCommandOutcome(outcome, source: .local, generation: generation)
+            return outcome
+        } catch {
+            if storeGeneration == generation {
+                applySnapshot(await client.snapshot(), includeStateHash: false)
+            }
+            throw error
+        }
+    }
+
+    public func executeBulkCommand(
+        _ commandBytes: Data,
+        undoable: Bool = true,
+        undoGroup: String? = nil,
+        chunkBytes: Int? = nil
+    ) async throws -> ArcaThinClient.CommandOutcome {
+        let generation = storeGeneration
+        do {
+            let outcome = try await client.executeBulkCommand(
+                commandBytes,
+                undoable: undoable,
+                undoGroup: undoGroup,
+                chunkBytes: chunkBytes
+            )
+            try await finalizeCommandOutcome(outcome, source: .local, generation: generation)
+            return outcome
+        } catch {
+            if storeGeneration == generation {
+                applySnapshot(await client.snapshot(), includeStateHash: false)
+            }
+            throw error
+        }
+    }
+
+    public func tombstoneSubtree(
+        _ componentId: ArcaId,
+        undoable: Bool = true,
+        undoGroup: String? = nil
+    ) async throws -> ArcaThinClient.CommandOutcome {
+        let generation = storeGeneration
+        do {
+            let outcome = try await client.tombstoneSubtree(
+                componentId,
+                undoable: undoable,
+                undoGroup: undoGroup
+            )
+            try await finalizeCommandOutcome(outcome, source: .local, generation: generation)
+            return outcome
+        } catch {
+            if storeGeneration == generation {
+                applySnapshot(await client.snapshot(), includeStateHash: false)
+            }
+            throw error
+        }
+    }
+
+    public func createUndoMark() async throws -> ArcaThinClient.UndoMarkOutcome {
+        try await client.createUndoMark()
+    }
+
+    public func undoToMark(_ markId: UInt64) async throws -> ArcaThinClient.UndoMarkOutcome {
+        let generation = storeGeneration
+        let outcome = try await client.undoToMark(markId)
+        if storeGeneration == generation {
+            stateHash = outcome.stateHash
+            canUndo = outcome.canUndo
+            canRedo = outcome.canRedo
+            if !outcome.changeIds.isEmpty {
+                try await refreshTree()
+            } else {
+                revision &+= 1
+            }
+        }
+        return outcome
+    }
+
+    public func readSuccessorIdMap() async throws -> ArcaSuccessorIdMapOutcome {
+        try await client.readSuccessorIdMap()
+    }
+
+    public func subscribeFeed(
+        afterCursor: UInt64? = nil,
+        mode: ArcaFeedMode = .changes,
+        maxBatchChanges: UInt64 = ArcaWireFrame.defaultFeedBatchChanges,
+        onBatch: @escaping @Sendable (ArcaFeedBatch) throws -> Void,
+        onCursorExpired: (@Sendable (ArcaFeedCursorExpired) throws -> Void)? = nil,
+        onLineage: (@Sendable (ArcaScopeLineage) throws -> Void)? = nil
+    ) async throws -> ArcaFeedSubscribeResult {
+        try await client.subscribeFeed(
+            afterCursor: afterCursor,
+            mode: mode,
+            maxBatchChanges: maxBatchChanges,
+            onBatch: onBatch,
+            onCursorExpired: onCursorExpired,
+            onLineage: onLineage
+        )
+    }
+
+    public func unsubscribeFeed() async throws {
+        try await client.unsubscribeFeed()
+    }
+
+    public func createCheckpoint(label: String = "") async throws -> ArcaCheckpointMetadata {
+        try await client.createCheckpoint(label: label)
+    }
+
+    public func listCheckpoints() async throws -> [ArcaCheckpointMetadata] {
+        try await client.listCheckpoints()
+    }
+
+    public func deleteCheckpoint(_ checkpointId: ArcaId) async throws -> ArcaCheckpointDeleteResult {
+        try await client.deleteCheckpoint(checkpointId)
+    }
+
+    public func readAsOfCheckpoint(checkpointId: ArcaId, queryBytes: Data) async throws -> ArcaThinClient.ReadOutcome {
+        try await client.readAsOfCheckpoint(checkpointId: checkpointId, queryBytes: queryBytes)
+    }
+
+    public func readDocumentAsOfCheckpoint(
+        checkpointId: ArcaId,
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        includeDetached: Bool = false,
+        includeRegistry: Bool = false
+    ) async throws -> ArcaDocumentView {
+        try await client.readDocumentAsOfCheckpoint(
+            checkpointId: checkpointId,
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            includeDetached: includeDetached,
+            includeRegistry: includeRegistry
+        )
+    }
+
+    public func readSubtreeAsOfCheckpoint(
+        checkpointId: ArcaId,
+        componentId: ArcaId,
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        maxDepth: UInt32? = nil
+    ) async throws -> ArcaSubtreeView {
+        try await client.readSubtreeAsOfCheckpoint(
+            checkpointId: checkpointId,
+            componentId: componentId,
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            maxDepth: maxDepth
+        )
+    }
+
+    public func readBatchAsOfCheckpoint(
+        checkpointId: ArcaId,
+        queries: [ArcaReadQuery]
+    ) async throws -> ArcaReadBatchView {
+        try await client.readBatchAsOfCheckpoint(checkpointId: checkpointId, queries: queries)
+    }
+
+    public func sealFromCheckpoint(
+        checkpointId: ArcaId,
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId
+    ) async throws -> ArcaScopeLineage {
+        let generation = storeGeneration
+        let resolvedLineage = try await client.sealFromCheckpoint(
+            checkpointId: checkpointId,
+            successorDocumentId: successorDocumentId,
+            successorScopeId: successorScopeId
+        )
+        if storeGeneration == generation {
+            applySnapshot(await client.snapshot(), includeStateHash: false)
+        }
+        return resolvedLineage
     }
 
     public func appendParagraph(

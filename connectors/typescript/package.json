@@ -1,6 +1,6 @@
 {
   "name": "@arca9/collab",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.8",
   "private": true,
   "description": "TypeScript connector for the Arca-9 collaborative document runtime.",
   "license": "MIT",
@@ -9,7 +9,6 @@
   },
   "files": [
     "dist",
-    "generated",
     "README.md"
   ],
   "type": "commonjs",
@@ -19,13 +18,16 @@
   "types": "dist/index.d.ts",
   "exports": {
     ".": {
+      "browser": {
+        "types": "./dist/browser.bundle.d.ts",
+        "default": "./dist/browser.bundle.mjs"
+      },
       "types": "./dist/index.d.ts",
-      "browser": "./dist/browser.bundle.mjs",
       "require": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./browser": {
-      "types": "./dist/browser.d.ts",
+      "types": "./dist/browser.bundle.d.ts",
       "import": "./dist/browser.bundle.mjs",
       "require": "./dist/browser.js",
       "default": "./dist/browser.bundle.mjs"
@@ -37,6 +39,7 @@
       "require": "./dist/thin_client.js",
       "default": "./dist/thin_client.js"
     },
+    "./wasm": "./dist/collab_wasm_bg.wasm",
     "./esm/*": "./dist/esm/*"
   },
   "scripts": {
@@ -44,7 +47,7 @@
     "build:bundle": "node scripts/build_browser_bundle.mjs",
     "build": "npm run build:wasm && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && npm run build:bundle",
     "build:test": "tsc -p tsconfig.test.json",
-    "test": "npm run build && npm run build:test && node --test out/index.test.js"
+    "test": "npm run build && npm run build:test && node --test out/index.test.js out/wave3_audit.test.js out/wave4.test.js out/irrumpe_acceptance.test.js"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

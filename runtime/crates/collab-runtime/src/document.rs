@@ -53,6 +53,22 @@ pub struct DocumentRuntime {
     pub(crate) undo_stack: crate::undo_stack::UndoStack,
     /// Local seal metadata (`ADR-0026`). Derived/session state: never part of canonical snapshot bytes.
     pub(crate) seal: Option<collab_types::DocumentSeal>,
+    /// Session-scoped authoring privileges evaluated for Tier 3 protected operations (ADR-0027 /
+    /// SPEC-013). Derived/session state: never part of canonical snapshot bytes.
+    pub(crate) authoring_privileges: collab_types::AuthoringPrivileges,
+    /// Session-scoped default `ChangeMetadata.principal_id` stamped onto locally authored changes
+    /// whenever [`TransactionMetadata::principal_id`] is `None` (`SPEC-013`, `ADR-0029` §5.2).
+    /// Derived/session state: never part of canonical snapshot bytes.
+    pub(crate) default_principal_id: Option<String>,
+    /// Session-scoped default `ChangeMetadata.origin` stamped onto locally authored changes
+    /// whenever `TransactionMetadata::origin` is `"local"`. Derived/session state only.
+    pub(crate) default_origin: Option<String>,
+    /// Session-scoped default `acting_for` principal stamped into `ChangeMetadata.extension`
+    /// under `"arcanine.acting_for"`. Derived/session state only.
+    pub(crate) default_acting_for: Option<String>,
+    /// Structured sanitized detail of the most recent local authoring/kernel refusal (`ADR-0029`
+    /// Item 10). Derived/session state: never part of canonical snapshot bytes.
+    pub(crate) last_error_detail: Option<collab_types::StructuredRefusalDetail>,
 }
 
 impl Clone for DocumentRuntime {
@@ -81,6 +97,11 @@ impl Clone for DocumentRuntime {
             budget_upper: self.budget_upper.clone(),
             undo_stack: self.undo_stack.clone(),
             seal: self.seal.clone(),
+            authoring_privileges: self.authoring_privileges,
+            default_principal_id: self.default_principal_id.clone(),
+            default_origin: self.default_origin.clone(),
+            default_acting_for: self.default_acting_for.clone(),
+            last_error_detail: self.last_error_detail.clone(),
         }
     }
 }
@@ -290,6 +311,11 @@ impl DocumentRuntime {
             budget_upper: crate::budget::BudgetCell::unknown(),
             undo_stack: crate::undo_stack::UndoStack::default(),
             seal: None,
+            authoring_privileges: collab_types::AuthoringPrivileges::standard(),
+            default_principal_id: None,
+            default_origin: None,
+            default_acting_for: None,
+            last_error_detail: None,
         };
         runtime.rebuild_base = Some(runtime.shared_materialized());
         runtime
@@ -297,6 +323,159 @@ impl DocumentRuntime {
 
     pub fn component_registry(&self) -> &collab_snapshot::kernel::ComponentRegistry {
         self.component_kernel.registry()
+    }
+
+    /// The canonical document scope-policy state (ADR-0027).
+    pub fn scope_policy(&self) -> &collab_types::ScopePolicyState {
+        self.component_kernel.scope_policy()
+    }
+
+    /// The effective document scope policy (`entries[0]`), if any (ADR-0027).
+    pub fn effective_scope_policy(&self) -> Option<&collab_types::ScopePolicyV1> {
+        self.component_kernel.effective_scope_policy()
+    }
+
+    /// Current session-scoped authoring privileges (ADR-0027 / SPEC-013). Defaults to
+    /// [`collab_types::AuthoringPrivileges::standard`] (`structural: false`).
+    pub fn authoring_privileges(&self) -> collab_types::AuthoringPrivileges {
+        self.authoring_privileges
+    }
+
+    /// Sets the session-scoped authoring privileges used by local authoring commands.
+    pub fn set_authoring_privileges(&mut self, privileges: collab_types::AuthoringPrivileges) {
+        self.authoring_privileges = privileges;
+    }
+
+    /// Builder counterpart to [`Self::set_authoring_privileges`].
+    pub fn with_authoring_privileges(
+        mut self,
+        privileges: collab_types::AuthoringPrivileges,
+    ) -> Self {
+        self.authoring_privileges = privileges;
+        self
+    }
+
+    /// Returns the default `ChangeMetadata.principal_id` stamped onto locally authored changes
+    /// whenever [`TransactionMetadata::principal_id`] is `None` (`SPEC-013`, `ADR-0029` §5.2).
+    pub fn principal_id(&self) -> Option<&str> {
+        self.default_principal_id.as_deref()
+    }
+
+    /// Sets the session-scoped default `ChangeMetadata.principal_id` inherited by local commits,
+    /// chunked commits, undo, redo, and undo-to-mark whenever `TransactionMetadata::principal_id`
+    /// is `None`. Passing `None` or an empty string clears the default principal.
+    pub fn set_principal_id(&mut self, principal_id: Option<String>) {
+        self.default_principal_id = principal_id.filter(|s| !s.is_empty());
+    }
+
+    /// Builder counterpart to [`Self::set_principal_id`].
+    pub fn with_principal_id(mut self, principal_id: Option<String>) -> Self {
+        self.set_principal_id(principal_id);
+        self
+    }
+
+    /// Returns the session-scoped default `ChangeMetadata.origin` (e.g. `"service-writer"`).
+    pub fn origin(&self) -> Option<&str> {
+        self.default_origin.as_deref()
+    }
+
+    /// Sets the session-scoped default `ChangeMetadata.origin` stamped onto locally authored
+    /// changes when `TransactionMetadata::origin` is `"local"`. Passing `None` or empty clears it.
+    pub fn set_origin(&mut self, origin: Option<String>) {
+        self.default_origin = origin.filter(|s| !s.is_empty());
+    }
+
+    /// Builder counterpart to [`Self::set_origin`].
+    pub fn with_origin(mut self, origin: Option<String>) -> Self {
+        self.set_origin(origin);
+        self
+    }
+
+    /// Returns the session-scoped default `acting_for` principal stamped into
+    /// `ChangeMetadata.extension["arcanine.acting_for"]`.
+    pub fn acting_for(&self) -> Option<&str> {
+        self.default_acting_for.as_deref()
+    }
+
+    /// Sets the session-scoped default `acting_for` principal. Passing `None` or empty clears it.
+    pub fn set_acting_for(&mut self, acting_for: Option<String>) {
+        self.default_acting_for = acting_for.filter(|s| !s.is_empty());
+    }
+
+    /// Builder counterpart to [`Self::set_acting_for`].
+    pub fn with_acting_for(mut self, acting_for: Option<String>) -> Self {
+        self.set_acting_for(acting_for);
+        self
+    }
+
+    /// Reads the attribution triple (`principal_id`, `origin`, `acting_for`) of an accepted change
+    /// in this replica's change graph, or `None` if `change_id` is not present.
+    pub fn change_attribution(
+        &self,
+        change_id: collab_types::ChangeId,
+    ) -> Option<collab_types::ChangeAttribution> {
+        self.graph
+            .accepted()
+            .get(&change_id)
+            .map(|record| collab_types::ChangeAttribution::from_metadata(record.body().metadata()))
+    }
+
+    pub(crate) fn resolve_change_metadata(
+        &self,
+        mut metadata: TransactionMetadata,
+    ) -> ChangeMetadata {
+        if metadata.principal_id.is_none() {
+            metadata.principal_id = self.default_principal_id.clone();
+        }
+        if metadata.origin == "local" {
+            if let Some(ref origin) = self.default_origin {
+                metadata.origin = origin.clone();
+            }
+        }
+        crate::materialize::change_metadata_from_transaction_with_acting_for(
+            metadata,
+            self.default_acting_for.clone(),
+        )
+    }
+
+    /// Returns the structured sanitized refusal detail recorded by the most recent failed local
+    /// command, transaction, or undo-to-mark call (`ADR-0029` Item 10). Cleared on the next
+    /// successful local mutation.
+    pub fn last_error_detail(&self) -> Option<&collab_types::StructuredRefusalDetail> {
+        self.last_error_detail.as_ref()
+    }
+
+    /// Returns the sanitized `key=value;` diagnostic message of [`Self::last_error_detail`], if
+    /// any (`ADR-0029` Item 10). Never contains document text content or user field values.
+    pub fn last_error_message(&self) -> Option<&str> {
+        self.last_error_detail
+            .as_ref()
+            .map(|detail| detail.message.as_str())
+    }
+
+    /// Returns the 1-based structured primary value (`1..=6` for [`PlacementConflictReason`],
+    /// where `6 = DuplicateSiblingKey`; `0` otherwise) of [`Self::last_error_detail`].
+    pub fn last_error_primary_value(&self) -> u32 {
+        self.last_error_detail
+            .as_ref()
+            .map_or(0, |detail| detail.primary_value)
+    }
+
+    /// Clears [`Self::last_error_detail`].
+    pub fn clear_last_error(&mut self) {
+        self.last_error_detail = None;
+    }
+
+    pub(crate) fn record_error_detail(&mut self, detail: collab_types::StructuredRefusalDetail) {
+        self.last_error_detail = Some(detail);
+    }
+
+    pub(crate) fn ensure_error_detail(&mut self, error: &CollabError) {
+        if self.last_error_detail.is_none() {
+            self.last_error_detail = Some(
+                collab_types::StructuredRefusalDetail::from_collab_error(error),
+            );
+        }
     }
 
     pub fn component_state(&self) -> Result<collab_snapshot::kernel::ComponentState> {
@@ -359,6 +538,11 @@ impl DocumentRuntime {
             },
             undo_stack: crate::undo_stack::UndoStack::default(),
             seal: None,
+            authoring_privileges: collab_types::AuthoringPrivileges::standard(),
+            default_principal_id: None,
+            default_origin: None,
+            default_acting_for: None,
+            last_error_detail: None,
         };
         runtime.rebuild_dependency_edges_from_graph();
         runtime.sync_next_sequence();
@@ -428,6 +612,129 @@ impl DocumentRuntime {
             previous_actor,
         };
         body(guard.runtime)
+    }
+
+    /// Runs `body` with `actor_id`, `undo_stack`, and `privileges` temporarily installed as this
+    /// runtime's active authoring session, restoring the previous actor, undo stack, and
+    /// privileges afterwards (even on unwind).
+    pub fn with_actor_session_privileges<T>(
+        &mut self,
+        actor_id: collab_types::ActorId,
+        undo_stack: &mut crate::undo_stack::UndoStack,
+        privileges: collab_types::AuthoringPrivileges,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct SessionGuard<'a> {
+            runtime: &'a mut DocumentRuntime,
+            undo_stack: &'a mut crate::undo_stack::UndoStack,
+            previous_actor: collab_types::ActorId,
+            previous_privileges: collab_types::AuthoringPrivileges,
+        }
+
+        impl Drop for SessionGuard<'_> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut self.runtime.undo_stack, self.undo_stack);
+                self.runtime.authoring_privileges = self.previous_privileges;
+                self.runtime.set_actor(self.previous_actor);
+            }
+        }
+
+        let previous_actor = self.actor_id;
+        let previous_privileges = self.authoring_privileges;
+        self.set_actor(actor_id);
+        self.authoring_privileges = privileges;
+        std::mem::swap(&mut self.undo_stack, undo_stack);
+        let guard = SessionGuard {
+            runtime: self,
+            undo_stack,
+            previous_actor,
+            previous_privileges,
+        };
+        body(guard.runtime)
+    }
+
+    /// Runs `body` with `actor_id`, `undo_stack`, `privileges`, `principal_id`, `origin`, and
+    /// `acting_for` temporarily installed as this runtime's active authoring session, restoring
+    /// every field afterwards (even on unwind).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_actor_session_attribution_context<T>(
+        &mut self,
+        actor_id: collab_types::ActorId,
+        undo_stack: &mut crate::undo_stack::UndoStack,
+        privileges: collab_types::AuthoringPrivileges,
+        principal_id: Option<String>,
+        origin: Option<String>,
+        acting_for: Option<String>,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct SessionGuard<'a> {
+            runtime: &'a mut DocumentRuntime,
+            undo_stack: &'a mut crate::undo_stack::UndoStack,
+            previous_actor: collab_types::ActorId,
+            previous_privileges: collab_types::AuthoringPrivileges,
+            previous_principal_id: Option<String>,
+            previous_origin: Option<String>,
+            previous_acting_for: Option<String>,
+        }
+
+        impl Drop for SessionGuard<'_> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut self.runtime.undo_stack, self.undo_stack);
+                self.runtime.authoring_privileges = self.previous_privileges;
+                self.runtime.default_principal_id = self.previous_principal_id.take();
+                self.runtime.default_origin = self.previous_origin.take();
+                self.runtime.default_acting_for = self.previous_acting_for.take();
+                self.runtime.set_actor(self.previous_actor);
+            }
+        }
+
+        let previous_actor = self.actor_id;
+        let previous_privileges = self.authoring_privileges;
+        let previous_principal_id = std::mem::replace(
+            &mut self.default_principal_id,
+            principal_id.filter(|s| !s.is_empty()),
+        );
+        let previous_origin =
+            std::mem::replace(&mut self.default_origin, origin.filter(|s| !s.is_empty()));
+        let previous_acting_for = std::mem::replace(
+            &mut self.default_acting_for,
+            acting_for.filter(|s| !s.is_empty()),
+        );
+        self.set_actor(actor_id);
+        self.authoring_privileges = privileges;
+        std::mem::swap(&mut self.undo_stack, undo_stack);
+        let guard = SessionGuard {
+            runtime: self,
+            undo_stack,
+            previous_actor,
+            previous_privileges,
+            previous_principal_id,
+            previous_origin,
+            previous_acting_for,
+        };
+        body(guard.runtime)
+    }
+
+    /// Runs `body` with `actor_id`, `undo_stack`, `privileges`, and `principal_id` temporarily
+    /// installed as this runtime's active authoring session, restoring all four fields afterwards
+    /// (even on unwind).
+    pub fn with_actor_session_context<T>(
+        &mut self,
+        actor_id: collab_types::ActorId,
+        undo_stack: &mut crate::undo_stack::UndoStack,
+        privileges: collab_types::AuthoringPrivileges,
+        principal_id: Option<String>,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.with_actor_session_attribution_context(
+            actor_id,
+            undo_stack,
+            privileges,
+            principal_id,
+            None,
+            None,
+            body,
+        )
     }
 
     /// Seals this runtime permanently against further mutations, pointing callers at

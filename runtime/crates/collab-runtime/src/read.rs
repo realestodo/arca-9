@@ -3,22 +3,25 @@
 //! Every view is a function of the canonical state alone, so two replicas with the same state
 //! hash give the same bytes. A read takes `&self` and changes nothing. A read never
 //! walks the document: a component view reads one component, its definition, and its own slots.
-//! Two costs are not constant per item returned: the index of an attached component is found by a
-//! scan of its siblings, and the display order of the messages of a comment builds a sparse causal
+//! Two costs are not constant per item returned: the index of an attached component is `O(log n)`
+//! in its siblings, and the display order of the messages of a comment builds a sparse causal
 //! frontier DAG (`O((V + A * V) log V)` across `V` messages and `A` distinct message authors).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use collab_history::{
     decode_read_query, encode_comment_ids, encode_comment_view, encode_component_children,
-    encode_component_view, encode_effective_registry_view, encode_reference_resolution_view,
-    encode_root_texts, encode_text_view, CommentView, ComponentView, FieldView, InlineView,
-    MarkRangeView, ReadQuery, ReferenceResolutionView, TextView,
+    encode_component_view, encode_document_view, encode_effective_registry_view,
+    encode_placement_diagnostics_view, encode_read_batch_view, encode_reference_resolution_view,
+    encode_root_texts, encode_scope_policy_view, encode_subtree_view, encode_text_view,
+    sha256_bytes, CommentView, ComponentView, DocumentView, EffectiveRegistryEntry, FieldView,
+    InlineView, MarkRangeView, PlacementDiagnosticView, PlacementDiagnosticsView, ReadBatchView,
+    ReadQuery, ReferenceResolutionView, SubtreeView, TextView, MAX_READ_BATCH_QUERIES,
 };
 use collab_snapshot::kernel::{ComponentFieldKind, GenericFieldState};
 use collab_types::{
-    CanonicalValue, CollabError, CommentId, ComponentId, PinnedDefinitionKey, PlacementTarget,
-    Result, TextId,
+    CollabError, CommentId, ComponentId, ComponentLifecycleState, PinnedDefinitionKey,
+    PlacementAction, PlacementTarget, Result, TextId,
 };
 
 use crate::document::DocumentRuntime;
@@ -61,6 +64,49 @@ impl DocumentRuntime {
             ReadQuery::EffectiveRegistry => {
                 encode_effective_registry_view(&self.effective_registry_view()?)
             }
+            ReadQuery::ScopePolicy => encode_scope_policy_view(self.scope_policy_view()),
+            ReadQuery::SubtreeRead {
+                component_id,
+                include_texts,
+                include_comments,
+                max_depth,
+            } => self.read_subtree_view_cbor(
+                *component_id,
+                *include_texts,
+                *include_comments,
+                *max_depth,
+            ),
+            ReadQuery::DocumentRead {
+                include_texts,
+                include_comments,
+                include_detached,
+                include_registry,
+            } => encode_document_view(&self.document_view(
+                *include_texts,
+                *include_comments,
+                *include_detached,
+                *include_registry,
+            )?),
+            ReadQuery::ReadBatch { queries } => {
+                if queries.is_empty() || queries.len() > MAX_READ_BATCH_QUERIES {
+                    return Err(CollabError::Structural(format!(
+                        "read-batch must contain 1..={MAX_READ_BATCH_QUERIES} queries"
+                    )));
+                }
+                let mut responses = Vec::with_capacity(queries.len());
+                for sub in queries {
+                    if matches!(sub, ReadQuery::ReadBatch { .. }) {
+                        return Err(CollabError::Structural(
+                            "read-batch queries cannot nest".into(),
+                        ));
+                    }
+                    responses.push(self.read_query(sub)?);
+                }
+                encode_read_batch_view(&ReadBatchView(responses))
+            }
+            ReadQuery::PlacementDiagnostics => encode_placement_diagnostics_view(
+                &PlacementDiagnosticsView(self.placement_diagnostics()),
+            ),
         }
     }
 
@@ -113,10 +159,7 @@ impl DocumentRuntime {
         let mut slots = Vec::new();
         for target in kernel.placement_slots_of(component_id).unwrap_or_default() {
             if let PlacementTarget::ComponentSlot { slot, .. } = &target {
-                let children = kernel
-                    .placement_children(&target)
-                    .map(<[ComponentId]>::to_vec)
-                    .unwrap_or_default();
+                let children = kernel.placement_children_vec(&target).unwrap_or_default();
                 if !children.is_empty() {
                     slots.push((slot.clone(), children));
                 }
@@ -144,10 +187,7 @@ impl DocumentRuntime {
                 return Err(CollabError::InvalidRange);
             }
         }
-        Ok(kernel
-            .placement_children(target)
-            .map(<[ComponentId]>::to_vec)
-            .unwrap_or_default())
+        Ok(kernel.placement_children_vec(target).unwrap_or_default())
     }
 
     /// The view of one text: its visible text, the projected ranges of every mark key, and the
@@ -246,11 +286,254 @@ impl DocumentRuntime {
 
     /// Every definition in the effective registry (`O` plus appended `131` definitions), ordered
     /// strictly ascending by `definition_hash`.
-    pub fn effective_registry_view(&self) -> Result<Vec<([u8; 32], CanonicalValue)>> {
+    pub fn effective_registry_view(&self) -> Result<Vec<EffectiveRegistryEntry>> {
         self.component_kernel
             .registry()
             .definitions()
             .map(|definition| Ok((definition.hash(), definition.manifest()?)))
+            .collect()
+    }
+
+    /// The canonical scope-policy state view (`None` when no operation 132 has been admitted).
+    pub fn scope_policy_view(&self) -> Option<&collab_types::ScopePolicyState> {
+        let state = self.component_kernel.scope_policy();
+        (!state.is_empty()).then_some(state)
+    }
+
+    /// Canonical SHA-256 digest of the canonical `text-view` CBOR for `text_id` (`ADR-0029`
+    /// Item 4 `TextHashEquals`). Returns `CollabError::InvalidRange` when `text_id` is absent.
+    pub fn text_hash(&self, text_id: TextId) -> Result<[u8; 32]> {
+        let cbor = encode_text_view(&self.text_view(text_id)?)?;
+        Ok(sha256_bytes(&cbor))
+    }
+
+    /// Reads the attached subtree rooted at `component_id` via iterative BFS respecting
+    /// `max_depth` (`Some(0)` = root only, `None` = unlimited). Returns `CollabError::InvalidRange`
+    /// when `component_id` does not exist. All output vectors (`components`, `texts`, `comments`)
+    /// are sorted strictly ascending by identifier bytes.
+    pub fn subtree_view(
+        &self,
+        component_id: ComponentId,
+        include_texts: bool,
+        include_comments: bool,
+        max_depth: Option<u64>,
+    ) -> Result<SubtreeView> {
+        let kernel = &self.component_kernel;
+        if kernel.generic_component(component_id).is_none() {
+            return Err(CollabError::InvalidRange);
+        }
+        let mut visited: BTreeSet<ComponentId> = BTreeSet::new();
+        let mut queue: VecDeque<(ComponentId, u64)> = VecDeque::new();
+        visited.insert(component_id);
+        queue.push_back((component_id, 0));
+
+        while let Some((current, depth)) = queue.pop_front() {
+            if max_depth.is_some_and(|limit| depth >= limit) {
+                continue;
+            }
+            for target in kernel.placement_slots_of(current).unwrap_or_default() {
+                for child in kernel.placement_children_vec(&target).unwrap_or_default() {
+                    if visited.insert(child) {
+                        queue.push_back((child, depth.saturating_add(1)));
+                    }
+                }
+            }
+        }
+
+        let mut components = Vec::with_capacity(visited.len());
+        let mut owned_text_ids: BTreeSet<TextId> = BTreeSet::new();
+        for cid in visited {
+            let view = self.component_view(cid)?;
+            if include_texts || include_comments {
+                for field in view.fields.values() {
+                    if let FieldView::OwnedText(tid) = field {
+                        owned_text_ids.insert(*tid);
+                    }
+                }
+            }
+            components.push(view);
+        }
+
+        let texts = if include_texts {
+            let mut out = Vec::with_capacity(owned_text_ids.len());
+            for tid in &owned_text_ids {
+                out.push(self.text_view(*tid)?);
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let comments = if include_comments {
+            let mut out = Vec::new();
+            for (comment_id, thread) in self.comments.iter() {
+                if owned_text_ids.contains(&thread.anchor().start.text_id) {
+                    out.push(self.comment_view(*comment_id)?);
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        Ok(SubtreeView {
+            root: component_id,
+            components,
+            texts,
+            comments,
+        })
+    }
+
+    /// Encodes the deterministic `subtree-view` CBOR for `component_id` (`ADR-0029` Item 6).
+    pub fn read_subtree_view_cbor(
+        &self,
+        component_id: ComponentId,
+        include_texts: bool,
+        include_comments: bool,
+        max_depth: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        encode_subtree_view(&self.subtree_view(
+            component_id,
+            include_texts,
+            include_comments,
+            max_depth,
+        )?)
+    }
+
+    /// Canonical SHA-256 digest of [`Self::read_subtree_view_cbor`] (`ADR-0029` Item 4
+    /// `SubtreeHashEquals` & Item 6).
+    pub fn subtree_hash(
+        &self,
+        component_id: ComponentId,
+        include_texts: bool,
+        include_comments: bool,
+        max_depth: Option<u64>,
+    ) -> Result<[u8; 32]> {
+        let cbor =
+            self.read_subtree_view_cbor(component_id, include_texts, include_comments, max_depth)?;
+        Ok(sha256_bytes(&cbor))
+    }
+
+    /// Reads the whole document (`ADR-0029` Item 6 `DocumentRead`).
+    ///
+    /// - `components`: always includes `Attached` components, includes `Detached` components iff
+    ///   `include_detached` is true, and excludes `Tombstoned` components. Sorted strictly
+    ///   ascending by `ComponentId`.
+    /// - `texts`: when `include_texts` is true, includes all root texts plus every owned text of
+    ///   the included components, sorted strictly ascending by `TextId`.
+    /// - `comments`: when `include_comments` is true, includes all comment threads anchored on
+    ///   included texts (root texts plus owned texts of included components), sorted strictly
+    ///   ascending by `CommentId`.
+    /// - `registry`: when `include_registry` is true, includes the effective registry sorted
+    ///   strictly ascending by `definition_hash`.
+    pub fn document_view(
+        &self,
+        include_texts: bool,
+        include_comments: bool,
+        include_detached: bool,
+        include_registry: bool,
+    ) -> Result<DocumentView> {
+        let root_children = self.children_view(&PlacementTarget::ScopeRoot)?;
+        let mut root_texts: Vec<TextId> = self
+            .component_kernel
+            .root_texts()
+            .map(|(text_id, _)| text_id)
+            .collect();
+        root_texts.sort();
+
+        let collect_text_ids = include_texts || include_comments;
+        let mut components = Vec::new();
+        let mut text_ids: BTreeSet<TextId> = BTreeSet::new();
+        if collect_text_ids {
+            text_ids.extend(root_texts.iter().copied());
+        }
+        for generic in self.component_kernel.generic_components() {
+            let cid = generic.component_id();
+            let lifecycle = self
+                .component_kernel
+                .placement_lifecycle(cid)
+                .ok_or(CollabError::InvalidRange)?;
+            let include = match lifecycle {
+                ComponentLifecycleState::Attached { .. } => true,
+                ComponentLifecycleState::Detached => include_detached,
+                ComponentLifecycleState::Tombstoned => false,
+            };
+            if !include {
+                continue;
+            }
+            let view = self.component_view(cid)?;
+            if collect_text_ids {
+                for field in view.fields.values() {
+                    if let FieldView::OwnedText(tid) = field {
+                        text_ids.insert(*tid);
+                    }
+                }
+            }
+            components.push(view);
+        }
+
+        let texts = if include_texts {
+            let mut out = Vec::with_capacity(text_ids.len());
+            for tid in &text_ids {
+                out.push(self.text_view(*tid)?);
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let comments = if include_comments {
+            let mut out = Vec::new();
+            for (comment_id, thread) in self.comments.iter() {
+                if text_ids.contains(&thread.anchor().start.text_id) {
+                    out.push(self.comment_view(*comment_id)?);
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let registry = if include_registry {
+            Some(self.effective_registry_view()?)
+        } else {
+            None
+        };
+
+        Ok(DocumentView {
+            root_children,
+            root_texts,
+            components,
+            texts,
+            comments,
+            registry,
+        })
+    }
+
+    /// Returns the placement diagnostics recorded by the maintained placement reducer (`ADR-0029`
+    /// Item 10), resolving each diagnostic's `target` from the explicit placement log in O(log L).
+    pub fn placement_diagnostics(&self) -> Vec<PlacementDiagnosticView> {
+        let log = self.component_kernel.explicit_placement_log();
+        self.component_kernel
+            .placement_diagnostics()
+            .unwrap_or(&[])
+            .iter()
+            .map(|diag| {
+                let target = log
+                    .get(&diag.operation_id)
+                    .and_then(|entry| match &entry.action {
+                        PlacementAction::Attach { target, .. }
+                        | PlacementAction::Move { target, .. }
+                        | PlacementAction::Restore { target, .. } => Some(target.clone()),
+                        PlacementAction::Detach | PlacementAction::Tombstone => None,
+                    });
+                PlacementDiagnosticView {
+                    operation_id: diag.operation_id,
+                    component_id: diag.component_id,
+                    reason: diag.reason,
+                    target,
+                }
+            })
             .collect()
     }
 }

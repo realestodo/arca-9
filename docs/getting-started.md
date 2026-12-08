@@ -1,7 +1,7 @@
-# Getting Started with Arca-9 (`v0.1.0-alpha.3`)
+# Getting Started with Arca-9 (`v0.1.0-alpha.8`)
 
 **Arca-9** is a deterministic, provider-agnostic, native-first collaborative
-backoffice engine (`v0.1.0-alpha.3`, MIT License) paired with lightweight native
+backoffice engine (`v0.1.0-alpha.8`, MIT License) paired with lightweight native
 and web clients so humans and AI agents collaborate over the same canonical
 document graph.
 
@@ -40,7 +40,7 @@ Arca-9 separates collaborative document semantics from storage and identity:
   records only. Authentication uses provider-agnostic **`SPEC-013` v1 JWT Room
   Tickets** (`EdDSA` Ed25519 or `HS256`) minted by your own backend.
 
-### Wire-stable tokens in `0.1.0-alpha.3`
+### Wire-stable tokens in `0.1.0-alpha.5`
 
 To preserve bit-for-bit canonical wire and golden-vector compatibility across
 alpha releases, a small set of internal protocol, header, benchmark, and
@@ -106,10 +106,36 @@ ARCANINE_RELAY_LISTENING ws://127.0.0.1:8080 mode=multi-room max_rooms=256
 ### Production multi-room PostgreSQL / Supavisor run with `SPEC-013` auth
 
 `PostgresProvider` executes every parameterized statement via unnamed
-extended-protocol `query_typed*` / `execute_typed` queries and
-transaction-scoped `pg_advisory_xact_lock`, so it works out of the box with
-direct PostgreSQL (port `5432`), PgBouncer, and Supabase Supavisor transaction
-pooling (port `6543`).
+extended-protocol `query_typed*` / `execute_typed` queries, static
+schema-qualified `"<schema>"."<table>"` SQL (zero `SET search_path`), and
+transaction-scoped `pg_catalog.pg_advisory_xact_lock`, so it works out of the
+box with direct PostgreSQL (port `5432`), PgBouncer, and Supabase Supavisor
+transaction pooling (port `6543`).
+
+For least-privilege production deployments (`ADR-0031`), provision a dedicated
+schema (for example `arca9`) and apply DDL out-of-band under a migration role
+using `arca9-relay print-postgres-schema` (which never emits
+`CREATE SCHEMA IF NOT EXISTS`), then grant the runtime role only schema
+`USAGE`, table DML, and sequence privileges with
+`ALTER ROLE arca9_relay SET search_path = '';`:
+
+```bash
+# 1. Generate schema-qualified DDL under a migration role (no DB connection opened):
+./runtime/target/release/arca9-relay print-postgres-schema \
+  --postgres-schema arca9 > arca9-schema.sql
+psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -c "CREATE SCHEMA IF NOT EXISTS arca9;" \
+  -f arca9-schema.sql
+```
+
+> **Supabase `public` schema & TLS note:** With `--postgres-schema arca9`,
+> `PostgresProvider` never consults `search_path`, so revoking `USAGE ON SCHEMA
+> public FROM PUBLIC` is not functionally required for table placement. If you
+> revoke `PUBLIC` usage on `public` for defense-in-depth, explicitly re-grant
+> `USAGE ON SCHEMA public` to `anon`, `authenticated`, `service_role`,
+> `postgres`, and any host application roles so Supabase/PostgREST keep working.
+> For Supabase's custom CA (`prod-ca-2021.crt`), use
+> `--postgres-tls verify-full --postgres-ca-cert /etc/arca9/prod-ca-2021.crt`.
 
 Always pass `--require-auth` in production so `arca9-relay` fails closed (exit
 code `2`) if no key source is present, and terminate TLS (`wss://`) at a
@@ -117,24 +143,35 @@ reverse proxy or ingress in front of `arca9-relay` (which speaks plain `ws://`).
 
 ```bash
 export ARCANINE_DATABASE_URL="postgres://arca9_relay:***@pooler.internal:6543/arca9"
+export ARCA9_OPS_TOKEN="replace-with-random-ops-bearer-token"
+export ARCA9_ADMIN_TOKEN="replace-with-random-admin-purge-token"
 
 # Option A: Ed25519 keyring file with zero-downtime `kid` rotation (recommended)
 ./runtime/target/release/arca9-relay \
   --bind 0.0.0.0:8080 \
+  --ops-bind 127.0.0.1:9090 \
+  --ops-bearer-token-env ARCA9_OPS_TOKEN \
+  --admin-token-env ARCA9_ADMIN_TOKEN \
   --multi-room \
   --max-rooms 256 \
   --provider postgres \
+  --postgres-schema arca9 \
   --postgres-tls verify-full \
   --postgres-ca-cert /etc/arca9/pg-ca.pem \
-  --postgres-install-schema \
   --postgres-pool-size 32 \
   --blocking-permits 64 \
+  --room-lease-ttl-secs 15 \
+  --shutdown-timeout-secs 15 \
   --require-auth \
   --auth-keyring-file /etc/arca9/room-ticket-keyring.json \
   --auth-issuer "https://auth.example.com" \
   --auth-audience "arca9-relay" \
   --auth-clock-skew-secs 30
 ```
+
+For single-role local or staging bootstrap (where the database role already
+owns the target schema), `--postgres-install-schema` installs the same
+schema-qualified tables on startup without emitting `CREATE SCHEMA`.
 
 You can also load single or multiple keys from environment variables instead of
 (or in addition to) `--auth-keyring-file`:
@@ -151,46 +188,170 @@ Key CLI defaults:
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--bind <ADDR>` | `127.0.0.1:0` | TCP listener address. |
+| `--bind <ADDR>` | `127.0.0.1:0` | Public WebSocket listener (also serves non-WS `/healthz` and `/readyz` only; never `/metrics` or `/admin/*`). |
+| `--ops-bind <ADDR>` | disabled | Internal ops listener serving `/healthz`, `/readyz`, tenant-free Prometheus `/metrics`, and admin scope/document routes. |
+| `--ops-bearer-token-env <ENV>` | unset | Constant-time bearer token protecting `--ops-bind` `/metrics`. Fails closed with `403 {"error":"ops_disabled"}` when unset unless `--allow-unauthenticated-metrics` is explicitly passed. |
+| `--allow-unauthenticated-metrics` | off | **Dev-only opt-in.** Serves `/metrics` on `--ops-bind` without a bearer token and emits a startup `WARNING` on `stderr`. |
+| `--admin-token-env <ENV>` | unset | Required constant-time bearer token enabling `/admin/v1/scopes/{doc_hex}/{scope_hex}` and `/admin/v1/documents/{doc_hex}[/scopes]` on `--ops-bind` (fail-closed `403` when unset). |
 | `--multi-room` / `--max-rooms <N>` | off / `256` | On-demand `(document_id, scope_id)` rooms with idle eviction. |
 | `--provider` | `memory` | `memory`, `filesystem` (requires `--data-dir`), or `postgres` (requires `--database-url` or `ARCANINE_DATABASE_URL`). |
+| `--postgres-schema <SCHEMA>` | unqualified | Validated schema identifier (`^[a-z_][a-z0-9_]{0,62}$`, rejecting `pg_*` / `information_schema`); also reads `ARCA9_POSTGRES_SCHEMA`. |
 | `--postgres-tls` | `require` | `verify-full` (with `--postgres-ca-cert`), `require`, `prefer`, or `disable`. |
 | `--postgres-pool-size <N>` | `8` | Connection pool size for `--provider postgres`. |
 | `--blocking-permits <N>` | `64` | Shared semaphore bounding concurrent blocking commits/recoveries. |
+| `--room-lease-ttl-secs <SECS>` | `15` | Fenced room lease TTL (`arca_room_leases`, renewed every `ttl/3` via batched `UNNEST`; enabled by default on `--provider postgres`; opt out with `--no-room-leases`). |
+| `--shutdown-timeout-secs <SECS>` | `15` | Graceful `SIGTERM`/`SIGINT` drain deadline (exits `0` on clean drain, `1` on timeout). Set orchestrator `terminationGracePeriodSeconds` strictly higher. |
+| `--shutdown-flush-snapshots` | `false` | Optionally flush dirty room snapshots during graceful shutdown within the drain deadline. |
+| `--prune-changes-policy <POLICY>` | `never` | `never` (default) or `snapshot-age` with `--prune-changes-min-age-secs <SECS>` and `--prune-changes-retain-tail <ROWS>` (default `1024`). On-demand `prune-changes` also accepts `--chunk-size <N>` (default `1000`). |
+| `--snapshot-every <N>` / `--snapshot-keep <N\|all>` | `1024` / `2` | Background cadence snapshot interval (`1024` commits by default) and retained snapshot generations. |
+| `--seal-policy <triggered\|anytime>` | `triggered` | `ADR-0026` scope sealing policy. |
 | `--auth-clock-skew-secs <SECS>` | `30` | Allowed `exp`/`nbf` clock skew (max `3600`). |
+| `--allow-conflicting-definitions` | off | Opt-out from default fail-closed `DefinitionKeyConflict` refusal on operation `131` (`RegistryAppend`). Keep off in production unless conflict diagnostics are explicitly desired. |
+| `--allow-unattributed-embedded` | off | **Dev-only (NEVER for production).** Opt-out allowing ticketed embedded `ChangeBatch`/`ConditionalChangeBatch`/`ChangeGroupCommit` without `ChangeMetadata.principal_id` (emits a startup warning when auth is enabled). Spoofed `principal_id != ticket.sub` is ALWAYS refused regardless of this flag. |
 
-See [`docs/auth-room-tickets.md`](auth-room-tickets.md) for the complete JWT
-claims schema, keyring rotation workflow, and zero-dependency WebCrypto minting
-helpers.
+> **PRODUCTION SECURITY WARNING (Authentication & Ops Metrics):**
+> - **ALWAYS pass `--require-auth` together with a Room Ticket key source**
+>   (`--auth-keyring-file`, `--auth-ed25519-pubkey-env`, or
+>   `--auth-hs256-secret-env`) in production. When no key source is configured,
+>   authentication is disabled and **every connected peer is granted `structural`
+>   permissions** (the relay logs a startup `WARNING` on `stderr`).
+> - **ALWAYS set `--ops-bearer-token-env <ENV>` whenever `--ops-bind` is enabled
+>   in production.** Without it, `/metrics` fails closed (`403 {"error":"ops_disabled"}`)
+>   unless dev-only `--allow-unauthenticated-metrics` is explicitly passed.
+> - Keep `--allow-conflicting-definitions` off and **NEVER** enable dev-only
+>   `--allow-unattributed-embedded` in production.
+
+### Production operations & CLI subcommands (`ADR-0031`)
+
+- **Health probes & container `healthcheck`:** On `--bind`, `GET /healthz`
+  returns `200 {"status":"ok"}` (staying `200` while draining so orchestrators
+  do not `SIGKILL` early) and `GET /readyz` returns `503 {"status":"draining"}`
+  during shutdown or runs a single-flight coalesced `provider.health_check()`
+  (`1 s` TTL cache, `2 s` timeout). Run the built-in zero-dependency probe
+  directly:
+  ```bash
+  arca9-relay healthcheck --url http://127.0.0.1:8080/readyz
+  ```
+- The CLI admits up to 64 pending connections on `--bind`. A health probe on
+  that port shares admission with WebSocket handshakes and can wait in the
+  TCP backlog. For independent probes, enable `--ops-bind` on an internal
+  address and point the probe there. That listener admits up to 16 concurrent
+  handlers. Both listeners retry transient accept failures with capped backoff.
+  A terminal listener failure makes the relay unready and triggers a bounded
+  shutdown with a nonzero exit status.
+- **Graceful shutdown (`SIGTERM`/`SIGINT`):** Strictly bounded by
+  `--shutdown-timeout-secs` (exits `0` on clean drain, `1` on timeout, with
+  zero panics including on `--provider postgres`). Flips `/readyz` to `503` and
+  rejects new WS upgrades with `503 Retry-After: 1`, evicts idle rooms and
+  releases their leases, awaits in-flight durable commits, delivers protocol
+  `Close` + WS `1001` cleanly via TCP half-close (`FIN`) + bounded read drain
+  so pipelined backlog never triggers TCP `RST`, awaits tracked background
+  snapshots (and optional `--shutdown-flush-snapshots`), immediately releases
+  remaining `arca_room_leases` so a replacement relay can take over without
+  waiting for TTL expiry, and drops the provider cleanly outside the Tokio
+  runtime context.
+- **Fenced room ownership leases:** Enabled by default on `--provider postgres`
+  via `arca_room_leases` using PostgreSQL `now()` (100% Supavisor transaction
+  pooling safe, zero extra DB RTTs per write). Absorbs rolling-deploy handoffs
+  for up to `2 s` before returning transient `BlockingCapacityExhausted`. Scale
+  multi-pod fleets with sticky routing by `(document_id, scope_id)`.
+- **Administrative scope listing & purge (never a client wire frame):** Stop
+  minting Room Tickets for the deleted document or scope, then call the
+  `--ops-bind` admin endpoints with `Authorization: Bearer <admin-token>`
+  (fail-closed `403` when `--admin-token-env` is unset):
+  - `GET /admin/v1/documents/{doc_hex}/scopes` — returns sorted deduplicated
+    scopes (`{"document_id":"<32-hex>","scopes":["<32-hex>", ...]}`), unioning
+    durable provider scopes with any loaded in-memory rooms.
+  - `DELETE /admin/v1/documents/{doc_hex}[?mode=tombstone|hard-delete]` —
+    enumerates and purges every scope of the document across live rooms and
+    provider storage (`{"document_id":"...","purged_scopes":[...],"deleted_changes":N,"deleted_snapshots":M,"tombstoned":B}`).
+  - `DELETE /admin/v1/scopes/{doc_hex}/{scope_hex}[?mode=tombstone|hard-delete]` —
+    coordinates live-room eviction and atomic single-scope deletion.
+
+  Or run the offline CLI subcommands (`purge-scope` and `purge-document` refuse
+  active leases across all target scopes before deleting anything unless
+  `--force` is passed):
+  ```bash
+  arca9-relay list-scopes \
+    --provider postgres \
+    --postgres-schema arca9 \
+    --document-id <32-hex-doc-id>
+
+  arca9-relay purge-document \
+    --provider postgres \
+    --postgres-schema arca9 \
+    --document-id <32-hex-doc-id> \
+    --mode tombstone
+
+  arca9-relay purge-scope \
+    --provider postgres \
+    --postgres-schema arca9 \
+    --document-id <32-hex-doc-id> \
+    --scope-id <32-hex-scope-id> \
+    --mode tombstone
+  ```
+  Default `tombstone` mode records a zero-PII row in `arca_purged_scopes` so
+  in-flight tickets or restored devices fail closed with `Forbidden` without
+  affecting sealed successor scopes; use `hard-delete` only for tests or
+  explicit ID reuse.
+- **Snapshot-bounded `arca_changes` pruning:** Opt in via
+  `--prune-changes-policy snapshot-age --prune-changes-min-age-secs <SECS> --prune-changes-retain-tail 1024`
+  (ensure `--snapshot-every > 0` and `--snapshot-keep >= 2`), or run on-demand
+  pruning in configurable chunks (`--chunk-size`, default `1000` rows per batch):
+  ```bash
+  arca9-relay prune-changes \
+    --provider postgres \
+    --postgres-schema arca9 \
+    --document-id <32-hex-doc-id> \
+    --scope-id <32-hex-scope-id> \
+    --prune-changes-min-age-secs 86400 \
+    --prune-changes-retain-tail 1024 \
+    --chunk-size 1000
+  ```
+
+See [`adrs/0031-relay-and-provider-production-operations.md`](../adrs/0031-relay-and-provider-production-operations.md)
+for the complete operational contract and [`docs/auth-room-tickets.md`](auth-room-tickets.md)
+for the complete JWT claims schema, keyring rotation workflow, and
+zero-dependency WebCrypto minting helpers.
 
 ### Deploying via Docker (`deploy/Dockerfile.relay`)
 
 [`deploy/Dockerfile.relay`](../deploy/Dockerfile.relay) builds a minimal,
-non-root (`USER arca9`) multi-stage image optimized for Linux ARM64:
+non-root (`USER arca9`) multi-stage image optimized for Linux ARM64 with a
+built-in `HEALTHCHECK` running `/usr/local/bin/arca9-relay healthcheck --url http://127.0.0.1:8080/readyz`
+(no `curl` or `wget` installed in the slim runtime image):
 
 ```bash
 # Portable Linux ARM64 (default: `-C target-feature=+outline-atomics` + runtime ARMv8 SHA-256)
 docker build --platform linux/arm64 \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.3 .
+  -t arca9-relay:0.1.0-alpha.8 .
 
 # Controlled cloud fleet example (AWS Graviton3):
 docker build --platform linux/arm64 \
   --build-arg RUSTFLAGS="-C target-cpu=neoverse-v1" \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.3-graviton3 .
+  -t arca9-relay:0.1.0-alpha.8-graviton3 .
 
-# Run with PostgreSQL + mounted keyring:
-docker run --rm -p 8080:8080 \
+# Run with PostgreSQL, dedicated schema, ops listener, and mounted keyring:
+docker run --rm -p 8080:8080 -p 127.0.0.1:9090:9090 \
   -e ARCANINE_DATABASE_URL="$ARCANINE_DATABASE_URL" \
+  -e ARCA9_OPS_TOKEN="$ARCA9_OPS_TOKEN" \
+  -e ARCA9_ADMIN_TOKEN="$ARCA9_ADMIN_TOKEN" \
   -v /etc/arca9/room-ticket-keyring.json:/etc/arca9/keyring.json:ro \
-  arca9-relay:0.1.0-alpha.3 \
+  arca9-relay:0.1.0-alpha.8 \
   --bind 0.0.0.0:8080 \
+  --ops-bind 0.0.0.0:9090 \
+  --ops-bearer-token-env ARCA9_OPS_TOKEN \
+  --admin-token-env ARCA9_ADMIN_TOKEN \
   --multi-room \
   --provider postgres \
+  --postgres-schema arca9 \
   --postgres-tls require \
   --postgres-pool-size 32 \
   --blocking-permits 64 \
+  --room-lease-ttl-secs 15 \
+  --shutdown-timeout-secs 15 \
   --require-auth \
   --auth-keyring-file /etc/arca9/keyring.json
 ```
@@ -533,6 +694,64 @@ export function ThinTailwindDocumentView({
   );
 }
 ```
+
+### Command guard, read-only blocks, duplicate and undo checkpoint
+
+Wrap any `ArcaBlockDataSource` in a host policy so that every destructive or structural command is consulted before it
+reaches the runtime, wherever it starts (keystrokes, toolbar buttons, controller helpers, direct calls):
+
+```tsx
+import { useMemo } from "react";
+import {
+  ArcaDocumentView,
+  createArcaEmbeddedBlockDataSource,
+  createArcaGuardedBlockDataSource,
+  type ArcaBlockCommandIntent,
+} from "@arca9/react/blocks";
+
+const lockedSections = new Set<string>(); // block ids of sections people must not delete, move, convert or duplicate
+const readOnlyBlocks = new Set<string>();
+
+function GuardedEditor({ store }: { store: Parameters<typeof createArcaEmbeddedBlockDataSource>[0] }) {
+  const dataSource = useMemo(
+    () =>
+      createArcaGuardedBlockDataSource(createArcaEmbeddedBlockDataSource(store), {
+        canExecute: (intent: ArcaBlockCommandIntent) =>
+          !(
+            ["delete", "move", "convert", "duplicate"].includes(intent.kind) &&
+            intent.blockId !== null &&
+            lockedSections.has(intent.blockId)
+          ),
+        isBlockReadOnly: (blockId) => readOnlyBlocks.has(blockId),
+      }),
+    [store],
+  );
+  return (
+    <ArcaDocumentView
+      dataSource={dataSource}
+      isEditable
+      actions={{ onCommandRefused: (intent) => console.info("refused", intent.kind) }}
+    />
+  );
+}
+```
+
+- A refused command rejects with `ArcaBlockCommandRefusedError` (`code: "CommandRefused"`, `intent`). The editor swallows it
+  (it never reaches `actions.onError`) and tells `actions.onCommandRefused(intent)`. `actions.onBeforeBlockDelete` keeps working;
+  with a guard both are consulted.
+- `policy.isBlockReadOnly(blockId)` refuses `editText`, `setField`, `split`, `merge`, `convert`, `indent` and `delete` of that
+  block and renders it non-editable (no inheritance to children). `policy.subscribe(listener)` lets the host change locks at runtime.
+- Backspace never deletes the sole child of a slot. A slot emptied by other means is filled by the host through
+  `context.renderSlot(name, { emptyFallback })` in its block renderer.
+- `dataSource.duplicateBlock?.(blockId)` copies the attached subtree right after the block (one transaction on an embedded
+  source, one undo group on a thin source). A block that owns more than one text is refused with `{ code: "Structural" }`.
+- `const checkpoint = dataSource.createUndoCheckpoint?.()` and `await dataSource.undoToCheckpoint?.(checkpoint)` undo every local
+  change made since the checkpoint and keep what other replicas wrote. The runtime does not expose its undo depth, so an
+  embedded or thin source only accepts a checkpoint while the session undo stack is empty (right after the document is loaded);
+  otherwise `createUndoCheckpoint()` throws `ArcaUndoCheckpointInvalidError` (`reason: "floor-not-empty"`). A session
+  replacement or a lost connection invalidates the checkpoint (`reason: "stale-epoch"`). The runtime keeps at most the newest
+  1000 undo entries; if more than 1000 entries were recorded since the checkpoint, the oldest local changes remain applied and
+  `undoToCheckpoint` cannot detect it. Re-create the checkpoint (for example after saving and reloading the replica) in long sessions.
 
 ### Launch `Arca-9 Web Utility`
 

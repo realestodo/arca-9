@@ -357,7 +357,7 @@ describe("RBL3 Arca9WebUtility HTTP Server & Security", () => {
     }
   });
 
-  test("browser ESM files (seed_document.mjs and app.mjs) have zero node:* imports and zero external CDN URLs", () => {
+  test("browser ESM files (seed_document.mjs and app.mjs) have zero node:* imports, zero external CDN URLs, and debounce ConvergencePill stateHashHex outside render", () => {
     for (const rel of ["./seed_document.mjs", "./app.mjs"]) {
       const src = readFileSync(new URL(rel, import.meta.url), "utf8");
       assert.doesNotMatch(src, /["']node:/, `${rel} must contain zero node:* imports`);
@@ -367,6 +367,38 @@ describe("RBL3 Arca9WebUtility HTTP Server & Security", () => {
         `${rel} must contain zero external CDN links`,
       );
     }
+
+    const appSrc = readFileSync(new URL("./app.mjs", import.meta.url), "utf8");
+    const pillStart = appSrc.indexOf("function ConvergencePill(");
+    const pillEnd = appSrc.indexOf("function HistoryControls(");
+    assert.ok(pillStart >= 0 && pillEnd > pillStart, "ConvergencePill must exist in app.mjs");
+    const pillBody = appSrc.slice(pillStart, pillEnd);
+    const effectIdx = pillBody.indexOf("useEffect(");
+    const returnIdx = pillBody.indexOf("return createElement(");
+    assert.ok(effectIdx >= 0 && returnIdx > effectIdx, "ConvergencePill must compute hashes in useEffect");
+    assert.doesNotMatch(
+      pillBody.slice(0, effectIdx),
+      /\.stateHashHex\s*\(/,
+      "ConvergencePill must not call stateHashHex() synchronously before useEffect during render",
+    );
+    assert.doesNotMatch(
+      pillBody.slice(returnIdx),
+      /\.stateHashHex\s*\(/,
+      "ConvergencePill must not call stateHashHex() synchronously inside JSX render",
+    );
+    assert.match(
+      pillBody,
+      /setTimeout\s*\(/,
+      "ConvergencePill must debounce convergence hashing after typing pauses",
+    );
+    assert.match(
+      pillBody,
+      /clearTimeout\s*\(/,
+      "ConvergencePill must clean up pending debounce timers",
+    );
+    // window.__ARCA_DEMO__ keeps synchronous on-demand getStateHashes() and isConverged()
+    assert.match(appSrc, /getStateHashes\s*\(\)\s*\{[\s\S]*?storeA\.stateHashHex\(\)[\s\S]*?storeB\.stateHashHex\(\)/);
+    assert.match(appSrc, /isConverged\s*\(\)\s*\{[\s\S]*?storeA\.stateHashHex\(\)\s*===\s*runtime\.storeB\.stateHashHex\(\)/);
   });
 
   test("M6 & M7: blocks symlink escape outside allowed dist roots and serves local /assets/architecture-diagram.svg without dead external media URLs", async () => {
@@ -461,9 +493,14 @@ describe("RBL3 Live Two-Replica WASM Convergence & <ArcaDocumentView /> E2E", ()
       sync.flush();
 
       // 1. Assert exact convergence and full 24 official + 2 custom 131 catalog coverage
+      const expectStateHashHex = (hash, label) => {
+        assert.equal(typeof hash, "string", `${label} stateHashHex must be a string`);
+        assert.match(hash, /^[0-9a-f]{64}$/, `${label} stateHashHex must be a 64-char hex digest`);
+        return hash;
+      };
       assert.equal(
-        storeA.getSnapshot().stateHashHex,
-        storeB.getSnapshot().stateHashHex,
+        expectStateHashHex(storeA.stateHashHex(), "Replica A (seeded)"),
+        expectStateHashHex(storeB.stateHashHex(), "Replica B (seeded)"),
         "Replica A and Replica B must converge to identical stateHashHex after seeding",
       );
 
@@ -635,7 +672,10 @@ describe("RBL3 Live Two-Replica WASM Convergence & <ArcaDocumentView /> E2E", ()
       assert.ok(mergedCell, "Document table must render merged 2x2 header cell");
 
       // 3. Local-only core.details toggle: 0 CRDT mutations & isolated per replica
-      const hashBeforeDetails = storeA.getSnapshot().stateHashHex;
+      const hashBeforeDetails = expectStateHashHex(
+        storeA.stateHashHex(),
+        "Replica A (before details toggle)",
+      );
       const detailsA = mountA.container.querySelector(
         `[data-arca-block-id="${seeded.ids.detailsId}"]`,
       );
@@ -652,12 +692,12 @@ describe("RBL3 Live Two-Replica WASM Convergence & <ArcaDocumentView /> E2E", ()
       assert.equal(detailsA.getAttribute("data-arca-details-open"), "false");
       assert.equal(detailsB.getAttribute("data-arca-details-open"), "false");
       assert.equal(
-        storeA.getSnapshot().stateHashHex,
+        expectStateHashHex(storeA.stateHashHex(), "Replica A (after details toggle)"),
         hashBeforeDetails,
         "Toggling core.details must emit 0 CRDT mutations",
       );
       assert.equal(
-        storeB.getSnapshot().stateHashHex,
+        expectStateHashHex(storeB.stateHashHex(), "Replica B (after details toggle)"),
         hashBeforeDetails,
         "Replica B hash must remain identical after local-only details toggle",
       );
@@ -669,8 +709,8 @@ describe("RBL3 Live Two-Replica WASM Convergence & <ArcaDocumentView /> E2E", ()
         storeA.insertText(seeded.ids.editableParagraphTextId, currentLen, editMarker);
       });
       assert.equal(
-        storeA.getSnapshot().stateHashHex,
-        storeB.getSnapshot().stateHashHex,
+        expectStateHashHex(storeA.stateHashHex(), "Replica A (after text edit)"),
+        expectStateHashHex(storeB.stateHashHex(), "Replica B (after text edit)"),
         "Replica B must converge to identical stateHashHex after text edit on Replica A",
       );
       assert.ok(
@@ -693,8 +733,8 @@ describe("RBL3 Live Two-Replica WASM Convergence & <ArcaDocumentView /> E2E", ()
         taskCheckboxA.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       });
       assert.equal(
-        storeA.getSnapshot().stateHashHex,
-        storeB.getSnapshot().stateHashHex,
+        expectStateHashHex(storeA.stateHashHex(), "Replica A (after task toggle)"),
+        expectStateHashHex(storeB.stateHashHex(), "Replica B (after task toggle)"),
         "Replica B must converge to identical stateHashHex after task checkbox toggle",
       );
       assert.equal(taskElA.getAttribute("data-arca-task-checked"), "true");

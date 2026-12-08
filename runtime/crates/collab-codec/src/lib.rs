@@ -113,6 +113,25 @@ impl DecodeLimits {
         }
     }
 
+    /// Decode profile for `VersionSummary` sync frames (ADR-0029 Q(a)): raises the
+    /// `max_array_entries` ceiling from `16,384` to `262,144` and `max_total_values` to
+    /// `1,048,576` while tightening `max_depth` to `16` so scopes with more than `16,384`
+    /// distinct actors never break embedded catch-up, while leaving [`DecodeLimits::frame`] and
+    /// [`DecodeLimits::change`] unchanged for all other frames.
+    pub const fn version_summary(max_cbor_bytes: usize) -> Self {
+        let max_input_bytes = min_usize(max_cbor_bytes, 64 * MIB);
+        Self {
+            max_input_bytes,
+            max_depth: 16,
+            max_total_values: 1_048_576,
+            max_array_entries: 262_144,
+            max_map_entries: 16_384,
+            max_byte_string_bytes: max_input_bytes,
+            max_text_string_bytes: max_input_bytes,
+            max_total_payload_bytes: max_input_bytes,
+        }
+    }
+
     /// Both the canonical-state profile (`snapshot`) and the outer wrapper
     /// profile (`snapshot_wrapper`) share the same limits (ADR-0025): byte
     /// strings are bounded by the total input limit (`64 MiB` maximum) so
@@ -2053,6 +2072,56 @@ mod tests {
                 (out_of_range, CborValue::Null),
             ])),
             Err(CodecError::IntegerOutOfRange)
+        );
+    }
+
+    #[test]
+    fn version_summary_limits_accept_20000_actors_while_frame_limits_stay_unchanged() {
+        let actor_count = 20_000usize;
+        let mut actor_max = Vec::with_capacity(actor_count);
+        for i in 0..actor_count {
+            let mut id = [0u8; 16];
+            id[8..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            actor_max.push(CborValue::Array(vec![
+                CborValue::Bytes(id.to_vec()),
+                CborValue::Int(i128::from((i as u64) + 1)),
+            ]));
+        }
+        // Shape matching sync-protocol-frame VersionSummary payload: [heads, actor_max].
+        let summary = CborValue::Array(vec![
+            CborValue::Array(vec![CborValue::Bytes(vec![7u8; 32])]),
+            CborValue::Array(actor_max),
+        ]);
+        let bytes = encode(&summary).unwrap();
+
+        // DecodeLimits::frame stays strictly at 16,384 array entries (preserving limit goldens).
+        assert_eq!(
+            decode_canonical_with_limits(&bytes, DecodeLimits::frame(8 * MIB)),
+            Err(CodecError::LimitExceeded {
+                limit: DecodeLimit::ArrayEntries,
+                actual: actor_count,
+                maximum: 16_384,
+            })
+        );
+
+        // DecodeLimits::version_summary admits 20,000 actors cleanly.
+        let decoded =
+            decode_canonical_with_limits(&bytes, DecodeLimits::version_summary(8 * MIB)).unwrap();
+        assert_eq!(decoded, summary);
+
+        // Nesting depth stays tightened to 16.
+        let mut deep = CborValue::Null;
+        for _ in 0..17 {
+            deep = CborValue::Array(vec![deep]);
+        }
+        let deep_bytes = encode(&deep).unwrap();
+        assert_eq!(
+            decode_canonical_with_limits(&deep_bytes, DecodeLimits::version_summary(MIB)),
+            Err(CodecError::LimitExceeded {
+                limit: DecodeLimit::NestingDepth,
+                actual: 17,
+                maximum: 16,
+            })
         );
     }
 

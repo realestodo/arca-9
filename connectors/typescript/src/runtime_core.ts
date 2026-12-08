@@ -74,6 +74,7 @@ import {
   appendCommentStep,
   attachToScopeRootStep,
   blockNeighbors,
+  computeSubtreeViewHashHex,
   createChartViewStep,
   createDatasetStep,
   createHeadingStep,
@@ -82,6 +83,7 @@ import {
   dateValue,
   decodeCreatedIdentities,
   decodeRegistryKeys,
+  encodeHostConditionalTransaction,
   encodeHostStep,
   extractSnapshotMetadata,
   footnoteReferenceValue,
@@ -91,37 +93,61 @@ import {
   resolveDefinition,
   setCommentStatusStep,
   setDatasetCellStep,
+  setScopePolicyStep,
   type CommentStatus,
   type CreatedIdentity,
+  type HostPrecondition,
+  type HostStepCommand,
   type InlineKind,
   type PinnedDefinitionKey,
   type PlacementTarget,
   type RegistryKey,
+  type ScopePolicyV1Input,
 } from "./host_command";
 import {
+  decodeBudgetReportView,
   decodeCommentIds,
   decodeCommentView,
   decodeComponentChildren,
   decodeComponentView,
+  decodeDocumentView,
   decodeEffectiveRegistryView,
+  decodePlacementDiagnosticsView,
+  decodeReadBatchView,
   decodeReferenceResolutionView,
   decodeRootTexts,
+  decodeScopePolicyView,
+  decodeSubtreeView,
   decodeTextView,
+  encodeDocumentReadQuery,
+  encodePlacementDiagnosticsQuery,
+  encodeReadBatchQuery,
   encodeReadQuery,
+  encodeSubtreeReadQuery,
+  type BudgetReportView,
   type CommentView,
   type ComponentView,
+  type DocumentReadOptions,
+  type DocumentView,
   type EffectiveRegistryEntryView,
+  type PlacementDiagnosticView,
+  type ReadQuerySingle,
   type ReferenceResolutionState,
   type ReferenceResolutionView,
+  type ScopePolicyState,
+  type SubtreeReadOptions,
+  type SubtreeView,
   type TextView,
 } from "./read_surface";
 import {
   decodeDocumentSeal,
   decodePredecessorLink,
+  decodeSuccessorIdMap,
   decodeSuccessorReapplyPlan,
   encodeSuccessorReapplyPlan,
   type ArcaDocumentSeal,
   type ArcaPredecessorLink,
+  type ArcaSuccessorIdMap,
   type ArcaSuccessorReapplyPlan,
 } from "./reapply_plan";
 
@@ -129,7 +155,84 @@ export interface SeededSuccessorRuntimeResult {
   readonly predecessor: ArcaPredecessorLink;
   readonly seedActorIdHex: string;
   readonly seedChanges: readonly Uint8Array[];
+  readonly successorIdMapCbor: Uint8Array;
+  readonly successorIdMap: ArcaSuccessorIdMap;
   readonly runtime: ArcaRuntime;
+}
+
+export interface BudgetUsageSnapshot {
+  readonly liveComponents: number;
+  readonly tombstonedComponents: number;
+  readonly definitions: number;
+  readonly valuesUpper: bigint;
+  readonly bytesUpper: bigint;
+}
+
+export interface BudgetMetricSnapshot {
+  readonly kind: string;
+  readonly used: bigint;
+  readonly limit: bigint;
+  readonly exact: boolean;
+  readonly basisPoints: number;
+  readonly warning: string | null;
+  readonly tier: number;
+}
+
+export interface BudgetReportSnapshot {
+  readonly metrics: readonly BudgetMetricSnapshot[];
+  readonly warnings: readonly BudgetMetricSnapshot[];
+  readonly hasWarnings: boolean;
+  readonly hasCritical: boolean;
+  /** True iff every reported metric reflects an exact full walk (`exactBudgetReport()` / `checkedBudgetReport({ exact: true })`). */
+  readonly exact: boolean;
+}
+
+export interface UndoToMarkResult {
+  readonly markId: bigint;
+  readonly undoDepth: number;
+  readonly redoDepth: number;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly changeIdsHex: readonly string[];
+  readonly outboundChanges: readonly Uint8Array[];
+  readonly stateHashHex: string;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+}
+
+export interface DeferredUndoToMarkResult {
+  readonly markId: bigint;
+  readonly undoDepth: number;
+  readonly redoDepth: number;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly changeIdsHex: readonly string[];
+  readonly outboundChanges: readonly Uint8Array[];
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+}
+
+export interface ChunkedCommitResult {
+  readonly groupIdHex: string;
+  readonly changeIdsHex: readonly string[];
+  readonly outboundChanges: readonly Uint8Array[];
+  readonly stateHashHex: string;
+  readonly patchFormatVersion: number;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+  readonly createdBytes: Uint8Array;
+  readonly created: readonly CreatedIdentity[];
+}
+
+export interface DeferredChunkedCommitResult {
+  readonly groupIdHex: string;
+  readonly changeIdsHex: readonly string[];
+  readonly outboundChanges: readonly Uint8Array[];
+  readonly patchFormatVersion: number;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+  readonly createdBytes: Uint8Array;
+  readonly created: readonly CreatedIdentity[];
 }
 
 export interface CommitResult {
@@ -149,6 +252,26 @@ export interface ApplyResult {
   readonly acceptedChanges: number;
   readonly pendingChanges: number;
   readonly stateHashHex: string;
+  readonly patchFormatVersion: number;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+}
+
+export interface DeferredCommitResult {
+  readonly changeIdHex: string;
+  readonly outboundChange: Uint8Array;
+  readonly patchFormatVersion: number;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+  /** The canonical `created-identities` list of the change (wire-protocol.cddl). */
+  readonly createdBytes: Uint8Array;
+  /** The identities that the change created, in creation order. */
+  readonly created: readonly CreatedIdentity[];
+}
+
+export interface DeferredApplyResult {
+  readonly acceptedChanges: number;
+  readonly pendingChanges: number;
   readonly patchFormatVersion: number;
   readonly patchesBytes: Uint8Array;
   readonly patches: readonly Patch[];
@@ -207,6 +330,18 @@ export interface ProjectedCommitResult {
 
 export interface ProjectedApplyResult {
   readonly apply: ApplyResult;
+  readonly patchBatchBytes: Uint8Array;
+  readonly patchBatch: ProjectionPatchBatch;
+}
+
+export interface ProjectedDeferredCommitResult {
+  readonly commit: DeferredCommitResult;
+  readonly patchBatchBytes: Uint8Array;
+  readonly patchBatch: ProjectionPatchBatch;
+}
+
+export interface ProjectedDeferredApplyResult {
+  readonly apply: DeferredApplyResult;
   readonly patchBatchBytes: Uint8Array;
   readonly patchBatch: ProjectionPatchBatch;
 }
@@ -425,11 +560,14 @@ export interface WasmCommitResultHandle {
   readonly stateHashHex: string;
   readonly patchFormatVersion: number;
   readonly patchCount: number;
+  readonly createdCount?: number;
   outboundChange(): Uint8Array;
   patchesBytes(): Uint8Array;
   patchAt(index: number): WasmPatchHandle | undefined;
   /** The canonical `created-identities` list, which `decodeCreatedIdentities` reads. */
   createdBytes(): Uint8Array;
+  createdKindAt?(index: number): number | undefined;
+  createdIdHexAt?(index: number): string | undefined;
   free(): void;
 }
 
@@ -444,13 +582,40 @@ export interface WasmApplyResultHandle {
   free(): void;
 }
 
-export interface WasmCommandResultHandle {
+export interface WasmDeferredCommitResultHandle {
+  readonly changeIdHex: string;
+  readonly patchFormatVersion: number;
+  readonly patchCount: number;
+  readonly createdCount?: number;
+  outboundChange(): Uint8Array;
+  patchesBytes(): Uint8Array;
+  patchAt(index: number): WasmPatchHandle | undefined;
+  createdBytes(): Uint8Array;
+  createdKindAt?(index: number): number | undefined;
+  createdIdHexAt?(index: number): string | undefined;
+  free(): void;
+}
+
+export interface WasmDeferredApplyResultHandle {
+  readonly acceptedChanges: number;
+  readonly pendingChanges: number;
   readonly patchFormatVersion: number;
   readonly patchCount: number;
   patchesBytes(): Uint8Array;
   patchAt(index: number): WasmPatchHandle | undefined;
+  free(): void;
+}
+
+export interface WasmCommandResultHandle {
+  readonly patchFormatVersion: number;
+  readonly patchCount: number;
+  readonly createdCount?: number;
+  patchesBytes(): Uint8Array;
+  patchAt(index: number): WasmPatchHandle | undefined;
   /** The canonical `created-identities` list, which `decodeCreatedIdentities` reads. */
   createdBytes(): Uint8Array;
+  createdKindAt?(index: number): number | undefined;
+  createdIdHexAt?(index: number): string | undefined;
   free(): void;
 }
 
@@ -561,12 +726,140 @@ export interface WasmChartProjectionHandle {
   free(): void;
 }
 
+export interface WasmBudgetUsageHandle {
+  readonly liveComponents: number;
+  readonly tombstonedComponents: number;
+  readonly definitions: number;
+  readonly valuesUpper: bigint;
+  readonly bytesUpper: bigint;
+  free(): void;
+}
+
+export interface WasmBudgetMetricHandle {
+  readonly kind: string;
+  readonly used: bigint;
+  readonly limit: bigint;
+  readonly exact: boolean;
+  readonly basisPoints: number;
+  readonly warning: string | undefined;
+  readonly tier: number;
+  free(): void;
+}
+
+export interface WasmBudgetReportHandle {
+  readonly metricCount: number;
+  readonly warningCount: number;
+  readonly hasWarnings: boolean;
+  readonly hasCritical: boolean;
+  metricAt(index: number): WasmBudgetMetricHandle | undefined;
+  warningAt(index: number): WasmBudgetMetricHandle | undefined;
+  free(): void;
+}
+
+export interface WasmUndoToMarkResultHandle {
+  readonly markId: bigint;
+  readonly undoDepth: number;
+  readonly redoDepth: number;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly changeCount: number;
+  readonly patchCount: number;
+  readonly stateHashHex: string;
+  changeIdHexAt(index: number): string | undefined;
+  outboundChangeAt(index: number): Uint8Array | undefined;
+  patchesBytes(): Uint8Array;
+  patchAt(index: number): WasmPatchHandle | undefined;
+  free(): void;
+}
+
+export interface WasmDeferredUndoToMarkResultHandle {
+  readonly markId: bigint;
+  readonly undoDepth: number;
+  readonly redoDepth: number;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly changeCount: number;
+  readonly patchCount: number;
+  changeIdHexAt(index: number): string | undefined;
+  outboundChangeAt(index: number): Uint8Array | undefined;
+  patchesBytes(): Uint8Array;
+  patchAt(index: number): WasmPatchHandle | undefined;
+  free(): void;
+}
+
+export interface WasmChunkedCommitResultHandle {
+  readonly groupIdHex: string;
+  readonly changeCount: number;
+  readonly stateHashHex: string;
+  readonly patchFormatVersion: number;
+  readonly patchCount: number;
+  readonly createdCount: number;
+  changeIdHexAt(index: number): string | undefined;
+  outboundChangeAt(index: number): Uint8Array | undefined;
+  patchesBytes(): Uint8Array;
+  patchAt(index: number): WasmPatchHandle | undefined;
+  createdBytes(): Uint8Array;
+  createdKindAt?(index: number): number | undefined;
+  createdIdHexAt?(index: number): string | undefined;
+  free(): void;
+}
+
+export interface WasmDeferredChunkedCommitResultHandle {
+  readonly groupIdHex: string;
+  readonly changeCount: number;
+  readonly patchFormatVersion: number;
+  readonly patchCount: number;
+  readonly createdCount: number;
+  changeIdHexAt(index: number): string | undefined;
+  outboundChangeAt(index: number): Uint8Array | undefined;
+  patchesBytes(): Uint8Array;
+  patchAt(index: number): WasmPatchHandle | undefined;
+  createdBytes(): Uint8Array;
+  createdKindAt?(index: number): number | undefined;
+  createdIdHexAt?(index: number): string | undefined;
+  free(): void;
+}
+
+export interface WasmPlacementDiagnosticHandle {
+  readonly componentIdHex: string;
+  readonly reason: string;
+  readonly reasonCode: number;
+  readonly targetKind: string | undefined;
+  readonly targetParentHex: string | undefined;
+  readonly targetSlot: string | undefined;
+  readonly actorIdHex: string;
+  readonly actorSequence: bigint;
+  readonly opIndex: number;
+  free(): void;
+}
+
+export interface WasmPlacementDiagnosticsHandle {
+  readonly count: number;
+  at(index: number): WasmPlacementDiagnosticHandle | undefined;
+  cborBytes(): Uint8Array;
+  free(): void;
+}
+
+export interface WasmSuccessorIdMapHandle {
+  readonly componentCount: number;
+  readonly textCount: number;
+  readonly commentCount: number;
+  readonly seedTextRunTextCount: number;
+  cborBytes(): Uint8Array;
+  mapComponentId(oldIdHex: string): string | undefined;
+  mapTextId(oldIdHex: string): string | undefined;
+  mapCommentId(oldIdHex: string): string | undefined;
+  free(): void;
+}
+
 export interface WasmSeededSuccessorHandle {
   runtime(): WasmRuntimeHandle;
   readonly seedActorIdHex: string;
   readonly seedChangeCount: number;
   seedChangeAt(index: number): Uint8Array | undefined;
   predecessorBytes(): Uint8Array;
+  successorIdMapCbor?(): Uint8Array;
+  successorIdMap?(): WasmSuccessorIdMapHandle;
   free(): void;
 }
 
@@ -597,6 +890,18 @@ export interface WasmProjectedCommitResultHandle {
 
 export interface WasmProjectedApplyResultHandle {
   apply(): WasmApplyResultHandle;
+  patchBatchBytes(): Uint8Array;
+  free(): void;
+}
+
+export interface WasmProjectedDeferredCommitResultHandle {
+  commit(): WasmDeferredCommitResultHandle;
+  patchBatchBytes(): Uint8Array;
+  free(): void;
+}
+
+export interface WasmProjectedDeferredApplyResultHandle {
+  apply(): WasmDeferredApplyResultHandle;
   patchBatchBytes(): Uint8Array;
   free(): void;
 }
@@ -688,21 +993,57 @@ export interface WasmRuntimeHandle {
   beginTransaction(undoable: boolean): bigint;
   executeCommand(txHandle: bigint, command: WasmCommandHandle): WasmCommandResultHandle;
   commitTransaction(txHandle: bigint): WasmCommitResultHandle;
+  commitTransactionDeferredHash?(txHandle: bigint): WasmDeferredCommitResultHandle;
+  commitTransactionChunked?(txHandle: bigint): WasmChunkedCommitResultHandle;
+  commitTransactionChunkedDeferredHash?(txHandle: bigint): WasmDeferredChunkedCommitResultHandle;
   abortTransaction(txHandle: bigint): void;
   transact(undoable: boolean, batch: WasmCommandBatchHandle): WasmCommitResultHandle;
+  transactDeferredHash?(undoable: boolean, batch: WasmCommandBatchHandle): WasmDeferredCommitResultHandle;
   transactHostCommand(undoable: boolean, command: Uint8Array): WasmCommitResultHandle;
+  transactHostCommandDeferredHash?(undoable: boolean, command: Uint8Array): WasmDeferredCommitResultHandle;
+  transactHostCommandChunked?(undoable: boolean, command: Uint8Array): WasmChunkedCommitResultHandle;
+  transactHostCommandChunkedDeferredHash?(undoable: boolean, command: Uint8Array): WasmDeferredChunkedCommitResultHandle;
   executeHostCommand(txHandle: bigint, command: Uint8Array): WasmCommandResultHandle;
+  tombstoneSubtree?(componentIdHex: string, undoable: boolean): WasmCommitResultHandle;
+  tombstoneSubtreeDeferredHash?(componentIdHex: string, undoable: boolean): WasmDeferredCommitResultHandle;
+  tombstoneSubtreeChunked?(componentIdHex: string, undoable: boolean): WasmChunkedCommitResultHandle;
+  tombstoneSubtreeChunkedDeferredHash?(componentIdHex: string, undoable: boolean): WasmDeferredChunkedCommitResultHandle;
+  budgetUsage?(): WasmBudgetUsageHandle;
+  budgetReport?(): WasmBudgetReportHandle;
+  checkedBudgetReport?(): WasmBudgetReportHandle;
+  exactBudgetReport?(): WasmBudgetReportHandle;
+  budgetReportCbor?(): Uint8Array;
+  placementDiagnostics?(): WasmPlacementDiagnosticsHandle;
+  lastErrorMessage?(): string | undefined;
+  setAuthoringPrivileges(structural: boolean): void;
+  hasStructuralPrivilege(): boolean;
+  setPrincipalId?(principalId: string | null): void;
+  principalId?(): string | undefined;
+  setOrigin?(origin: string | null): void;
+  origin?(): string | undefined;
+  setActingFor?(actingFor: string | null): void;
+  actingFor?(): string | undefined;
   stateProfiles(): string[];
   registryKeys(): Uint8Array;
   read(query: Uint8Array): Uint8Array;
   undoChange(targetChangeIdHex: string): WasmCommitResultHandle;
+  undoChangeDeferredHash?(targetChangeIdHex: string): WasmDeferredCommitResultHandle;
   canUndo(): boolean;
   canRedo(): boolean;
+  undoDepth?(): number;
+  redoDepth?(): number;
+  undoMark?(): bigint;
+  undoToMark?(markId: bigint): WasmUndoToMarkResultHandle;
+  undoToMarkDeferredHash?(markId: bigint): WasmDeferredUndoToMarkResultHandle;
   closeUndoGroup(): void;
   undo(): WasmCommitResultHandle | undefined;
+  undoDeferredHash?(): WasmDeferredCommitResultHandle | undefined;
   redo(): WasmCommitResultHandle | undefined;
+  redoDeferredHash?(): WasmDeferredCommitResultHandle | undefined;
   applyChange(changeBytes: Uint8Array): WasmApplyResultHandle;
+  applyChangeDeferredHash?(changeBytes: Uint8Array): WasmDeferredApplyResultHandle;
   applyChanges?(changesCbor: Uint8Array): WasmApplyResultHandle;
+  applyChangesDeferredHash?(changesCbor: Uint8Array): WasmDeferredApplyResultHandle;
   projectionCursor?(): WasmProjectionCursorHandle;
   projectionSnapshot?(): WasmProjectionSnapshotHandle;
   transactProjectedHostCommand?(
@@ -711,7 +1052,14 @@ export interface WasmRuntimeHandle {
     undoable: boolean,
     commandCbor: Uint8Array,
   ): WasmProjectedCommitResultHandle;
+  transactProjectedHostCommandDeferredHash?(
+    expectedInstanceIdHex: string,
+    expectedRevision: bigint,
+    undoable: boolean,
+    commandCbor: Uint8Array,
+  ): WasmProjectedDeferredCommitResultHandle;
   applyChangesProjected?(changesCbor: Uint8Array): WasmProjectedApplyResultHandle;
+  applyChangesProjectedDeferredHash?(changesCbor: Uint8Array): WasmProjectedDeferredApplyResultHandle;
   snapshot(): WasmSnapshotArtifactHandle;
   stateHashHex(): string;
   officialRegistrySha256Hex(): string;
@@ -790,6 +1138,9 @@ export interface WasmRuntimeBindings {
     currentRevision: bigint,
     patchBatchCbor: Uint8Array,
   ) => WasmPatchBatchValidationHandle;
+  readonly decodeSuccessorIdMap?: (
+    cborBytes: Uint8Array,
+  ) => WasmSuccessorIdMapHandle;
   readonly seedAgentEntropy?: (high: bigint, low: bigint) => void;
 }
 
@@ -1099,6 +1450,27 @@ export class ArcaRuntime {
     });
   }
 
+  /**
+   * Decodes and validates canonical `successor-id-map-v1` CBOR bytes (`ADR-0029` Addition A),
+   * running through the active WASM `decodeSuccessorIdMap` validator when exported.
+   */
+  static decodeSuccessorIdMap(
+    cborBytes: Uint8Array,
+    bindings?: WasmRuntimeBindings,
+  ): ArcaSuccessorIdMap {
+    const resolved = bindings ?? defaultBindings;
+    if (resolved && typeof resolved.decodeSuccessorIdMap === "function") {
+      if (!verifiedBindings.has(resolved)) {
+        resolveBindings(resolved);
+      }
+      invokeWasm(() => {
+        const handle = resolved.decodeSuccessorIdMap!(cborBytes);
+        handle.free();
+      });
+    }
+    return decodeSuccessorIdMap(cborBytes);
+  }
+
   static create(ids: RuntimeIds, bindings?: WasmRuntimeBindings): ArcaRuntime {
     const resolved = resolveBindings(bindings);
     const { ArcaRuntime: RuntimeClass } = resolved;
@@ -1169,7 +1541,65 @@ export class ArcaRuntime {
 
   restoreFromSnapshot(snapshot: Uint8Array): ArcaRuntime {
     this.ensureActive();
-    return ArcaRuntime.fromSnapshot(snapshot, this.actorIdHex, this.bindings);
+    const structural = this.hasStructuralPrivilege();
+    const principal = this.principalId();
+    const orig = this.origin();
+    const actingFor = this.actingFor();
+    const next = ArcaRuntime.fromSnapshot(snapshot, this.actorIdHex, this.bindings);
+    try {
+      if (structural) {
+        next.setAuthoringPrivileges(true);
+      }
+      if (principal !== null) {
+        next.setPrincipalId(principal);
+      }
+      if (orig !== null) {
+        next.setOrigin(orig);
+      }
+      if (actingFor !== null) {
+        next.setActingFor(actingFor);
+      }
+      return next;
+    } catch (err) {
+      next.free();
+      throw err;
+    }
+  }
+
+  /**
+   * Creates a new runtime from this runtime's current canonical snapshot with `actorIdHex` as the
+   * local actor, preserving structural authoring privileges and default attribution (`ADR-0029` Addition C + `0.1.0-alpha.5` Item 9).
+   */
+  withActor(actorIdHex: string): ArcaRuntime {
+    this.ensureActive();
+    const structural = this.hasStructuralPrivilege();
+    const principal = this.principalId();
+    const orig = this.origin();
+    const actingFor = this.actingFor();
+    const snap = this.snapshot();
+    const next = ArcaRuntime.fromSnapshot(
+      snap.snapshotBlobBytes,
+      actorIdHex,
+      this.bindings,
+    );
+    try {
+      if (structural) {
+        next.setAuthoringPrivileges(true);
+      }
+      if (principal !== null) {
+        next.setPrincipalId(principal);
+      }
+      if (orig !== null) {
+        next.setOrigin(orig);
+      }
+      if (actingFor !== null) {
+        next.setActingFor(actingFor);
+      }
+      return next;
+    } catch (err) {
+      next.free();
+      throw err;
+    }
   }
 
   insertText(textIdHex: string, scalarIndex: number, text: string): CommitResult {
@@ -1379,6 +1809,277 @@ export class ArcaRuntime {
     return decodeEffectiveRegistryView(
       this.readBytes(encodeReadQuery({ kind: "effectiveRegistry" })),
     );
+  }
+
+  /** Reads the canonical scope-policy state (read query 9, ADR-0027), or `null` when unset. */
+  readScopePolicy(): ScopePolicyState | null {
+    return decodeScopePolicyView(
+      this.readBytes(encodeReadQuery({ kind: "scopePolicy" })),
+    );
+  }
+
+  /** Reads a component subtree in one query (read query 10, ADR-0029 Item 6). */
+  readSubtree(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): SubtreeView {
+    return decodeSubtreeView(
+      this.readBytes(encodeSubtreeReadQuery(componentIdHex, options)),
+    );
+  }
+
+  /**
+   * Reads a component subtree along with its raw canonical `subtree-view` CBOR bytes and
+   * plain SHA-256 hash over those canonical bytes (`preconditionSubtreeHashEquals`, ADR-0029).
+   */
+  readSubtreeWithHash(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): {
+    readonly view: SubtreeView;
+    readonly viewBytes: Uint8Array;
+    readonly subtreeHashHex: string;
+  } {
+    const viewBytes = this.readBytes(encodeSubtreeReadQuery(componentIdHex, options));
+    return Object.freeze({
+      view: decodeSubtreeView(viewBytes),
+      viewBytes,
+      subtreeHashHex: computeSubtreeViewHashHex(viewBytes),
+    });
+  }
+
+  /** Reads the whole document tree in one query (read query 11, ADR-0029 Item 6). */
+  readDocument(options?: DocumentReadOptions): DocumentView {
+    return decodeDocumentView(this.readBytes(encodeDocumentReadQuery(options)));
+  }
+
+  /** Executes a batch of up to 256 non-nested read queries (read query 12, ADR-0029 Item 6). */
+  readBatch(queries: readonly ReadQuerySingle[]): readonly Uint8Array[] {
+    return decodeReadBatchView(this.readBytes(encodeReadBatchQuery(queries)));
+  }
+
+  /** Reads every retained placement-conflict diagnostic (read query 13, ADR-0029 Item 10). */
+  readPlacementDiagnostics(): readonly PlacementDiagnosticView[] {
+    const handle = this.ensureActive();
+    if (typeof handle.placementDiagnostics === "function") {
+      return invokeWasm(() => {
+        const diagHandle = handle.placementDiagnostics!();
+        try {
+          return decodePlacementDiagnosticsView(copyBytes(diagHandle.cborBytes()));
+        } finally {
+          diagHandle.free();
+        }
+      });
+    }
+    return decodePlacementDiagnosticsView(
+      this.readBytes(encodePlacementDiagnosticsQuery()),
+    );
+  }
+
+  /** Returns the current O(1) runtime budget usage counters (`ADR-0029` Item 8). */
+  budgetUsage(): BudgetUsageSnapshot {
+    const handle = this.ensureActive();
+    if (typeof handle.budgetUsage !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export budgetUsage(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => {
+      const usage = handle.budgetUsage!();
+      try {
+        return Object.freeze({
+          liveComponents: usage.liveComponents,
+          tombstonedComponents: usage.tombstonedComponents,
+          definitions: usage.definitions,
+          valuesUpper: usage.valuesUpper,
+          bytesUpper: usage.bytesUpper,
+        });
+      } finally {
+        usage.free();
+      }
+    });
+  }
+
+  /** Returns the O(1) upper-bound budget report across all 5 dimensions (`ADR-0029` Item 8). */
+  budgetReport(): BudgetReportSnapshot {
+    const handle = this.ensureActive();
+    if (typeof handle.budgetReport !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export budgetReport(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => extractBudgetReport(handle.budgetReport!()));
+  }
+
+  /**
+   * Returns the checked budget report across all 5 dimensions (`ADR-0029` Item 8). Runs in O(1)
+   * below the 80% warning threshold and upgrades to an exact walk above it; pass `{ exact: true }`
+   * (or call `exactBudgetReport()`) to force an unconditional exact walk (`exact: true`).
+   */
+  checkedBudgetReport(options?: {
+    readonly exact?: boolean;
+  }): BudgetReportSnapshot {
+    if (options?.exact === true) {
+      return this.exactBudgetReport();
+    }
+    const handle = this.ensureActive();
+    if (typeof handle.checkedBudgetReport !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export checkedBudgetReport(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => extractBudgetReport(handle.checkedBudgetReport!()));
+  }
+
+  /**
+   * Always runs an exact full walk across all 5 budget dimensions and returns a report with
+   * `exact: true` (`ADR-0029` Item 8).
+   */
+  exactBudgetReport(): BudgetReportSnapshot {
+    const handle = this.ensureActive();
+    if (typeof handle.exactBudgetReport !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export exactBudgetReport(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => extractBudgetReport(handle.exactBudgetReport!()));
+  }
+
+  /** Returns the canonical CBOR `budget-report-view-v1` payload (`ADR-0029` Item 8). */
+  budgetReportCbor(): Uint8Array {
+    const handle = this.ensureActive();
+    if (typeof handle.budgetReportCbor !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export budgetReportCbor(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => copyBytes(handle.budgetReportCbor!()));
+  }
+
+  /** Decodes `budgetReportCbor()` into the wire-canonical `BudgetReportView` (`ADR-0029` Item 8). */
+  readBudgetReport(): BudgetReportView {
+    return decodeBudgetReportView(this.budgetReportCbor());
+  }
+
+  /** Returns the structured diagnostic message recorded by the last refusal, if any (`ADR-0029` Item 10). */
+  lastErrorMessage(): string | null {
+    const handle = this.ensureActive();
+    if (typeof handle.lastErrorMessage !== "function") {
+      return null;
+    }
+    return invokeWasm(() => handle.lastErrorMessage!() ?? null);
+  }
+
+  /**
+   * Sets the document scope policy at genesis through host command `19` (`SetScopePolicy`, ADR-0027).
+   * Requires `setAuthoringPrivileges(true)` on this local runtime session.
+   */
+  setScopePolicy(policy: ScopePolicyV1Input, undoable = false): CommitResult {
+    return this.transactHostCommand(
+      undoable,
+      encodeHostStep(setScopePolicyStep(policy)),
+    );
+  }
+
+  /**
+   * Sets whether this local runtime session holds structural authoring privilege (`ADR-0027`),
+   * gating host command `19` (`SetScopePolicy`) and `scope_policy.protected_definitions`.
+   */
+  setAuthoringPrivileges(structural: boolean): void {
+    const handle = this.ensureActive();
+    invokeWasm(() => handle.setAuthoringPrivileges(structural));
+  }
+
+  /** Returns whether this local runtime session currently holds structural authoring privilege. */
+  hasStructuralPrivilege(): boolean {
+    const handle = this.ensureActive();
+    return invokeWasm(() => handle.hasStructuralPrivilege());
+  }
+
+  /**
+   * Sets the default `ChangeMetadata.principal_id` stamped onto locally authored changes
+   * (including transactions, chunked commits, undo, redo, and undo-to-mark) whenever the
+   * transaction metadata does not specify one explicitly (`SPEC-013`, `ADR-0029` §5.2).
+   * Passing `null` or an empty string clears the default principal.
+   */
+  setPrincipalId(principalId: string | null): void {
+    const handle = this.ensureActive();
+    if (typeof handle.setPrincipalId !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export setPrincipalId(); rebuild it with npm run build:wasm",
+      );
+    }
+    const normalized =
+      principalId !== null && principalId.length > 0 ? principalId : null;
+    invokeWasm(() => handle.setPrincipalId!(normalized));
+  }
+
+  /**
+   * Returns the default `ChangeMetadata.principal_id` configured on this runtime session, if any
+   * (`SPEC-013`, `ADR-0029` §5.2).
+   */
+  principalId(): string | null {
+    const handle = this.ensureActive();
+    if (typeof handle.principalId !== "function") {
+      return null;
+    }
+    return invokeWasm(() => handle.principalId!() ?? null);
+  }
+
+  /**
+   * Sets the default `ChangeMetadata.origin` (e.g. `"service-writer"`) stamped onto locally
+   * authored changes (`0.1.0-alpha.5` Item 9). Passing `null` or empty string restores default `"local"`.
+   */
+  setOrigin(origin: string | null): void {
+    const handle = this.ensureActive();
+    if (typeof handle.setOrigin !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export setOrigin(); rebuild it with npm run build:wasm",
+      );
+    }
+    const normalized = origin !== null && origin.length > 0 ? origin : null;
+    invokeWasm(() => handle.setOrigin!(normalized));
+  }
+
+  /** Returns the configured default `ChangeMetadata.origin`, or `null` when using `"local"`. */
+  origin(): string | null {
+    const handle = this.ensureActive();
+    if (typeof handle.origin !== "function") {
+      return null;
+    }
+    return invokeWasm(() => handle.origin!() ?? null);
+  }
+
+  /**
+   * Sets the default `acting_for` principal stamped in `ChangeMetadata.extensions["arcanine.acting_for"]`
+   * on locally authored changes (`0.1.0-alpha.5` Item 9). Passing `null` or empty string clears it.
+   */
+  setActingFor(actingFor: string | null): void {
+    const handle = this.ensureActive();
+    if (typeof handle.setActingFor !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export setActingFor(); rebuild it with npm run build:wasm",
+      );
+    }
+    const normalized = actingFor !== null && actingFor.length > 0 ? actingFor : null;
+    invokeWasm(() => handle.setActingFor!(normalized));
+  }
+
+  /** Returns the configured default `acting_for` principal, or `null` if unset. */
+  actingFor(): string | null {
+    const handle = this.ensureActive();
+    if (typeof handle.actingFor !== "function") {
+      return null;
+    }
+    return invokeWasm(() => handle.actingFor!() ?? null);
   }
 
   /**
@@ -1608,12 +2309,32 @@ export class ArcaRuntime {
     }
   }
 
-  /** The block-order mirror of the transaction, seeded from the committed order on first use. */
+  private transactComponentCommandsDeferredHash(
+    commands: readonly RuntimeCommandSpec[],
+    undoable = true,
+  ): DeferredCommitResult {
+    const txHandle = this.beginTransaction(undoable);
+    try {
+      for (const command of commands) {
+        this.executeCommand(txHandle, command);
+      }
+      return this.commitTransactionDeferredHash(txHandle);
+    } catch (error) {
+      try {
+        this.abortTransaction(txHandle);
+      } catch {
+        // The transaction may already be closed by the failure; the first error is the report.
+      }
+      throw error;
+    }
+  }
+
+  /** The scope-root order mirror of the transaction, seeded from `rootChildren()` on first use. */
   private blockOrderMirror(txHandle: number | bigint): string[] {
     const key = String(txHandle);
     let mirror = this.blockOrderMirrors.get(key);
     if (mirror === undefined) {
-      mirror = [...this.textBlockOrder()];
+      mirror = [...this.rootChildren()];
       this.blockOrderMirrors.set(key, mirror);
     }
     return mirror;
@@ -1717,6 +2438,63 @@ export class ArcaRuntime {
     }
   }
 
+  commitTransactionDeferredHash(txHandle: number | bigint): DeferredCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.commitTransactionDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export commitTransactionDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    try {
+      return invokeWasm(() =>
+        deferredCommitResult(handle.commitTransactionDeferredHash!(BigInt(txHandle))),
+      );
+    } finally {
+      this.blockOrderMirrors.delete(String(txHandle));
+    }
+  }
+
+  /** Commits an open transaction, automatically splitting into `arcanine.atomic-group.v1` chunks when needed (`ADR-0029` Item 7). */
+  commitTransactionChunked(txHandle: number | bigint): ChunkedCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.commitTransactionChunked !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export commitTransactionChunked(); rebuild it with npm run build:wasm",
+      );
+    }
+    try {
+      return invokeWasm(() =>
+        chunkedCommitResult(handle.commitTransactionChunked!(BigInt(txHandle))),
+      );
+    } finally {
+      this.blockOrderMirrors.delete(String(txHandle));
+    }
+  }
+
+  /** Deferred-hash variant of `commitTransactionChunked` (`ADR-0029` Item 7). */
+  commitTransactionChunkedDeferredHash(
+    txHandle: number | bigint,
+  ): DeferredChunkedCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.commitTransactionChunkedDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export commitTransactionChunkedDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    try {
+      return invokeWasm(() =>
+        deferredChunkedCommitResult(
+          handle.commitTransactionChunkedDeferredHash!(BigInt(txHandle)),
+        ),
+      );
+    } finally {
+      this.blockOrderMirrors.delete(String(txHandle));
+    }
+  }
+
   abortTransaction(txHandle: number | bigint): void {
     const handle = this.ensureActive();
     try {
@@ -1763,6 +2541,45 @@ export class ArcaRuntime {
     });
   }
 
+  transactDeferredHash(
+    undoable: boolean,
+    commands: readonly RuntimeCommandSpec[],
+  ): DeferredCommitResult {
+    const handle = this.ensureActive();
+    for (const spec of commands) {
+      validateRuntimeCommandSpec(spec);
+    }
+    if (commands.some(isComponentCommand)) {
+      return this.transactComponentCommandsDeferredHash(commands, undoable);
+    }
+    if (typeof handle.transactDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export transactDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    const textCommands = commands.filter(
+      (spec): spec is TextCommandSpec => !isComponentCommand(spec),
+    );
+    const BatchClass = this.requireCommandBatchConstructor();
+    return invokeWasm(() => {
+      const batch = new BatchClass();
+      try {
+        for (const spec of textCommands) {
+          const wasmCmd = this.buildWasmCommand(spec);
+          try {
+            batch.push(wasmCmd);
+          } finally {
+            wasmCmd.free();
+          }
+        }
+        return deferredCommitResult(handle.transactDeferredHash!(undoable, batch));
+      } finally {
+        batch.free();
+      }
+    });
+  }
+
   /**
    * Runs one host command as one atomic transaction (RM4.5 R4). `command` is canonical CBOR in the
    * closed `host-command` grammar of schemas/wire-protocol.cddl: a step command (tags 1 to 13 and
@@ -1771,6 +2588,167 @@ export class ArcaRuntime {
   transactHostCommand(undoable: boolean, command: Uint8Array): CommitResult {
     const handle = this.ensureActive();
     return invokeWasm(() => commitResult(handle.transactHostCommand(undoable, command)));
+  }
+
+  /**
+   * Deferred-hash variant of `transactHostCommand` (ADR-0020 Amendment 1): commits the host
+   * command without computing canonical `KernelStateHash`.
+   */
+  transactHostCommandDeferredHash(
+    undoable: boolean,
+    command: Uint8Array,
+  ): DeferredCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.transactHostCommandDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export transactHostCommandDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      deferredCommitResult(handle.transactHostCommandDeferredHash!(undoable, command)),
+    );
+  }
+
+  /** Runs a host command and commits it in chunked `arcanine.atomic-group.v1` changes when needed (`ADR-0029` Item 7). */
+  transactHostCommandChunked(
+    undoable: boolean,
+    command: Uint8Array,
+  ): ChunkedCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.transactHostCommandChunked !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export transactHostCommandChunked(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      chunkedCommitResult(handle.transactHostCommandChunked!(undoable, command)),
+    );
+  }
+
+  /** Deferred-hash variant of `transactHostCommandChunked` (`ADR-0029` Item 7). */
+  transactHostCommandChunkedDeferredHash(
+    undoable: boolean,
+    command: Uint8Array,
+  ): DeferredChunkedCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.transactHostCommandChunkedDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export transactHostCommandChunkedDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      deferredChunkedCommitResult(
+        handle.transactHostCommandChunkedDeferredHash!(undoable, command),
+      ),
+    );
+  }
+
+  /**
+   * Atomically verifies `preconditions` (AND-ed) and executes `steps` through host command tag `20`
+   * (`ConditionalTransaction`, `ADR-0029` Item 4). Fails with `PreconditionFailed` `(12, 1)` on mismatch.
+   */
+  transactConditionalHostCommand(
+    undoable: boolean,
+    preconditions: readonly HostPrecondition[],
+    steps: readonly HostStepCommand[],
+  ): CommitResult {
+    return this.transactHostCommand(
+      undoable,
+      encodeHostConditionalTransaction(preconditions, steps),
+    );
+  }
+
+  /** Deferred-hash variant of `transactConditionalHostCommand` (`ADR-0029` Item 4). */
+  transactConditionalHostCommandDeferredHash(
+    undoable: boolean,
+    preconditions: readonly HostPrecondition[],
+    steps: readonly HostStepCommand[],
+  ): DeferredCommitResult {
+    return this.transactHostCommandDeferredHash(
+      undoable,
+      encodeHostConditionalTransaction(preconditions, steps),
+    );
+  }
+
+  /**
+   * Atomically tombstones `componentIdHex` and every live descendant in its slot hierarchy
+   * bottom-up in a single change (`ADR-0029` Item 8).
+   */
+  tombstoneSubtree(componentIdHex: string, undoable = true): CommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.tombstoneSubtree !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export tombstoneSubtree(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      commitResult(handle.tombstoneSubtree!(componentIdHex, undoable)),
+    );
+  }
+
+  /** Deferred-hash variant of `tombstoneSubtree` (`ADR-0029` Item 8). */
+  tombstoneSubtreeDeferredHash(
+    componentIdHex: string,
+    undoable = true,
+  ): DeferredCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.tombstoneSubtreeDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export tombstoneSubtreeDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      deferredCommitResult(
+        handle.tombstoneSubtreeDeferredHash!(componentIdHex, undoable),
+      ),
+    );
+  }
+
+  /**
+   * Tombstones `componentIdHex` and every live descendant in its slot hierarchy bottom-up,
+   * automatically splitting into `arcanine.atomic-group.v1` chunks when the subtree exceeds the
+   * 4,096-operation single-change ceiling (`ADR-0029` Item 8).
+   */
+  tombstoneSubtreeChunked(
+    componentIdHex: string,
+    undoable = true,
+  ): ChunkedCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.tombstoneSubtreeChunked !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export tombstoneSubtreeChunked(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      chunkedCommitResult(
+        handle.tombstoneSubtreeChunked!(componentIdHex, undoable),
+      ),
+    );
+  }
+
+  /** Deferred-hash variant of `tombstoneSubtreeChunked` (`ADR-0029` Item 8). */
+  tombstoneSubtreeChunkedDeferredHash(
+    componentIdHex: string,
+    undoable = true,
+  ): DeferredChunkedCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.tombstoneSubtreeChunkedDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export tombstoneSubtreeChunkedDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      deferredChunkedCommitResult(
+        handle.tombstoneSubtreeChunkedDeferredHash!(componentIdHex, undoable),
+      ),
+    );
   }
 
   /**
@@ -1799,6 +2777,19 @@ export class ArcaRuntime {
     return invokeWasm(() => commitResult(handle.undoChange(targetChangeIdHex)));
   }
 
+  undoChangeDeferredHash(targetChangeIdHex: string): DeferredCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.undoChangeDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export undoChangeDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      deferredCommitResult(handle.undoChangeDeferredHash!(targetChangeIdHex)),
+    );
+  }
+
   /** Whether the session undo stack holds an entry (native-abi 1.2 `canUndo`, RM7a). */
   canUndo(): boolean {
     const handle = this.ensureActive();
@@ -1809,6 +2800,75 @@ export class ArcaRuntime {
   canRedo(): boolean {
     const handle = this.ensureActive();
     return invokeWasm(() => handle.canRedo());
+  }
+
+  /** Number of entries currently on the session undo stack (`ADR-0029` Item 10). */
+  undoDepth(): number {
+    const handle = this.ensureActive();
+    if (typeof handle.undoDepth !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export undoDepth(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => handle.undoDepth!());
+  }
+
+  /** Number of entries currently on the session redo stack (`ADR-0029` Item 10). */
+  redoDepth(): number {
+    const handle = this.ensureActive();
+    if (typeof handle.redoDepth !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export redoDepth(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => handle.redoDepth!());
+  }
+
+  /**
+   * Closes any open coalescing undo group and returns a monotonic `markId` representing the
+   * current undo-stack position (`ADR-0029` Item 10). Works at any undo depth (mid-session).
+   */
+  undoMark(): bigint {
+    const handle = this.ensureActive();
+    if (typeof handle.undoMark !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export undoMark(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => handle.undoMark!());
+  }
+
+  /**
+   * Unwinds the session undo stack back to `markId` (`ADR-0029` Item 10), returning every
+   * emitted undo change and its combined patches. Refuses with `UndoMarkEvicted` `(23, 1)` or
+   * `UndoMarkStale` `(23, 2)` when the mark is no longer valid.
+   */
+  undoToMark(markId: number | bigint): UndoToMarkResult {
+    const handle = this.ensureActive();
+    if (typeof handle.undoToMark !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export undoToMark(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => undoToMarkResult(handle.undoToMark!(BigInt(markId))));
+  }
+
+  /** Deferred-hash variant of `undoToMark` (`ADR-0029` Item 10). */
+  undoToMarkDeferredHash(markId: number | bigint): DeferredUndoToMarkResult {
+    const handle = this.ensureActive();
+    if (typeof handle.undoToMarkDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export undoToMarkDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      deferredUndoToMarkResult(handle.undoToMarkDeferredHash!(BigInt(markId))),
+    );
   }
 
   /**
@@ -1833,6 +2893,25 @@ export class ArcaRuntime {
   }
 
   /**
+   * Deferred-hash variant of `undoSession` (ADR-0020 Amendment 1).
+   */
+  undoSessionDeferredHash(): DeferredCommitResult | undefined {
+    const handle = this.ensureActive();
+    if (typeof handle.undoDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export undoDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => {
+      const result = handle.undoDeferredHash!();
+      return result === undefined || result === null
+        ? undefined
+        : deferredCommitResult(result);
+    });
+  }
+
+  /**
    * Redoes the newest session redo entry as one local change (native-abi 1.2 `redo`, RM7a), or
    * returns `undefined` when there is nothing to redo.
    */
@@ -1844,9 +2923,41 @@ export class ArcaRuntime {
     });
   }
 
+  /**
+   * Deferred-hash variant of `redoSession` (ADR-0020 Amendment 1).
+   */
+  redoSessionDeferredHash(): DeferredCommitResult | undefined {
+    const handle = this.ensureActive();
+    if (typeof handle.redoDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export redoDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => {
+      const result = handle.redoDeferredHash!();
+      return result === undefined || result === null
+        ? undefined
+        : deferredCommitResult(result);
+    });
+  }
+
   applyChange(canonicalChange: Uint8Array): ApplyResult {
     const handle = this.ensureActive();
     return invokeWasm(() => applyResult(handle.applyChange(canonicalChange)));
+  }
+
+  applyChangeDeferredHash(canonicalChange: Uint8Array): DeferredApplyResult {
+    const handle = this.ensureActive();
+    if (typeof handle.applyChangeDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export applyChangeDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() =>
+      deferredApplyResult(handle.applyChangeDeferredHash!(canonicalChange)),
+    );
   }
 
   /**
@@ -1868,6 +2979,28 @@ export class ArcaRuntime {
         ? changesOrCbor
         : encodeChangeBatchCbor(changesOrCbor);
     return invokeWasm(() => applyResult(handle.applyChanges!(changesCbor)));
+  }
+
+  /**
+   * Deferred-hash variant of `applyChanges` (ADR-0020 Amendment 1).
+   */
+  applyChangesDeferredHash(
+    changesOrCbor: readonly Uint8Array[] | Uint8Array,
+  ): DeferredApplyResult {
+    const handle = this.ensureActive();
+    if (typeof handle.applyChangesDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export applyChangesDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    const changesCbor =
+      changesOrCbor instanceof Uint8Array
+        ? changesOrCbor
+        : encodeChangeBatchCbor(changesOrCbor);
+    return invokeWasm(() =>
+      deferredApplyResult(handle.applyChangesDeferredHash!(changesCbor)),
+    );
   }
 
   /** Current ephemeral projection cursor `{ instanceIdHex, revision }` (`AB6`). */
@@ -1964,6 +3097,78 @@ export class ArcaRuntime {
       const resHandle = handle.applyChangesProjected!(changesCbor);
       try {
         const apply = applyResult(resHandle.apply());
+        const patchBatchBytes = copyBytes(resHandle.patchBatchBytes());
+        const patchBatch = decodeProjectionPatchBatch(patchBatchBytes);
+        return Object.freeze({
+          apply,
+          patchBatchBytes,
+          patchBatch,
+        });
+      } finally {
+        resHandle.free();
+      }
+    });
+  }
+
+  /**
+   * Deferred-hash variant of `transactProjectedHostCommand` (ADR-0020 Amendment 1).
+   */
+  transactProjectedHostCommandDeferredHash(
+    expectedInstanceIdHex: string,
+    expectedRevision: number | bigint,
+    undoable: boolean,
+    commandCbor: Uint8Array,
+  ): ProjectedDeferredCommitResult {
+    const handle = this.ensureActive();
+    if (typeof handle.transactProjectedHostCommandDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export transactProjectedHostCommandDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => {
+      const resHandle = handle.transactProjectedHostCommandDeferredHash!(
+        expectedInstanceIdHex,
+        BigInt(expectedRevision),
+        undoable,
+        commandCbor,
+      );
+      try {
+        const commit = deferredCommitResult(resHandle.commit());
+        const patchBatchBytes = copyBytes(resHandle.patchBatchBytes());
+        const patchBatch = decodeProjectionPatchBatch(patchBatchBytes);
+        return Object.freeze({
+          commit,
+          patchBatchBytes,
+          patchBatch,
+        });
+      } finally {
+        resHandle.free();
+      }
+    });
+  }
+
+  /**
+   * Deferred-hash variant of `applyChangesProjected` (ADR-0020 Amendment 1).
+   */
+  applyChangesProjectedDeferredHash(
+    changesOrCbor: readonly Uint8Array[] | Uint8Array,
+  ): ProjectedDeferredApplyResult {
+    const handle = this.ensureActive();
+    if (typeof handle.applyChangesProjectedDeferredHash !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export applyChangesProjectedDeferredHash(); rebuild it with npm run build:wasm",
+      );
+    }
+    const changesCbor =
+      changesOrCbor instanceof Uint8Array
+        ? changesOrCbor
+        : encodeChangeBatchCbor(changesOrCbor);
+    return invokeWasm(() => {
+      const resHandle = handle.applyChangesProjectedDeferredHash!(changesCbor);
+      try {
+        const apply = deferredApplyResult(resHandle.apply());
         const patchBatchBytes = copyBytes(resHandle.patchBatchBytes());
         const patchBatch = decodeProjectionPatchBatch(patchBatchBytes);
         return Object.freeze({
@@ -2097,6 +3302,20 @@ export class ArcaRuntime {
             seedChanges.push(copyBytes(raw));
           }
         }
+        const successorIdMapCbor =
+          typeof seeded.successorIdMapCbor === "function"
+            ? copyBytes(seeded.successorIdMapCbor())
+            : new Uint8Array(0);
+        const successorIdMap: ArcaSuccessorIdMap =
+          successorIdMapCbor.length > 0
+            ? decodeSuccessorIdMap(successorIdMapCbor)
+            : Object.freeze({
+                version: 1,
+                components: new Map<string, string>(),
+                texts: new Map<string, string>(),
+                comments: new Map<string, string>(),
+                seedTextRuns: new Map(),
+              });
         const childHandle = seeded.runtime();
         try {
           const runtime = new ArcaRuntime(
@@ -2110,6 +3329,8 @@ export class ArcaRuntime {
             predecessor,
             seedActorIdHex,
             seedChanges: Object.freeze(seedChanges),
+            successorIdMapCbor,
+            successorIdMap,
             runtime,
           });
         } catch (err) {
@@ -2451,6 +3672,10 @@ export class ArcaWebRuntimeHost {
       this.bindings(),
     );
   }
+
+  decodeSuccessorIdMap(cborBytes: Uint8Array): ArcaSuccessorIdMap {
+    return ArcaRuntime.decodeSuccessorIdMap(cborBytes, this.bindings());
+  }
 }
 
 type NormalizedMarkValue =
@@ -2601,6 +3826,54 @@ function extractPatches(result: {
   return Object.freeze(patches);
 }
 
+const RUNTIME_CREATED_KINDS = [
+  "component",
+  "text",
+  "comment",
+  "rootText",
+] as const;
+
+function extractCreatedIdentities(
+  result: {
+    readonly createdCount?: number;
+    createdKindAt?(index: number): number | undefined;
+    createdIdHexAt?(index: number): string | undefined;
+  },
+  createdBytes: Uint8Array,
+): readonly CreatedIdentity[] {
+  if (
+    typeof result.createdCount === "number" &&
+    typeof result.createdKindAt === "function" &&
+    typeof result.createdIdHexAt === "function"
+  ) {
+    const count = result.createdCount;
+    const created: CreatedIdentity[] = new Array(count);
+    let outLen = 0;
+    for (let i = 0; i < count; i += 1) {
+      const kindTag = result.createdKindAt(i);
+      const idHex = result.createdIdHexAt(i);
+      if (
+        kindTag !== undefined &&
+        kindTag >= 0 &&
+        kindTag <= 3 &&
+        idHex !== undefined
+      ) {
+        created[outLen] = Object.freeze({
+          kind: RUNTIME_CREATED_KINDS[kindTag]!,
+          kindTag: kindTag as 0 | 1 | 2 | 3,
+          idHex,
+        });
+        outLen += 1;
+      }
+    }
+    if (outLen !== count) {
+      created.length = outLen;
+    }
+    return Object.freeze(created);
+  }
+  return decodeCreatedIdentities(createdBytes);
+}
+
 function commitResult(result: WasmCommitResultHandle): CommitResult {
   try {
     const patches = extractPatches(result);
@@ -2613,6 +3886,7 @@ function commitResult(result: WasmCommitResultHandle): CommitResult {
         ? result.patchFormatVersion
         : 1;
     const createdBytes = copyBytes(result.createdBytes());
+    const created = extractCreatedIdentities(result, createdBytes);
     return {
       changeIdHex: result.changeIdHex,
       stateHashHex: result.stateHashHex,
@@ -2621,7 +3895,7 @@ function commitResult(result: WasmCommitResultHandle): CommitResult {
       patchesBytes,
       patches,
       createdBytes,
-      created: decodeCreatedIdentities(createdBytes),
+      created,
     };
   } finally {
     result.free();
@@ -2643,6 +3917,60 @@ function applyResult(result: WasmApplyResultHandle): ApplyResult {
       acceptedChanges: result.acceptedChanges,
       pendingChanges: result.pendingChanges,
       stateHashHex: result.stateHashHex,
+      patchFormatVersion,
+      patchesBytes,
+      patches,
+    };
+  } finally {
+    result.free();
+  }
+}
+
+function deferredCommitResult(
+  result: WasmDeferredCommitResultHandle,
+): DeferredCommitResult {
+  try {
+    const patches = extractPatches(result);
+    const patchesBytes =
+      typeof result.patchesBytes === "function"
+        ? copyBytes(result.patchesBytes())
+        : new Uint8Array(0);
+    const patchFormatVersion =
+      typeof result.patchFormatVersion === "number"
+        ? result.patchFormatVersion
+        : 1;
+    const createdBytes = copyBytes(result.createdBytes());
+    const created = extractCreatedIdentities(result, createdBytes);
+    return {
+      changeIdHex: result.changeIdHex,
+      outboundChange: copyBytes(result.outboundChange()),
+      patchFormatVersion,
+      patchesBytes,
+      patches,
+      createdBytes,
+      created,
+    };
+  } finally {
+    result.free();
+  }
+}
+
+function deferredApplyResult(
+  result: WasmDeferredApplyResultHandle,
+): DeferredApplyResult {
+  try {
+    const patches = extractPatches(result);
+    const patchesBytes =
+      typeof result.patchesBytes === "function"
+        ? copyBytes(result.patchesBytes())
+        : new Uint8Array(0);
+    const patchFormatVersion =
+      typeof result.patchFormatVersion === "number"
+        ? result.patchFormatVersion
+        : 1;
+    return {
+      acceptedChanges: result.acceptedChanges,
+      pendingChanges: result.pendingChanges,
       patchFormatVersion,
       patchesBytes,
       patches,
@@ -2690,12 +4018,13 @@ function mergeCommandResults(first: CommandResult, second: CommandResult): Comma
 function commandResult(result: WasmCommandResultHandle): CommandResult {
   try {
     const createdBytes = copyBytes(result.createdBytes());
+    const created = extractCreatedIdentities(result, createdBytes);
     return {
       patchFormatVersion: result.patchFormatVersion,
       patchesBytes: copyBytes(result.patchesBytes()),
       patches: extractPatches(result),
       createdBytes,
-      created: decodeCreatedIdentities(createdBytes),
+      created,
     };
   } finally {
     result.free();
@@ -2780,6 +4109,188 @@ function chartProjection(
     });
   } finally {
     handle.free();
+  }
+}
+
+function extractBudgetMetric(handle: WasmBudgetMetricHandle): BudgetMetricSnapshot {
+  try {
+    return Object.freeze({
+      kind: handle.kind,
+      used: handle.used,
+      limit: handle.limit,
+      exact: handle.exact,
+      basisPoints: handle.basisPoints,
+      warning: handle.warning ?? null,
+      tier: handle.tier,
+    });
+  } finally {
+    handle.free();
+  }
+}
+
+function extractBudgetReport(handle: WasmBudgetReportHandle): BudgetReportSnapshot {
+  try {
+    const metrics: BudgetMetricSnapshot[] = [];
+    for (let i = 0; i < handle.metricCount; i += 1) {
+      const m = handle.metricAt(i);
+      if (m !== undefined) {
+        metrics.push(extractBudgetMetric(m));
+      }
+    }
+    const warnings: BudgetMetricSnapshot[] = [];
+    for (let i = 0; i < handle.warningCount; i += 1) {
+      const w = handle.warningAt(i);
+      if (w !== undefined) {
+        warnings.push(extractBudgetMetric(w));
+      }
+    }
+    return Object.freeze({
+      metrics: Object.freeze(metrics),
+      warnings: Object.freeze(warnings),
+      hasWarnings: handle.hasWarnings,
+      hasCritical: handle.hasCritical,
+      exact: metrics.length > 0 && metrics.every((m) => m.exact),
+    });
+  } finally {
+    handle.free();
+  }
+}
+
+function undoToMarkResult(result: WasmUndoToMarkResultHandle): UndoToMarkResult {
+  try {
+    const changeIdsHex: string[] = [];
+    const outboundChanges: Uint8Array[] = [];
+    for (let i = 0; i < result.changeCount; i += 1) {
+      const id = result.changeIdHexAt(i);
+      const raw = result.outboundChangeAt(i);
+      if (id !== undefined) {
+        changeIdsHex.push(id);
+      }
+      if (raw !== undefined) {
+        outboundChanges.push(copyBytes(raw));
+      }
+    }
+    const patches = extractPatches(result);
+    const patchesBytes = copyBytes(result.patchesBytes());
+    return Object.freeze({
+      markId: result.markId,
+      undoDepth: result.undoDepth,
+      redoDepth: result.redoDepth,
+      canUndo: result.canUndo,
+      canRedo: result.canRedo,
+      changeIdsHex: Object.freeze(changeIdsHex),
+      outboundChanges: Object.freeze(outboundChanges),
+      stateHashHex: result.stateHashHex,
+      patchesBytes,
+      patches,
+    });
+  } finally {
+    result.free();
+  }
+}
+
+function deferredUndoToMarkResult(
+  result: WasmDeferredUndoToMarkResultHandle,
+): DeferredUndoToMarkResult {
+  try {
+    const changeIdsHex: string[] = [];
+    const outboundChanges: Uint8Array[] = [];
+    for (let i = 0; i < result.changeCount; i += 1) {
+      const id = result.changeIdHexAt(i);
+      const raw = result.outboundChangeAt(i);
+      if (id !== undefined) {
+        changeIdsHex.push(id);
+      }
+      if (raw !== undefined) {
+        outboundChanges.push(copyBytes(raw));
+      }
+    }
+    const patches = extractPatches(result);
+    const patchesBytes = copyBytes(result.patchesBytes());
+    return Object.freeze({
+      markId: result.markId,
+      undoDepth: result.undoDepth,
+      redoDepth: result.redoDepth,
+      canUndo: result.canUndo,
+      canRedo: result.canRedo,
+      changeIdsHex: Object.freeze(changeIdsHex),
+      outboundChanges: Object.freeze(outboundChanges),
+      patchesBytes,
+      patches,
+    });
+  } finally {
+    result.free();
+  }
+}
+
+function chunkedCommitResult(
+  result: WasmChunkedCommitResultHandle,
+): ChunkedCommitResult {
+  try {
+    const changeIdsHex: string[] = [];
+    const outboundChanges: Uint8Array[] = [];
+    for (let i = 0; i < result.changeCount; i += 1) {
+      const id = result.changeIdHexAt(i);
+      const raw = result.outboundChangeAt(i);
+      if (id !== undefined) {
+        changeIdsHex.push(id);
+      }
+      if (raw !== undefined) {
+        outboundChanges.push(copyBytes(raw));
+      }
+    }
+    const patches = extractPatches(result);
+    const patchesBytes = copyBytes(result.patchesBytes());
+    const createdBytes = copyBytes(result.createdBytes());
+    const created = extractCreatedIdentities(result, createdBytes);
+    return Object.freeze({
+      groupIdHex: result.groupIdHex,
+      changeIdsHex: Object.freeze(changeIdsHex),
+      outboundChanges: Object.freeze(outboundChanges),
+      stateHashHex: result.stateHashHex,
+      patchFormatVersion: result.patchFormatVersion,
+      patchesBytes,
+      patches,
+      createdBytes,
+      created,
+    });
+  } finally {
+    result.free();
+  }
+}
+
+function deferredChunkedCommitResult(
+  result: WasmDeferredChunkedCommitResultHandle,
+): DeferredChunkedCommitResult {
+  try {
+    const changeIdsHex: string[] = [];
+    const outboundChanges: Uint8Array[] = [];
+    for (let i = 0; i < result.changeCount; i += 1) {
+      const id = result.changeIdHexAt(i);
+      const raw = result.outboundChangeAt(i);
+      if (id !== undefined) {
+        changeIdsHex.push(id);
+      }
+      if (raw !== undefined) {
+        outboundChanges.push(copyBytes(raw));
+      }
+    }
+    const patches = extractPatches(result);
+    const patchesBytes = copyBytes(result.patchesBytes());
+    const createdBytes = copyBytes(result.createdBytes());
+    const created = extractCreatedIdentities(result, createdBytes);
+    return Object.freeze({
+      groupIdHex: result.groupIdHex,
+      changeIdsHex: Object.freeze(changeIdsHex),
+      outboundChanges: Object.freeze(outboundChanges),
+      patchFormatVersion: result.patchFormatVersion,
+      patchesBytes,
+      patches,
+      createdBytes,
+      created,
+    });
+  } finally {
+    result.free();
   }
 }
 

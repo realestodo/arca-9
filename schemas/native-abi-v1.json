@@ -3,7 +3,7 @@
   "contract_id": "native-abi",
   "version": {
     "major": 1,
-    "minor": 2
+    "minor": 3
   },
   "header": "runtime/crates/collab-ffi/include/arcanine_ffi.h",
   "crate": "runtime/crates/collab-ffi",
@@ -65,7 +65,8 @@
     { "bit": 2, "mask": 4, "c_macro": "ARCA_CAP_PROJECTION_REVISIONS_V1" },
     { "bit": 5, "mask": 32, "c_macro": "ARCA_CAP_COMPONENT_REGISTRY_ATTESTATION" },
     { "bit": 6, "mask": 64, "c_macro": "ARCA_CAP_GENERIC_HOST_COMMANDS" },
-    { "bit": 7, "mask": 128, "c_macro": "ARCA_CAP_GENERIC_READS" }
+    { "bit": 7, "mask": 128, "c_macro": "ARCA_CAP_GENERIC_READS" },
+    { "bit": 8, "mask": 256, "c_macro": "ARCA_CAP_NATIVE_ABI_V1_3" }
   ],
   "constants": {
     "artifact_versions": [
@@ -139,7 +140,9 @@
         "entries": [
           { "c_macro": "ARCA_SUBCODE_STALE_TRANSACTION", "value": 0 },
           { "c_macro": "ARCA_SUBCODE_STALE_PRECONDITION_FAILED", "value": 1 },
-          { "c_macro": "ARCA_SUBCODE_STALE_DOCUMENT_SEALED", "value": 2 }
+          { "c_macro": "ARCA_SUBCODE_STALE_DOCUMENT_SEALED", "value": 2 },
+          { "c_macro": "ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED", "value": 3 },
+          { "c_macro": "ARCA_SUBCODE_STALE_UNDO_MARK_STALE", "value": 4 }
         ]
       },
       {
@@ -437,6 +440,70 @@
         { "name": "snapshot_blob_hash", "c_type": "ArcaHash32", "offset": 32, "size": 32 },
         { "name": "canonical_state_bytes", "c_type": "ArcaByteBuffer", "offset": 64, "size": 24 },
         { "name": "kernel_state_hash", "c_type": "ArcaHash32", "offset": 88, "size": 32 }
+      ]
+    },
+    {
+      "name": "ArcaDeferredCommitResult",
+      "size": 112,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "change_id", "c_type": "ArcaHash32", "offset": 0, "size": 32 },
+        { "name": "patch_format_version", "c_type": "uint16_t", "offset": 32, "size": 2 },
+        { "name": "reserved_u16", "c_type": "uint16_t[3]", "offset": 34, "size": 6 },
+        { "name": "outbound_change", "c_type": "ArcaByteBuffer", "offset": 40, "size": 24 },
+        { "name": "patch_list_cbor", "c_type": "ArcaByteBuffer", "offset": 64, "size": 24 },
+        { "name": "created_cbor", "c_type": "ArcaByteBuffer", "offset": 88, "size": 24 }
+      ]
+    },
+    {
+      "name": "ArcaDeferredApplyResult",
+      "size": 48,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "accepted_changes", "c_type": "uint64_t", "offset": 0, "size": 8 },
+        { "name": "pending_changes", "c_type": "uint64_t", "offset": 8, "size": 8 },
+        { "name": "patch_format_version", "c_type": "uint16_t", "offset": 16, "size": 2 },
+        { "name": "reserved_u16", "c_type": "uint16_t[3]", "offset": 18, "size": 6 },
+        { "name": "patch_list_cbor", "c_type": "ArcaByteBuffer", "offset": 24, "size": 24 }
+      ]
+    },
+    {
+      "name": "ArcaChunkedCommitResult",
+      "size": 152,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "group_id", "c_type": "ArcaId16", "offset": 0, "size": 16 },
+        { "name": "change_ids_cbor", "c_type": "ArcaByteBuffer", "offset": 16, "size": 24 },
+        { "name": "changes_cbor", "c_type": "ArcaByteBuffer", "offset": 40, "size": 24 },
+        { "name": "created_cbor", "c_type": "ArcaByteBuffer", "offset": 64, "size": 24 },
+        { "name": "patches_cbor", "c_type": "ArcaByteBuffer", "offset": 88, "size": 24 },
+        { "name": "patch_format_version", "c_type": "uint16_t", "offset": 112, "size": 2 },
+        { "name": "has_state_hash", "c_type": "uint8_t", "offset": 114, "size": 1 },
+        { "name": "_reserved", "c_type": "uint8_t[5]", "offset": 115, "size": 5 },
+        { "name": "state_hash", "c_type": "ArcaHash32", "offset": 120, "size": 32 }
+      ]
+    },
+    {
+      "name": "ArcaUndoToMarkResult",
+      "size": 136,
+      "align": 8,
+      "copyable": false,
+      "fields": [
+        { "name": "mark_id", "c_type": "uint64_t", "offset": 0, "size": 8 },
+        { "name": "undo_depth", "c_type": "uint64_t", "offset": 8, "size": 8 },
+        { "name": "redo_depth", "c_type": "uint64_t", "offset": 16, "size": 8 },
+        { "name": "change_ids_cbor", "c_type": "ArcaByteBuffer", "offset": 24, "size": 24 },
+        { "name": "changes_cbor", "c_type": "ArcaByteBuffer", "offset": 48, "size": 24 },
+        { "name": "patches_cbor", "c_type": "ArcaByteBuffer", "offset": 72, "size": 24 },
+        { "name": "patch_format_version", "c_type": "uint16_t", "offset": 96, "size": 2 },
+        { "name": "can_undo", "c_type": "uint8_t", "offset": 98, "size": 1 },
+        { "name": "can_redo", "c_type": "uint8_t", "offset": 99, "size": 1 },
+        { "name": "has_state_hash", "c_type": "uint8_t", "offset": 100, "size": 1 },
+        { "name": "_reserved", "c_type": "uint8_t[3]", "offset": 101, "size": 3 },
+        { "name": "state_hash", "c_type": "ArcaHash32", "offset": 104, "size": 32 }
       ]
     }
   ],
@@ -1027,6 +1094,287 @@
         { "name": "artifact", "c_type": "ArcaSnapshotArtifact *" }
       ],
       "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_runtime_set_authoring_privileges",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "structural", "c_type": "uint8_t" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_has_structural_privilege",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_structural", "c_type": "uint8_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_last_error_message",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_utf8", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_budget_report",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_report_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_tombstone_subtree_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "component_id", "c_type": "ArcaId16" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "out_result", "c_type": "ArcaDeferredCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_undo_depth",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_depth", "c_type": "uint64_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_redo_depth",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_depth", "c_type": "uint64_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_undo_mark",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "out_mark_id", "c_type": "uint64_t *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_undo_to_mark_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "mark_id", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaUndoToMarkResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_commit_transaction_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "tx_handle", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaDeferredCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_transact_host_command_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "command_ptr", "c_type": "const uint8_t *" },
+        { "name": "command_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaDeferredCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_apply_changes_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "changes_ptr", "c_type": "const ArcaByteSlice *" },
+        { "name": "changes_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaDeferredApplyResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_undo_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "out_performed", "c_type": "uint8_t *" },
+        { "name": "out_result", "c_type": "ArcaDeferredCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_redo_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "out_performed", "c_type": "uint8_t *" },
+        { "name": "out_result", "c_type": "ArcaDeferredCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_commit_transaction_chunked_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "tx_handle", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaChunkedCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_transact_host_command_chunked_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "command_ptr", "c_type": "const uint8_t *" },
+        { "name": "command_len", "c_type": "uint64_t" },
+        { "name": "out_result", "c_type": "ArcaChunkedCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_seed_successor_with_id_map",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "successor_document_id", "c_type": "ArcaId16" },
+        { "name": "successor_scope_id", "c_type": "ArcaId16" },
+        { "name": "seed_actor_id", "c_type": "ArcaId16" },
+        { "name": "out_seed_changes_cbor", "c_type": "ArcaByteBuffer *" },
+        { "name": "out_successor_id_map_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_deferred_commit_result_free",
+      "return_type": "void",
+      "params": [
+        { "name": "result", "c_type": "ArcaDeferredCommitResult *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_deferred_apply_result_free",
+      "return_type": "void",
+      "params": [
+        { "name": "result", "c_type": "ArcaDeferredApplyResult *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_chunked_commit_result_free",
+      "return_type": "void",
+      "params": [
+        { "name": "result", "c_type": "ArcaChunkedCommitResult *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_undo_to_mark_result_free",
+      "return_type": "void",
+      "params": [
+        { "name": "result", "c_type": "ArcaUndoToMarkResult *" }
+      ],
+      "acquires_handle_lock": false
+    },
+    {
+      "name": "arca_runtime_set_principal_id",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "principal_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "principal_utf8_len", "c_type": "uint64_t" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_principal_id",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_principal_utf8", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_tombstone_subtree_chunked_deferred_hash",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "component_id", "c_type": "ArcaId16" },
+        { "name": "undoable", "c_type": "uint8_t" },
+        { "name": "out_result", "c_type": "ArcaChunkedCommitResult *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_exact_budget_report",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "out_report_cbor", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_set_origin",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "origin_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "origin_utf8_len", "c_type": "uint64_t" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_origin",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_origin_utf8", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_set_acting_for",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "ArcaRuntime *" },
+        { "name": "acting_for_utf8_ptr", "c_type": "const uint8_t *" },
+        { "name": "acting_for_utf8_len", "c_type": "uint64_t" }
+      ],
+      "acquires_handle_lock": true
+    },
+    {
+      "name": "arca_runtime_acting_for",
+      "return_type": "arca_status_t",
+      "params": [
+        { "name": "runtime", "c_type": "const ArcaRuntime *" },
+        { "name": "out_acting_for_utf8", "c_type": "ArcaByteBuffer *" }
+      ],
+      "acquires_handle_lock": true
     }
   ]
 }

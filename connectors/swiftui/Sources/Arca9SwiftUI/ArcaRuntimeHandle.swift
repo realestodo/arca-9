@@ -553,7 +553,7 @@ public final class ArcaRuntimeHandle {
         }
     }()
 
-    /// Verifies BOTH `arca_abi_check_version(1, 2)` and `arca_abi_layout` against the compiled
+    /// Verifies BOTH `arca_abi_check_version(1, 3)` and `arca_abi_layout` against the compiled
     /// header once, on first use. Every runtime creation calls it before any struct crosses the
     /// boundary.
     public static func requireCompatibleAbiLayout() throws {
@@ -1587,6 +1587,56 @@ public final class ArcaRuntimeHandle {
         return try ArcaReadCodec.decodeEffectiveRegistry(cbor)
     }
 
+    /// Reads the document scope policy (`read([9])`, ADR-0027).
+    public func readScopePolicy() throws -> ArcaScopePolicyState? {
+        let cbor = try readData(query: ArcaReadCodec.encodeQuery(.scopePolicy))
+        return try ArcaReadCodec.decodeScopePolicyView(cbor)
+    }
+
+    /// Reads a component subtree in one query (`read([10, ...])`, ADR-0029 Item 6).
+    public func readSubtree(
+        _ componentId: ArcaId,
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        maxDepth: UInt32? = nil
+    ) throws -> ArcaSubtreeView {
+        let cbor = try readData(query: ArcaReadCodec.encodeQuery(.subtree(
+            componentId: componentId,
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            maxDepth: maxDepth
+        )))
+        return try ArcaReadCodec.decodeSubtreeView(cbor)
+    }
+
+    /// Reads the full document snapshot view in one query (`read([11, ...])`, ADR-0029 Item 6).
+    public func readDocument(
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        includeDetached: Bool = false,
+        includeRegistry: Bool = false
+    ) throws -> Arca9Client.ArcaDocumentView {
+        let cbor = try readData(query: ArcaReadCodec.encodeQuery(.document(
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            includeDetached: includeDetached,
+            includeRegistry: includeRegistry
+        )))
+        return try ArcaReadCodec.decodeDocumentView(cbor)
+    }
+
+    /// Executes 1..=256 non-nesting read queries atomically (`read([12, ...])`, ADR-0029 Item 6).
+    public func readBatch(_ queries: [ArcaReadQuery]) throws -> ArcaReadBatchView {
+        let cbor = try readData(query: ArcaReadCodec.encodeQuery(.batch(queries)))
+        return try ArcaReadCodec.decodeReadBatchView(cbor)
+    }
+
+    /// Reads deterministic placement conflict diagnostics (`read([13])`, ADR-0029 Item 10).
+    public func readPlacementDiagnostics() throws -> [ArcaPlacementDiagnosticView] {
+        let cbor = try readData(query: ArcaReadCodec.encodeQuery(.placementDiagnostics))
+        return try ArcaReadCodec.decodePlacementDiagnosticsView(cbor)
+    }
+
     /// Resolves `typeId@schemaVersion` to the definition that a `CreateComponent` pins, through the
     /// registry keys of this runtime. A key that two definitions share throws
     /// `ArcaError.definitionKeyConflict` and the connector never pins a hash from a key alone
@@ -1823,12 +1873,12 @@ public final class ArcaRuntimeHandle {
         }
     }
 
-    /// The block-order mirror of the transaction, seeded from the committed order on first use.
+    /// The block-order mirror of the transaction, seeded from the committed root children on first use.
     private func blockOrderMirror(txHandle: UInt64) throws -> [ArcaId] {
         if let mirror = blockOrderMirrors[txHandle] {
             return mirror
         }
-        let committed = try textBlockOrder()
+        let committed = try rootChildren()
         blockOrderMirrors[txHandle] = committed
         return committed
     }
@@ -2443,6 +2493,459 @@ public final class ArcaRuntimeHandle {
         )
     }
 
+    // MARK: - Native C ABI v1.3 Surface (Waves 1, 3, 5)
+
+    /// Grants or revokes structural authoring privileges on this runtime (`arca_runtime_set_authoring_privileges`).
+    public func setAuthoringPrivileges(structural: Bool) throws {
+        let ptr = try requireHandle()
+        let status = arca_runtime_set_authoring_privileges(ptr, structural ? 1 : 0)
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+    }
+
+    /// Returns whether this runtime holds structural authoring privilege (`arca_runtime_has_structural_privilege`).
+    public func hasStructuralPrivilege() throws -> Bool {
+        let ptr = try requireHandle()
+        var outFlag: UInt8 = 0
+        let status = arca_runtime_has_structural_privilege(ptr, &outFlag)
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return outFlag != 0
+    }
+
+    /// Sets or clears the session-scoped default `ChangeMetadata.principal_id` stamped onto
+    /// locally authored changes (`arca_runtime_set_principal_id`, `SPEC-013`, `ADR-0029` §5.2).
+    /// Passing `nil` or an empty string clears the default principal.
+    public func setPrincipalId(_ principalId: String?) throws {
+        let ptr = try requireHandle()
+        let status: arca_status_t
+        if let principalId, !principalId.isEmpty {
+            let utf8Bytes = Array(principalId.utf8)
+            status = utf8Bytes.withUnsafeBufferPointer { buf in
+                arca_runtime_set_principal_id(ptr, buf.baseAddress, UInt64(buf.count))
+            }
+        } else {
+            status = arca_runtime_set_principal_id(ptr, nil, 0)
+        }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+    }
+
+    /// Returns the session-scoped default `ChangeMetadata.principal_id`, or `nil` when unset
+    /// (`arca_runtime_principal_id`, `SPEC-013`, `ADR-0029` §5.2).
+    public func principalId() throws -> String? {
+        let ptr = try requireHandle()
+        var rawBuf = ArcaByteBuffer()
+        let status = arca_runtime_principal_id(ptr, &rawBuf)
+        defer { arca_buffer_free(&rawBuf) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        guard rawBuf.len > 0 else {
+            return nil
+        }
+        let data = Self.copyBuffer(rawBuf)
+        guard let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty else {
+            return nil
+        }
+        return decoded
+    }
+
+    /// Sets or clears the session-scoped default `ChangeMetadata.origin` stamped onto
+    /// locally authored changes (`arca_runtime_set_origin`, `0.1.0-alpha.5` Item 9).
+    public func setOrigin(_ origin: String?) throws {
+        let ptr = try requireHandle()
+        let status: arca_status_t
+        if let origin, !origin.isEmpty {
+            let utf8Bytes = Array(origin.utf8)
+            status = utf8Bytes.withUnsafeBufferPointer { buf in
+                arca_runtime_set_origin(ptr, buf.baseAddress, UInt64(buf.count))
+            }
+        } else {
+            status = arca_runtime_set_origin(ptr, nil, 0)
+        }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+    }
+
+    /// Returns the session-scoped default `ChangeMetadata.origin`, or `nil` when unset
+    /// (`arca_runtime_origin`, `0.1.0-alpha.5` Item 9).
+    public func origin() throws -> String? {
+        let ptr = try requireHandle()
+        var rawBuf = ArcaByteBuffer()
+        let status = arca_runtime_origin(ptr, &rawBuf)
+        defer { arca_buffer_free(&rawBuf) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        guard rawBuf.len > 0 else {
+            return nil
+        }
+        let data = Self.copyBuffer(rawBuf)
+        guard let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty else {
+            return nil
+        }
+        return decoded
+    }
+
+    /// Sets or clears the session-scoped default `acting_for` attribution stamped onto
+    /// locally authored changes (`arca_runtime_set_acting_for`, `0.1.0-alpha.5` Item 9).
+    public func setActingFor(_ actingFor: String?) throws {
+        let ptr = try requireHandle()
+        let status: arca_status_t
+        if let actingFor, !actingFor.isEmpty {
+            let utf8Bytes = Array(actingFor.utf8)
+            status = utf8Bytes.withUnsafeBufferPointer { buf in
+                arca_runtime_set_acting_for(ptr, buf.baseAddress, UInt64(buf.count))
+            }
+        } else {
+            status = arca_runtime_set_acting_for(ptr, nil, 0)
+        }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+    }
+
+    /// Returns the session-scoped default `acting_for` attribution, or `nil` when unset
+    /// (`arca_runtime_acting_for`, `0.1.0-alpha.5` Item 9).
+    public func actingFor() throws -> String? {
+        let ptr = try requireHandle()
+        var rawBuf = ArcaByteBuffer()
+        let status = arca_runtime_acting_for(ptr, &rawBuf)
+        defer { arca_buffer_free(&rawBuf) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        guard rawBuf.len > 0 else {
+            return nil
+        }
+        let data = Self.copyBuffer(rawBuf)
+        guard let decoded = String(data: data, encoding: .utf8), !decoded.isEmpty else {
+            return nil
+        }
+        return decoded
+    }
+
+    /// Returns the detailed UTF-8 diagnostic message for the last error on this runtime (`arca_runtime_last_error_message`).
+    public func lastErrorMessage() throws -> String {
+        let ptr = try requireHandle()
+        var rawBuf = ArcaByteBuffer()
+        let status = arca_runtime_last_error_message(ptr, &rawBuf)
+        defer { arca_buffer_free(&rawBuf) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        let data = Self.copyBuffer(rawBuf)
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    /// Returns canonical `budget-report-view` CBOR bytes (`arca_runtime_budget_report`).
+    public func budgetReportData() throws -> Data {
+        let ptr = try requireHandle()
+        var rawBuf = ArcaByteBuffer()
+        let status = arca_runtime_budget_report(ptr, &rawBuf)
+        defer { arca_buffer_free(&rawBuf) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return Self.copyBuffer(rawBuf)
+    }
+
+    /// Returns decoded live budget telemetry (`arca_runtime_budget_report`).
+    public func budgetReport() throws -> ArcaBudgetReportView {
+        try ArcaReadCodec.decodeBudgetReportView(try budgetReportData())
+    }
+
+    /// Unconditionally measures exact canonical `SnapshotValues` and `SnapshotBytes` and returns
+    /// canonical `budget-report-view` CBOR bytes (`arca_runtime_exact_budget_report`, Wave C Item 10).
+    public func exactBudgetReportData() throws -> Data {
+        let ptr = try requireHandle()
+        var rawBuf = ArcaByteBuffer()
+        let status = arca_runtime_exact_budget_report(ptr, &rawBuf)
+        defer { arca_buffer_free(&rawBuf) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return Self.copyBuffer(rawBuf)
+    }
+
+    /// Unconditionally measures exact canonical `SnapshotValues` and `SnapshotBytes` and returns
+    /// the decoded `ArcaBudgetReportView` (`arca_runtime_exact_budget_report`, Wave C Item 10).
+    public func exactBudgetReport() throws -> ArcaBudgetReportView {
+        try ArcaReadCodec.decodeBudgetReportView(try exactBudgetReportData())
+    }
+
+    /// Tombstones the entire subtree rooted at `componentId` bottom-up with deferred state hashing
+    /// (`arca_runtime_tombstone_subtree_deferred_hash`).
+    @discardableResult
+    public func tombstoneSubtreeDeferredHash(
+        componentId: ArcaId,
+        undoable: Bool = true
+    ) throws -> ArcaDeferredCommitOutcome {
+        let ptr = try requireHandle()
+        var rawResult = ArcaDeferredCommitResult()
+        let status = arca_runtime_tombstone_subtree_deferred_hash(
+            ptr,
+            componentId.cId,
+            undoable ? 1 : 0,
+            &rawResult
+        )
+        defer { arca_deferred_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return try Self.extractDeferredCommitOutcome(rawResult)
+    }
+
+    /// Atomically tombstones `componentId` and every attached descendant, automatically splitting
+    /// subtrees exceeding single-change limits (`> 4,096` live components / `> 512 KiB`) across
+    /// chained `arcanine.atomic-group.v1` changes without computing `KernelStateHash`
+    /// (`arca_runtime_tombstone_subtree_chunked_deferred_hash`, Wave C Item 10).
+    @discardableResult
+    public func tombstoneSubtreeChunkedDeferredHash(
+        componentId: ArcaId,
+        undoable: Bool = true
+    ) throws -> ArcaChunkedCommitOutcome {
+        let ptr = try requireHandle()
+        var rawResult = ArcaChunkedCommitResult()
+        let status = arca_runtime_tombstone_subtree_chunked_deferred_hash(
+            ptr,
+            componentId.cId,
+            undoable ? 1 : 0,
+            &rawResult
+        )
+        defer { arca_chunked_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return try Self.extractChunkedCommitOutcome(rawResult)
+    }
+
+    /// Atomically tombstones `componentId` and every attached descendant in chunks and returns
+    /// the resulting `ArcaChunkedCommitOutcome` (`arca_runtime_tombstone_subtree_chunked_deferred_hash`).
+    @discardableResult
+    public func tombstoneSubtreeChunked(
+        componentId: ArcaId,
+        undoable: Bool = true
+    ) throws -> ArcaChunkedCommitOutcome {
+        try tombstoneSubtreeChunkedDeferredHash(componentId: componentId, undoable: undoable)
+    }
+
+    /// Returns the number of undoable entries currently on the session undo stack (`arca_runtime_undo_depth`).
+    public func undoDepth() throws -> UInt64 {
+        let ptr = try requireHandle()
+        var depth: UInt64 = 0
+        let status = arca_runtime_undo_depth(ptr, &depth)
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return depth
+    }
+
+    /// Returns the number of redoable entries currently on the session redo stack (`arca_runtime_redo_depth`).
+    public func redoDepth() throws -> UInt64 {
+        let ptr = try requireHandle()
+        var depth: UInt64 = 0
+        let status = arca_runtime_redo_depth(ptr, &depth)
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return depth
+    }
+
+    /// Captures a mid-session undo mark handle (`arca_runtime_undo_mark`).
+    public func undoMark() throws -> UInt64 {
+        let ptr = try requireHandle()
+        var markId: UInt64 = 0
+        let status = arca_runtime_undo_mark(ptr, &markId)
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return markId
+    }
+
+    /// Rolls back the undo stack to `markId` with deferred state hashing (`arca_runtime_undo_to_mark_deferred_hash`).
+    @discardableResult
+    public func undoToMarkDeferredHash(markId: UInt64) throws -> ArcaNativeUndoToMarkOutcome {
+        let ptr = try requireHandle()
+        var rawResult = ArcaUndoToMarkResult()
+        let status = arca_runtime_undo_to_mark_deferred_hash(ptr, markId, &rawResult)
+        defer { arca_undo_to_mark_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return try Self.extractUndoToMarkOutcome(rawResult)
+    }
+
+    /// Commits an open transaction without eagerly computing canonical `KernelStateHash`
+    /// (`arca_runtime_commit_transaction_deferred_hash`).
+    @discardableResult
+    public func commitTransactionDeferredHash(txHandle: UInt64) throws -> ArcaDeferredCommitOutcome {
+        let ptr = try requireHandle()
+        defer { blockOrderMirrors[txHandle] = nil }
+        var rawResult = ArcaDeferredCommitResult()
+        let status = arca_runtime_commit_transaction_deferred_hash(ptr, txHandle, &rawResult)
+        defer { arca_deferred_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return try Self.extractDeferredCommitOutcome(rawResult)
+    }
+
+    /// Executes and commits one canonical `host-command` without eagerly computing canonical `KernelStateHash`
+    /// (`arca_runtime_transact_host_command_deferred_hash`).
+    @discardableResult
+    public func transactHostCommandDeferredHash(
+        undoable: Bool = true,
+        command: Data
+    ) throws -> ArcaDeferredCommitOutcome {
+        let ptr = try requireHandle()
+        var rawResult = ArcaDeferredCommitResult()
+        let status: arca_status_t = command.withUnsafeBytes { buf in
+            arca_runtime_transact_host_command_deferred_hash(
+                ptr,
+                undoable ? 1 : 0,
+                buf.bindMemory(to: UInt8.self).baseAddress,
+                UInt64(buf.count),
+                &rawResult
+            )
+        }
+        defer { arca_deferred_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return try Self.extractDeferredCommitOutcome(rawResult)
+    }
+
+    /// Applies remote changes without eagerly computing canonical `KernelStateHash`
+    /// (`arca_runtime_apply_changes_deferred_hash`).
+    @discardableResult
+    public func applyChangesDeferredHash(_ changes: [Data]) throws -> ArcaDeferredApplyOutcome {
+        let ptr = try requireHandle()
+        var rawResult = ArcaDeferredApplyResult()
+        let status = Self.withContiguousByteSlices(changes) { slicesPtr, slicesLen in
+            arca_runtime_apply_changes_deferred_hash(ptr, slicesPtr, slicesLen, &rawResult)
+        }
+        defer { arca_deferred_apply_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return Self.extractDeferredApplyOutcome(rawResult)
+    }
+
+    /// Performs one undo step without eagerly computing canonical `KernelStateHash`
+    /// (`arca_runtime_undo_deferred_hash`). Returns `nil` when nothing was undone.
+    @discardableResult
+    public func undoDeferredHash() throws -> ArcaDeferredCommitOutcome? {
+        let ptr = try requireHandle()
+        var performed: UInt8 = 0
+        var rawResult = ArcaDeferredCommitResult()
+        let status = arca_runtime_undo_deferred_hash(ptr, &performed, &rawResult)
+        defer { arca_deferred_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        guard performed != 0 else { return nil }
+        return try Self.extractDeferredCommitOutcome(rawResult)
+    }
+
+    /// Performs one redo step without eagerly computing canonical `KernelStateHash`
+    /// (`arca_runtime_redo_deferred_hash`). Returns `nil` when nothing was redone.
+    @discardableResult
+    public func redoDeferredHash() throws -> ArcaDeferredCommitOutcome? {
+        let ptr = try requireHandle()
+        var performed: UInt8 = 0
+        var rawResult = ArcaDeferredCommitResult()
+        let status = arca_runtime_redo_deferred_hash(ptr, &performed, &rawResult)
+        defer { arca_deferred_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        guard performed != 0 else { return nil }
+        return try Self.extractDeferredCommitOutcome(rawResult)
+    }
+
+    /// Commits a large open transaction (>4,096 operations or >1 MiB) as a linked chain of
+    /// `arcanine.atomic-group.v1` changes (`arca_runtime_commit_transaction_chunked_deferred_hash`).
+    @discardableResult
+    public func commitTransactionChunkedDeferredHash(txHandle: UInt64) throws -> ArcaChunkedCommitOutcome {
+        let ptr = try requireHandle()
+        defer { blockOrderMirrors[txHandle] = nil }
+        var rawResult = ArcaChunkedCommitResult()
+        let status = arca_runtime_commit_transaction_chunked_deferred_hash(ptr, txHandle, &rawResult)
+        defer { arca_chunked_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return try Self.extractChunkedCommitOutcome(rawResult)
+    }
+
+    /// Executes and commits an arbitrarily large canonical `host-command` as a linked chain of
+    /// `arcanine.atomic-group.v1` changes (`arca_runtime_transact_host_command_chunked_deferred_hash`).
+    @discardableResult
+    public func transactHostCommandChunkedDeferredHash(
+        undoable: Bool = true,
+        command: Data
+    ) throws -> ArcaChunkedCommitOutcome {
+        let ptr = try requireHandle()
+        var rawResult = ArcaChunkedCommitResult()
+        let status: arca_status_t = command.withUnsafeBytes { buf in
+            arca_runtime_transact_host_command_chunked_deferred_hash(
+                ptr,
+                undoable ? 1 : 0,
+                buf.bindMemory(to: UInt8.self).baseAddress,
+                UInt64(buf.count),
+                &rawResult
+            )
+        }
+        defer { arca_chunked_commit_result_free(&rawResult) }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        return try Self.extractChunkedCommitOutcome(rawResult)
+    }
+
+    /// Exports deterministic successor seed changes together with the canonical `ArcaSuccessorIdMap`
+    /// (`arca_runtime_seed_successor_with_id_map`, ADR-0029 Addition A).
+    public func seedSuccessorWithIdMap(
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        seedActorId: ArcaId
+    ) throws -> ArcaSeedSuccessorOutcome {
+        let ptr = try requireHandle()
+        var rawSeedChanges = ArcaByteBuffer()
+        var rawIdMap = ArcaByteBuffer()
+        let status = arca_runtime_seed_successor_with_id_map(
+            ptr,
+            successorDocumentId.cId,
+            successorScopeId.cId,
+            seedActorId.cId,
+            &rawSeedChanges,
+            &rawIdMap
+        )
+        defer {
+            arca_buffer_free(&rawSeedChanges)
+            arca_buffer_free(&rawIdMap)
+        }
+        if status != ARCA_STATUS_OK {
+            throw makeError(handle: ptr, status: status)
+        }
+        let seedChangesCbor = Self.copyBuffer(rawSeedChanges)
+        let seedChanges = try Self.decodeByteStringList(seedChangesCbor, what: "seed_changes_cbor")
+        let idMapBytes = Self.copyBuffer(rawIdMap)
+        let idMap = try ArcaReapplyPlanCodec.decodeSuccessorIdMap(idMapBytes)
+        return ArcaSeedSuccessorOutcome(
+            seedChangesCbor: seedChangesCbor,
+            seedChanges: seedChanges,
+            successorIdMapBytes: idMapBytes,
+            successorIdMap: idMap
+        )
+    }
+
     // MARK: - Internal Helpers
 
     private func requireHandle() throws -> OpaquePointer {
@@ -2494,6 +2997,105 @@ public final class ArcaRuntimeHandle {
         )
     }
 
+    private static func decodeChangeIdList(_ data: Data, what: String) throws -> [ArcaStateHash] {
+        guard case .array(let items) = try ArcaCborCodec.decodeRoot(data) else {
+            throw ArcaError.invalidCbor("\(what) must be a CBOR array")
+        }
+        return try items.map { item in
+            guard case .bytes(let b) = item else {
+                throw ArcaError.invalidCbor("\(what) items must be 32-byte strings")
+            }
+            return try ArcaStateHash(data: b)
+        }
+    }
+
+    private static func decodeByteStringList(_ data: Data, what: String) throws -> [Data] {
+        guard case .array(let items) = try ArcaCborCodec.decodeRoot(data) else {
+            throw ArcaError.invalidCbor("\(what) must be a CBOR array")
+        }
+        return try items.map { item in
+            guard case .bytes(let b) = item else {
+                throw ArcaError.invalidCbor("\(what) items must be byte strings")
+            }
+            return b
+        }
+    }
+
+    private static func extractDeferredCommitOutcome(_ rawResult: ArcaDeferredCommitResult) throws -> ArcaDeferredCommitOutcome {
+        let outbound = copyBuffer(rawResult.outbound_change)
+        let patchListCbor = copyBuffer(rawResult.patch_list_cbor)
+        let (patches, failure) = decodeCommittedPatches(patchListCbor)
+        let createdCbor = copyBuffer(rawResult.created_cbor)
+        return ArcaDeferredCommitOutcome(
+            changeId: ArcaStateHash(cHash: rawResult.change_id),
+            patchFormatVersion: rawResult.patch_format_version,
+            outboundChangeBytes: outbound,
+            patchListCbor: patchListCbor,
+            patches: patches,
+            createdCbor: createdCbor,
+            created: try ArcaHostCommandCodec.decodeCreatedIdentities(createdCbor),
+            patchDecodeFailure: failure
+        )
+    }
+
+    private static func extractDeferredApplyOutcome(_ rawResult: ArcaDeferredApplyResult) -> ArcaDeferredApplyOutcome {
+        let patchListCbor = copyBuffer(rawResult.patch_list_cbor)
+        let (patches, failure) = decodeCommittedPatches(patchListCbor)
+        return ArcaDeferredApplyOutcome(
+            acceptedChanges: rawResult.accepted_changes,
+            pendingChanges: rawResult.pending_changes,
+            patchFormatVersion: rawResult.patch_format_version,
+            patchListCbor: patchListCbor,
+            patches: patches,
+            patchDecodeFailure: failure
+        )
+    }
+
+    private static func extractChunkedCommitOutcome(_ rawResult: ArcaChunkedCommitResult) throws -> ArcaChunkedCommitOutcome {
+        let groupId = try ArcaId(cId: rawResult.group_id)
+        let changeIds = try decodeChangeIdList(copyBuffer(rawResult.change_ids_cbor), what: "change_ids_cbor")
+        let changes = try decodeByteStringList(copyBuffer(rawResult.changes_cbor), what: "changes_cbor")
+        let createdCbor = copyBuffer(rawResult.created_cbor)
+        let created = try ArcaHostCommandCodec.decodeCreatedIdentities(createdCbor)
+        let patchesCbor = copyBuffer(rawResult.patches_cbor)
+        let (patches, failure) = decodeCommittedPatches(patchesCbor)
+        let stateHash: ArcaStateHash? = rawResult.has_state_hash != 0 ? ArcaStateHash(cHash: rawResult.state_hash) : nil
+        return ArcaChunkedCommitOutcome(
+            groupId: groupId,
+            changeIds: changeIds,
+            changes: changes,
+            createdCbor: createdCbor,
+            created: created,
+            patchFormatVersion: rawResult.patch_format_version,
+            patchListCbor: patchesCbor,
+            patches: patches,
+            stateHash: stateHash,
+            patchDecodeFailure: failure
+        )
+    }
+
+    private static func extractUndoToMarkOutcome(_ rawResult: ArcaUndoToMarkResult) throws -> ArcaNativeUndoToMarkOutcome {
+        let changeIds = try decodeChangeIdList(copyBuffer(rawResult.change_ids_cbor), what: "change_ids_cbor")
+        let changes = try decodeByteStringList(copyBuffer(rawResult.changes_cbor), what: "changes_cbor")
+        let patchesCbor = copyBuffer(rawResult.patches_cbor)
+        let (patches, failure) = decodeCommittedPatches(patchesCbor)
+        let stateHash: ArcaStateHash? = rawResult.has_state_hash != 0 ? ArcaStateHash(cHash: rawResult.state_hash) : nil
+        return ArcaNativeUndoToMarkOutcome(
+            markId: rawResult.mark_id,
+            undoDepth: rawResult.undo_depth,
+            redoDepth: rawResult.redo_depth,
+            changeIds: changeIds,
+            changes: changes,
+            patchFormatVersion: rawResult.patch_format_version,
+            patchListCbor: patchesCbor,
+            patches: patches,
+            canUndo: rawResult.can_undo != 0,
+            canRedo: rawResult.can_redo != 0,
+            stateHash: stateHash,
+            patchDecodeFailure: failure
+        )
+    }
+
     static func decodeCommittedPatches(_ patchListCbor: Data) -> ([ArcaPatch], String?) {
         do {
             return (try ArcaCborCodec.decodePatchListV1(patchListCbor), nil)
@@ -2509,22 +3111,38 @@ public final class ArcaRuntimeHandle {
             _ = arca_runtime_last_error(handle, &detail)
         }
         let effectiveStatus = detail.status != ARCA_STATUS_OK ? detail.status : status
-        return Self.detailToError(detail: detail, effectiveStatus: effectiveStatus)
+        var detailedMessage: String? = nil
+        if effectiveStatus != ARCA_STATUS_HANDLE_BUSY,
+           effectiveStatus != ARCA_STATUS_HANDLE_POISONED,
+           effectiveStatus != ARCA_STATUS_PANIC,
+           effectiveStatus != ARCA_STATUS_NULL_POINTER {
+            var rawMsg = ArcaByteBuffer()
+            if arca_runtime_last_error_message(handle, &rawMsg) == ARCA_STATUS_OK {
+                defer { arca_buffer_free(&rawMsg) }
+                let msgData = Self.copyBuffer(rawMsg)
+                if !msgData.isEmpty, let decoded = String(data: msgData, encoding: .utf8), !decoded.isEmpty {
+                    detailedMessage = decoded
+                }
+            }
+        }
+        return Self.detailToError(detail: detail, effectiveStatus: effectiveStatus, detailedMessage: detailedMessage)
     }
 
     private static func makeThreadError(fallbackStatus: arca_status_t) -> ArcaError {
         var detail = ArcaErrorDetail()
         _ = arca_last_thread_error(&detail)
         let effectiveStatus = detail.status != ARCA_STATUS_OK ? detail.status : fallbackStatus
-        return detailToError(detail: detail, effectiveStatus: effectiveStatus)
+        return detailToError(detail: detail, effectiveStatus: effectiveStatus, detailedMessage: nil)
     }
 
     private static func detailToError(
         detail: ArcaErrorDetail,
-        effectiveStatus: arca_status_t
+        effectiveStatus: arca_status_t,
+        detailedMessage: String?
     ) -> ArcaError {
         let codeName = arca_status_code_name(effectiveStatus).map { String(cString: $0) } ?? "ARCA_STATUS_UNKNOWN"
-        let message = arca_status_message(effectiveStatus).map { String(cString: $0) } ?? "Unknown C ABI status"
+        let fallbackMessage = arca_status_message(effectiveStatus).map { String(cString: $0) } ?? "Unknown C ABI status"
+        let message = detailedMessage ?? fallbackMessage
         return .abiError(
             ArcaErrorDetailInfo(
                 status: effectiveStatus,

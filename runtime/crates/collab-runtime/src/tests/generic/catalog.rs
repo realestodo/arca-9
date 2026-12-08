@@ -521,3 +521,70 @@ fn the_only_child_of_every_official_slot_can_leave_it() {
         "a replica converges"
     );
 }
+
+#[test]
+fn core_toc_supports_optional_ascii_color_field_and_set_field() {
+    use collab_history::FieldView;
+
+    let mut doc = Doc::new();
+    let root = PlacementTarget::ScopeRoot;
+
+    // 1. core.toc@1 remains valid with no initial fields and accepts SetField("color", ...).
+    let toc = doc.place("core.toc", vec![], root.clone());
+    assert_eq!(
+        doc.runtime.component_view(toc).unwrap().fields.get("color"),
+        Some(&FieldView::Value(None))
+    );
+
+    doc.set(toc, "color", t("#2563eb"));
+    assert_eq!(
+        doc.runtime.component_view(toc).unwrap().fields.get("color"),
+        Some(&FieldView::Value(Some(t("#2563eb"))))
+    );
+
+    // Exact 64-byte printable ASCII boundary passes.
+    let max_ascii = "a".repeat(64);
+    doc.set(toc, "color", t(&max_ascii));
+    assert_eq!(
+        doc.runtime.component_view(toc).unwrap().fields.get("color"),
+        Some(&FieldView::Value(Some(t(&max_ascii))))
+    );
+
+    // Clearing optional color succeeds.
+    doc.commit(
+        "clear core.toc color",
+        &[set_field(toc, "color", None, MarkValue::Clear)],
+    );
+    assert_eq!(
+        doc.runtime.component_view(toc).unwrap().fields.get("color"),
+        Some(&FieldView::Value(None))
+    );
+
+    // 2. Initial color on CreateComponent succeeds.
+    let colored_toc = doc.place("core.toc", vec![("color", t("rgb(16, 185, 129)"))], root);
+    assert_eq!(
+        doc.runtime
+            .component_view(colored_toc)
+            .unwrap()
+            .fields
+            .get("color"),
+        Some(&FieldView::Value(Some(t("rgb(16, 185, 129)"))))
+    );
+
+    // 3. Invalid color values are rejected cleanly without mutating state.
+    doc.refuse_set(toc, "color", t(&"a".repeat(65)));
+    doc.refuse_set(toc, "color", t(""));
+    doc.refuse_set(toc, "color", t("caf\u{00e9}"));
+    doc.refuse_set(toc, "color", t("red\nblue"));
+    doc.refuse_set(toc, "color", i(42));
+
+    // 4. Replicate to a second runtime and verify convergence.
+    let mut replica = runtime(0x63);
+    for change in &doc.changes {
+        replica.apply_change(change).unwrap();
+    }
+    assert_eq!(
+        replica.state_hash().unwrap(),
+        doc.runtime.state_hash().unwrap()
+    );
+}

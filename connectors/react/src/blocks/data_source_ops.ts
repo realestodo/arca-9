@@ -14,19 +14,25 @@ import {
 import {
   blockTypeIdForSpec,
   buildRichTextCopySteps,
+  clampArcaColumnGroupCount,
   computeMoveByDeltaNeighbors,
   countUnicodeScalars,
   defaultArcaMarkBoundaryMode,
   inheritedSplitFields,
   initialFieldsForBlockSpec,
+  insertIdAtBlockRef,
   isArcaMarkActiveAcrossRange,
   isTableRowHeader,
+  markKeysCapturingInsertion,
   normalizeArcaMarkCborValue,
   normalizeArcaMarkKey,
+  planColumnCollapseAfterRemoval,
   resolveArcaPlacement,
   resolveBlockSpecDefinition,
+  samePlacementTarget,
   textPolicyForBlockType,
   withCellAttributeHeader,
+  type ArcaApplyBlockShortcutOptions,
   type ArcaBlockCreateSpec,
   type ArcaBlockPlacement,
   type ArcaColumnResult,
@@ -39,8 +45,16 @@ import {
   type ArcaSplitBlockResult,
   type ArcaTableColumnResult,
   type ArcaTableRowResult,
+  type ArcaTextTriggerRange,
+  type ArcaTextTriggerReplaceMode,
   type ResolvedArcaPlacement,
 } from "./editor_commands";
+import { spliceInMemoryText } from "./in_memory_ops";
+import {
+  buildArcaDuplicatePostSteps,
+  planBlockDuplicate,
+  type ArcaDuplicateCreated,
+} from "./duplicate_plan";
 import {
   getBlockSlotChildren,
   normalizeArcaHexId,
@@ -51,6 +65,25 @@ import {
   type ArcaBlockNodeSnapshot,
   type ArcaTextNodeSnapshot,
 } from "./types";
+import type { ArcaDocumentRangeReplacement } from "./clipboard_serializer";
+import {
+  ARCA_DOCUMENT_RANGE_NOOP,
+  buildDocumentRangeScript,
+  type ArcaDocumentRangeResult,
+} from "./document_range_script";
+import {
+  markableTextSlices,
+  type ArcaDocumentRange,
+  type ArcaDocumentRangeDecisions,
+  type ArcaDocumentRangeMarkRequest,
+  type ArcaDocumentTreeReader,
+} from "./document_selection";
+import {
+  createArcaListId,
+  isArcaTextMergeTarget,
+  resolveNumberedListIdForNewItem,
+} from "./editor_commands";
+import { resolveContainerExitContext } from "./editor_commands";
 
 /** FIFO async/sync serialization queue shared by all mutations on a data source. */
 export type ArcaSerialQueue = <T>(fn: () => Promise<T> | T) => Promise<T>;
@@ -161,6 +194,21 @@ function getChildrenForTarget(
   return target.kind === "scopeRoot"
     ? backend.getRootChildren()
     : backend.getSlotChildren(target.parentIdHex, target.slot);
+}
+
+function readPreviousSibling(
+  backend: ArcaHostOpsBackend,
+  block: ArcaBlockNodeSnapshot,
+): ArcaBlockNodeSnapshot | null {
+  if (block.lifecycle.state !== "attached") {
+    return null;
+  }
+  const siblingIds = getChildrenForTarget(backend, block.lifecycle.target).map(
+    normalizeArcaHexId,
+  );
+  const position = siblingIds.indexOf(normalizeArcaHexId(block.id));
+  const previousId = position > 0 ? siblingIds[position - 1] : undefined;
+  return previousId !== undefined ? backend.getBlock(previousId) : null;
 }
 
 function requireCreatedComponent(
@@ -384,7 +432,7 @@ async function createBlockInTx(
   }
 
   if (spec.kind === "column-group") {
-    const count = Math.max(1, Math.min(6, Math.trunc(spec.columnCount ?? 2)));
+    const count = clampArcaColumnGroupCount(spec.columnCount);
     const groupDef = resolveBlockSpecDefinition(keys, "core.column-group", 1);
     const colDef = resolveBlockSpecDefinition(keys, "core.column", 1);
     const paraDef = resolveBlockSpecDefinition(keys, "core.paragraph", 1);
@@ -788,6 +836,7 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
     inlineKind: InlineKind,
     value: CborValue,
     replaceEndScalar?: number,
+    trailingText?: string,
   ): Promise<void> {
     const tid = normalizeArcaHexId(textId);
     const steps: HostStepCommand[] = [];
@@ -806,6 +855,14 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
       inlineKind,
       value,
     });
+    if (trailingText !== undefined && trailingText.length > 0) {
+      steps.push({
+        kind: "insertText",
+        textIdHex: tid,
+        scalarIndex: scalarIndex + 1,
+        text: trailingText,
+      });
+    }
     await backend.runAtomic(async (tx) => {
       await tx.steps(steps);
     });
@@ -1012,6 +1069,73 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
       });
     }
 
+    // (c0) Offset 0 of a non-empty heading -> empty paragraph BEFORE it; the heading keeps its id, level and text
+    if (block.typeId === "core.heading" && clampedUtf16 === 0 && visible.length > 0) {
+      const above = await createBlock({ kind: "paragraph" }, { beforeBlockId: bid });
+      return Object.freeze({
+        newBlockId: above.blockId,
+        newTextId: above.textId,
+        focusBlockId: bid,
+        focusTextId: textId,
+        focusUtf16Offset: 0,
+        action: "paragraph-before-heading",
+      });
+    }
+
+    // (b2) Empty last paragraph of a blockquote / callout / details content slot -> exit the container
+    const exitContext =
+      visible.length === 0
+        ? resolveContainerExitContext(
+            block,
+            (id) => backend.getBlock(id),
+            (parentId, slot) => backend.getSlotChildren(parentId, slot),
+          )
+        : null;
+    if (exitContext !== null) {
+      const exitKeys = await backend.getRegistryKeys();
+      const exitPlacement = resolveArcaPlacement(
+        { afterBlockId: exitContext.containerId },
+        (id) => backend.getBlock(id),
+        (target) => getChildrenForTarget(backend, target),
+      );
+      const exitParaDef = resolveBlockSpecDefinition(exitKeys, "core.paragraph", 1);
+      const exited = await backend.runAtomic(async (tx) => {
+        const exitCreated = await tx.step({
+          kind: "createComponent",
+          definition: exitParaDef,
+          initialFields: [],
+          references: [],
+        });
+        const { componentId: exitBlockId, textId: exitTextId } = requireCreatedComponent(
+          exitCreated,
+          "core.paragraph",
+        );
+        const exitSteps: HostStepCommand[] = [
+          {
+            kind: "attachComponent",
+            componentIdHex: exitBlockId,
+            target: exitPlacement.target,
+            before: exitPlacement.before,
+            after: exitPlacement.after,
+          },
+        ];
+        if (!exitContext.isSoleChild) {
+          exitSteps.push({ kind: "tombstoneComponent", componentIdHex: bid });
+        }
+        await tx.steps(exitSteps);
+        return { exitBlockId, exitTextId };
+      });
+      await after();
+      return Object.freeze({
+        newBlockId: exited.exitBlockId,
+        newTextId: exited.exitTextId,
+        focusBlockId: exited.exitBlockId,
+        focusTextId: exited.exitTextId,
+        focusUtf16Offset: 0,
+        action: "exit-container",
+      });
+    }
+
     // (c) End of core.heading -> create fresh paragraph below
     if (block.typeId === "core.heading" && clampedUtf16 >= visible.length) {
       const created = await createBlock({ kind: "paragraph" }, { afterBlockId: bid });
@@ -1089,6 +1213,178 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
     });
   }
 
+  function buildInPlaceConvertSteps(
+    bid: string,
+    block: ArcaBlockNodeSnapshot,
+    targetSpec: ArcaBlockCreateSpec,
+  ): HostStepCommand[] {
+    const targetTypeId = blockTypeIdForSpec(targetSpec);
+    const steps: HostStepCommand[] = [];
+    if (targetTypeId === "core.paragraph") {
+      let nextListType: string | null = null;
+      let nextChecked: boolean | null = null;
+      if (targetSpec.kind === "bulleted-list") {
+        nextListType = "bulleted";
+      } else if (targetSpec.kind === "numbered-list") {
+        nextListType = "numbered";
+      } else if (targetSpec.kind === "task-list") {
+        nextListType = "task";
+        nextChecked = targetSpec.checked ?? false;
+      } else if (targetSpec.kind === "paragraph") {
+        nextListType = targetSpec.listType ?? null;
+        nextChecked = nextListType === "task" ? (targetSpec.checked ?? false) : null;
+      }
+      steps.push({
+        kind: "setField",
+        componentIdHex: bid,
+        field: "list_type",
+        key: null,
+        value: nextListType ? { kind: "set", value: Cbor.text(nextListType) } : { kind: "clear" },
+      });
+      if (nextChecked !== null) {
+        steps.push({
+          kind: "setField",
+          componentIdHex: bid,
+          field: "checked",
+          key: null,
+          value: { kind: "set", value: Cbor.bool(nextChecked) },
+        });
+      } else {
+        const curChecked = block.fields.get("checked");
+        if (curChecked && curChecked.kind === "value" && curChecked.isSet) {
+          steps.push({
+            kind: "setField",
+            componentIdHex: bid,
+            field: "checked",
+            key: null,
+            value: { kind: "clear" },
+          });
+        }
+      }
+      if (
+        (targetSpec.kind === "paragraph" ||
+          targetSpec.kind === "bulleted-list" ||
+          targetSpec.kind === "numbered-list" ||
+          targetSpec.kind === "task-list") &&
+        targetSpec.indent !== undefined
+      ) {
+        const clamped = Math.max(0, Math.min(8, Math.trunc(targetSpec.indent)));
+        steps.push({
+          kind: "setField",
+          componentIdHex: bid,
+          field: "indent",
+          key: null,
+          value: clamped > 0 ? { kind: "set", value: Cbor.int(clamped) } : { kind: "clear" },
+        });
+      }
+      if (
+        nextListType === "numbered" &&
+        readBlockStringField(block, "list_type") !== "numbered"
+      ) {
+        const numberedListId = resolveNumberedListIdForNewItem({
+          currentKind: readBlockStringField(block, "list_type"),
+          indent:
+            (targetSpec.kind === "paragraph" ||
+              targetSpec.kind === "bulleted-list" ||
+              targetSpec.kind === "numbered-list" ||
+              targetSpec.kind === "task-list") &&
+            targetSpec.indent !== undefined
+              ? Math.max(0, Math.min(8, Math.trunc(targetSpec.indent)))
+              : (readBlockIntField(block, "indent") ?? 0),
+          explicitListId:
+            targetSpec.kind === "paragraph" || targetSpec.kind === "numbered-list"
+              ? targetSpec.listId
+              : undefined,
+          previousSibling: readPreviousSibling(backend, block),
+          createListId: createArcaListId,
+        });
+        if (numberedListId !== undefined) {
+          steps.push({
+            kind: "setField",
+            componentIdHex: bid,
+            field: "list_id",
+            key: null,
+            value: { kind: "set", value: Cbor.text(numberedListId) },
+          });
+        }
+      }
+    } else if (targetTypeId === "core.heading" && targetSpec.kind === "heading") {
+      steps.push({
+        kind: "setField",
+        componentIdHex: bid,
+        field: "level",
+        key: null,
+        value: { kind: "set", value: Cbor.int(Math.min(6, Math.max(1, targetSpec.level))) },
+      });
+    } else if (targetTypeId === "core.callout" && targetSpec.kind === "callout") {
+      if (targetSpec.icon !== undefined) {
+        steps.push({
+          kind: "setField",
+          componentIdHex: bid,
+          field: "icon",
+          key: null,
+          value: targetSpec.icon ? { kind: "set", value: Cbor.text(targetSpec.icon) } : { kind: "clear" },
+        });
+      }
+      if (targetSpec.variant !== undefined) {
+        steps.push({
+          kind: "setField",
+          componentIdHex: bid,
+          field: "variant",
+          key: null,
+          value: targetSpec.variant ? { kind: "set", value: Cbor.text(targetSpec.variant) } : { kind: "clear" },
+        });
+      }
+      if (targetSpec.backgroundColor !== undefined) {
+        steps.push({
+          kind: "setField",
+          componentIdHex: bid,
+          field: "background_color",
+          key: null,
+          value: targetSpec.backgroundColor
+            ? { kind: "set", value: Cbor.text(targetSpec.backgroundColor) }
+            : { kind: "clear" },
+        });
+      }
+    } else if (targetTypeId === "core.code-block" && targetSpec.kind === "code-block") {
+      if (targetSpec.language !== undefined) {
+        steps.push({
+          kind: "setField",
+          componentIdHex: bid,
+          field: "language",
+          key: null,
+          value: targetSpec.language ? { kind: "set", value: Cbor.text(targetSpec.language) } : { kind: "clear" },
+        });
+      }
+    }
+    return steps;
+  }
+
+  function resolveCrossTypeConvertSpec(
+    block: ArcaBlockNodeSnapshot,
+    targetSpec: ArcaBlockCreateSpec,
+  ): ArcaBlockCreateSpec {
+    if (
+      targetSpec.kind === "numbered-list" ||
+      (targetSpec.kind === "paragraph" && targetSpec.listType === "numbered")
+    ) {
+      const numberedListId = resolveNumberedListIdForNewItem({
+        currentKind: readBlockStringField(block, "list_type"),
+        indent:
+          targetSpec.indent !== undefined
+            ? Math.max(0, Math.min(8, Math.trunc(targetSpec.indent)))
+            : 0,
+        explicitListId: targetSpec.listId,
+        previousSibling: readPreviousSibling(backend, block),
+        createListId: createArcaListId,
+      });
+      if (numberedListId !== undefined) {
+        return { ...targetSpec, listId: numberedListId };
+      }
+    }
+    return targetSpec;
+  }
+
   async function convertBlock(
     blockId: string,
     targetSpec: ArcaBlockCreateSpec,
@@ -1102,114 +1398,7 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
 
     // In-place field update when staying on the same component type
     if (block.typeId === targetTypeId) {
-      const steps: HostStepCommand[] = [];
-      if (targetTypeId === "core.paragraph") {
-        let nextListType: string | null = null;
-        let nextChecked: boolean | null = null;
-        if (targetSpec.kind === "bulleted-list") {
-          nextListType = "bulleted";
-        } else if (targetSpec.kind === "numbered-list") {
-          nextListType = "numbered";
-        } else if (targetSpec.kind === "task-list") {
-          nextListType = "task";
-          nextChecked = targetSpec.checked ?? false;
-        } else if (targetSpec.kind === "paragraph") {
-          nextListType = targetSpec.listType ?? null;
-          nextChecked = nextListType === "task" ? (targetSpec.checked ?? false) : null;
-        }
-        steps.push({
-          kind: "setField",
-          componentIdHex: bid,
-          field: "list_type",
-          key: null,
-          value: nextListType ? { kind: "set", value: Cbor.text(nextListType) } : { kind: "clear" },
-        });
-        if (nextChecked !== null) {
-          steps.push({
-            kind: "setField",
-            componentIdHex: bid,
-            field: "checked",
-            key: null,
-            value: { kind: "set", value: Cbor.bool(nextChecked) },
-          });
-        } else {
-          const curChecked = block.fields.get("checked");
-          if (curChecked && curChecked.kind === "value" && curChecked.isSet) {
-            steps.push({
-              kind: "setField",
-              componentIdHex: bid,
-              field: "checked",
-              key: null,
-              value: { kind: "clear" },
-            });
-          }
-        }
-        if (
-          (targetSpec.kind === "paragraph" ||
-            targetSpec.kind === "bulleted-list" ||
-            targetSpec.kind === "numbered-list" ||
-            targetSpec.kind === "task-list") &&
-          targetSpec.indent !== undefined
-        ) {
-          const clamped = Math.max(0, Math.min(8, Math.trunc(targetSpec.indent)));
-          steps.push({
-            kind: "setField",
-            componentIdHex: bid,
-            field: "indent",
-            key: null,
-            value: clamped > 0 ? { kind: "set", value: Cbor.int(clamped) } : { kind: "clear" },
-          });
-        }
-      } else if (targetTypeId === "core.heading" && targetSpec.kind === "heading") {
-        steps.push({
-          kind: "setField",
-          componentIdHex: bid,
-          field: "level",
-          key: null,
-          value: { kind: "set", value: Cbor.int(Math.min(6, Math.max(1, targetSpec.level))) },
-        });
-      } else if (targetTypeId === "core.callout" && targetSpec.kind === "callout") {
-        if (targetSpec.icon !== undefined) {
-          steps.push({
-            kind: "setField",
-            componentIdHex: bid,
-            field: "icon",
-            key: null,
-            value: targetSpec.icon ? { kind: "set", value: Cbor.text(targetSpec.icon) } : { kind: "clear" },
-          });
-        }
-        if (targetSpec.variant !== undefined) {
-          steps.push({
-            kind: "setField",
-            componentIdHex: bid,
-            field: "variant",
-            key: null,
-            value: targetSpec.variant ? { kind: "set", value: Cbor.text(targetSpec.variant) } : { kind: "clear" },
-          });
-        }
-        if (targetSpec.backgroundColor !== undefined) {
-          steps.push({
-            kind: "setField",
-            componentIdHex: bid,
-            field: "background_color",
-            key: null,
-            value: targetSpec.backgroundColor
-              ? { kind: "set", value: Cbor.text(targetSpec.backgroundColor) }
-              : { kind: "clear" },
-          });
-        }
-      } else if (targetTypeId === "core.code-block" && targetSpec.kind === "code-block") {
-        if (targetSpec.language !== undefined) {
-          steps.push({
-            kind: "setField",
-            componentIdHex: bid,
-            field: "language",
-            key: null,
-            value: targetSpec.language ? { kind: "set", value: Cbor.text(targetSpec.language) } : { kind: "clear" },
-          });
-        }
-      }
-
+      const steps = buildInPlaceConvertSteps(bid, block, targetSpec);
       if (steps.length > 0) {
         await backend.runAtomic(async (tx) => {
           await tx.steps(steps);
@@ -1230,6 +1419,7 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
       findFirstOwnedTextInSubtree(backend, bid)?.textId ??
       null;
     const sourceTextSnap = sourceTextId ? backend.getText(sourceTextId) : null;
+    const effectiveSpec = resolveCrossTypeConvertSpec(block, targetSpec);
     const keys = await backend.getRegistryKeys();
     const resolved = resolveArcaPlacement(
       { afterBlockId: bid },
@@ -1238,7 +1428,248 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
     );
 
     const created = await backend.runAtomic(async (tx) => {
-      const res = await createBlockInTx(tx, keys, targetSpec, resolved, sourceTextSnap);
+      const res = await createBlockInTx(tx, keys, effectiveSpec, resolved, sourceTextSnap);
+      await tx.step({ kind: "tombstoneComponent", componentIdHex: bid });
+      return res;
+    });
+    await after();
+    return Object.freeze({
+      blockId: created.blockId,
+      textId: created.textId,
+      replaced: true,
+    });
+  }
+
+  async function applyBlockShortcut(
+    blockId: string,
+    options: ArcaApplyBlockShortcutOptions,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = backend.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") {
+      throw createArcaError("InvalidRange", `Block ${bid} is not attached`);
+    }
+    const sourceTextId =
+      readBlockPrimaryOwnedTextId(block) ??
+      findFirstOwnedTextInSubtree(backend, bid)?.textId ??
+      null;
+    const sourceTextSnap = sourceTextId ? backend.getText(sourceTextId) : null;
+    const visible = sourceTextSnap?.visibleText ?? "";
+    const prefixUtf16 = Math.max(0, Math.min(visible.length, Math.trunc(options.prefixLengthUtf16)));
+    const prefixScalar = utf16ToScalar(visible, prefixUtf16);
+    const targetTypeId = blockTypeIdForSpec(options.spec);
+
+    // Same-type in-place prefix delete + field update in ONE atomic transaction
+    if (!options.createTrailingParagraph && block.typeId === targetTypeId) {
+      const steps: HostStepCommand[] = [];
+      if (sourceTextId && prefixScalar > 0) {
+        steps.push({
+          kind: "deleteText",
+          textIdHex: sourceTextId,
+          startScalar: 0,
+          endScalar: prefixScalar,
+        });
+      }
+      steps.push(...buildInPlaceConvertSteps(bid, block, options.spec));
+      if (steps.length > 0) {
+        await backend.runAtomic(async (tx) => {
+          await tx.steps(steps);
+        });
+        await after();
+      }
+      return Object.freeze({
+        blockId: bid,
+        textId: sourceTextId,
+        replaced: false,
+      });
+    }
+
+    const keys = await backend.getRegistryKeys();
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => backend.getBlock(id),
+      (target) => getChildrenForTarget(backend, target),
+    );
+    const strippedText =
+      sourceTextSnap !== null
+        ? prefixScalar > 0
+          ? spliceInMemoryText(sourceTextSnap, 0, prefixScalar, "")
+          : sourceTextSnap
+        : null;
+    const effectiveSpec = resolveCrossTypeConvertSpec(block, options.spec);
+
+    if (options.createTrailingParagraph) {
+      if (block.typeId === targetTypeId) {
+        const trailing = await backend.runAtomic(async (tx) => {
+          const trailingRes = await createBlockInTx(
+            tx,
+            keys,
+            { kind: "paragraph" },
+            resolved,
+            null,
+          );
+          const steps: HostStepCommand[] = [];
+          if (sourceTextId && prefixScalar > 0) {
+            steps.push({
+              kind: "deleteText",
+              textIdHex: sourceTextId,
+              startScalar: 0,
+              endScalar: prefixScalar,
+            });
+          }
+          steps.push(...buildInPlaceConvertSteps(bid, block, options.spec));
+          if (steps.length > 0) {
+            await tx.steps(steps);
+          }
+          return trailingRes;
+        });
+        await after();
+        return trailing;
+      }
+
+      const trailing = await backend.runAtomic(async (tx) => {
+        const primary = await createBlockInTx(tx, keys, effectiveSpec, resolved, null);
+        const trailingRes = await createBlockInTx(
+          tx,
+          keys,
+          { kind: "paragraph" },
+          {
+            target: resolved.target,
+            before: { kind: "component", componentIdHex: primary.blockId },
+            after: resolved.after,
+          },
+          strippedText && strippedText.visibleText.length > 0 ? strippedText : null,
+        );
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: bid });
+        return trailingRes;
+      });
+      await after();
+      return trailing;
+    }
+
+    const created = await backend.runAtomic(async (tx) => {
+      const res = await createBlockInTx(
+        tx,
+        keys,
+        effectiveSpec,
+        resolved,
+        strippedText && strippedText.visibleText.length > 0 ? strippedText : null,
+      );
+      await tx.step({ kind: "tombstoneComponent", componentIdHex: bid });
+      return res;
+    });
+    await after();
+    return Object.freeze({
+      blockId: created.blockId,
+      textId: created.textId,
+      replaced: true,
+    });
+  }
+
+  async function replaceTextTriggerWithBlock(
+    blockId: string,
+    textId: string,
+    rangeUtf16: ArcaTextTriggerRange,
+    spec: ArcaBlockCreateSpec,
+    mode: ArcaTextTriggerReplaceMode,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const tid = normalizeArcaHexId(textId);
+    const block = backend.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") {
+      throw createArcaError("InvalidRange", `Block ${bid} is not attached`);
+    }
+    const triggerTextSnap = backend.getText(tid);
+    const visible = triggerTextSnap?.visibleText ?? "";
+    const rStart = Math.max(0, Math.min(visible.length, Math.trunc(rangeUtf16.start)));
+    const rEnd = Math.max(rStart, Math.min(visible.length, Math.trunc(rangeUtf16.end)));
+    const startScalar = utf16ToScalar(visible, rStart);
+    const endScalar = utf16ToScalar(visible, rEnd);
+
+    if (mode === "createAfter") {
+      const keys = await backend.getRegistryKeys();
+      const resolved = resolveArcaPlacement(
+        { afterBlockId: bid },
+        (id) => backend.getBlock(id),
+        (target) => getChildrenForTarget(backend, target),
+      );
+      const created = await backend.runAtomic(async (tx) => {
+        const res = await createBlockInTx(tx, keys, spec, resolved, null);
+        if (endScalar > startScalar) {
+          await tx.step({
+            kind: "deleteText",
+            textIdHex: tid,
+            startScalar,
+            endScalar,
+          });
+        }
+        return res;
+      });
+      await after();
+      return created;
+    }
+
+    const targetTypeId = blockTypeIdForSpec(spec);
+    if (block.typeId === targetTypeId) {
+      const steps: HostStepCommand[] = [];
+      if (endScalar > startScalar) {
+        steps.push({
+          kind: "deleteText",
+          textIdHex: tid,
+          startScalar,
+          endScalar,
+        });
+      }
+      steps.push(...buildInPlaceConvertSteps(bid, block, spec));
+      if (steps.length > 0) {
+        await backend.runAtomic(async (tx) => {
+          await tx.steps(steps);
+        });
+        await after();
+      }
+      const existingText = findFirstOwnedTextInSubtree(backend, bid)?.textId ?? null;
+      return Object.freeze({
+        blockId: bid,
+        textId: existingText,
+        replaced: false,
+      });
+    }
+
+    const sourceTextId =
+      readBlockPrimaryOwnedTextId(block) ??
+      findFirstOwnedTextInSubtree(backend, bid)?.textId ??
+      null;
+    const sourceTextSnap = sourceTextId ? backend.getText(sourceTextId) : null;
+    const sameText = sourceTextId !== null && normalizeArcaHexId(sourceTextId) === tid;
+    const strippedText =
+      sourceTextSnap !== null
+        ? sameText && endScalar > startScalar
+          ? spliceInMemoryText(sourceTextSnap, startScalar, endScalar, "")
+          : sourceTextSnap
+        : null;
+    const effectiveSpec = resolveCrossTypeConvertSpec(block, spec);
+    const keys = await backend.getRegistryKeys();
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => backend.getBlock(id),
+      (target) => getChildrenForTarget(backend, target),
+    );
+    const created = await backend.runAtomic(async (tx) => {
+      const res = await createBlockInTx(
+        tx,
+        keys,
+        effectiveSpec,
+        resolved,
+        strippedText && strippedText.visibleText.length > 0 ? strippedText : null,
+      );
+      if (!sameText && endScalar > startScalar) {
+        await tx.step({
+          kind: "deleteText",
+          textIdHex: tid,
+          startScalar,
+          endScalar,
+        });
+      }
       await tx.step({ kind: "tombstoneComponent", componentIdHex: bid });
       return res;
     });
@@ -1338,6 +1769,14 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
       const prevBlockId = siblings[idx - 1]!;
       const prevBlock = backend.getBlock(prevBlockId);
       const prevTextId = prevBlock ? readBlockPrimaryOwnedTextId(prevBlock) : null;
+      if (prevBlock && !isArcaTextMergeTarget(prevBlock)) {
+        return Object.freeze({
+          targetBlockId: prevBlockId,
+          targetTextId: null,
+          joinUtf16Offset: 0,
+          action: "previous-not-text",
+        });
+      }
       if (prevBlock && prevTextId) {
         const prevText = backend.getText(prevTextId);
         const curText = backend.getText(curTextId);
@@ -1356,6 +1795,7 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
               prevTextId,
               prevScalarLen,
               prevPolicy,
+              markKeysCapturingInsertion(prevText?.marks ?? [], prevScalarLen),
             ),
           );
         }
@@ -1388,7 +1828,79 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
     afterRef: BlockRef,
   ): Promise<void> {
     const bid = normalizeArcaHexId(blockId);
+    const block = backend.getBlock(bid);
+    const oldTarget = block?.lifecycle.state === "attached" ? block.lifecycle.target : null;
+    const collapsePlan =
+      oldTarget !== null &&
+      oldTarget.kind === "slot" &&
+      oldTarget.slot === "content" &&
+      !samePlacementTarget(oldTarget, target)
+        ? planColumnCollapseAfterRemoval({
+            columnId: oldTarget.parentIdHex,
+            removedChildId: bid,
+            getBlock: (id) => backend.getBlock(id),
+            getSlotChildren: (parentId, slot) => backend.getSlotChildren(parentId, slot),
+          })
+        : null;
+
     await backend.runAtomic(async (tx) => {
+      if (collapsePlan && collapsePlan.kind === "unwrap-group") {
+        const movedIntoSurviving =
+          target.kind === "slot" &&
+          normalizeArcaHexId(target.parentIdHex) === collapsePlan.survivingColumnId &&
+          target.slot === "content";
+        const baseSurviving = backend
+          .getSlotChildren(collapsePlan.survivingColumnId, "content")
+          .map(normalizeArcaHexId);
+        const survivingChildren = movedIntoSurviving
+          ? insertIdAtBlockRef(baseSurviving, bid, before, afterRef)
+          : baseSurviving;
+
+        const baseGroupSiblings = getChildrenForTarget(backend, collapsePlan.groupTarget).map(
+          normalizeArcaHexId,
+        );
+        const postGroupSiblings =
+          !movedIntoSurviving && samePlacementTarget(target, collapsePlan.groupTarget)
+            ? insertIdAtBlockRef(baseGroupSiblings, bid, before, afterRef)
+            : baseGroupSiblings;
+        const groupIdx = postGroupSiblings.indexOf(collapsePlan.groupId);
+        let prevRef: BlockRef =
+          groupIdx > 0
+            ? { kind: "component", componentIdHex: postGroupSiblings[groupIdx - 1]! }
+            : { kind: "start" };
+        const groupAnchorAfter: BlockRef = {
+          kind: "component",
+          componentIdHex: collapsePlan.groupId,
+        };
+
+        if (!movedIntoSurviving) {
+          await tx.step({
+            kind: "moveComponent",
+            componentIdHex: bid,
+            target,
+            before,
+            after: afterRef,
+          });
+        }
+        for (const childId of survivingChildren) {
+          await tx.step({
+            kind: "moveComponent",
+            componentIdHex: childId,
+            target: collapsePlan.groupTarget,
+            before: prevRef,
+            after: groupAnchorAfter,
+          });
+          prevRef = { kind: "component", componentIdHex: childId };
+        }
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.removedColumnId });
+        await tx.step({
+          kind: "tombstoneComponent",
+          componentIdHex: collapsePlan.survivingColumnId,
+        });
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.groupId });
+        return;
+      }
+
       await tx.step({
         kind: "moveComponent",
         componentIdHex: bid,
@@ -1396,6 +1908,12 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
         before,
         after: afterRef,
       });
+      if (collapsePlan?.kind === "remove-column") {
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.columnId });
+      } else if (collapsePlan?.kind === "remove-group") {
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.columnId });
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.groupId });
+      }
     });
     await after();
   }
@@ -1430,9 +1948,55 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
       });
     }
 
+    const collapsePlan =
+      block.typeId === "core.column"
+        ? planColumnCollapseAfterRemoval({
+            columnId: bid,
+            removedChildId: null,
+            getBlock: (id) => backend.getBlock(id),
+            getSlotChildren: (parentId, slot) => backend.getSlotChildren(parentId, slot),
+          })
+        : block.lifecycle.state === "attached" &&
+            block.lifecycle.target.kind === "slot" &&
+            block.lifecycle.target.slot === "content"
+          ? planColumnCollapseAfterRemoval({
+              columnId: block.lifecycle.target.parentIdHex,
+              removedChildId: bid,
+              getBlock: (id) => backend.getBlock(id),
+              getSlotChildren: (parentId, slot) => backend.getSlotChildren(parentId, slot),
+            })
+          : null;
+
     let focusBlockId: string | null = null;
     let focusTextId: string | null = null;
-    if (block.lifecycle.state === "attached") {
+
+    if (collapsePlan?.kind === "unwrap-group") {
+      const survivingChildren = backend
+        .getSlotChildren(collapsePlan.survivingColumnId, "content")
+        .map(normalizeArcaHexId);
+      const firstCandidate = survivingChildren[0] ?? null;
+      if (firstCandidate) {
+        const found = findFirstOwnedTextInSubtree(backend, firstCandidate);
+        focusBlockId = found?.blockId ?? firstCandidate;
+        focusTextId = found?.textId ?? null;
+      } else {
+        const groupSiblings = getChildrenForTarget(backend, collapsePlan.groupTarget).map(
+          normalizeArcaHexId,
+        );
+        const gIdx = groupSiblings.indexOf(collapsePlan.groupId);
+        const fallback =
+          gIdx > 0
+            ? groupSiblings[gIdx - 1]
+            : gIdx >= 0 && gIdx + 1 < groupSiblings.length
+              ? groupSiblings[gIdx + 1]
+              : null;
+        if (fallback) {
+          const found = findFirstOwnedTextInSubtree(backend, fallback);
+          focusBlockId = found?.blockId ?? fallback;
+          focusTextId = found?.textId ?? null;
+        }
+      }
+    } else if (block.lifecycle.state === "attached") {
       const siblings = getChildrenForTarget(backend, block.lifecycle.target).map(
         normalizeArcaHexId,
       );
@@ -1454,6 +2018,53 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
 
     await backend.runAtomic(async (tx) => {
       await tx.step({ kind: "tombstoneComponent", componentIdHex: bid });
+      if (collapsePlan?.kind === "remove-column") {
+        if (collapsePlan.columnId !== bid) {
+          await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.columnId });
+        }
+      } else if (collapsePlan?.kind === "remove-group") {
+        if (collapsePlan.columnId !== bid) {
+          await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.columnId });
+        }
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.groupId });
+      } else if (collapsePlan?.kind === "unwrap-group") {
+        const survivingChildren = backend
+          .getSlotChildren(collapsePlan.survivingColumnId, "content")
+          .map(normalizeArcaHexId);
+        const groupSiblings = getChildrenForTarget(backend, collapsePlan.groupTarget).map(
+          normalizeArcaHexId,
+        );
+        const gIdx = groupSiblings.indexOf(collapsePlan.groupId);
+        let prevRef: BlockRef =
+          gIdx > 0
+            ? { kind: "component", componentIdHex: groupSiblings[gIdx - 1]! }
+            : { kind: "start" };
+        const groupAnchorAfter: BlockRef = {
+          kind: "component",
+          componentIdHex: collapsePlan.groupId,
+        };
+        for (const childId of survivingChildren) {
+          await tx.step({
+            kind: "moveComponent",
+            componentIdHex: childId,
+            target: collapsePlan.groupTarget,
+            before: prevRef,
+            after: groupAnchorAfter,
+          });
+          prevRef = { kind: "component", componentIdHex: childId };
+        }
+        if (collapsePlan.removedColumnId !== bid) {
+          await tx.step({
+            kind: "tombstoneComponent",
+            componentIdHex: collapsePlan.removedColumnId,
+          });
+        }
+        await tx.step({
+          kind: "tombstoneComponent",
+          componentIdHex: collapsePlan.survivingColumnId,
+        });
+        await tx.step({ kind: "tombstoneComponent", componentIdHex: collapsePlan.groupId });
+      }
     });
     await after();
     return Object.freeze({
@@ -1806,10 +2417,272 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
     if (!columns.includes(cid)) {
       return;
     }
-    await backend.runAtomic(async (tx) => {
-      await tx.step({ kind: "tombstoneComponent", componentIdHex: cid });
+    await deleteBlock(cid);
+  }
+
+  async function duplicateBlock(blockId: string): Promise<ArcaCreatedBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const plan = planBlockDuplicate(
+      bid,
+      (id) => backend.getBlock(id),
+      (id) => backend.getText(id),
+    );
+    const keys = await backend.getRegistryKeys();
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => backend.getBlock(id),
+      (target) => getChildrenForTarget(backend, target),
+    );
+    const definitions = plan.nodes.map((node) =>
+      resolveBlockSpecDefinition(keys, node.typeId, node.schemaVersion),
+    );
+    const result = await backend.runAtomic(async (tx) => {
+      const created = new Map<string, ArcaDuplicateCreated>();
+      for (let index = 0; index < plan.nodes.length; index += 1) {
+        const node = plan.nodes[index]!;
+        const outcome = await tx.step({
+          kind: "createComponent",
+          definition: definitions[index]!,
+          initialFields: node.initialFields,
+          references: node.references,
+        });
+        const made = requireCreatedComponent(outcome, node.typeId);
+        if (node.text !== null && made.textId === null) {
+          throw createArcaError(
+            "Structural",
+            `duplicateBlock: ${node.typeId} ${node.sourceId} created no owned text`,
+          );
+        }
+        created.set(node.sourceId, made);
+      }
+      await tx.steps(buildArcaDuplicatePostSteps(plan, created, resolved));
+      const root = created.get(plan.rootSourceId);
+      if (root === undefined) {
+        throw createArcaError(
+          "Structural",
+          `duplicateBlock: the copy of ${plan.rootSourceId} was not created`,
+        );
+      }
+      return Object.freeze({
+        blockId: root.componentId,
+        textId: root.textId,
+        childBlockIds: Object.freeze(
+          plan.nodes
+            .filter((node) => node.parentSourceId === plan.rootSourceId)
+            .map((node) => created.get(node.sourceId)?.componentId ?? node.sourceId),
+        ),
+      });
     });
     await after();
+    return result;
+  }
+
+  const documentTree: ArcaDocumentTreeReader = {
+    getRootChildren: () => backend.getRootChildren(),
+    getBlock: (id) => backend.getBlock(id),
+    getSlotChildren: (parentId, slot) => backend.getSlotChildren(parentId, slot),
+    getText: (id) => backend.getText(id),
+  };
+
+  /**
+   * ONE atomic transaction (one undo step) that deletes/clears/tombstones/merges a range across blocks and
+   * optionally inserts text or blocks. `decisions` carries what the command guard refused.
+   */
+  async function replaceDocumentRange(
+    range: ArcaDocumentRange,
+    replacement: ArcaDocumentRangeReplacement | null,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<ArcaDocumentRangeResult> {
+    const script = buildDocumentRangeScript(range, replacement, decisions ?? null, documentTree);
+    if (script === null) {
+      return ARCA_DOCUMENT_RANGE_NOOP;
+    }
+    let placementTarget: PlacementTarget | null = null;
+    let placementAfter: BlockRef = { kind: "end" };
+    if (script.creations.length > 0) {
+      const lifecycle = backend.getBlock(script.start.blockId)?.lifecycle;
+      if (lifecycle === undefined || lifecycle.state !== "attached") {
+        return ARCA_DOCUMENT_RANGE_NOOP;
+      }
+      placementTarget = lifecycle.target;
+      const siblings = getChildrenForTarget(backend, lifecycle.target).map(
+        normalizeArcaHexId,
+      );
+      const index = siblings.indexOf(normalizeArcaHexId(script.start.blockId));
+      const next = index >= 0 ? siblings[index + 1] : undefined;
+      placementAfter =
+        next !== undefined ? { kind: "component", componentIdHex: next } : { kind: "end" };
+    }
+    const keys = script.creations.length > 0 ? await backend.getRegistryKeys() : [];
+    const createdList: ArcaCreatedBlockResult[] = [];
+
+    await backend.runAtomic(async (tx) => {
+      if (script.creations.length > 0) {
+        if (placementTarget === null) {
+          throw createArcaError("Structural", "Range edit has no placement target");
+        }
+        let previous: BlockRef = {
+          kind: "component",
+          componentIdHex: normalizeArcaHexId(script.start.blockId),
+        };
+        for (const creation of script.creations) {
+          const created = await createBlockInTx(
+            tx,
+            keys,
+            creation.spec,
+            { target: placementTarget, before: previous, after: placementAfter },
+            creation.snapshot.visibleText.length > 0 ? creation.snapshot : null,
+          );
+          previous = { kind: "component", componentIdHex: created.blockId };
+          createdList.push(created);
+        }
+      }
+
+      const startTextId = script.start.textId;
+      const startSteps: HostStepCommand[] = [];
+      if (script.start.deleteToScalar > script.start.deleteFromScalar) {
+        startSteps.push({
+          kind: "deleteText",
+          textIdHex: startTextId,
+          startScalar: script.start.deleteFromScalar,
+          endScalar: script.start.deleteToScalar,
+        });
+      }
+      if (script.start.insertSnapshot !== null) {
+        const startText = documentTree.getText(startTextId);
+        if (startText === null) {
+          throw createArcaError("Structural", "Range edit start block has no text");
+        }
+        startSteps.push(
+          ...buildRichTextCopySteps(
+            script.start.insertSnapshot,
+            0,
+            countUnicodeScalars(script.start.insertSnapshot.visibleText),
+            startTextId,
+            script.start.insertAtScalar,
+            script.start.policy,
+            markKeysCapturingInsertion(startText.marks, script.start.insertAtScalar),
+          ),
+        );
+      } else if (script.start.insertText.length > 0) {
+        startSteps.push({
+          kind: "insertText",
+          textIdHex: startTextId,
+          scalarIndex: script.start.insertAtScalar,
+          text: script.start.insertText,
+        });
+      }
+      if (startSteps.length > 0) {
+        await tx.steps(startSteps);
+      }
+
+      if (script.tail !== null) {
+        const lastCreated =
+          createdList.length > 0 ? createdList[createdList.length - 1]! : null;
+        const destTextId =
+          script.tail.into === "start" ? startTextId : (lastCreated?.textId ?? null);
+        if (destTextId === null) {
+          throw createArcaError("Structural", "Range edit target block has no text");
+        }
+        const tailSteps = buildRichTextCopySteps(
+          script.tail.copy.source,
+          script.tail.copy.fromScalar,
+          script.tail.copy.toScalar,
+          destTextId,
+          script.tail.intoScalar,
+          script.tail.policy,
+          script.tail.clearKeys,
+        );
+        if (tailSteps.length > 0) {
+          await tx.steps(tailSteps);
+        }
+      }
+
+      const rest: HostStepCommand[] = [];
+      if (script.endDelete !== null) {
+        rest.push({
+          kind: "deleteText",
+          textIdHex: script.endDelete.textId,
+          startScalar: 0,
+          endScalar: script.endDelete.toScalar,
+        });
+      }
+      for (const clear of script.clears) {
+        rest.push({
+          kind: "deleteText",
+          textIdHex: clear.textId,
+          startScalar: 0,
+          endScalar: clear.lengthScalar,
+        });
+      }
+      for (const blockId of script.tombstones) {
+        rest.push({ kind: "tombstoneComponent", componentIdHex: blockId });
+      }
+      if (rest.length > 0) {
+        await tx.steps(rest);
+      }
+    });
+    await after();
+
+    const last = createdList.length > 0 ? createdList[createdList.length - 1]! : null;
+    const atLast = script.caret.where === "lastCreation";
+    return Object.freeze({
+      applied: true,
+      focusBlockId: atLast ? (last?.blockId ?? null) : script.start.blockId,
+      focusTextId: atLast ? (last?.textId ?? null) : script.start.textId,
+      focusUtf16Offset: script.caret.utf16,
+    });
+  }
+
+  /** One atomic transaction that sets, clears or toggles one mark over every covered rich text. */
+  async function applyDocumentRangeMark(
+    range: ArcaDocumentRange,
+    request: ArcaDocumentRangeMarkRequest,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<boolean> {
+    const slices = markableTextSlices(range, documentTree, decisions ?? null);
+    if (slices.length === 0) {
+      return false;
+    }
+    const key = normalizeArcaMarkKey(request.key);
+    const set =
+      request.mode === "toggle"
+        ? !slices.every((slice) =>
+            isArcaMarkActiveAcrossRange(
+              slice.text.marks,
+              slice.startScalar,
+              slice.endScalar,
+              key,
+            ),
+          )
+        : request.mode === "set";
+    const boundaryMode = request.boundaryMode ?? defaultArcaMarkBoundaryMode(key);
+    const value = normalizeArcaMarkCborValue(key, request.value ?? true);
+    const steps: HostStepCommand[] = slices.map((slice): HostStepCommand =>
+      set
+        ? {
+            kind: "setMark",
+            textIdHex: slice.textId,
+            startScalar: slice.startScalar,
+            endScalar: slice.endScalar,
+            key,
+            value,
+            boundaryMode,
+          }
+        : {
+            kind: "clearMark",
+            textIdHex: slice.textId,
+            startScalar: slice.startScalar,
+            endScalar: slice.endScalar,
+            key,
+            boundaryMode,
+          },
+    );
+    await backend.runAtomic(async (tx) => {
+      await tx.steps(steps);
+    });
+    await after();
+    return set;
   }
 
   const enqueueOp = backend.enqueueOp ?? createArcaSerialQueue();
@@ -1835,6 +2708,11 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
     ) => enqueueOp(() => mergeWithPreviousBlock(...args)),
     convertBlock: (...args: Parameters<typeof convertBlock>) =>
       enqueueOp(() => convertBlock(...args)),
+    applyBlockShortcut: (...args: Parameters<typeof applyBlockShortcut>) =>
+      enqueueOp(() => applyBlockShortcut(...args)),
+    replaceTextTriggerWithBlock: (
+      ...args: Parameters<typeof replaceTextTriggerWithBlock>
+    ) => enqueueOp(() => replaceTextTriggerWithBlock(...args)),
     moveBlock: (...args: Parameters<typeof moveBlock>) =>
       enqueueOp(() => moveBlock(...args)),
     moveBlockByDelta: (...args: Parameters<typeof moveBlockByDelta>) =>
@@ -1857,5 +2735,11 @@ export function createHostBackedBlockOps(backend: ArcaHostOpsBackend) {
       enqueueOp(() => addColumn(...args)),
     deleteColumn: (...args: Parameters<typeof deleteColumn>) =>
       enqueueOp(() => deleteColumn(...args)),
+    duplicateBlock: (...args: Parameters<typeof duplicateBlock>) =>
+      enqueueOp(() => duplicateBlock(...args)),
+    replaceDocumentRange: (...args: Parameters<typeof replaceDocumentRange>) =>
+      enqueueOp(() => replaceDocumentRange(...args)),
+    applyDocumentRangeMark: (...args: Parameters<typeof applyDocumentRangeMark>) =>
+      enqueueOp(() => applyDocumentRangeMark(...args)),
   };
 }

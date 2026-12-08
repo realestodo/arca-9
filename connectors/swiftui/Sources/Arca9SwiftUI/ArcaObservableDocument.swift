@@ -73,8 +73,12 @@ public final class ArcaObservableDocument {
     public let engine: ArcaDocumentActor
     public private(set) var documentId: ArcaId
     public private(set) var scopeId: ArcaId
-    public let actorId: ArcaId
+    public private(set) var actorId: ArcaId
     public private(set) var primaryTextId: ArcaId
+    /// Canonical hash computation mode (`native-abi` `1.3`, ADR-0029 Item 9).
+    public private(set) var hashMode: ArcaHashMode = .eager
+    /// True after a deferred-hash mutation until `resolveStateHash()` or `stateHashHex()` is called.
+    public private(set) var isStateHashDeferred: Bool = false
 
     /// Per-block `@Observable` projections keyed by component identity.
     public private(set) var blocks: [ArcaId: ArcaBlockProjection]
@@ -203,10 +207,35 @@ public final class ArcaObservableDocument {
     private var outboundObservers: [UInt64: @MainActor (Data) -> Void] = [:]
     @ObservationIgnored
     private var uiEditQueueTail: Task<Void, Never>?
+    @MainActor
+    private final class SerializedMutationGate {
+        var signaled = false
+        var continuation: CheckedContinuation<Void, Never>?
+
+        func signal() {
+            signaled = true
+            if let continuation {
+                self.continuation = nil
+                continuation.resume()
+            }
+        }
+
+        func wait() async {
+            if signaled { return }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if signaled {
+                    continuation.resume()
+                } else {
+                    self.continuation = continuation
+                }
+            }
+        }
+    }
+
     @ObservationIgnored
     private var isMutatingEngine: Bool = false
     @ObservationIgnored
-    private var mutationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var mutationWaiters: [() -> Void] = []
 
     deinit {
         undoGroupDebounceTask?.cancel()
@@ -219,19 +248,29 @@ public final class ArcaObservableDocument {
         documentId: ArcaId,
         scopeId: ArcaId,
         actorId: ArcaId,
-        primaryTextId: ArcaId
+        primaryTextId: ArcaId,
+        hashMode: ArcaHashMode = .eager,
+        principalId: String? = nil
     ) async throws -> ArcaObservableDocument {
         let engine = try await ArcaDocumentActor(
             documentId: documentId,
             scopeId: scopeId,
             actorId: actorId
         )
+        if hashMode != .eager {
+            await engine.setHashMode(hashMode)
+        }
+        if let principalId {
+            try await engine.setPrincipalId(principalId)
+        }
         let bootstrap = try await engine.bootstrap(
             primaryTextId: primaryTextId,
             expectedDocumentId: documentId,
             expectedScopeId: scopeId
         )
-        return ArcaObservableDocument(engine: engine, actorId: actorId, bootstrap: bootstrap)
+        let doc = ArcaObservableDocument(engine: engine, actorId: actorId, bootstrap: bootstrap)
+        doc.hashMode = hashMode
+        return doc
     }
 
     /// Alias for `open(documentId:scopeId:actorId:primaryTextId:)`.
@@ -254,13 +293,17 @@ public final class ArcaObservableDocument {
     public static func creatingRootText(
         documentId: ArcaId,
         scopeId: ArcaId,
-        actorId: ArcaId
+        actorId: ArcaId,
+        principalId: String? = nil
     ) async throws -> ArcaObservableDocument {
         let engine = try await ArcaDocumentActor(
             documentId: documentId,
             scopeId: scopeId,
             actorId: actorId
         )
+        if let principalId {
+            try await engine.setPrincipalId(principalId)
+        }
         let (creation, bootstrap, delta) = try await engine.bootstrapCreatingRootText()
         let document = ArcaObservableDocument(engine: engine, actorId: actorId, bootstrap: bootstrap)
         try document.applyCommitBundle(
@@ -599,6 +642,15 @@ public final class ArcaObservableDocument {
         return nextTask
     }
 
+    private func releaseSerializedMutationSlot() {
+        if !mutationWaiters.isEmpty {
+            let next = mutationWaiters.removeFirst()
+            next()
+        } else {
+            isMutatingEngine = false
+        }
+    }
+
     /// Serializes ALL `@MainActor` engine-mutating turns (local edits, remote applies,
     /// snapshot replacement, undo-group closes, undo/redo, selection/IME updates) through one
     /// strict FIFO queue so `ArcaEngineDelta` applications never interleave or roll `stateHash`
@@ -608,20 +660,76 @@ public final class ArcaObservableDocument {
         _ body: @MainActor () async throws -> T
     ) async throws -> T {
         if isMutatingEngine {
-            await withCheckedContinuation { continuation in
-                mutationWaiters.append(continuation)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                mutationWaiters.append {
+                    continuation.resume()
+                }
             }
         }
         isMutatingEngine = true
         defer {
-            if !mutationWaiters.isEmpty {
-                let next = mutationWaiters.removeFirst()
-                next.resume()
-            } else {
-                isMutatingEngine = false
-            }
+            releaseSerializedMutationSlot()
         }
         return try await body()
+    }
+
+    /// Synchronously claims a FIFO slot in `performSerializedMutation` on `@MainActor` before
+    /// returning so no subsequent `async` local commit (e.g. `insertText` / `transactHostStep`)
+    /// invoked immediately after synchronous `ArcaRelaySyncSession.disconnect()` can sneak ahead
+    /// of the actor rotation.
+    internal func enqueueSerializedRotateActorId(
+        matchingCurrentActor: ArcaId?,
+        to targetActor: ArcaId
+    ) -> Task<Result<ArcaId?, Error>, Never> {
+        let gate: SerializedMutationGate?
+        if isMutatingEngine {
+            let g = SerializedMutationGate()
+            mutationWaiters.append {
+                g.signal()
+            }
+            gate = g
+        } else {
+            isMutatingEngine = true
+            gate = nil
+        }
+
+        return Task { @MainActor in
+            if let gate {
+                await gate.wait()
+            }
+            defer {
+                self.releaseSerializedMutationSlot()
+            }
+            if let expected = matchingCurrentActor, self.actorId != expected {
+                return .success(nil)
+            }
+            if self.actorId == targetActor {
+                return .success(targetActor)
+            }
+            do {
+                let installed = try await self.engine.rotateActorId(targetActor)
+                self.actorId = installed
+                return .success(installed)
+            } catch {
+                return .failure(error)
+            }
+        }
+    }
+
+    /// Conditionally rotates `actorId` inside the FIFO mutation queue, re-evaluating `condition`
+    /// only once this operation reaches the head of the queue.
+    internal func rotateActorIdIf(
+        _ newActorId: ArcaId,
+        condition: @escaping @MainActor () -> Bool
+    ) async throws -> Bool {
+        try await performSerializedMutation {
+            guard condition() else {
+                return false
+            }
+            let installed = try await engine.rotateActorId(newActorId)
+            self.actorId = installed
+            return true
+        }
     }
 
     /// Waits for all queued synchronous UI edits and in-flight serialized mutations to finish.
@@ -883,6 +991,22 @@ public final class ArcaObservableDocument {
 
     var outboundObserverCount: Int {
         outboundObservers.count
+    }
+
+    /// Registers a `@MainActor` observer invoked whenever `engine.openTransactionCount` drops to `0`
+    /// (on both transaction commit and abort).
+    @discardableResult
+    public func addTransactionDrainObserver(_ observer: @escaping @MainActor () -> Void) -> UInt64 {
+        engine.addTransactionDrainObserver {
+            Task { @MainActor in
+                observer()
+            }
+        }
+    }
+
+    /// Unregisters a previously registered transaction-drain observer.
+    public nonisolated func removeTransactionDrainObserver(_ id: UInt64) {
+        engine.removeTransactionDrainObserver(id)
     }
 
     // MARK: - Selection & Grapheme Navigation
@@ -2366,9 +2490,312 @@ public final class ArcaObservableDocument {
             guard !changes.isEmpty else {
                 return bundle.outcome
             }
+            isStateHashDeferred = false
             try applyDelta(bundle.delta, isRemote: true)
             return bundle.outcome
         }
+    }
+
+    // MARK: - Native C ABI v1.3 Surface, Hash Mode & Addition C Actor Rotation
+
+    /// Switches canonical state hashing between `.eager` (default) and `.deferred` (`native-abi` `1.3`).
+    public func setHashMode(_ mode: ArcaHashMode) async {
+        await engine.setHashMode(mode)
+        self.hashMode = mode
+    }
+
+    /// Computes canonical `KernelStateHash` on demand, clears `isStateHashDeferred`, and updates `stateHash`.
+    public func resolveStateHash() async throws -> ArcaStateHash {
+        let resolved = try await engine.stateHash()
+        self.stateHash = resolved
+        self.isStateHashDeferred = false
+        return resolved
+    }
+
+    /// Computes canonical `KernelStateHash` on demand and returns its 64-character lowercase hex string.
+    public func stateHashHex() async throws -> String {
+        try await resolveStateHash().hex
+    }
+
+    /// Atomically rotates the runtime onto `newActorId` (or a fresh random non-zero 16-byte `ActorId`
+    /// when omitted), preserving document state and structural privileges (`ADR-0029` Addition C).
+    @discardableResult
+    public func rotateActorId(_ newActorId: ArcaId? = nil) async throws -> ArcaId {
+        try await performSerializedMutation {
+            var target = newActorId ?? ArcaId.randomNonZero()
+            if newActorId == nil {
+                while target == self.actorId {
+                    target = ArcaId.randomNonZero()
+                }
+            }
+            let installed = try await engine.rotateActorId(target)
+            self.actorId = installed
+            return installed
+        }
+    }
+
+    public func setAuthoringPrivileges(structural: Bool) async throws {
+        try await engine.setAuthoringPrivileges(structural: structural)
+    }
+
+    public func hasStructuralPrivilege() async throws -> Bool {
+        try await engine.hasStructuralPrivilege()
+    }
+
+    public func setPrincipalId(_ principalId: String?) async throws {
+        try await engine.setPrincipalId(principalId)
+    }
+
+    public func principalId() async throws -> String? {
+        try await engine.principalId()
+    }
+
+    public func setOrigin(_ origin: String?) async throws {
+        try await engine.setOrigin(origin)
+    }
+
+    public func origin() async throws -> String? {
+        try await engine.origin()
+    }
+
+    public func setActingFor(_ actingFor: String?) async throws {
+        try await engine.setActingFor(actingFor)
+    }
+
+    public func actingFor() async throws -> String? {
+        try await engine.actingFor()
+    }
+
+    @discardableResult
+    internal func applyAutoPrincipalIdIfUnsetOrMatching(
+        expectedPreviousAuto: String?,
+        newPrincipalId: String
+    ) async throws -> Bool {
+        try await engine.applyAutoPrincipalIdIfUnsetOrMatching(
+            expectedPreviousAuto: expectedPreviousAuto,
+            newPrincipalId: newPrincipalId
+        )
+    }
+
+    public func lastErrorMessage() async throws -> String {
+        try await engine.lastErrorMessage()
+    }
+
+    public func budgetReport() async throws -> ArcaBudgetReportView {
+        try await engine.budgetReport()
+    }
+
+    public func exactBudgetReport() async throws -> ArcaBudgetReportView {
+        try await engine.exactBudgetReport()
+    }
+
+    public func readScopePolicy() async throws -> ArcaScopePolicyState? {
+        try await engine.readScopePolicy()
+    }
+
+    public func readSubtree(
+        _ componentId: ArcaId,
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        maxDepth: UInt32? = nil
+    ) async throws -> ArcaSubtreeView {
+        try await engine.readSubtree(
+            componentId,
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            maxDepth: maxDepth
+        )
+    }
+
+    public func readDocument(
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        includeDetached: Bool = false,
+        includeRegistry: Bool = false
+    ) async throws -> Arca9Client.ArcaDocumentView {
+        try await engine.readDocument(
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            includeDetached: includeDetached,
+            includeRegistry: includeRegistry
+        )
+    }
+
+    public func readBatch(_ queries: [ArcaReadQuery]) async throws -> ArcaReadBatchView {
+        try await engine.readBatch(queries)
+    }
+
+    public func readPlacementDiagnostics() async throws -> [ArcaPlacementDiagnosticView] {
+        try await engine.readPlacementDiagnostics()
+    }
+
+    public func undoDepth() async throws -> UInt64 {
+        try await engine.undoDepth()
+    }
+
+    public func redoDepth() async throws -> UInt64 {
+        try await engine.redoDepth()
+    }
+
+    public func undoMark() async throws -> UInt64 {
+        try await engine.undoMark()
+    }
+
+    @discardableResult
+    public func undoToMark(_ markId: UInt64) async throws -> ArcaNativeUndoToMarkOutcome {
+        try await performSerializedMutation {
+            let bundle = try await engine.commitUndoToMark(
+                markId: markId,
+                lastKnownStateHash: stateHash,
+                context: makeSyncContext()
+            )
+            if bundle.outcome.stateHash == nil && hashMode == .deferred {
+                isStateHashDeferred = true
+            } else {
+                isStateHashDeferred = false
+            }
+            for changeBytes in bundle.outcome.changes {
+                outboundChanges.append(changeBytes)
+            }
+            try applyDelta(bundle.delta, isRemote: false)
+            for changeBytes in bundle.outcome.changes {
+                notifyOutboundObservers(changeBytes)
+            }
+            cancelTypingUndoGroupTracking()
+            return bundle.outcome
+        }
+    }
+
+    @discardableResult
+    public func tombstoneSubtree(
+        _ componentId: ArcaId,
+        undoable: Bool = true
+    ) async throws -> ArcaDeferredCommitOutcome {
+        try await performSerializedMutation {
+            let bundle = try await engine.commitTombstoneSubtree(
+                componentId: componentId,
+                undoable: undoable,
+                lastKnownStateHash: stateHash,
+                context: makeSyncContext()
+            )
+            isStateHashDeferred = (hashMode == .deferred)
+            outboundChanges.append(bundle.outcome.outboundChangeBytes)
+            try applyDelta(bundle.delta, isRemote: false)
+            notifyOutboundObservers(bundle.outcome.outboundChangeBytes)
+            cancelTypingUndoGroupTracking()
+            return bundle.outcome
+        }
+    }
+
+    /// Atomically tombstones `componentId` and every attached descendant, automatically splitting
+    /// subtrees exceeding single-change limits (`> 4,096` live components / `> 512 KiB`) across
+    /// chained `arcanine.atomic-group.v1` changes (Wave C Item 10).
+    @discardableResult
+    public func tombstoneSubtreeChunked(
+        _ componentId: ArcaId,
+        undoable: Bool = true
+    ) async throws -> ArcaChunkedCommitOutcome {
+        try await performSerializedMutation {
+            let bundle = try await engine.commitTombstoneSubtreeChunked(
+                componentId: componentId,
+                undoable: undoable,
+                lastKnownStateHash: stateHash,
+                context: makeSyncContext()
+            )
+            if bundle.outcome.stateHash == nil && hashMode == .deferred {
+                isStateHashDeferred = true
+            } else {
+                isStateHashDeferred = false
+            }
+            for changeBytes in bundle.outcome.changes {
+                outboundChanges.append(changeBytes)
+            }
+            try applyDelta(bundle.delta, isRemote: false)
+            for changeBytes in bundle.outcome.changes {
+                notifyOutboundObservers(changeBytes)
+            }
+            cancelTypingUndoGroupTracking()
+            return bundle.outcome
+        }
+    }
+
+    @discardableResult
+    public func transactHostCommandDeferredHash(
+        _ command: Data,
+        undoable: Bool = true
+    ) async throws -> ArcaDeferredCommitOutcome {
+        try await performSerializedMutation {
+            let bundle = try await engine.commitTransactHostCommandDeferredHash(
+                undoable: undoable,
+                command: command,
+                lastKnownStateHash: stateHash,
+                context: makeSyncContext()
+            )
+            isStateHashDeferred = (hashMode == .deferred)
+            outboundChanges.append(bundle.outcome.outboundChangeBytes)
+            try applyDelta(bundle.delta, isRemote: false)
+            notifyOutboundObservers(bundle.outcome.outboundChangeBytes)
+            cancelTypingUndoGroupTracking()
+            return bundle.outcome
+        }
+    }
+
+    @discardableResult
+    public func applyRemoteChangesDeferredHash(_ changes: [Data]) async throws -> ArcaDeferredApplyOutcome {
+        try await performSerializedMutation {
+            let bundle = try await engine.commitApplyRemoteChangesDeferredHash(
+                changes,
+                lastKnownStateHash: stateHash,
+                context: makeSyncContext()
+            )
+            guard !changes.isEmpty else {
+                return bundle.outcome
+            }
+            isStateHashDeferred = (hashMode == .deferred)
+            try applyDelta(bundle.delta, isRemote: true)
+            return bundle.outcome
+        }
+    }
+
+    @discardableResult
+    public func transactHostCommandChunked(
+        _ command: Data,
+        undoable: Bool = true
+    ) async throws -> ArcaChunkedCommitOutcome {
+        try await performSerializedMutation {
+            let bundle = try await engine.commitTransactHostCommandChunked(
+                undoable: undoable,
+                command: command,
+                lastKnownStateHash: stateHash,
+                context: makeSyncContext()
+            )
+            if bundle.outcome.stateHash == nil && hashMode == .deferred {
+                isStateHashDeferred = true
+            } else {
+                isStateHashDeferred = false
+            }
+            for changeBytes in bundle.outcome.changes {
+                outboundChanges.append(changeBytes)
+            }
+            try applyDelta(bundle.delta, isRemote: false)
+            for changeBytes in bundle.outcome.changes {
+                notifyOutboundObservers(changeBytes)
+            }
+            cancelTypingUndoGroupTracking()
+            return bundle.outcome
+        }
+    }
+
+    public func seedSuccessorWithIdMap(
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        seedActorId: ArcaId
+    ) async throws -> ArcaSeedSuccessorOutcome {
+        try await engine.seedSuccessorWithIdMap(
+            successorDocumentId: successorDocumentId,
+            successorScopeId: successorScopeId,
+            seedActorId: seedActorId
+        )
     }
 
     // MARK: - Outbound Queue

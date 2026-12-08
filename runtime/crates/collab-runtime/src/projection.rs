@@ -188,6 +188,15 @@ impl DocumentRuntime {
             diagnostics,
         }
     }
+    pub(crate) fn build_projected_commit_result(
+        &self,
+        base: ProjectionRevision,
+        result: DeferredCommitResult,
+        previous_quarantine: &BTreeSet<ChangeId>,
+    ) -> ProjectionCommitResult {
+        self.projected_commit(base, result, previous_quarantine)
+    }
+
     fn projected_commit(
         &self,
         base: ProjectionRevision,

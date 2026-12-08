@@ -8,8 +8,10 @@ Amended in place by: ADR-0021 decision 5 (RM4.5 R4): decision 6 adds the generic
 surface; ADR-0026 (`RM10c`): decision 7 adds sealed-document, clean-genesis successor, and
 reapply-plan bindings; `RM6c`: decision 4 adds structured numeric `ArcaError` diagnostics and
 decision 8 adds Native ABI v1.1 parity, read queries `7..=8`, CBOR codec limits, worker exit
-fail-closed handling, and browser Web Worker support; `RM7a`: decision 9 adds Native ABI
-v1.2 parity (`minor = 2`, session `canUndo`/`canRedo`/`closeUndoGroup`/`undo`/`redo`).
+fail-closed handling, and browser Web Worker support; `RM7a`: decision 9 adds Native ABI v1.2 parity (`minor = 2`, session
+`canUndo`/`canRedo`/`closeUndoGroup`/`undo`/`redo`); Amendment 1 (2026-12-05,
+Wave 0 Items 11 and 13): adds deferred `state_hash` WASM/session APIs and the
+size-optimized single-binary `dist/collab_wasm_bg.wasm` release packaging layout.
 Date: 2026-10-15
 Depends on: ADR-0001, ADR-0009, ADR-0011, ADR-0012, ADR-0015, ADR-0019, ADR-0026
 
@@ -344,3 +346,144 @@ and [ADR-0015](0015-projection-revisions-and-authoring-policy.md):
 - Browser and Web Worker consumers can initialize `collab-wasm` from `Response`,
   `ArrayBuffer`, `Uint8Array`, or `WebAssembly.Module` without Node.js filesystem
   APIs.
+
+## Amendment 1: Deferred State Hashing and Single-Binary Release WASM Packaging (2026-12-05)
+
+Accepted: 2026-12-05 (Wave 0 Items 11 and 13 — pure performance and release packaging; zero canonical, wire, schema, C ABI, or conformance-vector changes).
+
+### Context for Amendment 1
+
+Two production bottlenecks remained at the WebAssembly and TypeScript packaging boundary:
+
+1. **Eager full-document `KernelStateHash` per edit (Item 11):** Every mutating
+   method on `WasmRuntime` computed canonical `KernelStateHash` eagerly, and
+   both `ArcaDocumentSession` and `ArcaRelaySyncSession` invoked
+   `stateHashHex()` on every local edit even though session snapshots, React
+   hooks, and embedded block data sources key on monotonic `revision` and
+   incremental patches. On large documents, interactive typing therefore scaled
+   as `O(N)` in document size.
+2. **Debug WASM builds and 4x binary duplication (Item 13):**
+   `tools/build_wasm_node_package.sh` built `collab-wasm` in the Rust dev
+   profile without `wasm-opt`, and `connectors/typescript/package.json` shipped
+   both `dist/` and `generated/`, producing four identical copies of
+   `collab_wasm_bg.wasm` (`dist/`, `dist/esm/`, `generated/`, and
+   `generated/web/`) while `connectors/react/package.json` carried a
+   repo-relative `"@arca9/collab": "file:../typescript"` runtime dependency that
+   blocked clean external tarball installation via `npm ci`.
+
+### Decision (Amendment 1)
+
+#### 10. Additive Deferred-Hash WASM and Session Contract (Wave 0 Item 11)
+
+Canonical CBOR bytes, `ChangeId`, `KernelStateHash`, `snapshot-blob@4`, and all
+conformance vectors remain **100% byte-identical**. All existing eager
+`WasmRuntime` methods and `CommitResult` / `ApplyResult` handles stay intact and
+backwards-compatible.
+
+1. **Additive `WasmRuntime` deferred-hash methods (`collab-wasm`):**
+   - `collab-wasm` introduces `WasmDeferredCommitResult` and
+     `WasmDeferredApplyResult` exposing the exact same accessors and
+     decision 3.3 detached-`Uint8Array` + `.free()` ownership rules as
+     `WasmCommitResult` and `WasmApplyResult`, minus `stateHashHex`.
+   - `WasmRuntime` exposes ten additive deferred-hash methods (backed by
+     `DocumentRuntime`'s deferred-hash methods, including
+     `undo_deferred_hash()` and `redo_deferred_hash()`):
+     - `commitTransactionDeferredHash`
+     - `transactHostCommandDeferredHash`
+     - `transactDeferredHash`
+     - `applyChangeDeferredHash`
+     - `applyChangesDeferredHash`
+     - `undoDeferredHash`
+     - `redoDeferredHash`
+     - `undoChangeDeferredHash`
+     - `transactProjectedHostCommandDeferredHash` (delegating to
+       `runtime.transact_projected` without hashing)
+     - `applyChangesProjectedDeferredHash` (delegating to
+       `runtime.apply_changes_projected` without hashing)
+   - `ArcaRuntime` in `@arca9/collab` exposes matching `*DeferredHash` methods
+     returning plain `DeferredCommitResult` / `DeferredApplyResult` objects.
+2. **`ArcaDocumentSession` and `ArcaReactStore` `hashMode` option:**
+   - `ArcaDocumentSession` (and `ArcaReactStore`) accepts
+     `hashMode?: "deferred" | "eager"` (default **`"deferred"`**).
+   - In `"deferred"` mode:
+     - Internal local commits, remote applies, undo/redo, and projected
+       mutations route through `*DeferredHash` methods; constructor and
+       transaction-drain drift checks use `O(1)` `projectionCursor().revision`
+       rather than `stateHashHex()`.
+     - `stateHashHex` on `ArcaDocumentSessionSnapshot` and
+       `ArcaPatchStreamEvent` is typed `string | null` and stays `null` in
+       `"deferred"` mode (never a side-effecting JavaScript getter, and never
+       mutated out-of-band by read calls).
+     - Calling `session.stateHashHex()` (or `store.stateHashHex()`) is purely
+       read-only with respect to `getSnapshot()` (`Object.is(before, after)`
+       remains `true` and zero store listeners fire, preventing React
+       `useSyncExternalStore` mid-render tearing): it computes and caches the
+       exact canonical `KernelStateHash` hex string privately on demand, hits
+       that private cache on repeated reads, and resets/refreshes it on every
+       state mutation, `replaceFromSnapshot()`, or rollback.
+   - Opting into `hashMode: "eager"` preserves legacy per-edit `stateHashHex`
+     population.
+3. **`ArcaRelaySyncSession` revision-based tracking:**
+   - `ArcaRelaySyncSession` tracks document changes using
+     `document.getSnapshot().revision` rather than calling
+     `document.stateHashHex()` on every edit.
+   - `ArcaRelaySyncSnapshot.localStateHashHex` is typed `string | null`, and
+     `ArcaRelaySyncSession` computes `document.stateHashHex()` only at protocol
+     sync boundaries (`ServerHello`, `SnapshotEnd`, `CatchUpBatch(done = true)`,
+     and explicit resync).
+
+#### 11. Size-Optimized Release WASM Pipeline and Single-Binary Package Layout (Wave 0 Item 13)
+
+Amends the distributed package layout of decision 1 while keeping the dual
+`wasm-bindgen` (`nodejs` and `web`) build generation contract:
+
+1. **Release profile and `wasm-opt` pipeline:**
+   - `runtime/Cargo.toml` defines `[profile.wasm-release]` with
+     `inherits = "release"`, `opt-level = "z"`, `lto = "fat"`,
+     `codegen-units = 1`, `panic = "abort"`, and `strip = "debuginfo"`.
+   - `tools/build_wasm_node_package.sh` builds `--profile wasm-release` by
+     default (`ARCA9_WASM_PROFILE=dev` remains available for fast local
+     iteration) and optimizes the post-`wasm-bindgen` `.wasm` output with
+     Binaryen `wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types`.
+   - Setting `ARCA9_REQUIRE_WASM_OPT=1` (enforced in CI and release packaging)
+     fails closed if `wasm-opt` is absent; local development warns and proceeds
+     without `wasm-opt`.
+2. **Single canonical `dist/collab_wasm_bg.wasm` and `"./wasm"` export:**
+   - `connectors/typescript/generated/` (both `--target nodejs` and
+     `--target web` outputs) is **build-time only** and excluded from the
+     packaged `@arca9/collab` tarball (`"files": ["dist", "README.md"]`).
+   - `connectors/typescript` emits **one** canonical WASM binary at
+     `dist/collab_wasm_bg.wasm` and exports it in `package.json` as
+     `"./wasm": "./dist/collab_wasm_bg.wasm"`:
+     - Node.js CJS glue (`dist/collab_wasm_node.js` + `.d.ts`) reads
+       `path.join(__dirname, "collab_wasm_bg.wasm")` and is imported by
+       `dist/index.js` without reaching into `../generated/`.
+     - Web ESM glue (`dist/esm/collab_wasm.mjs` + `.d.ts`) resolves
+       `new URL("../collab_wasm_bg.wasm", import.meta.url)` and serves as the
+       default `webModulePath` for `ArcaWorkerRuntimeClient`.
+     - The self-contained browser bundle (`dist/browser.bundle.mjs`) resolves
+       `new URL("./collab_wasm_bg.wasm", import.meta.url)` in
+       `initArcaBrowserBundle()`.
+   - `dist/client.bundle.mjs`, `dist/esm/thin_client.mjs`,
+     `@arca9/react/client`, and `@arca9/react/blocks` remain 100% free of
+     WebAssembly and Node.js built-ins.
+3. **External tarball installation (`peerDependencies` and `SHA256SUMS.txt`):**
+   - `connectors/react/package.json` declares `@arca9/collab` in
+     `peerDependencies` (keeping `"file:../typescript"` strictly in
+     `devDependencies` for in-repo builds), so packed `@arca9/react` tarballs
+     carry zero `file:` runtime dependencies and share one `@arca9/collab`
+     instance in external repositories.
+   - `tools/pack_js_connectors.mjs` packs `@arca9/collab` and `@arca9/react`,
+     verifies the single-binary layout and zero `generated/` or `file:` leaks,
+     writes `SHA256SUMS.txt`, and supports isolated offline `npm ci`
+     verification (`--verify-install`).
+
+### Consequences (Amendment 1)
+
+- Interactive typing and relay-connected editing avoid `O(N)` per-keystroke
+  hashing while preserving identical on-demand and sync-boundary
+  `KernelStateHash` digests.
+- Packed `@arca9/collab` tarballs contain exactly one size-optimized
+  `dist/collab_wasm_bg.wasm` binary and zero `generated/` artifacts, and both
+  `@arca9/collab` and `@arca9/react` tarballs install cleanly via offline
+  `npm ci` in external projects.

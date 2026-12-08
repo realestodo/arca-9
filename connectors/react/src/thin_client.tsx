@@ -14,28 +14,48 @@ import {
   ArcaThinClient,
   createArcaError,
   isArcaError,
+  type ArcaCheckpointDeleteResult,
+  type ArcaCheckpointMetadata,
   type ArcaError,
+  type ArcaFeedSubscribeOptions,
+  type ArcaFeedSubscribeResult,
   type ArcaRelayConnectionStatus,
   type ArcaScopeLineage,
+  type ArcaSealFromCheckpointOptions,
+  type ArcaSealPreconditions,
+  type ArcaSuccessorIdMapOutcome,
   type ArcaSuccessorReapplyPlan,
+  type ArcaThinBulkCommandOptions,
   type ArcaThinClientOptions,
   type ArcaThinClientSnapshot,
   type ArcaThinCommandOptions,
   type ArcaThinCommandOutcome,
   type ArcaThinConnectOptions,
+  type ArcaThinDocumentWithCursor,
   type ArcaThinPatchEvent,
   type ArcaThinReadOutcome,
   type ArcaThinRefreshOptions,
+  type ArcaThinUndoMarkOutcome,
+  type BudgetReportView,
   type CommentView,
   type ComponentView,
+  type DocumentReadOptions,
+  type DocumentView,
   type EffectiveRegistryEntryView,
+  type HostPrecondition,
   type HostStepCommand,
   type Patch,
+  type PlacementDiagnosticView,
   type PlacementTarget,
   type ReadQuery,
+  type ReadQuerySingle,
   type ReferenceResolutionState,
   type ReferenceResolutionView,
   type RegistryKey,
+  type ScopePolicyState,
+  type ScopePolicyV1Input,
+  type SubtreeReadOptions,
+  type SubtreeView,
   type TextView,
 } from "@arca9/collab/client";
 
@@ -47,6 +67,7 @@ export interface ArcaThinReactSnapshot {
   readonly lastPatchEvent: ArcaThinPatchEvent | null;
   readonly status: ArcaRelayConnectionStatus;
   readonly actorIdHex: string | null;
+  readonly writerActorIdHex: string | null;
   readonly stateHashHex: string | null;
   readonly registryKeys: readonly RegistryKey[];
   readonly canUndo: boolean;
@@ -159,6 +180,32 @@ export class ArcaThinReactStore {
     return this.client.executeTransaction(steps, options);
   }
 
+  executeConditionalTransaction(
+    preconditions: readonly HostPrecondition[],
+    steps: readonly HostStepCommand[],
+    options?: ArcaThinCommandOptions,
+  ): Promise<ArcaThinCommandOutcome> {
+    return this.client.executeConditionalTransaction(
+      preconditions,
+      steps,
+      options,
+    );
+  }
+
+  executeBulkCommand(
+    commandBytes: Uint8Array,
+    options?: ArcaThinBulkCommandOptions,
+  ): Promise<ArcaThinCommandOutcome> {
+    return this.client.executeBulkCommand(commandBytes, options);
+  }
+
+  tombstoneSubtree(
+    componentIdHex: string,
+    options?: ArcaThinCommandOptions,
+  ): Promise<ArcaThinCommandOutcome> {
+    return this.client.tombstoneSubtree(componentIdHex, options);
+  }
+
   undo(): Promise<ArcaThinCommandOutcome> {
     return this.client.undo();
   }
@@ -171,6 +218,14 @@ export class ArcaThinReactStore {
     return this.client.closeUndoGroup();
   }
 
+  undoMark(): Promise<ArcaThinUndoMarkOutcome> {
+    return this.client.undoMark();
+  }
+
+  undoToMark(markId: number | bigint): Promise<ArcaThinUndoMarkOutcome> {
+    return this.client.undoToMark(markId);
+  }
+
   clearRefusedCommands(): void {
     this.client.clearRefusedCommands();
   }
@@ -178,11 +233,104 @@ export class ArcaThinReactStore {
   sealDocument(
     successorDocumentIdHex: string,
     successorScopeIdHex: string,
+    options?: ArcaSealPreconditions,
   ): Promise<ArcaScopeLineage> {
     return this.client.sealDocument(
       successorDocumentIdHex,
       successorScopeIdHex,
+      options,
     );
+  }
+
+  /**
+   * Seals the current scope and seeds a successor scope from a named pinned checkpoint
+   * (`SealFromCheckpointRequest` 41 -> `ScopeLineage` 23, `ADR-0030` Item 9 + `0.1.0-alpha.5` Items 12 & 13).
+   */
+  sealFromCheckpoint(
+    checkpointIdHex: string,
+    successorDocumentIdHex: string,
+    successorScopeIdHex: string,
+    options?: ArcaSealFromCheckpointOptions,
+  ): Promise<ArcaScopeLineage> {
+    return this.client.sealFromCheckpoint(
+      checkpointIdHex,
+      successorDocumentIdHex,
+      successorScopeIdHex,
+      options,
+    );
+  }
+
+  /** Subscribes to the per-scope protocol cursor change feed (`ADR-0030` Item 5). */
+  subscribeFeed(
+    options: ArcaFeedSubscribeOptions,
+  ): Promise<ArcaFeedSubscribeResult> {
+    return this.client.subscribeFeed(options);
+  }
+
+  /** Unsubscribes from the change feed and awaits the server's ordered barrier (`ADR-0030` Item 5). */
+  unsubscribeFeed(): Promise<void> {
+    return this.client.unsubscribeFeed();
+  }
+
+  /** Creates a named pinned checkpoint (`ADR-0030` Item 9). */
+  createCheckpoint(label: string): Promise<ArcaCheckpointMetadata> {
+    return this.client.createCheckpoint(label);
+  }
+
+  /** Lists all named pinned checkpoints for the current scope (`ADR-0030` Item 9). */
+  listCheckpoints(): Promise<ArcaCheckpointMetadata[]> {
+    return this.client.listCheckpoints();
+  }
+
+  /** Deletes (unpins) a named checkpoint idempotently (`ADR-0030` Item 9). */
+  deleteCheckpoint(
+    checkpointIdHex: string,
+  ): Promise<ArcaCheckpointDeleteResult> {
+    return this.client.deleteCheckpoint(checkpointIdHex);
+  }
+
+  /** Evaluates a canonical `read-query` CBOR payload off-room against a pinned checkpoint (`ADR-0030` Item 9). */
+  readAsOfCheckpoint(
+    checkpointIdHex: string,
+    queryBytes: Uint8Array,
+  ): Promise<ArcaThinReadOutcome> {
+    return this.client.readAsOfCheckpoint(checkpointIdHex, queryBytes);
+  }
+
+  readQueryAsOfCheckpoint(
+    checkpointIdHex: string,
+    query: ReadQuery,
+  ): Promise<ArcaThinReadOutcome> {
+    return this.client.readQueryAsOfCheckpoint(checkpointIdHex, query);
+  }
+
+  /** Reads the full document snapshot view as of a pinned checkpoint (`ADR-0030` Item 9). */
+  readDocumentAsOfCheckpoint(
+    checkpointIdHex: string,
+    options?: DocumentReadOptions,
+  ): Promise<DocumentView> {
+    return this.client.readDocumentAsOfCheckpoint(checkpointIdHex, options);
+  }
+
+  /** Reads a component subtree view as of a pinned checkpoint (`ADR-0030` Item 9). */
+  readSubtreeAsOfCheckpoint(
+    checkpointIdHex: string,
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): Promise<SubtreeView> {
+    return this.client.readSubtreeAsOfCheckpoint(
+      checkpointIdHex,
+      componentIdHex,
+      options,
+    );
+  }
+
+  /** Evaluates `1..=256` single read queries against a pinned checkpoint (`ADR-0030` Item 9). */
+  readBatchAsOfCheckpoint(
+    checkpointIdHex: string,
+    queries: readonly ReadQuerySingle[],
+  ): Promise<readonly Uint8Array[]> {
+    return this.client.readBatchAsOfCheckpoint(checkpointIdHex, queries);
   }
 
   queryLineage(): Promise<ArcaScopeLineage> {
@@ -252,6 +400,71 @@ export class ArcaThinReactStore {
     return this.client.effectiveRegistry();
   }
 
+  /** Reads the canonical scope-policy state (read query 9, ADR-0027), or `null` when unset. */
+  readScopePolicy(): Promise<ScopePolicyState | null> {
+    return this.client.readScopePolicy();
+  }
+
+  readSubtree(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): Promise<SubtreeView> {
+    return this.client.readSubtree(componentIdHex, options);
+  }
+
+  readSubtreeWithHash(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): Promise<{
+    readonly view: SubtreeView;
+    readonly viewBytes: Uint8Array;
+    readonly subtreeHashHex: string;
+    readonly stateHashHex: string;
+  }> {
+    return this.client.readSubtreeWithHash(componentIdHex, options);
+  }
+
+  readDocument(options?: DocumentReadOptions): Promise<DocumentView> {
+    return this.client.readDocument(options);
+  }
+
+  readDocumentWithCursor(
+    options?: DocumentReadOptions,
+  ): Promise<ArcaThinDocumentWithCursor> {
+    return this.client.readDocumentWithCursor(options);
+  }
+
+  pingAndWait(timeoutMs?: number): Promise<{ readonly rttMs: number }> {
+    return this.client.pingAndWait(timeoutMs);
+  }
+
+  readBatch(queries: readonly ReadQuerySingle[]): Promise<readonly Uint8Array[]> {
+    return this.client.readBatch(queries);
+  }
+
+  readPlacementDiagnostics(): Promise<readonly PlacementDiagnosticView[]> {
+    return this.client.readPlacementDiagnostics();
+  }
+
+  readBudgetReport(): Promise<BudgetReportView> {
+    return this.client.readBudgetReport();
+  }
+
+  readSuccessorIdMap(): Promise<ArcaSuccessorIdMapOutcome> {
+    return this.client.readSuccessorIdMap();
+  }
+
+  /**
+   * Executes host command `19` (`SetScopePolicy`, ADR-0027) on the relay.
+   * Authenticated relays require both `"write"` and `"structural"` ticket permissions.
+   */
+  setScopePolicy(
+    policy: ScopePolicyV1Input,
+    options?: ArcaThinCommandOptions,
+  ): Promise<ArcaThinCommandOutcome> {
+    return this.client.setScopePolicy(policy, options);
+  }
+
   readRegistryKeys(): Promise<readonly RegistryKey[]> {
     return this.client.readRegistryKeys();
   }
@@ -279,6 +492,7 @@ export class ArcaThinReactStore {
       lastPatchEvent: this.lastPatchEvent,
       status: clientSnapshot.status,
       actorIdHex: clientSnapshot.actorIdHex,
+      writerActorIdHex: clientSnapshot.writerActorIdHex,
       stateHashHex: clientSnapshot.stateHashHex,
       registryKeys: clientSnapshot.registryKeys,
       canUndo: clientSnapshot.canUndo,

@@ -473,5 +473,6 @@ fn resolve_reference_and_effective_registry_read_queries_cover_all_states_and_de
             CollabError::InvalidRange
         );
     }
-    assert!(fresh.read(&[0x81, 0x09]).is_err());
+    assert_eq!(fresh.read(&[0x81, 0x09]).unwrap(), vec![0xf6]);
+    assert!(fresh.read(&[0x81, 0x0a]).is_err());
 }

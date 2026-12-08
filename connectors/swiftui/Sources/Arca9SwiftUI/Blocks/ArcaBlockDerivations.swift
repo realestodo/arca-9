@@ -719,12 +719,7 @@ public struct ArcaDocumentTableLayout: Equatable, Sendable {
             let rowBlock = blockLookup(rowId)
             let rowHeight = rowBlock?.decimalField("height")
 
-            var cellAttrsByColHex: [String: ArcaMarkValue] = [:]
-            if let rowBlock {
-                for entry in rowBlock.mapField("cell_attributes") {
-                    cellAttrsByColHex[entry.key] = entry.value
-                }
-            }
+            let cellAttrsByColHex = rowBlock?.tableCellAttributes ?? [:]
 
             var rowCells: [ArcaTableCellLayout] = []
             rowCells.reserveCapacity(columns.count)

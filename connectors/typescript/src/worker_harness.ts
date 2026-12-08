@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
@@ -7,13 +8,32 @@ import type {
   ConnectorVectorDigest,
 } from "./conformance";
 import {
+  decodeBudgetReportView,
   decodeComponentChildren,
+  decodeDocumentView,
   decodeEffectiveRegistryView,
+  decodePlacementDiagnosticsView,
+  decodeReadBatchView,
   decodeReferenceResolutionView,
+  decodeScopePolicyView,
+  decodeSubtreeView,
+  encodeDocumentReadQuery,
+  encodePlacementDiagnosticsQuery,
+  encodeReadBatchQuery,
   encodeReadQuery,
+  encodeSubtreeReadQuery,
+  type BudgetReportView,
+  type DocumentReadOptions,
+  type DocumentView,
   type EffectiveRegistryEntryView,
+  type PlacementDiagnosticView,
+  type ReadQuerySingle,
   type ReferenceResolutionView,
+  type ScopePolicyState,
+  type SubtreeReadOptions,
+  type SubtreeView,
 } from "./read_surface";
+import type { ArcaSuccessorIdMap } from "./reapply_plan";
 import {
   assertValidScalarIndex,
   createArcaError,
@@ -23,14 +43,23 @@ import {
   type AbiVersionRecord,
   type AnchorAssociation,
   type ApplyResult,
+  type BudgetReportSnapshot,
+  type BudgetUsageSnapshot,
   type ChartProjectionSnapshot,
+  type ChunkedCommitResult,
   type CommandResult,
   type CommitResult,
+  type DeferredApplyResult,
+  type DeferredChunkedCommitResult,
+  type DeferredCommitResult,
+  type DeferredUndoToMarkResult,
   type MarkBoundaryMode,
   type MarkValueInput,
   type PatchBatchValidationResult,
   type ProjectedApplyResult,
   type ProjectedCommitResult,
+  type ProjectedDeferredApplyResult,
+  type ProjectedDeferredCommitResult,
   type ProjectedSnapshotResult,
   type ProjectionCursor,
   type RuntimeCommandSpec,
@@ -38,6 +67,7 @@ import {
   type ScalarRange,
   type SnapshotArtifact,
   type TableProjectionSnapshot,
+  type UndoToMarkResult,
 } from "./runtime_core";
 import type {
   WorkerFailureResponse,
@@ -96,9 +126,11 @@ export class ArcaWorkerRuntimeClient {
     readonly webModulePath?: string;
     readonly webModuleUrl?: string;
   }) {
-    const webModulePath =
-      options?.webModulePath ??
-      join(__dirname, "../generated/web/collab_wasm.js");
+    const localWebModulePath = join(__dirname, "esm/collab_wasm.mjs");
+    const defaultWebModulePath = existsSync(localWebModulePath)
+      ? localWebModulePath
+      : join(__dirname, "../dist/esm/collab_wasm.mjs");
+    const webModulePath = options?.webModulePath ?? defaultWebModulePath;
     const webModuleUrl =
       options?.webModuleUrl ?? pathToFileURL(webModulePath).href;
     const workerEntryPath = join(__dirname, "worker_entry.js");
@@ -413,6 +445,25 @@ export class ArcaWorkerRuntimeClient {
     return response.result;
   }
 
+  /** Deferred-hash variant of `transactHostCommand` (`ArcaRuntime.transactHostCommandDeferredHash`). */
+  async transactHostCommandDeferredHash(
+    runtimeId: string,
+    undoable: boolean,
+    command: Uint8Array,
+  ): Promise<DeferredCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "transact_host_command_deferred_hash",
+      runtimeId,
+      undoable,
+      command: new Uint8Array(command),
+    });
+    if (response.kind !== "deferred_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
   /** Runs one host step command inside an open transaction (`ArcaRuntime.executeHostCommand`). */
   async executeHostCommand(
     runtimeId: string,
@@ -430,6 +481,58 @@ export class ArcaWorkerRuntimeClient {
       throw new Error(`unexpected worker response kind: ${response.kind}`);
     }
     return response.result;
+  }
+
+  /** Sets local structural authoring privileges (`ArcaRuntime.setAuthoringPrivileges`). */
+  async setAuthoringPrivileges(
+    runtimeId: string,
+    structural: boolean,
+  ): Promise<void> {
+    await this.request({
+      id: this.allocateId(),
+      kind: "set_authoring_privileges",
+      runtimeId,
+      structural,
+    });
+  }
+
+  /** Returns whether the runtime holds structural authoring privileges (`ArcaRuntime.hasStructuralPrivilege`). */
+  async hasStructuralPrivilege(runtimeId: string): Promise<boolean> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "has_structural_privilege",
+      runtimeId,
+    });
+    if (response.kind !== "structural_privilege") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.structural;
+  }
+
+  /** Sets the default `ChangeMetadata.principal_id` stamped onto locally authored changes (`ArcaRuntime.setPrincipalId`). */
+  async setPrincipalId(
+    runtimeId: string,
+    principalId: string | null,
+  ): Promise<void> {
+    await this.request({
+      id: this.allocateId(),
+      kind: "set_principal_id",
+      runtimeId,
+      principalId,
+    });
+  }
+
+  /** Returns the default `ChangeMetadata.principal_id` configured on the runtime (`ArcaRuntime.principalId`). */
+  async principalId(runtimeId: string): Promise<string | null> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "principal_id",
+      runtimeId,
+    });
+    if (response.kind !== "principal_id") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.principalId;
   }
 
   /** The executed state-profile set (`ArcaRuntime.stateProfiles`). */
@@ -505,6 +608,359 @@ export class ArcaWorkerRuntimeClient {
     return decodeEffectiveRegistryView(viewBytes);
   }
 
+  /** Reads the canonical scope-policy state (read query 9, ADR-0027), or `null` when unset. */
+  async readScopePolicy(runtimeId: string): Promise<ScopePolicyState | null> {
+    const viewBytes = await this.readBytes(
+      runtimeId,
+      encodeReadQuery({ kind: "scopePolicy" }),
+    );
+    return decodeScopePolicyView(viewBytes);
+  }
+
+  async readSubtree(
+    runtimeId: string,
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): Promise<SubtreeView> {
+    const viewBytes = await this.readBytes(
+      runtimeId,
+      encodeSubtreeReadQuery(componentIdHex, options),
+    );
+    return decodeSubtreeView(viewBytes);
+  }
+
+  async readDocument(
+    runtimeId: string,
+    options?: DocumentReadOptions,
+  ): Promise<DocumentView> {
+    const viewBytes = await this.readBytes(
+      runtimeId,
+      encodeDocumentReadQuery(options),
+    );
+    return decodeDocumentView(viewBytes);
+  }
+
+  async readBatch(
+    runtimeId: string,
+    queries: readonly ReadQuerySingle[],
+  ): Promise<readonly Uint8Array[]> {
+    const viewBytes = await this.readBytes(
+      runtimeId,
+      encodeReadBatchQuery(queries),
+    );
+    return decodeReadBatchView(viewBytes);
+  }
+
+  async readPlacementDiagnostics(
+    runtimeId: string,
+  ): Promise<readonly PlacementDiagnosticView[]> {
+    const viewBytes = await this.readBytes(
+      runtimeId,
+      encodePlacementDiagnosticsQuery(),
+    );
+    return decodePlacementDiagnosticsView(viewBytes);
+  }
+
+  async budgetUsage(runtimeId: string): Promise<BudgetUsageSnapshot> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "budget_usage",
+      runtimeId,
+    });
+    if (response.kind !== "budget_usage") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.usage;
+  }
+
+  async budgetReport(runtimeId: string): Promise<BudgetReportSnapshot> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "budget_report",
+      runtimeId,
+    });
+    if (response.kind !== "budget_report") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.report;
+  }
+
+  async checkedBudgetReport(
+    runtimeId: string,
+    options?: { readonly exact?: boolean },
+  ): Promise<BudgetReportSnapshot> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "checked_budget_report",
+      runtimeId,
+      ...(options?.exact !== undefined ? { exact: options.exact } : {}),
+    });
+    if (response.kind !== "budget_report") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.report;
+  }
+
+  async exactBudgetReport(runtimeId: string): Promise<BudgetReportSnapshot> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "exact_budget_report",
+      runtimeId,
+    });
+    if (response.kind !== "budget_report") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.report;
+  }
+
+  async budgetReportCbor(runtimeId: string): Promise<Uint8Array> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "budget_report_cbor",
+      runtimeId,
+    });
+    if (response.kind !== "bytes") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.bytes;
+  }
+
+  async readBudgetReport(runtimeId: string): Promise<BudgetReportView> {
+    return decodeBudgetReportView(await this.budgetReportCbor(runtimeId));
+  }
+
+  async undoDepth(runtimeId: string): Promise<number> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "undo_depth",
+      runtimeId,
+    });
+    if (response.kind !== "count") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.count;
+  }
+
+  async redoDepth(runtimeId: string): Promise<number> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "redo_depth",
+      runtimeId,
+    });
+    if (response.kind !== "count") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.count;
+  }
+
+  async undoMark(runtimeId: string): Promise<bigint> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "undo_mark",
+      runtimeId,
+    });
+    if (response.kind !== "mark_id") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.markId;
+  }
+
+  async undoToMark(
+    runtimeId: string,
+    markId: number | bigint,
+  ): Promise<UndoToMarkResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "undo_to_mark",
+      runtimeId,
+      markId: BigInt(markId),
+    });
+    if (response.kind !== "undo_to_mark_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async undoToMarkDeferredHash(
+    runtimeId: string,
+    markId: number | bigint,
+  ): Promise<DeferredUndoToMarkResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "undo_to_mark_deferred_hash",
+      runtimeId,
+      markId: BigInt(markId),
+    });
+    if (response.kind !== "deferred_undo_to_mark_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async commitTransactionChunked(
+    runtimeId: string,
+    txHandle: number | bigint,
+  ): Promise<ChunkedCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "commit_transaction_chunked",
+      runtimeId,
+      txHandle: BigInt(txHandle),
+    });
+    if (response.kind !== "chunked_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async commitTransactionChunkedDeferredHash(
+    runtimeId: string,
+    txHandle: number | bigint,
+  ): Promise<DeferredChunkedCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "commit_transaction_chunked_deferred_hash",
+      runtimeId,
+      txHandle: BigInt(txHandle),
+    });
+    if (response.kind !== "deferred_chunked_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async transactHostCommandChunked(
+    runtimeId: string,
+    undoable: boolean,
+    command: Uint8Array,
+  ): Promise<ChunkedCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "transact_host_command_chunked",
+      runtimeId,
+      undoable,
+      command: new Uint8Array(command),
+    });
+    if (response.kind !== "chunked_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async transactHostCommandChunkedDeferredHash(
+    runtimeId: string,
+    undoable: boolean,
+    command: Uint8Array,
+  ): Promise<DeferredChunkedCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "transact_host_command_chunked_deferred_hash",
+      runtimeId,
+      undoable,
+      command: new Uint8Array(command),
+    });
+    if (response.kind !== "deferred_chunked_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async tombstoneSubtree(
+    runtimeId: string,
+    componentIdHex: string,
+    undoable = true,
+  ): Promise<CommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "tombstone_subtree",
+      runtimeId,
+      componentIdHex,
+      undoable,
+    });
+    if (response.kind !== "commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async tombstoneSubtreeDeferredHash(
+    runtimeId: string,
+    componentIdHex: string,
+    undoable = true,
+  ): Promise<DeferredCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "tombstone_subtree_deferred_hash",
+      runtimeId,
+      componentIdHex,
+      undoable,
+    });
+    if (response.kind !== "deferred_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async tombstoneSubtreeChunked(
+    runtimeId: string,
+    componentIdHex: string,
+    undoable = true,
+  ): Promise<ChunkedCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "tombstone_subtree_chunked",
+      runtimeId,
+      componentIdHex,
+      undoable,
+    });
+    if (response.kind !== "chunked_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async tombstoneSubtreeChunkedDeferredHash(
+    runtimeId: string,
+    componentIdHex: string,
+    undoable = true,
+  ): Promise<DeferredChunkedCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "tombstone_subtree_chunked_deferred_hash",
+      runtimeId,
+      componentIdHex,
+      undoable,
+    });
+    if (response.kind !== "deferred_chunked_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async lastErrorMessage(runtimeId: string): Promise<string | null> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "last_error_message",
+      runtimeId,
+    });
+    if (response.kind !== "optional_string") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.value;
+  }
+
+  async decodeSuccessorIdMap(cborBytes: Uint8Array): Promise<ArcaSuccessorIdMap> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "decode_successor_id_map",
+      cborBytes: new Uint8Array(cborBytes),
+    });
+    if (response.kind !== "successor_id_map") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.successorIdMap;
+  }
+
   async commitTransaction(
     runtimeId: string,
     txHandle: number | bigint,
@@ -516,6 +972,22 @@ export class ArcaWorkerRuntimeClient {
       txHandle: BigInt(txHandle),
     });
     if (response.kind !== "commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async commitTransactionDeferredHash(
+    runtimeId: string,
+    txHandle: number | bigint,
+  ): Promise<DeferredCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "commit_transaction_deferred_hash",
+      runtimeId,
+      txHandle: BigInt(txHandle),
+    });
+    if (response.kind !== "deferred_commit_result") {
       throw new Error(`unexpected worker response kind: ${response.kind}`);
     }
     return response.result;
@@ -554,6 +1026,27 @@ export class ArcaWorkerRuntimeClient {
     return response.result;
   }
 
+  async transactDeferredHash(
+    runtimeId: string,
+    undoable: boolean,
+    commands: readonly RuntimeCommandSpec[],
+  ): Promise<DeferredCommitResult> {
+    for (const command of commands) {
+      validateRuntimeCommandSpec(command);
+    }
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "transact_deferred_hash",
+      runtimeId,
+      undoable,
+      commands,
+    });
+    if (response.kind !== "deferred_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
   async undoChange(
     runtimeId: string,
     targetChangeIdHex: string,
@@ -565,6 +1058,50 @@ export class ArcaWorkerRuntimeClient {
       targetChangeIdHex,
     });
     if (response.kind !== "commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async undoChangeDeferredHash(
+    runtimeId: string,
+    targetChangeIdHex: string,
+  ): Promise<DeferredCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "undo_change_deferred_hash",
+      runtimeId,
+      targetChangeIdHex,
+    });
+    if (response.kind !== "deferred_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async undoSessionDeferredHash(
+    runtimeId: string,
+  ): Promise<DeferredCommitResult | undefined> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "undo_session_deferred_hash",
+      runtimeId,
+    });
+    if (response.kind !== "optional_deferred_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async redoSessionDeferredHash(
+    runtimeId: string,
+  ): Promise<DeferredCommitResult | undefined> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "redo_session_deferred_hash",
+      runtimeId,
+    });
+    if (response.kind !== "optional_deferred_commit_result") {
       throw new Error(`unexpected worker response kind: ${response.kind}`);
     }
     return response.result;
@@ -594,6 +1131,30 @@ export class ArcaWorkerRuntimeClient {
     return response.result;
   }
 
+  async applyChangeDeferredHash(
+    runtimeId: string,
+    changeBytes: Uint8Array,
+    transferBuffer = false,
+  ): Promise<DeferredApplyResult> {
+    const { payload, transfer } = prepareTransferableBytes(
+      changeBytes,
+      transferBuffer,
+    );
+    const response = await this.request(
+      {
+        id: this.allocateId(),
+        kind: "apply_change_deferred_hash",
+        runtimeId,
+        changeBytes: payload,
+      },
+      transfer,
+    );
+    if (response.kind !== "deferred_apply_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
   async applyChanges(
     runtimeId: string,
     changesOrCbor: readonly Uint8Array[] | Uint8Array,
@@ -616,6 +1177,33 @@ export class ArcaWorkerRuntimeClient {
       transfer,
     );
     if (response.kind !== "apply_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.result;
+  }
+
+  async applyChangesDeferredHash(
+    runtimeId: string,
+    changesOrCbor: readonly Uint8Array[] | Uint8Array,
+    transferBuffer = false,
+  ): Promise<DeferredApplyResult> {
+    const { payload: encoded, transfer } =
+      changesOrCbor instanceof Uint8Array
+        ? prepareTransferableBytes(changesOrCbor, transferBuffer)
+        : prepareTransferableBytes(
+            encodeChangeBatchCbor(changesOrCbor),
+            transferBuffer,
+          );
+    const response = await this.request(
+      {
+        id: this.allocateId(),
+        kind: "apply_changes_deferred_hash",
+        runtimeId,
+        changesCbor: encoded,
+      },
+      transfer,
+    );
+    if (response.kind !== "deferred_apply_result") {
       throw new Error(`unexpected worker response kind: ${response.kind}`);
     }
     return response.result;
@@ -684,6 +1272,48 @@ export class ArcaWorkerRuntimeClient {
       changesCbor,
     });
     if (response.kind !== "projected_apply_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.projected;
+  }
+
+  async transactProjectedHostCommandDeferredHash(
+    runtimeId: string,
+    expectedInstanceIdHex: string,
+    expectedRevision: number | bigint,
+    undoable: boolean,
+    command: Uint8Array,
+  ): Promise<ProjectedDeferredCommitResult> {
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "transact_projected_host_command_deferred_hash",
+      runtimeId,
+      expectedInstanceIdHex,
+      expectedRevision: BigInt(expectedRevision),
+      undoable,
+      command: new Uint8Array(command),
+    });
+    if (response.kind !== "projected_deferred_commit_result") {
+      throw new Error(`unexpected worker response kind: ${response.kind}`);
+    }
+    return response.projected;
+  }
+
+  async applyChangesProjectedDeferredHash(
+    runtimeId: string,
+    changesOrCbor: readonly Uint8Array[] | Uint8Array,
+  ): Promise<ProjectedDeferredApplyResult> {
+    const changesCbor =
+      changesOrCbor instanceof Uint8Array
+        ? new Uint8Array(changesOrCbor)
+        : encodeChangeBatchCbor(changesOrCbor);
+    const response = await this.request({
+      id: this.allocateId(),
+      kind: "apply_changes_projected_deferred_hash",
+      runtimeId,
+      changesCbor,
+    });
+    if (response.kind !== "projected_deferred_apply_result") {
       throw new Error(`unexpected worker response kind: ${response.kind}`);
     }
     return response.projected;

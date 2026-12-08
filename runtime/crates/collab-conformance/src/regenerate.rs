@@ -3032,6 +3032,41 @@ pub fn contract_goldens_output(path: &Path) -> Result<String, String> {
             None => operations.push(rebuilt),
         }
     }
+    // Wave 1 (ADR-0027): operation 132 (scope-policy-set), rebuilt on every run at sequence 18.
+    {
+        let sequence = 18u64;
+        let policy = sample_scope_policy();
+        let body = ChangeBody::new(ChangeBodyInit {
+            document_id: DocumentId::from_bytes([1; 16]),
+            scope_id: ScopeId::from_bytes([2; 16]),
+            actor_id: ActorId::from_bytes([3; 16]),
+            actor_sequence: sequence,
+            dependencies: Vec::new(),
+            transaction_id: TransactionId::from_bytes([8; 16]),
+            metadata: ChangeMetadata::default(),
+            operations: vec![Operation::ScopePolicySet(policy)],
+        })
+        .map_err(|error| format!("132 body: {error:?}"))?;
+        let bytes = body
+            .canonical_bytes()
+            .map_err(|error| format!("132 encode: {error:?}"))?;
+        println!(
+            "scope-policy-set: operation 132 vector, {} bytes",
+            bytes.len()
+        );
+        let rebuilt = serde_json::json!({
+            "canonical_cbor_hex": hex_string(&bytes),
+            "id": "scope-policy-set",
+            "tag": 132
+        });
+        match operations
+            .iter()
+            .position(|operation| operation["id"] == "scope-policy-set")
+        {
+            Some(position) => operations[position] = rebuilt,
+            None => operations.push(rebuilt),
+        }
+    }
     // The vectors list the operations in the order of the registered tags.
     operations.sort_by_key(|operation| operation["tag"].as_u64().unwrap_or(u64::MAX));
     // The 131 carries an alias definition, so it follows the profile set of the reference runtime
@@ -5248,7 +5283,79 @@ fn host_command_cases() -> Result<Vec<HostCommandCase>, String> {
                 status: collab_types::CommentStatus::Resolved,
             },
         ),
+        // Wave 1 (ADR-0027): operation 132 host command (tag 19).
+        (
+            "set-scope-policy",
+            "set-scope-policy",
+            19,
+            Command::SetScopePolicy(sample_scope_policy()),
+        ),
     ])
+}
+
+/// Canonical sample `ScopePolicyV1` shared by the operation 132 contract golden and the
+/// host-command tag 19 golden (ADR-0027).
+pub fn sample_scope_policy() -> collab_types::ScopePolicyV1 {
+    use collab_types::{
+        DefinitionKey, ProtectedAction, ProtectedDefinitionRule, ScopePolicyV1, ScopeRootLeading,
+        ScopeRootLeadingEntry, ScopeRootPolicy, TextPolicyOverride,
+    };
+    use std::collections::BTreeSet;
+    ScopePolicyV1 {
+        scope_root: Some(ScopeRootPolicy {
+            allowed_definitions: vec![DefinitionKey {
+                type_id: "com.example.section".into(),
+                schema_version: 1,
+            }],
+            allowed_capabilities: vec!["core.flow-block".into()],
+            max: Some(32),
+            leading: Some(ScopeRootLeading {
+                entries: vec![
+                    ScopeRootLeadingEntry {
+                        definition: DefinitionKey {
+                            type_id: "core.heading".into(),
+                            schema_version: 1,
+                        },
+                        field_equals: BTreeMap::from([("level".into(), CanonicalValue::Int(1))]),
+                        empty_texts: BTreeSet::new(),
+                    },
+                    ScopeRootLeadingEntry {
+                        definition: DefinitionKey {
+                            type_id: "core.paragraph".into(),
+                            schema_version: 1,
+                        },
+                        field_equals: BTreeMap::new(),
+                        empty_texts: BTreeSet::from(["text".into()]),
+                    },
+                ],
+                max: 2,
+            }),
+        }),
+        protected_definitions: vec![ProtectedDefinitionRule {
+            definition: DefinitionKey {
+                type_id: "com.example.section".into(),
+                schema_version: 1,
+            },
+            protected_actions: BTreeSet::from([
+                ProtectedAction::Create,
+                ProtectedAction::Attach,
+                ProtectedAction::Move,
+                ProtectedAction::Detach,
+                ProtectedAction::Tombstone,
+                ProtectedAction::Restore,
+            ]),
+            protected_fields: BTreeSet::from(["section_key".into()]),
+        }],
+        text_policy_overrides: vec![TextPolicyOverride {
+            definition: DefinitionKey {
+                type_id: "core.heading".into(),
+                schema_version: 1,
+            },
+            field: "text".into(),
+            allowed_marks: Some(BTreeSet::from(["core.bold".into(), "core.italic".into()])),
+            allowed_inlines: Some(BTreeSet::new()),
+        }],
+    }
 }
 
 /// Created-identities lists taken from the reference runtime: what the commit of each command
@@ -5448,11 +5555,11 @@ fn host_rejection_cases() -> Result<Vec<HostRejectionCase>, String> {
             enc(insert(0, id16(0x11)))?,
         ),
         (
-            "host-command-unknown-tag-19",
+            "host-command-unknown-tag-20",
             "host-command",
             "schema",
             None,
-            enc(insert(19, id16(0x11)))?,
+            enc(insert(20, id16(0x11)))?,
         ),
         // Tag 16 (ADR-0024 decision 1): the kind is a member of the closed set, which the CDDL
         // refuses, and the reference refuses with the class of the text catalogs; the value is
@@ -5727,7 +5834,8 @@ pub fn host_block_scenario() -> Result<HostScenario, String> {
             decode_host_command(&host_command).map_err(|error| format!("{id}: {error:?}"))?;
         let round_trip = match decoded {
             HostCommand::Step(command) => vec![command],
-            HostCommand::Transaction(commands) => commands,
+            HostCommand::Transaction(commands)
+            | HostCommand::ConditionalTransaction { commands, .. } => commands,
         };
         if round_trip != commands {
             return Err(format!("{id}: the host command does not round trip"));
@@ -6221,6 +6329,7 @@ pub fn read_coverage_scenario() -> Result<ReadScenario, String> {
         ("detached", ReadQuery::Component(detached)),
         ("comment-ids", ReadQuery::CommentIds),
         ("comment", ReadQuery::Comment(comment)),
+        ("scope-policy", ReadQuery::ScopePolicy),
     ] {
         let query_bytes = encode_read_query(&query).map_err(|error| format!("{id}: {error:?}"))?;
         let view = runtime
@@ -6986,7 +7095,12 @@ pub fn read_concurrency_scenario() -> Result<ConcurrentReadScenario, String> {
 pub fn host_command_goldens_output() -> Result<String, String> {
     use collab_history::{
         decode_created_identities, decode_host_command, encode_created_identities,
-        encode_host_step, encode_host_transaction, HostCommand,
+        encode_host_conditional_transaction, encode_host_step, encode_host_transaction,
+        HostCommand, HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG,
+    };
+    use collab_types::{
+        CanonicalValue, ChangeId, ComponentId, ComponentLifecycleKind, KernelStateHash, MarkValue,
+        PlacementTarget, TextId, TransactionPrecondition,
     };
     let cases = host_command_cases()?;
     let mut commands = Vec::new();
@@ -7041,6 +7155,109 @@ pub fn host_command_goldens_output() -> Result<String, String> {
         transactions.push(serde_json::json!({
             "id": id,
             "tag": 14,
+            "members": members,
+            "canonical_cbor_hex": hex_string(&bytes),
+        }));
+    }
+    let mut conditional_transactions = Vec::new();
+    for (id, precondition_tags, preconditions, members) in [
+        (
+            "frontier-and-state-hash-guard",
+            vec![0_u64, 1],
+            vec![
+                TransactionPrecondition::FrontierEquals(std::collections::BTreeSet::from([
+                    ChangeId::from_bytes([0x11; 32]),
+                    ChangeId::from_bytes([0x22; 32]),
+                ])),
+                TransactionPrecondition::StateHashEquals(KernelStateHash::from_bytes([0x33; 32])),
+            ],
+            vec!["insert-text", "set-mark"],
+        ),
+        (
+            "text-and-text-hash-guard",
+            vec![2_u64, 3],
+            vec![
+                TransactionPrecondition::TextEquals {
+                    text_id: TextId::from_bytes([0x04; 16]),
+                    expected: "hello".into(),
+                },
+                TransactionPrecondition::TextHashEquals {
+                    text_id: TextId::from_bytes([0x04; 16]),
+                    expected_sha256: [0x44; 32],
+                },
+            ],
+            vec!["insert-text"],
+        ),
+        (
+            "component-lifecycle-field-and-slot-guard",
+            vec![4_u64, 5, 5, 6],
+            vec![
+                TransactionPrecondition::ComponentLifecycleKind {
+                    component_id: ComponentId::from_bytes([0x05; 16]),
+                    expected: ComponentLifecycleKind::Attached,
+                },
+                TransactionPrecondition::FieldValueEquals {
+                    component_id: ComponentId::from_bytes([0x05; 16]),
+                    field: "level".into(),
+                    key: None,
+                    expected: MarkValue::Set(CanonicalValue::Int(2)),
+                },
+                TransactionPrecondition::FieldValueEquals {
+                    component_id: ComponentId::from_bytes([0x05; 16]),
+                    field: "attrs".into(),
+                    key: Some("k".into()),
+                    expected: MarkValue::Clear,
+                },
+                TransactionPrecondition::SlotChildrenEquals {
+                    target: PlacementTarget::ComponentSlot {
+                        parent: ComponentId::from_bytes([0x05; 16]),
+                        slot: "content".into(),
+                    },
+                    expected_children: vec![ComponentId::from_bytes([0x06; 16])],
+                },
+            ],
+            vec!["create-component", "create-comment"],
+        ),
+        (
+            "subtree-hash-guard",
+            vec![7_u64, 7],
+            vec![
+                TransactionPrecondition::SubtreeHashEquals {
+                    component_id: ComponentId::from_bytes([0x05; 16]),
+                    include_texts: true,
+                    include_comments: false,
+                    max_depth: Some(3),
+                    expected_subtree_sha256: [0x55; 32],
+                },
+                TransactionPrecondition::SubtreeHashEquals {
+                    component_id: ComponentId::from_bytes([0x05; 16]),
+                    include_texts: true,
+                    include_comments: true,
+                    max_depth: None,
+                    expected_subtree_sha256: [0x66; 32],
+                },
+            ],
+            vec!["delete-text"],
+        ),
+    ] {
+        let batch = members
+            .iter()
+            .map(|member| command_named(member))
+            .collect::<Result<Vec<_>, _>>()?;
+        let bytes = encode_host_conditional_transaction(&preconditions, &batch)
+            .map_err(|error| format!("{id}: {error:?}"))?;
+        if decode_host_command(&bytes).map_err(|error| format!("{id}: {error:?}"))?
+            != (HostCommand::ConditionalTransaction {
+                preconditions,
+                commands: batch,
+            })
+        {
+            return Err(format!("{id}: the reference does not round trip"));
+        }
+        conditional_transactions.push(serde_json::json!({
+            "id": id,
+            "tag": HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG,
+            "precondition_tags": precondition_tags,
             "members": members,
             "canonical_cbor_hex": hex_string(&bytes),
         }));
@@ -7201,10 +7418,11 @@ pub fn host_command_goldens_output() -> Result<String, String> {
     }));
     pretty(&serde_json::json!({
         "format_version": 1,
-        "description": "Host commands of the native C ABI and the WASM binding (native-abi 1.0, ADR-0022 decision 5): the seventeen step commands (tags 1 to 13 and 15 to 18), atomic transactions, the created-identities lists of real commits, the registry-keys list of the official registry, rejections, one scenario of a host-defined block that every surface replays from its bytes, the reads of its final state, and the read scenarios. Produced only by the regeneration command from the reference encoders and the reference runtime; verified by tools/oracle with its own grammar.",
+        "description": "Host commands of the native C ABI and the WASM binding (native-abi 1.2, ADR-0022 decision 5, ADR-0027): the eighteen step commands (tags 1 to 13 and 15 to 19), atomic transactions, the created-identities lists of real commits, the registry-keys list of the official registry, rejections, one scenario of a host-defined block that every surface replays from its bytes, the reads of its final state, and the read scenarios. Produced only by the regeneration command from the reference encoders and the reference runtime; verified by tools/oracle with its own grammar.",
         "grammar": "schemas/wire-protocol.cddl#host-command",
         "commands": commands,
         "transactions": transactions,
+        "conditional_transactions": conditional_transactions,
         "created_identities": created,
         "registry_keys": registry_keys,
         "scenarios": scenarios,

@@ -1,20 +1,22 @@
 //! Clean-genesis successor seeding, refused-work re-application compiler, and plan executor
 //! (`ADR-0026`, `RM10a`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 use collab_codec::{encode, encoded_size};
 use collab_history::{
     comment_id_for_create, component_id_for_create, decode_host_command, decode_text_anchor,
-    encode_lineage_extension, encode_text_anchor_v1, owned_text_id_for_create,
-    root_text_id_for_create, ChangeBody, ChangeBodyInit, ChangeRecord, HostCommand,
-    ReapplyBlockRef, ReapplyFieldKey, ReapplyIdRef, ReapplyPlacementTarget, ReapplyReference,
-    ReapplySkipReason, ReapplySkippedItem, ReapplyStep, ReapplyTextPos, ReapplyTextSpan,
-    SuccessorReapplyPlan, SUCCESSOR_REAPPLY_PLAN_VERSION,
+    encode_lineage_extension_with_checkpoint_restore, encode_text_anchor_v1,
+    owned_text_id_for_create, root_text_id_for_create, ChangeBody, ChangeBodyInit, ChangeRecord,
+    HostCommand, ReapplyBlockRef, ReapplyFieldKey, ReapplyIdRef, ReapplyPlacementTarget,
+    ReapplyReference, ReapplySkipReason, ReapplySkippedItem, ReapplyStep, ReapplyTextPos,
+    ReapplyTextSpan, SuccessorReapplyPlan, SUCCESSOR_REAPPLY_PLAN_VERSION,
 };
 use collab_snapshot::kernel::{
-    ComponentFieldKind, GenericFieldState, ReferenceIntegrity, SLOT_FAMILY_PREFIX,
+    ComponentDefinition, ComponentDefinitionKey, ComponentFieldKind, ComponentRegistry,
+    GenericFieldState, ReferenceIntegrity, SLOT_FAMILY_PREFIX,
 };
 use collab_text::ProductionTextState;
 use collab_types::inline_catalog::InlineKind;
@@ -25,9 +27,9 @@ use collab_types::{
     ComponentPlacementOp, ComponentReference, ComponentSetField, CreatedIdentity, DocumentId,
     KernelStateHash, MarkBoundaryMode, MarkValue, Operation, OperationId, PinnedDefinitionKey,
     PlacementAction, PlacementTarget, PredecessorLink, RegistryAppend, Result, RuntimeConfig,
-    ScopeId, TextAnchor, TextId, TextInsertInline, TextInsertRun, TextMarkSpan, TextRange,
-    TransactionHandle, TransactionId, TransactionMetadata, MAX_CHANGE_BYTES_V1,
-    MAX_INSERT_RUN_BYTES_V1, MAX_OPERATIONS_PER_CHANGE_V1,
+    ScopeId, TextId, TextInsertInline, TextInsertRun, TextMarkSpan, TextRange, TransactionHandle,
+    TransactionId, TransactionMetadata, MAX_CHANGE_BYTES_V1, MAX_INSERT_RUN_BYTES_V1,
+    MAX_OPERATIONS_PER_CHANGE_V1,
 };
 
 use crate::budget::BudgetLimit;
@@ -35,7 +37,10 @@ use crate::causal::GraphCausalContext;
 use crate::command::StagedCommitError;
 use crate::{CommitResult, DeferredCommitResult, DocumentRuntime, Snapshot};
 
-pub use collab_history::derive_successor_seed_actor;
+pub use collab_history::{
+    derive_successor_seed_actor, CheckpointRestoreExtension, CHECKPOINT_RESTORE_EXTENSION_KIND,
+};
+pub use collab_types::{SeedTextRunSpan, SuccessorIdMap};
 
 /// Alias matching `ADR-0026` / `RM10a` prose for each committed transaction of an applied plan.
 pub type CommitOutcome = CommitResult;
@@ -44,75 +49,15 @@ const MAX_CREATE_INITIAL_FIELD_SOFT_BYTES: usize = 200 * 1024;
 const MAX_PLAN_STEPS_PER_CHUNK: usize = 512;
 const PLAN_STEP_SOFT_BYTES: usize = 450 * 1024;
 
-/// One contiguous visible scalar run emitted by `seed_actor_id` into a seeded `RText`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SeedTextRunSpan {
-    pub start_scalar: usize,
-    pub scalar_len: usize,
-    pub operation_id: OperationId,
-}
-
-/// Deterministic identity mapping from a sealed predecessor to its seeded successor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SuccessorIdMap {
-    pub components: BTreeMap<ComponentId, ComponentId>,
-    pub texts: BTreeMap<TextId, TextId>,
-    pub comments: BTreeMap<CommentId, CommentId>,
-    pub seed_text_runs: BTreeMap<TextId, Vec<SeedTextRunSpan>>,
-}
-
-impl SuccessorIdMap {
-    /// Maps a scalar index `0 <= seed_scalar <= seed_len` on `new_text_id` directly to the exact
-    /// `TextAnchor` referencing the atoms created by `seed_actor_id`.
-    pub fn seed_anchor_at(
-        &self,
-        new_text_id: TextId,
-        seed_scalar: usize,
-        association: AnchorAssociation,
-    ) -> Result<TextAnchor> {
-        let runs = self
-            .seed_text_runs
-            .get(&new_text_id)
-            .ok_or(CollabError::InvalidAnchor)?;
-        let seed_len = runs.last().map_or(0, |r| r.start_scalar + r.scalar_len);
-        if seed_scalar > seed_len {
-            return Err(CollabError::InvalidRange);
-        }
-        let left = if seed_scalar == 0 {
-            AtomRef::Start
-        } else {
-            AtomRef::Atom(atom_at_seed_scalar(runs, seed_scalar - 1)?)
-        };
-        let right = if seed_scalar == seed_len {
-            AtomRef::End
-        } else {
-            AtomRef::Atom(atom_at_seed_scalar(runs, seed_scalar)?)
-        };
-        Ok(TextAnchor {
-            text_id: new_text_id,
-            left,
-            right,
-            association,
-        })
-    }
-}
-
-fn atom_at_seed_scalar(runs: &[SeedTextRunSpan], scalar: usize) -> Result<AtomId> {
-    let idx = runs
-        .binary_search_by(|span| {
-            if scalar < span.start_scalar {
-                std::cmp::Ordering::Greater
-            } else if scalar >= span.start_scalar + span.scalar_len {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .map_err(|_| CollabError::InvalidRange)?;
-    let span = &runs[idx];
-    let offset =
-        u32::try_from(scalar - span.start_scalar).map_err(|_| CollabError::InvalidRange)?;
-    Ok(AtomId::new(span.operation_id, offset))
+/// Options controlling clean-genesis successor seeding (`ADR-0026`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeedSuccessorOptions {
+    /// When `false` (default), carries forward every custom (`op 131`) definition in the
+    /// predecessor's effective registry in deterministic Tarjan SCC topological order.
+    /// When `true`, prunes unreferenced custom definitions outside the transitive closure of
+    /// seeded components' pinned hashes and carried `scope_policy` keys across
+    /// `slot.allowed_definitions U slot.family.key_definition`, still ordered via Tarjan SCC.
+    pub prune_unused_definitions: bool,
 }
 
 /// Output of `seed_successor` / `seed_successor_from_snapshot`.
@@ -132,6 +77,7 @@ struct SeedPacker {
     scope_id: ScopeId,
     seed_actor_id: ActorId,
     predecessor: PredecessorLink,
+    checkpoint_restore: Option<CheckpointRestoreExtension>,
     next_sequence: u64,
     last_change_id: Option<ChangeId>,
     pending_ops: Vec<Operation>,
@@ -145,12 +91,14 @@ impl SeedPacker {
         scope_id: ScopeId,
         seed_actor_id: ActorId,
         predecessor: PredecessorLink,
+        checkpoint_restore: Option<CheckpointRestoreExtension>,
     ) -> Self {
         Self {
             document_id,
             scope_id,
             seed_actor_id,
             predecessor,
+            checkpoint_restore,
             next_sequence: 1,
             last_change_id: None,
             pending_ops: Vec::new(),
@@ -161,10 +109,18 @@ impl SeedPacker {
 
     fn metadata_for(&self, sequence: u64) -> ChangeMetadata {
         if sequence == 1 {
+            let intent_label = if self.checkpoint_restore.is_some() {
+                "seed-from-checkpoint-restore"
+            } else {
+                "seed-from-sealed-predecessor"
+            };
             ChangeMetadata {
                 origin: Some("successor-seed".into()),
-                intent_label: Some("seed-from-sealed-predecessor".into()),
-                extension: Some(encode_lineage_extension(&self.predecessor)),
+                intent_label: Some(intent_label.into()),
+                extension: Some(encode_lineage_extension_with_checkpoint_restore(
+                    &self.predecessor,
+                    self.checkpoint_restore.as_ref(),
+                )),
                 ..ChangeMetadata::default()
             }
         } else {
@@ -288,6 +244,9 @@ fn estimate_op_bytes(op: &Operation) -> usize {
                 .sum::<usize>()
                 + 32
         }
+        Operation::ScopePolicySet(policy) => collab_history::scope_policy_v1_to_cbor(policy)
+            .and_then(|cbor| collab_codec::encode(&cbor).map_err(CollabError::from))
+            .map_or(256, |bytes| bytes.len() + 32),
     }
 }
 
@@ -439,6 +398,209 @@ fn topological_sort_components(
     Ok(ordered)
 }
 
+/// Computes the deterministic Tarjan SCC + topological emission order for `selected_hashes`
+/// drawn from `registry`.
+///
+/// Dependencies follow `kernel.rs`'s `RegistryAppend` admission rule (`slot.allowed_definitions`
+/// union `slot.family.key_definition`): if definition `U` references custom key `K` (not already
+/// visible in `already_present_keys` and not `U`'s own key), then every selected definition `V`
+/// defining `K` must be admitted before `U` (or in the same `RegistryAppend` SCC when mutually
+/// recursive). Acyclic singletons remain 1-manifest-per-op (preserving multi-chunk splitting for
+/// large manifest suites), while mutually recursive custom containers are emitted atomically in a
+/// single `RegistryAppend` sorted by `definition_hash` ascending. Kahn's topological sort breaks
+/// ties across ready SCCs by minimum member `definition_hash` ascending.
+fn order_custom_definitions_tarjan_scc(
+    registry: &ComponentRegistry,
+    already_present_keys: &BTreeSet<ComponentDefinitionKey>,
+    selected_hashes: &BTreeSet<[u8; 32]>,
+) -> Result<Vec<Vec<CanonicalValue>>> {
+    let nodes: Vec<&ComponentDefinition> = selected_hashes
+        .iter()
+        .filter_map(|hash| registry.definition_by_hash(hash))
+        .collect();
+    let n = nodes.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut by_key: BTreeMap<&ComponentDefinitionKey, Vec<usize>> = BTreeMap::new();
+    for (idx, def) in nodes.iter().enumerate() {
+        by_key.entry(def.key()).or_default().push(idx);
+    }
+
+    // `deps[u]` lists all prerequisites `v` that must be admitted before or with `u`.
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, def) in nodes.iter().enumerate() {
+        let mut prereqs = BTreeSet::new();
+        for slot in def.slots().values() {
+            let family_key = slot.family.iter().map(|rule| &rule.key_definition);
+            for dep_key in slot.allowed_definitions.iter().chain(family_key) {
+                if already_present_keys.contains(dep_key) || dep_key == def.key() {
+                    continue;
+                }
+                if let Some(targets) = by_key.get(dep_key) {
+                    for &v in targets {
+                        if v != u {
+                            prereqs.insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        deps[u] = prereqs.into_iter().collect();
+    }
+
+    // Iterative Tarjan's SCC algorithm (stack-safe on WASM even at MAX_DEFINITIONS = 1,024).
+    let mut index_counter: usize = 0;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink: Vec<usize> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::with_capacity(n);
+
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(index_counter);
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((u_ref, next_idx)) = call_stack.last_mut() {
+            let u = *u_ref;
+            if *next_idx < deps[u].len() {
+                let v = deps[u][*next_idx];
+                *next_idx += 1;
+                if indices[v].is_none() {
+                    indices[v] = Some(index_counter);
+                    lowlink[v] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    lowlink[u] = lowlink[u].min(indices[v].expect("visited node has index"));
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                }
+                if lowlink[u] == indices[u].expect("visited node has index") {
+                    let mut component = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        component.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    // `nodes` is sorted by `definition_hash` ascending, so ascending node index
+                    // equals ascending `definition_hash`.
+                    component.sort_unstable();
+                    sccs.push(component);
+                }
+            }
+        }
+    }
+
+    let m = sccs.len();
+    let mut node_to_scc: Vec<usize> = vec![0; n];
+    for (scc_id, members) in sccs.iter().enumerate() {
+        for &u in members {
+            node_to_scc[u] = scc_id;
+        }
+    }
+
+    // Condensation prerequisite DAG: if `u` depends on `v`, then `scc(v)` precedes `scc(u)`.
+    let mut scc_dependents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); m];
+    let mut in_degree: Vec<usize> = vec![0; m];
+    for (u, prereqs) in deps.iter().enumerate() {
+        let su = node_to_scc[u];
+        for &v in prereqs {
+            let sv = node_to_scc[v];
+            if sv != su && scc_dependents[sv].insert(su) {
+                in_degree[su] += 1;
+            }
+        }
+    }
+
+    // Deterministic Kahn topological sort using min-heap keyed by `(min_definition_hash, scc_id)`.
+    let mut ready: BinaryHeap<Reverse<([u8; 32], usize)>> = BinaryHeap::new();
+    for (scc_id, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse((nodes[sccs[scc_id][0]].hash(), scc_id)));
+        }
+    }
+
+    let mut ordered_sccs: Vec<Vec<CanonicalValue>> = Vec::with_capacity(m);
+    while let Some(Reverse((_, scc_id))) = ready.pop() {
+        let mut manifests = Vec::with_capacity(sccs[scc_id].len());
+        for &u in &sccs[scc_id] {
+            manifests.push(nodes[u].manifest()?);
+        }
+        ordered_sccs.push(manifests);
+        for &dep_scc in &scc_dependents[scc_id] {
+            in_degree[dep_scc] -= 1;
+            if in_degree[dep_scc] == 0 {
+                ready.push(Reverse((nodes[sccs[dep_scc][0]].hash(), dep_scc)));
+            }
+        }
+    }
+    debug_assert_eq!(
+        ordered_sccs.len(),
+        m,
+        "condensation graph of SCCs must be acyclic"
+    );
+    Ok(ordered_sccs)
+}
+
+/// Expands `seed_hashes` to its transitive closure across `slot.allowed_definitions` and
+/// `slot.family.key_definition` over custom definitions in `registry` not already covered by
+/// `already_present_keys`.
+fn expand_custom_definition_closure(
+    registry: &ComponentRegistry,
+    already_present_keys: &BTreeSet<ComponentDefinitionKey>,
+    seed_hashes: BTreeSet<[u8; 32]>,
+) -> BTreeSet<[u8; 32]> {
+    let mut custom_by_key: BTreeMap<&ComponentDefinitionKey, Vec<[u8; 32]>> = BTreeMap::new();
+    for entry in registry.entries() {
+        if !entry.introduced_by().is_empty() {
+            custom_by_key
+                .entry(entry.definition().key())
+                .or_default()
+                .push(entry.definition().hash());
+        }
+    }
+    let mut selected = seed_hashes;
+    let mut queue: VecDeque<[u8; 32]> = selected.iter().copied().collect();
+    while let Some(hash) = queue.pop_front() {
+        let Some(def) = registry.definition_by_hash(&hash) else {
+            continue;
+        };
+        for slot in def.slots().values() {
+            let family_key = slot.family.iter().map(|rule| &rule.key_definition);
+            for dep_key in slot.allowed_definitions.iter().chain(family_key) {
+                if already_present_keys.contains(dep_key) {
+                    continue;
+                }
+                if let Some(targets) = custom_by_key.get(dep_key) {
+                    for &target_hash in targets {
+                        if selected.insert(target_hash) {
+                            queue.push_back(target_hash);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    selected
+}
+
 /// Seeds a clean-genesis successor `DocumentRuntime` directly from a validated `Snapshot`.
 pub fn seed_successor_from_snapshot(
     snapshot: &Snapshot,
@@ -446,10 +608,56 @@ pub fn seed_successor_from_snapshot(
     successor_scope_id: ScopeId,
     local_actor_id: ActorId,
 ) -> Result<SeededSuccessor> {
+    seed_successor_from_snapshot_with_options(
+        snapshot,
+        successor_document_id,
+        successor_scope_id,
+        local_actor_id,
+        None,
+        SeedSuccessorOptions::default(),
+    )
+}
+
+/// Seeds a clean-genesis successor `DocumentRuntime` directly from a validated `Snapshot`,
+/// optionally embedding `arcanine.checkpoint-restore.v1` metadata in the genesis change extension
+/// alongside the `arcanine.successor-seed.v1` predecessor lineage (`ADR-0030` Item 9).
+pub fn seed_successor_from_snapshot_with_restore_metadata(
+    snapshot: &Snapshot,
+    successor_document_id: DocumentId,
+    successor_scope_id: ScopeId,
+    local_actor_id: ActorId,
+    restore_meta: Option<CheckpointRestoreExtension>,
+) -> Result<SeededSuccessor> {
+    seed_successor_from_snapshot_with_options(
+        snapshot,
+        successor_document_id,
+        successor_scope_id,
+        local_actor_id,
+        restore_meta,
+        SeedSuccessorOptions::default(),
+    )
+}
+
+/// Seeds a clean-genesis successor `DocumentRuntime` directly from a validated `Snapshot` with
+/// explicit [`SeedSuccessorOptions`].
+pub fn seed_successor_from_snapshot_with_options(
+    snapshot: &Snapshot,
+    successor_document_id: DocumentId,
+    successor_scope_id: ScopeId,
+    local_actor_id: ActorId,
+    restore_meta: Option<CheckpointRestoreExtension>,
+    options: SeedSuccessorOptions,
+) -> Result<SeededSuccessor> {
     let inspector_actor = ActorId::from_bytes([1; 16]);
     let validated = snapshot.clone().validate()?;
     let inspector = DocumentRuntime::from_snapshot(validated, inspector_actor)?;
-    inspector.seed_successor(successor_document_id, successor_scope_id, local_actor_id)
+    inspector.seed_successor_with_options(
+        successor_document_id,
+        successor_scope_id,
+        local_actor_id,
+        restore_meta,
+        options,
+    )
 }
 
 impl DocumentRuntime {
@@ -468,6 +676,24 @@ impl DocumentRuntime {
         )
     }
 
+    /// Convenience associated wrapper delegating to
+    /// [`seed_successor_from_snapshot_with_restore_metadata`].
+    pub fn seed_successor_from_snapshot_with_restore_metadata(
+        snapshot: &Snapshot,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        local_actor_id: ActorId,
+        restore_meta: Option<CheckpointRestoreExtension>,
+    ) -> Result<SeededSuccessor> {
+        seed_successor_from_snapshot_with_restore_metadata(
+            snapshot,
+            successor_document_id,
+            successor_scope_id,
+            local_actor_id,
+            restore_meta,
+        )
+    }
+
     /// Deterministically seeds a clean-genesis successor `DocumentRuntime` from `self` (`ADR-0026`).
     pub fn seed_successor(
         &self,
@@ -475,10 +701,53 @@ impl DocumentRuntime {
         successor_scope_id: ScopeId,
         local_actor_id: ActorId,
     ) -> Result<SeededSuccessor> {
+        self.seed_successor_with_restore_metadata(
+            successor_document_id,
+            successor_scope_id,
+            local_actor_id,
+            None,
+        )
+    }
+
+    /// Deterministically seeds a clean-genesis successor `DocumentRuntime` from `self`, optionally
+    /// recording `arcanine.checkpoint-restore.v1` genesis restore metadata (`ADR-0030` Item 9).
+    pub fn seed_successor_with_restore_metadata(
+        &self,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        local_actor_id: ActorId,
+        restore_meta: Option<CheckpointRestoreExtension>,
+    ) -> Result<SeededSuccessor> {
+        self.seed_successor_with_options(
+            successor_document_id,
+            successor_scope_id,
+            local_actor_id,
+            restore_meta,
+            SeedSuccessorOptions::default(),
+        )
+    }
+
+    /// Deterministically seeds a clean-genesis successor `DocumentRuntime` from `self` with
+    /// explicit [`SeedSuccessorOptions`].
+    pub fn seed_successor_with_options(
+        &self,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        local_actor_id: ActorId,
+        restore_meta: Option<CheckpointRestoreExtension>,
+        options: SeedSuccessorOptions,
+    ) -> Result<SeededSuccessor> {
         if (successor_document_id, successor_scope_id) == (self.document_id, self.scope_id) {
             return Err(CollabError::InvalidRange);
         }
         let predecessor_state_hash = self.state_hash()?;
+        if let Some(meta) = &restore_meta {
+            if meta.restored_state_hash != predecessor_state_hash {
+                return Err(CollabError::Structural(
+                    "checkpoint restore state hash does not match source snapshot".into(),
+                ));
+            }
+        }
         let predecessor_heads = self.graph.version().heads.clone();
         let predecessor = PredecessorLink {
             predecessor_document_id: self.document_id,
@@ -498,6 +767,7 @@ impl DocumentRuntime {
             successor_scope_id,
             seed_actor_id,
             predecessor.clone(),
+            restore_meta,
         );
         let mut id_map = SuccessorIdMap::default();
         let kernel = &self.component_kernel;
@@ -507,23 +777,73 @@ impl DocumentRuntime {
         let seeded_components = collect_seeded_components_topological(self)?;
         let seeded_set: BTreeSet<ComponentId> = seeded_components.iter().copied().collect();
 
-        // Step 3: Non-official appended definitions pinned by at least one seeded component.
-        let pinned_hashes: BTreeSet<[u8; 32]> = seeded_components
-            .iter()
-            .filter_map(|&id| kernel.generic_component(id).map(|c| c.definition_hash()))
+        // Step 3: Carry forward custom (non-official) definitions in deterministic Tarjan SCC
+        // topological order over `slot.allowed_definitions U slot.family.key_definition`
+        // (ADR-0026 Section 2.2). By default ALL custom definitions in the predecessor's effective
+        // registry are preserved so uninstantiated block types and container slot allowlists remain
+        // valid in the successor; when `options.prune_unused_definitions` is explicitly enabled,
+        // carry the transitive closure of pinned hashes and carried `scope_policy` keys.
+        let official_keys: BTreeSet<ComponentDefinitionKey> = registry
+            .entries()
+            .filter(|entry| entry.introduced_by().is_empty())
+            .map(|entry| entry.definition().key().clone())
             .collect();
-        let mut custom_manifests = Vec::new();
-        for entry in registry.entries() {
-            if !entry.introduced_by().is_empty()
-                && pinned_hashes.contains(&entry.definition().hash())
-            {
-                custom_manifests.push(entry.definition().manifest()?);
+        let selected_custom_hashes: BTreeSet<[u8; 32]> = if options.prune_unused_definitions {
+            let pinned_hashes: BTreeSet<[u8; 32]> = seeded_components
+                .iter()
+                .filter_map(|&id| kernel.generic_component(id).map(|c| c.definition_hash()))
+                .collect();
+            let mut policy_referenced_keys: BTreeSet<ComponentDefinitionKey> = BTreeSet::new();
+            if let Some(policy) = kernel.effective_scope_policy() {
+                if let Some(scope_root) = &policy.scope_root {
+                    policy_referenced_keys.extend(scope_root.allowed_definitions.iter().cloned());
+                    if let Some(leading) = &scope_root.leading {
+                        policy_referenced_keys
+                            .extend(leading.entries.iter().map(|entry| entry.definition.clone()));
+                    }
+                }
+                policy_referenced_keys.extend(
+                    policy
+                        .protected_definitions
+                        .iter()
+                        .map(|rule| rule.definition.clone()),
+                );
+                policy_referenced_keys.extend(
+                    policy
+                        .text_policy_overrides
+                        .iter()
+                        .map(|ov| ov.definition.clone()),
+                );
             }
-        }
-        for manifest in custom_manifests {
+            let direct_roots: BTreeSet<[u8; 32]> = registry
+                .entries()
+                .filter(|entry| {
+                    !entry.introduced_by().is_empty()
+                        && (pinned_hashes.contains(&entry.definition().hash())
+                            || policy_referenced_keys.contains(entry.definition().key()))
+                })
+                .map(|entry| entry.definition().hash())
+                .collect();
+            expand_custom_definition_closure(registry, &official_keys, direct_roots)
+        } else {
+            registry
+                .entries()
+                .filter(|entry| !entry.introduced_by().is_empty())
+                .map(|entry| entry.definition().hash())
+                .collect()
+        };
+        let ordered_sccs =
+            order_custom_definitions_tarjan_scc(registry, &official_keys, &selected_custom_hashes)?;
+        for scc_manifests in ordered_sccs {
             packer.push(Operation::RegistryAppend(RegistryAppend {
-                definitions: vec![manifest],
+                definitions: scc_manifests,
             }))?;
+        }
+
+        // Step 3b (ADR-0027 Section 5): Carry forward the effective scope policy at genesis,
+        // after any appended custom definitions and strictly before any ScopeRoot placement (128).
+        if let Some(policy) = kernel.effective_scope_policy() {
+            packer.push(Operation::ScopePolicySet(policy.clone()))?;
         }
 
         // Step 4: Root texts in ascending `old_root_text_id` order.
@@ -892,10 +1212,12 @@ impl DocumentRuntime {
             }))?;
         }
 
-        // Step 9 & 10: Finish packing `seed_changes` and apply to a fresh successor runtime!
+        // Step 9 & 10: Finish packing `seed_changes` and apply to a fresh successor runtime
+        // with structural privileges active during genesis seeding (ADR-0027 Section 5).
         let seed_changes = packer.finish()?;
         let mut succ_runtime =
-            DocumentRuntime::new(successor_document_id, successor_scope_id, local_actor_id);
+            DocumentRuntime::new(successor_document_id, successor_scope_id, local_actor_id)
+                .with_authoring_privileges(collab_types::AuthoringPrivileges::structural());
         {
             let mut batch = succ_runtime.begin_silent_record_batch();
             for record in &seed_changes {
@@ -904,6 +1226,7 @@ impl DocumentRuntime {
             batch.check_budget(BudgetLimit::Hard)?;
             batch.commit();
         }
+        succ_runtime.set_authoring_privileges(collab_types::AuthoringPrivileges::standard());
         let succ_runtime = succ_runtime.into_fresh_projection();
         let snap_frag = succ_runtime.current_snapshot().snapshot_blob_fragment()?;
         Snapshot::decode_canonical(snap_frag.as_bytes())?;
@@ -1021,7 +1344,9 @@ impl TouchedDelta {
             self.op_sources
                 .push((source_index, op_u32, op_id, op.clone()));
             match op {
-                Operation::MergeBarrier | Operation::RegistryAppend(_) => {}
+                Operation::MergeBarrier
+                | Operation::RegistryAppend(_)
+                | Operation::ScopePolicySet(_) => {}
                 Operation::RootTextCreate => {
                     if let Ok(tid) = root_text_id_for_create(op_id) {
                         self.created_root_texts.insert(tid);
@@ -1259,7 +1584,8 @@ pub fn plan_refused_commands_reapplication(
             HostCommand::Step(cmd) => {
                 run_shadow_commands(&mut shadow, &mut delta, source_index, &[cmd], false)?;
             }
-            HostCommand::Transaction(cmds) => {
+            HostCommand::Transaction(cmds)
+            | HostCommand::ConditionalTransaction { commands: cmds, .. } => {
                 run_shadow_commands(&mut shadow, &mut delta, source_index, &cmds, true)?;
             }
         }
@@ -1315,6 +1641,17 @@ fn run_shadow_commands(
     )?;
     let mut any_accepted = false;
     for (step_idx, cmd) in commands.iter().enumerate() {
+        // ADR-0027 Section 5: scope policy is carried forward in the successor genesis seed and
+        // skipped in reapply compilation (`reapply-step` never emits tag 19).
+        if matches!(cmd, Command::SetScopePolicy(_)) {
+            delta.skipped.push(ReapplySkippedItem {
+                source_index,
+                operation_index: is_batch.then_some(step_idx as u32),
+                reason: ReapplySkipReason::NoOp,
+                detail: "scope policy is carried forward by successor genesis seed".into(),
+            });
+            continue;
+        }
         match shadow.execute(handle, cmd.clone()) {
             Ok(_) => {
                 any_accepted = true;
@@ -1445,28 +1782,38 @@ fn compile_touched_delta(
     record_tombstoned_skips(after, &seeded.id_map, &reconstructed_set, &mut delta);
 
     // 1. Auto-prepend `AppendRegistryDefinitions` if any reconstructed component pins a custom
-    //    definition absent from `seeded.runtime.component_registry()`.
-    let mut missing_manifests = Vec::new();
-    let mut seen_hashes = BTreeSet::new();
+    //    definition absent from `seeded.runtime.component_registry()`, expanding its transitive
+    //    slot dependencies and ordering via Tarjan SCC topological sort.
+    let seeded_registry = seeded.runtime.component_registry();
+    let seeded_keys: BTreeSet<ComponentDefinitionKey> = seeded_registry
+        .entries()
+        .map(|entry| entry.definition().key().clone())
+        .collect();
+    let mut missing_roots = BTreeSet::new();
     for &cid in &reconstructed_ordered {
         if let Some(comp) = after.component_kernel.generic_component(cid) {
             let hash = comp.definition_hash();
-            if seeded
-                .runtime
-                .component_registry()
-                .definition_by_hash(&hash)
-                .is_none()
-                && seen_hashes.insert(hash)
-            {
-                if let Some(def) = after.component_kernel.registry().definition_by_hash(&hash) {
-                    missing_manifests.push(def.manifest()?);
-                }
+            if seeded_registry.definition_by_hash(&hash).is_none() {
+                missing_roots.insert(hash);
             }
         }
     }
-    for manifest in missing_manifests {
+    let missing_closure: BTreeSet<[u8; 32]> = expand_custom_definition_closure(
+        after.component_kernel.registry(),
+        &seeded_keys,
+        missing_roots,
+    )
+    .into_iter()
+    .filter(|hash| seeded_registry.definition_by_hash(hash).is_none())
+    .collect();
+    let ordered_missing_sccs = order_custom_definitions_tarjan_scc(
+        after.component_kernel.registry(),
+        &seeded_keys,
+        &missing_closure,
+    )?;
+    for scc_manifests in ordered_missing_sccs {
         steps.push(ReapplyStep::AppendRegistryDefinitions {
-            definitions: vec![manifest],
+            definitions: scc_manifests,
         });
     }
 
@@ -3312,5 +3659,166 @@ impl DocumentRuntime {
             resolver.created_steps.insert((step_index, slot as u32), id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_restore_seed_tests {
+    use super::*;
+    use collab_history::{
+        decode_checkpoint_restore_extension, decode_lineage_extension, ChangeRecord,
+        CheckpointRestoreExtension,
+    };
+    use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+    use collab_types::{
+        AuthoringPrivileges, BlockRef, DefinitionKey, PinnedDefinitionKey, PlacementTarget,
+        ScopePolicyV1, ScopeRootPolicy, TransactionMetadata,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn seed_successor_from_snapshot_with_restore_metadata_preserves_policy_lineage_and_id_map() {
+        let pred_doc = DocumentId::from_bytes([0x10; 16]);
+        let pred_scope = ScopeId::from_bytes([0x11; 16]);
+        let succ_doc = DocumentId::from_bytes([0x10; 16]);
+        let succ_scope = ScopeId::from_bytes([0x12; 16]);
+        let author = ActorId::from_bytes([0x21; 16]);
+        let seeder = ActorId::from_bytes([0x22; 16]);
+
+        let mut rt = DocumentRuntime::new(pred_doc, pred_scope, author)
+            .with_authoring_privileges(AuthoringPrivileges::structural());
+        let policy = ScopePolicyV1 {
+            scope_root: Some(ScopeRootPolicy {
+                allowed_definitions: vec![DefinitionKey {
+                    type_id: "core.paragraph".into(),
+                    schema_version: 1,
+                }],
+                allowed_capabilities: Vec::new(),
+                max: None,
+                leading: None,
+            }),
+            protected_definitions: Vec::new(),
+            text_policy_overrides: Vec::new(),
+        };
+        rt.transact(
+            TransactionMetadata::default(),
+            &[Command::SetScopePolicy(policy.clone())],
+        )
+        .unwrap();
+        let official = ComponentRegistry::official();
+        let para_def = official
+            .definition(&ComponentDefinitionKey {
+                type_id: "core.paragraph".into(),
+                schema_version: 1,
+            })
+            .unwrap();
+        let created = rt
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: PinnedDefinitionKey {
+                        type_id: "core.paragraph".into(),
+                        schema_version: 1,
+                        definition_hash: para_def.hash(),
+                    },
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let comp_id = match &created.created[0] {
+            collab_types::CreatedIdentity::Component(id) => *id,
+            other => panic!("expected Component, got {other:?}"),
+        };
+        let text_id = match &created.created[1] {
+            collab_types::CreatedIdentity::Text(text_id) => *text_id,
+            other => panic!("expected Text, got {other:?}"),
+        };
+        rt.transact(
+            TransactionMetadata::default(),
+            &[
+                Command::AttachComponent {
+                    component_id: comp_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                },
+                Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: "checkpoint-v1".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let ckpt_snap = rt.current_snapshot();
+        let ckpt_hash = ckpt_snap.state_hash().unwrap();
+        let restore_meta = CheckpointRestoreExtension {
+            checkpoint_id: [0xab; 16],
+            restored_state_hash: ckpt_hash,
+        };
+
+        // Mismatched restored_state_hash must fail closed.
+        let bad_meta = CheckpointRestoreExtension {
+            checkpoint_id: [0xab; 16],
+            restored_state_hash: KernelStateHash::from_bytes([0xff; 32]),
+        };
+        assert!(seed_successor_from_snapshot_with_restore_metadata(
+            &ckpt_snap,
+            succ_doc,
+            succ_scope,
+            seeder,
+            Some(bad_meta),
+        )
+        .is_err());
+
+        let seeded = seed_successor_from_snapshot_with_restore_metadata(
+            &ckpt_snap,
+            succ_doc,
+            succ_scope,
+            seeder,
+            Some(restore_meta),
+        )
+        .unwrap();
+        assert!(!seeded.seed_changes.is_empty());
+
+        // Inspect sequence 1 genesis ChangeMetadata.extension (key 255) directly.
+        let genesis = ChangeRecord::decode(seeded.seed_changes[0].canonical_bytes()).unwrap();
+        let ext = genesis
+            .body()
+            .metadata()
+            .extension
+            .as_ref()
+            .expect("genesis must carry lineage + checkpoint-restore extension");
+        let decoded_pred = decode_lineage_extension(ext)
+            .unwrap()
+            .expect("predecessor link");
+        assert_eq!(decoded_pred.predecessor_document_id, pred_doc);
+        assert_eq!(decoded_pred.predecessor_scope_id, pred_scope);
+        assert_eq!(decoded_pred.predecessor_state_hash, ckpt_hash);
+        assert_eq!(
+            decode_checkpoint_restore_extension(ext).unwrap(),
+            Some(restore_meta)
+        );
+
+        // Apply all seed changes into a clean successor DocumentRuntime.
+        let mut succ_rt =
+            DocumentRuntime::new(succ_doc, succ_scope, ActorId::from_bytes([0x23; 16]));
+        for change in &seeded.seed_changes {
+            succ_rt.apply_change(change.canonical_bytes()).unwrap();
+        }
+        assert_eq!(succ_rt.genesis_predecessor_link(), Some(decoded_pred));
+        assert_eq!(succ_rt.genesis_checkpoint_restore(), Some(restore_meta));
+        assert_eq!(succ_rt.effective_scope_policy(), Some(&policy));
+
+        // SuccessorIdMap maps component & text IDs cleanly and preserves restored content.
+        let new_comp = *seeded.id_map.components.get(&comp_id).unwrap();
+        let new_text = *seeded.id_map.texts.get(&text_id).unwrap();
+        assert_eq!(succ_rt.visible_text(new_text), "checkpoint-v1");
+        assert_eq!(
+            succ_rt.children_view(&PlacementTarget::ScopeRoot).unwrap(),
+            vec![new_comp]
+        );
     }
 }

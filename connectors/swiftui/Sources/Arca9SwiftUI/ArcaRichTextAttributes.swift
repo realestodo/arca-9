@@ -221,17 +221,26 @@ public enum ArcaRichTextAttributes {
 
     public static var inlineCodeBackgroundColor: ArcaPlatformColor {
         #if canImport(AppKit)
-        NSColor(srgbRed: 0.50, green: 0.52, blue: 0.58, alpha: 0.16)
+        NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 0.56, green: 0.60, blue: 0.68, alpha: 0.24)
+                : NSColor(srgbRed: 0.50, green: 0.52, blue: 0.58, alpha: 0.16)
+        }
         #elseif canImport(UIKit)
-        UIColor(red: 0.50, green: 0.52, blue: 0.58, alpha: 0.16)
+        UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0.56, green: 0.60, blue: 0.68, alpha: 0.24)
+                : UIColor(red: 0.50, green: 0.52, blue: 0.58, alpha: 0.16)
+        }
         #endif
     }
 
     public static var kbdBackgroundColor: ArcaPlatformColor {
         #if canImport(AppKit)
-        NSColor(srgbRed: 0.25, green: 0.45, blue: 0.85, alpha: 0.18)
+        NSColor(srgbRed: 0.25, green: 0.45, blue: 0.85, alpha: 0.22)
         #elseif canImport(UIKit)
-        UIColor(red: 0.25, green: 0.45, blue: 0.85, alpha: 0.18)
+        UIColor(red: 0.25, green: 0.45, blue: 0.85, alpha: 0.22)
         #endif
     }
 
@@ -288,7 +297,9 @@ public enum ArcaRichTextAttributes {
         marks: [ArcaMarkRangeView],
         inlines: [ArcaInlineView],
         baseFont: ArcaPlatformFont = defaultFont,
-        baseForegroundColor: ArcaPlatformColor = defaultForegroundColor
+        baseForegroundColor: ArcaPlatformColor = defaultForegroundColor,
+        textAlignment: NSTextAlignment? = nil,
+        footnoteIndex: ArcaFootnoteIndex = ArcaFootnoteIndex()
     ) -> NSAttributedString {
         let mutable = NSMutableAttributedString(string: visibleText)
         applyAttributes(
@@ -297,7 +308,9 @@ public enum ArcaRichTextAttributes {
             marks: marks,
             inlines: inlines,
             baseFont: baseFont,
-            baseForegroundColor: baseForegroundColor
+            baseForegroundColor: baseForegroundColor,
+            textAlignment: textAlignment,
+            footnoteIndex: footnoteIndex
         )
         return mutable
     }
@@ -310,10 +323,21 @@ public enum ArcaRichTextAttributes {
         marks: [ArcaMarkRangeView],
         inlines: [ArcaInlineView],
         baseFont: ArcaPlatformFont = defaultFont,
-        baseForegroundColor: ArcaPlatformColor = defaultForegroundColor
+        baseForegroundColor: ArcaPlatformColor = defaultForegroundColor,
+        textAlignment: NSTextAlignment? = nil,
+        footnoteIndex: ArcaFootnoteIndex = ArcaFootnoteIndex()
     ) {
         let totalUtf16 = storage.length
         guard totalUtf16 > 0 else { return }
+
+        let paragraphStyle: NSParagraphStyle?
+        if let textAlignment {
+            let style = NSMutableParagraphStyle()
+            style.alignment = textAlignment
+            paragraphStyle = style
+        } else {
+            paragraphStyle = nil
+        }
 
         let activeMarks = marks.filter { mark in
             if case .bool(false) = mark.value { return false }
@@ -321,11 +345,15 @@ public enum ArcaRichTextAttributes {
         }
 
         if activeMarks.isEmpty && inlines.isEmpty {
+            var baseAttrs: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: baseForegroundColor,
+            ]
+            if let paragraphStyle {
+                baseAttrs[.paragraphStyle] = paragraphStyle
+            }
             storage.setAttributes(
-                [
-                    .font: baseFont,
-                    .foregroundColor: baseForegroundColor,
-                ],
+                baseAttrs,
                 range: NSRange(location: 0, length: totalUtf16)
             )
             return
@@ -335,11 +363,15 @@ public enum ArcaRichTextAttributes {
         let totalScalars = scalars.count
         let u16Table = scalarToUtf16Table(forScalars: scalars)
         guard u16Table.last == totalUtf16 else {
+            var baseAttrs: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: baseForegroundColor,
+            ]
+            if let paragraphStyle {
+                baseAttrs[.paragraphStyle] = paragraphStyle
+            }
             storage.setAttributes(
-                [
-                    .font: baseFont,
-                    .foregroundColor: baseForegroundColor,
-                ],
+                baseAttrs,
                 range: NSRange(location: 0, length: totalUtf16)
             )
             return
@@ -387,10 +419,20 @@ public enum ArcaRichTextAttributes {
                 baseFont: baseFont,
                 baseForegroundColor: baseForegroundColor
             )
+            if let paragraphStyle {
+                attrs[.paragraphStyle] = paragraphStyle
+            }
 
             if segEnd - segStart == 1, let inline = inlineByScalar[segStart],
                let kind = ArcaInlineKind(rawValue: inline.kind) {
-                let label = displayLabel(for: kind, value: inline.value)
+                let label: String
+                if kind == .footnoteReference,
+                   let identifier = mapStringValue(in: inline.value, key: "identifier"),
+                   let ordinal = footnoteIndex.ordinal(for: identifier) {
+                    label = "[\(ordinal)]"
+                } else {
+                    label = displayLabel(for: kind, value: inline.value)
+                }
                 let attachmentFont = (attrs[.font] as? ArcaPlatformFont) ?? baseFont
                 let attachment = ArcaInlineAtomAttachment(
                     kind: kind,
@@ -506,19 +548,25 @@ public enum ArcaRichTextAttributes {
                 if let linkURL = resolved.linkURL {
                     container.link = linkURL
                 }
-                if let fgCss = resolved.foregroundColorCss, let color = parseSwiftUIColor(fgCss) {
+                if let fgCss = resolved.foregroundColorCss,
+                   let color = (resolved.backgroundColorCss == nil ? adaptiveForegroundColor(css: fgCss) : parseSwiftUIColor(fgCss)) {
                     container.foregroundColor = color
                 } else if resolved.linkURL != nil {
                     container.foregroundColor = .accentColor
                 }
-                if let bgCss = resolved.backgroundColorCss, let bgColor = parseSwiftUIColor(bgCss) {
+                if let bgCss = resolved.backgroundColorCss,
+                   let bgColor = (resolved.foregroundColorCss == nil ? adaptiveHighlightBackgroundColor(css: bgCss) : parseSwiftUIColor(bgCss)) {
                     container.backgroundColor = bgColor
                 } else if resolved.isHighlight {
                     container.backgroundColor = Color(red: 1.0, green: 0.88, blue: 0.20, opacity: 0.38)
                 } else if resolved.isKbd {
-                    container.backgroundColor = Color(red: 0.25, green: 0.45, blue: 0.85, opacity: 0.18)
+                    container.backgroundColor = Color(red: 0.25, green: 0.45, blue: 0.85, opacity: 0.22)
                 } else if resolved.isCode {
-                    container.backgroundColor = Color(red: 0.50, green: 0.52, blue: 0.58, opacity: 0.16)
+                    #if canImport(AppKit)
+                    container.backgroundColor = Color(nsColor: inlineCodeBackgroundColor)
+                    #elseif canImport(UIKit)
+                    container.backgroundColor = Color(uiColor: inlineCodeBackgroundColor)
+                    #endif
                 }
 
                 result[range].mergeAttributes(container, mergePolicy: .keepNew)
@@ -606,6 +654,176 @@ public enum ArcaRichTextAttributes {
 
     public static func parseSwiftUIColor(_ raw: String) -> Color? {
         guard let rgba = parseCssColorComponents(raw) else { return nil }
+        return Color(red: rgba.r, green: rgba.g, blue: rgba.b, opacity: rgba.a)
+    }
+
+    // MARK: - Dark-Mode Contrast-Adaptive Color Helpers (D1, D2, D3, D11)
+
+    /// WCAG 2.x relative luminance for sRGB channels in `0...1`.
+    public static func relativeLuminance(r: CGFloat, g: CGFloat, b: CGFloat) -> Double {
+        func linearize(_ channel: CGFloat) -> Double {
+            let s = Double(min(max(channel, 0), 1))
+            return s <= 0.03928 ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+    }
+
+    private static func rgbToHsb(r: CGFloat, g: CGFloat, b: CGFloat) -> (h: CGFloat, s: CGFloat, b: CGFloat) {
+        let maxC = max(r, max(g, b))
+        let minC = min(r, min(g, b))
+        let delta = maxC - minC
+        let brightness = maxC
+        let saturation: CGFloat = maxC > 0.0001 ? (delta / maxC) : 0
+        var hue: CGFloat = 0
+        if delta > 0.0001 {
+            if maxC == r {
+                hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6)
+            } else if maxC == g {
+                hue = ((b - r) / delta) + 2
+            } else {
+                hue = ((r - g) / delta) + 4
+            }
+            hue /= 6
+            if hue < 0 { hue += 1 }
+        }
+        return (hue, saturation, brightness)
+    }
+
+    private static func hsbToRgb(h: CGFloat, s: CGFloat, b: CGFloat) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        let c = b * s
+        let hh = (h.truncatingRemainder(dividingBy: 1) + 1).truncatingRemainder(dividingBy: 1) * 6
+        let x = c * (1 - abs(hh.truncatingRemainder(dividingBy: 2) - 1))
+        let m = b - c
+        let (r1, g1, b1): (CGFloat, CGFloat, CGFloat)
+        switch hh {
+        case 0..<1: (r1, g1, b1) = (c, x, 0)
+        case 1..<2: (r1, g1, b1) = (x, c, 0)
+        case 2..<3: (r1, g1, b1) = (0, c, x)
+        case 3..<4: (r1, g1, b1) = (0, x, c)
+        case 4..<5: (r1, g1, b1) = (x, 0, c)
+        default:    (r1, g1, b1) = (c, 0, x)
+        }
+        return (r1 + m, g1 + m, b1 + m)
+    }
+
+    private static func makeDynamicPlatformColor(
+        light: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat),
+        dark: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat)
+    ) -> ArcaPlatformColor {
+        #if canImport(AppKit)
+        return NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a)
+        }
+        #elseif canImport(UIKit)
+        return UIColor { traits in
+            let isDark = traits.userInterfaceStyle == .dark
+            let c = isDark ? dark : light
+            return UIColor(red: c.r, green: c.g, blue: c.b, alpha: c.a)
+        }
+        #endif
+    }
+
+    private static func swiftUIColor(from platformColor: ArcaPlatformColor) -> Color {
+        #if canImport(AppKit)
+        return Color(nsColor: platformColor)
+        #elseif canImport(UIKit)
+        return Color(uiColor: platformColor)
+        #endif
+    }
+
+    /// Adapts an explicit CSS surface background (callout, table cell) so Light Mode preserves
+    /// the exact stored pastel hex while Dark Mode transforms high-luminance pastels (`L > 0.42`)
+    /// into hue-faithful dark tinted surfaces guaranteeing `>= 6:1` WCAG contrast with white text.
+    public static func adaptiveSurfacePlatformColor(css raw: String) -> ArcaPlatformColor? {
+        guard let rgba = parseCssColorComponents(raw) else { return nil }
+        guard rgba.a > 0.05 else {
+            return makeDynamicPlatformColor(light: rgba, dark: rgba)
+        }
+        let lum = relativeLuminance(r: rgba.r, g: rgba.g, b: rgba.b)
+        guard lum > 0.42 else {
+            return makeDynamicPlatformColor(light: rgba, dark: rgba)
+        }
+        let hsb = rgbToHsb(r: rgba.r, g: rgba.g, b: rgba.b)
+        let darkSat: CGFloat = hsb.s > 0.025 ? min(0.62, max(hsb.s * 2.2, 0.36)) : 0.06
+        let darkBri: CGFloat = 0.25
+        let adapted = hsbToRgb(h: hsb.h, s: darkSat, b: darkBri)
+        return makeDynamicPlatformColor(
+            light: rgba,
+            dark: (adapted.r, adapted.g, adapted.b, max(rgba.a, 0.92))
+        )
+    }
+
+    public static func adaptiveSurfaceColor(css raw: String) -> Color? {
+        adaptiveSurfacePlatformColor(css: raw).map(swiftUIColor(from:))
+    }
+
+    /// Adapts inline `core.background-color` highlight fills (`Bg` mark) for Dark Mode contrast
+    /// (`>= 5.5:1` with white label text) while keeping exact pastel fills in Light Mode.
+    public static func adaptiveHighlightBackgroundPlatformColor(css raw: String) -> ArcaPlatformColor? {
+        guard let rgba = parseCssColorComponents(raw) else { return nil }
+        guard rgba.a > 0.05 else {
+            return makeDynamicPlatformColor(light: rgba, dark: rgba)
+        }
+        let lum = relativeLuminance(r: rgba.r, g: rgba.g, b: rgba.b)
+        guard lum > 0.42 else {
+            return makeDynamicPlatformColor(light: rgba, dark: rgba)
+        }
+        let hsb = rgbToHsb(r: rgba.r, g: rgba.g, b: rgba.b)
+        let darkSat: CGFloat = hsb.s > 0.025 ? min(0.70, max(hsb.s * 2.4, 0.45)) : 0.08
+        let darkBri: CGFloat = 0.30
+        let adapted = hsbToRgb(h: hsb.h, s: darkSat, b: darkBri)
+        return makeDynamicPlatformColor(
+            light: rgba,
+            dark: (adapted.r, adapted.g, adapted.b, max(rgba.a, 0.90))
+        )
+    }
+
+    public static func adaptiveHighlightBackgroundColor(css raw: String) -> Color? {
+        adaptiveHighlightBackgroundPlatformColor(css: raw).map(swiftUIColor(from:))
+    }
+
+    /// Gently lifts very dark explicit `core.color` ink (`L < 0.22`, e.g. `#dc2626`) in Dark Mode
+    /// so text remains WCAG AA (`>= 4.5:1`) legible on dark surfaces while keeping Light Mode exact.
+    public static func adaptiveForegroundPlatformColor(css raw: String) -> ArcaPlatformColor? {
+        guard let rgba = parseCssColorComponents(raw) else { return nil }
+        let lum = relativeLuminance(r: rgba.r, g: rgba.g, b: rgba.b)
+        guard lum < 0.22 else {
+            return makeDynamicPlatformColor(light: rgba, dark: rgba)
+        }
+        let hsb = rgbToHsb(r: rgba.r, g: rgba.g, b: rgba.b)
+        var darkSat: CGFloat = hsb.s > 0.05 ? min(hsb.s, 0.62) : 0.0
+        var darkBri: CGFloat = max(hsb.b, 0.92)
+        var adapted = hsbToRgb(h: hsb.h, s: darkSat, b: darkBri)
+        // Guarantee luminance >= 0.26 (~5.0:1 on #1b1b1b) for deep blues/purples/reds
+        while relativeLuminance(r: adapted.r, g: adapted.g, b: adapted.b) < 0.26 && darkSat > 0.12 {
+            darkSat = max(0.12, darkSat - 0.12)
+            darkBri = min(1.0, darkBri + 0.04)
+            adapted = hsbToRgb(h: hsb.h, s: darkSat, b: darkBri)
+        }
+        return makeDynamicPlatformColor(
+            light: rgba,
+            dark: (adapted.r, adapted.g, adapted.b, rgba.a)
+        )
+    }
+
+    public static func adaptiveForegroundColor(css raw: String) -> Color? {
+        adaptiveForegroundPlatformColor(css: raw).map(swiftUIColor(from:))
+    }
+
+    /// Softens pure-white Excalidraw whiteboard glare in Dark Mode (`#FFFFFF` -> calm paper
+    /// `#EBEEF2`) while preserving full stroke contrast for dark diagram elements (`D11`).
+    public static func adaptiveCanvasColor(css raw: String) -> Color? {
+        guard let rgba = parseCssColorComponents(raw) else { return nil }
+        let lum = relativeLuminance(r: rgba.r, g: rgba.g, b: rgba.b)
+        if lum > 0.90 {
+            let platform = makeDynamicPlatformColor(
+                light: rgba,
+                dark: (0.91, 0.925, 0.945, rgba.a)
+            )
+            return swiftUIColor(from: platform)
+        }
         return Color(red: rgba.r, green: rgba.g, blue: rgba.b, opacity: rgba.a)
     }
 
@@ -760,9 +978,8 @@ public enum ArcaRichTextAttributes {
             case "core.font-family":
                 if case .text(let family) = value { fontFamily = family }
             case "core.link":
-                if let urlStr = ArcaRichTextAttributes.extractLinkURLString(from: value),
-                   let parsed = URL(string: urlStr) {
-                    linkURL = parsed
+                linkURL = ArcaRichTextAttributes.extractLinkURLString(from: value).flatMap {
+                    ArcaRichPasteParser.validatedSafeLinkURL(from: $0)
                 }
             default:
                 break
@@ -847,12 +1064,14 @@ public enum ArcaRichTextAttributes {
             attrs[.link] = linkURL
             attrs[.foregroundColor] = defaultLinkColor
         }
-        if let fgCss = state.foregroundColorCss, let fg = parseCssColor(fgCss) {
+        if let fgCss = state.foregroundColorCss,
+           let fg = (state.backgroundColorCss == nil ? adaptiveForegroundPlatformColor(css: fgCss) : parseCssColor(fgCss)) {
             attrs[.foregroundColor] = fg
         }
 
         // Background precedence: explicit core.background-color > core.highlight > core.kbd > core.code
-        if let bgCss = state.backgroundColorCss, let bg = parseCssColor(bgCss) {
+        if let bgCss = state.backgroundColorCss,
+           let bg = (state.foregroundColorCss == nil ? adaptiveHighlightBackgroundPlatformColor(css: bgCss) : parseCssColor(bgCss)) {
             attrs[.backgroundColor] = bg
         } else if state.isHighlight {
             attrs[.backgroundColor] = highlightBackgroundColor

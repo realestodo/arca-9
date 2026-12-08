@@ -25,6 +25,189 @@ public enum ArcaReadQuery: Equatable, Sendable {
     case resolveReference(componentId: ArcaId, field: String)
     /// Reads the effective component registry (`[8]`).
     case effectiveRegistry
+    /// Reads the document scope policy state (`[9]`, ADR-0027).
+    case scopePolicy
+    /// Reads a component subtree in one query (`[10, component-id, include-texts, include-comments, max-depth]`, ADR-0029 Item 6).
+    case subtree(componentId: ArcaId, includeTexts: Bool = true, includeComments: Bool = true, maxDepth: UInt32? = nil)
+    /// Reads the full document snapshot view in one query (`[11, include-texts, include-comments, include-detached, include-registry]`, ADR-0029 Item 6).
+    case document(includeTexts: Bool = true, includeComments: Bool = true, includeDetached: Bool = false, includeRegistry: Bool = false)
+    /// Executes 1..=256 non-nesting read queries atomically against a single canonical snapshot (`[12, [* read-query]]`, ADR-0029 Item 6).
+    case batch([ArcaReadQuery])
+    /// Reads deterministic placement conflict diagnostics (`[13]`, ADR-0029 Item 10).
+    case placementDiagnostics
+}
+
+/// One `[operation-id, scope-policy-v1]` entry in `scope-policy-state` (ADR-0027).
+public struct ArcaScopePolicyEntry: Equatable, Sendable {
+    public let operationId: ArcaOperationId
+    public let policy: ArcaScopePolicyV1
+
+    public init(operationId: ArcaOperationId, policy: ArcaScopePolicyV1) {
+        self.operationId = operationId
+        self.policy = policy
+    }
+}
+
+/// Decoded `scope-policy-view` state (read query `9`, ADR-0027). `effective == entries[0].policy`.
+public struct ArcaScopePolicyState: Equatable, Sendable {
+    public let entries: [ArcaScopePolicyEntry]
+    public let effective: ArcaScopePolicyV1
+
+    public init(entries: [ArcaScopePolicyEntry], effective: ArcaScopePolicyV1) {
+        self.entries = entries
+        self.effective = effective
+    }
+}
+
+/// Decoded `subtree-view` (read query `10`, ADR-0029 Item 6).
+public struct ArcaSubtreeView: Equatable, Sendable {
+    public let rootComponentId: ArcaId
+    public let components: [ArcaComponentView]
+    public let texts: [ArcaTextView]
+    public let comments: [ArcaCommentView]
+
+    public init(
+        rootComponentId: ArcaId,
+        components: [ArcaComponentView],
+        texts: [ArcaTextView],
+        comments: [ArcaCommentView]
+    ) {
+        self.rootComponentId = rootComponentId
+        self.components = components
+        self.texts = texts
+        self.comments = comments
+    }
+}
+
+/// Decoded `document-view` (read query `11`, ADR-0029 Item 6).
+public struct ArcaDocumentView: Equatable, Sendable {
+    public let rootChildren: [ArcaId]
+    public let rootTexts: [ArcaId]
+    public let components: [ArcaComponentView]
+    public let texts: [ArcaTextView]
+    public let comments: [ArcaCommentView]
+    public let registry: [ArcaEffectiveRegistryEntryView]?
+
+    public init(
+        rootChildren: [ArcaId],
+        rootTexts: [ArcaId],
+        components: [ArcaComponentView],
+        texts: [ArcaTextView],
+        comments: [ArcaCommentView],
+        registry: [ArcaEffectiveRegistryEntryView]?
+    ) {
+        self.rootChildren = rootChildren
+        self.rootTexts = rootTexts
+        self.components = components
+        self.texts = texts
+        self.comments = comments
+        self.registry = registry
+    }
+}
+
+/// Decoded `read-batch-view` (`[* bstr]`, read query `12`, ADR-0029 Item 6).
+public struct ArcaReadBatchView: Equatable, Sendable {
+    public let entries: [Data]
+
+    public init(entries: [Data]) {
+        self.entries = entries
+    }
+}
+
+/// Deterministic placement conflict reason (`placement-conflict-reason` `0..=5`, ADR-0029 Item 10).
+public enum ArcaPlacementConflictReason: UInt64, Equatable, Sendable {
+    case cycleDetected = 0
+    case targetUnavailable = 1
+    case slotConstraintViolation = 2
+    case invalidAnchorOrder = 3
+    case invalidLifecycleTransition = 4
+    case duplicateSiblingKey = 5
+
+    public var name: String {
+        switch self {
+        case .cycleDetected: return "CycleDetected"
+        case .targetUnavailable: return "TargetUnavailable"
+        case .slotConstraintViolation: return "SlotConstraintViolation"
+        case .invalidAnchorOrder: return "InvalidAnchorOrder"
+        case .invalidLifecycleTransition: return "InvalidLifecycleTransition"
+        case .duplicateSiblingKey: return "DuplicateSiblingKey"
+        }
+    }
+}
+
+/// One diagnostic entry from `placement-diagnostics-view` (read query `13`, ADR-0029 Item 10).
+public struct ArcaPlacementDiagnosticView: Equatable, Sendable {
+    public let operationId: ArcaOperationId
+    public let componentId: ArcaId
+    public let reason: ArcaPlacementConflictReason
+    public let target: ArcaPlacementTarget?
+
+    public init(
+        operationId: ArcaOperationId,
+        componentId: ArcaId,
+        reason: ArcaPlacementConflictReason,
+        target: ArcaPlacementTarget?
+    ) {
+        self.operationId = operationId
+        self.componentId = componentId
+        self.reason = reason
+        self.target = target
+    }
+}
+
+/// Budget telemetry warning tier (`budget-tier` `0..=3`, ADR-0029 Item 8).
+public enum ArcaBudgetTier: UInt64, Equatable, Sendable {
+    case ok = 0
+    case softWarning70 = 1
+    case critical90 = 2
+    case hardLimit = 3
+
+    public var name: String {
+        switch self {
+        case .ok: return "Ok"
+        case .softWarning70: return "SoftWarning70"
+        case .critical90: return "Critical90"
+        case .hardLimit: return "HardLimit"
+        }
+    }
+}
+
+/// One dimension in `budget-report-view` (`[name, used, hard-limit, reserve-limit, tier]`).
+public struct ArcaBudgetDimensionView: Equatable, Sendable {
+    public let name: String
+    public let used: UInt64
+    public let hardLimit: UInt64
+    public let reserveLimit: UInt64
+    public let tier: ArcaBudgetTier
+
+    public init(
+        name: String,
+        used: UInt64,
+        hardLimit: UInt64,
+        reserveLimit: UInt64,
+        tier: ArcaBudgetTier
+    ) {
+        self.name = name
+        self.used = used
+        self.hardLimit = hardLimit
+        self.reserveLimit = reserveLimit
+        self.tier = tier
+    }
+}
+
+/// Decoded `budget-report-view` (`[version: 1, highest-tier, [+ budget-dimension-view]]`, ADR-0029 Item 8).
+public struct ArcaBudgetReportView: Equatable, Sendable {
+    public static let supportedVersion: UInt64 = 1
+
+    public let version: UInt64
+    public let highestTier: ArcaBudgetTier
+    public let dimensions: [ArcaBudgetDimensionView]
+
+    public init(version: UInt64, highestTier: ArcaBudgetTier, dimensions: [ArcaBudgetDimensionView]) {
+        self.version = version
+        self.highestTier = highestTier
+        self.dimensions = dimensions
+    }
 }
 
 /// Closed target-state classification for `resolve-reference` (`schemas/wire-protocol.cddl#reference-resolution-state`).
@@ -252,33 +435,65 @@ public struct ArcaCommentView: Equatable, Sendable {
 
 /// The codec of the read surface: the query encoder and the closed view decoders.
 public enum ArcaReadCodec {
-    private typealias Value = ArcaCborCodec.Value
+    public static let maxReadBatchQueries: Int = 256
+    internal typealias Value = ArcaCborCodec.Value
 
     /// Encodes a read query as canonical CBOR.
     public static func encodeQuery(_ query: ArcaReadQuery) throws -> Data {
-        let value: Value
+        ArcaCborCodec.encodeValue(try queryValue(query, allowBatch: true))
+    }
+
+    private static func queryValue(_ query: ArcaReadQuery, allowBatch: Bool) throws -> Value {
         switch query {
         case .component(let id):
-            value = .array([.uint(1), .bytes(Data(id.bytes))])
+            return .array([.uint(1), .bytes(Data(id.bytes))])
         case .children(let target):
-            value = .array([.uint(2), targetValue(target)])
+            return .array([.uint(2), targetValue(target)])
         case .text(let id):
-            value = .array([.uint(3), .bytes(Data(id.bytes))])
+            return .array([.uint(3), .bytes(Data(id.bytes))])
         case .commentIds:
-            value = .array([.uint(4)])
+            return .array([.uint(4)])
         case .comment(let id):
-            value = .array([.uint(5), .bytes(Data(id.bytes))])
+            return .array([.uint(5), .bytes(Data(id.bytes))])
         case .rootTexts:
-            value = .array([.uint(6)])
+            return .array([.uint(6)])
         case .resolveReference(let componentId, let field):
             guard (1...64).contains(field.utf8.count) else {
                 throw ArcaError.invalidCbor("resolve-reference field-name must be 1 to 64 UTF-8 bytes")
             }
-            value = .array([.uint(7), .bytes(Data(componentId.bytes)), .text(field)])
+            return .array([.uint(7), .bytes(Data(componentId.bytes)), .text(field)])
         case .effectiveRegistry:
-            value = .array([.uint(8)])
+            return .array([.uint(8)])
+        case .scopePolicy:
+            return .array([.uint(9)])
+        case .subtree(let componentId, let includeTexts, let includeComments, let maxDepth):
+            return .array([
+                .uint(10),
+                .bytes(Data(componentId.bytes)),
+                .bool(includeTexts),
+                .bool(includeComments),
+                maxDepth.map { Value.uint(UInt64($0)) } ?? .null,
+            ])
+        case .document(let includeTexts, let includeComments, let includeDetached, let includeRegistry):
+            return .array([
+                .uint(11),
+                .bool(includeTexts),
+                .bool(includeComments),
+                .bool(includeDetached),
+                .bool(includeRegistry),
+            ])
+        case .batch(let queries):
+            guard allowBatch else {
+                throw ArcaError.invalidCbor("Structural: ReadBatch cannot nest another ReadBatch")
+            }
+            guard !queries.isEmpty, queries.count <= maxReadBatchQueries else {
+                throw ArcaError.invalidCbor("Structural: ReadBatch must hold 1..=\(maxReadBatchQueries) queries")
+            }
+            let encoded = try queries.map { try queryValue($0, allowBatch: false) }
+            return .array([.uint(12), .array(encoded)])
+        case .placementDiagnostics:
+            return .array([.uint(13)])
         }
-        return ArcaCborCodec.encodeValue(value)
     }
 
     private static func targetValue(_ target: ArcaPlacementTarget) -> Value {
@@ -429,7 +644,11 @@ public enum ArcaReadCodec {
 
     /// Decodes a `component-view`. The decoder is closed: any other shape is `invalidCbor`.
     public static func decodeComponentView(_ data: Data) throws -> ArcaComponentView {
-        let items = try array(try ArcaCborCodec.decodeRoot(data), 5, "component-view")
+        try componentViewFromCbor(try ArcaCborCodec.decodeRoot(data))
+    }
+
+    private static func componentViewFromCbor(_ root: Value) throws -> ArcaComponentView {
+        let items = try array(root, 5, "component-view")
         let definition = try array(items[1], 3, "definition")
         guard case .bytes(let hash) = definition[2], hash.count == 32 else {
             throw ArcaError.invalidCbor("definition hash must be a 32-byte string")
@@ -471,7 +690,11 @@ public enum ArcaReadCodec {
 
     /// Decodes a `text-view`.
     public static func decodeTextView(_ data: Data) throws -> ArcaTextView {
-        let items = try array(try ArcaCborCodec.decodeRoot(data), 4, "text-view")
+        try textViewFromCbor(try ArcaCborCodec.decodeRoot(data))
+    }
+
+    private static func textViewFromCbor(_ root: Value) throws -> ArcaTextView {
+        let items = try array(root, 4, "text-view")
         var marks: [ArcaMarkRangeView] = []
         for entry in try array(items[2], nil, "marks") {
             let parts = try array(entry, 4, "mark range")
@@ -516,7 +739,11 @@ public enum ArcaReadCodec {
 
     /// Decodes a `comment-view`.
     public static func decodeCommentView(_ data: Data) throws -> ArcaCommentView {
-        let items = try array(try ArcaCborCodec.decodeRoot(data), 7, "comment-view")
+        try commentViewFromCbor(try ArcaCborCodec.decodeRoot(data))
+    }
+
+    private static func commentViewFromCbor(_ root: Value) throws -> ArcaCommentView {
+        let items = try array(root, 7, "comment-view")
         let range = try array(items[2], 2, "comment range")
         guard let status = ArcaCommentStatus(rawValue: try uint(items[3], "comment status")) else {
             throw ArcaError.invalidCbor("comment status must be 0 or 1")
@@ -582,7 +809,10 @@ public enum ArcaReadCodec {
     /// Decodes an `effective-registry-view`, enforcing strictly ascending 32-byte definition hashes,
     /// full `component-definition-v1` schema validation, and SHA-256 domain digest verification.
     public static func decodeEffectiveRegistry(_ data: Data) throws -> [ArcaEffectiveRegistryEntryView] {
-        let root = try ArcaCborCodec.decodeRoot(data)
+        try effectiveRegistryFromCbor(try ArcaCborCodec.decodeRoot(data))
+    }
+
+    private static func effectiveRegistryFromCbor(_ root: Value) throws -> [ArcaEffectiveRegistryEntryView] {
         let items = try array(root, nil, "effective-registry-view")
         var entries: [ArcaEffectiveRegistryEntryView] = []
         entries.reserveCapacity(items.count)
@@ -626,6 +856,185 @@ public enum ArcaReadCodec {
             )
         }
         return entries
+    }
+
+    private static func assertStrictlyAscendingIds(_ ids: [ArcaId], what: String) throws {
+        for (prev, next) in zip(ids, ids.dropFirst())
+            where !prev.bytes.lexicographicallyPrecedes(next.bytes) {
+            throw ArcaError.invalidCbor("Structural: \(what) must be strictly ascending")
+        }
+    }
+
+    private static func operationIdPrecedes(_ lhs: ArcaOperationId, _ rhs: ArcaOperationId) -> Bool {
+        if lhs.actor != rhs.actor {
+            return lhs.actor.bytes.lexicographicallyPrecedes(rhs.actor.bytes)
+        }
+        if lhs.sequence != rhs.sequence {
+            return lhs.sequence < rhs.sequence
+        }
+        return lhs.index < rhs.index
+    }
+
+    /// Decodes a canonical `scope-policy-view` payload (read query `9`, ADR-0027).
+    public static func decodeScopePolicyView(_ data: Data) throws -> ArcaScopePolicyState? {
+        let root = try ArcaCborCodec.decodeRoot(data)
+        if case .null = root {
+            return nil
+        }
+        let outer = try array(root, 1, "scope-policy-state")
+        let rawEntries = try array(outer[0], nil, "scope-policy-entries")
+        guard !rawEntries.isEmpty else {
+            throw ArcaError.invalidCbor("Structural: scope-policy-entries must be non-empty")
+        }
+        var entries: [ArcaScopePolicyEntry] = []
+        entries.reserveCapacity(rawEntries.count)
+        for (i, rawEntry) in rawEntries.enumerated() {
+            let pair = try array(rawEntry, 2, "scope-policy-entry[\(i)]")
+            let rawOp = try array(pair[0], 3, "scope-policy-entry[\(i)].operation_id")
+            let actor = try id16(rawOp[0], "scope-policy-entry[\(i)].operation_id.actor_id")
+            let seq = try uint(rawOp[1], "scope-policy-entry[\(i)].operation_id.actor_sequence")
+            guard seq >= 1 else {
+                throw ArcaError.invalidCbor("Structural: scope-policy-entry operation_id actor_sequence must be at least 1")
+            }
+            let opIdx = try uint(rawOp[2], "scope-policy-entry[\(i)].operation_id.operation_index")
+            guard opIdx <= UInt64(UInt32.max) else {
+                throw ArcaError.invalidCbor("Structural: scope-policy-entry operation_id operation_index exceeds u32")
+            }
+            let opId = ArcaOperationId(actor: actor, sequence: seq, index: opIdx)
+            if let prev = entries.last, !operationIdPrecedes(prev.operationId, opId) {
+                throw ArcaError.invalidCbor("Structural: scope-policy-state entries must be strictly ascending by OperationId")
+            }
+            let policy = try ArcaHostCommandCodec.decodeScopePolicyV1Value(pair[1])
+            entries.append(ArcaScopePolicyEntry(operationId: opId, policy: policy))
+        }
+        return ArcaScopePolicyState(entries: entries, effective: entries[0].policy)
+    }
+
+    /// Decodes a canonical `subtree-view` payload (read query `10`, ADR-0029 Item 6).
+    public static func decodeSubtreeView(_ data: Data) throws -> ArcaSubtreeView {
+        let items = try array(try ArcaCborCodec.decodeRoot(data), 4, "subtree-view")
+        let rootId = try id16(items[0], "subtree-view.root")
+        let components = try array(items[1], nil, "subtree-view.components").map { try componentViewFromCbor($0) }
+        try assertStrictlyAscendingIds(components.map(\.componentId), what: "subtree-view components")
+        let texts = try array(items[2], nil, "subtree-view.texts").map { try textViewFromCbor($0) }
+        try assertStrictlyAscendingIds(texts.map(\.textId), what: "subtree-view texts")
+        let comments = try array(items[3], nil, "subtree-view.comments").map { try commentViewFromCbor($0) }
+        try assertStrictlyAscendingIds(comments.map(\.commentId), what: "subtree-view comments")
+        return ArcaSubtreeView(rootComponentId: rootId, components: components, texts: texts, comments: comments)
+    }
+
+    /// Decodes a canonical `document-view` payload (read query `11`, ADR-0029 Item 6).
+    public static func decodeDocumentView(_ data: Data) throws -> ArcaDocumentView {
+        let items = try array(try ArcaCborCodec.decodeRoot(data), 6, "document-view")
+        let rootChildren = try idList(items[0], "document-view.root-children")
+        let rootTexts = try idList(items[1], "document-view.root-texts")
+        try assertStrictlyAscendingIds(rootTexts, what: "document-view root_texts")
+        let components = try array(items[2], nil, "document-view.components").map { try componentViewFromCbor($0) }
+        try assertStrictlyAscendingIds(components.map(\.componentId), what: "document-view components")
+        let texts = try array(items[3], nil, "document-view.texts").map { try textViewFromCbor($0) }
+        try assertStrictlyAscendingIds(texts.map(\.textId), what: "document-view texts")
+        let comments = try array(items[4], nil, "document-view.comments").map { try commentViewFromCbor($0) }
+        try assertStrictlyAscendingIds(comments.map(\.commentId), what: "document-view comments")
+        let registry: [ArcaEffectiveRegistryEntryView]?
+        if case .null = items[5] {
+            registry = nil
+        } else {
+            registry = try effectiveRegistryFromCbor(items[5])
+        }
+        return ArcaDocumentView(
+            rootChildren: rootChildren,
+            rootTexts: rootTexts,
+            components: components,
+            texts: texts,
+            comments: comments,
+            registry: registry
+        )
+    }
+
+    /// Decodes a canonical `read-batch-view` payload (`[* bstr]`, read query `12`, ADR-0029 Item 6).
+    public static func decodeReadBatchView(_ data: Data) throws -> ArcaReadBatchView {
+        let items = try array(try ArcaCborCodec.decodeRoot(data), nil, "read-batch-view")
+        guard items.count <= maxReadBatchQueries else {
+            throw ArcaError.invalidCbor("Structural: read-batch-view must contain at most \(maxReadBatchQueries) entries")
+        }
+        let entries = try items.enumerated().map { idx, item -> Data in
+            guard case .bytes(let b) = item else {
+                throw ArcaError.invalidCbor("Structural: read-batch-view[\(idx)] must be a byte string")
+            }
+            return b
+        }
+        return ArcaReadBatchView(entries: entries)
+    }
+
+    /// Decodes a canonical `placement-diagnostics-view` payload (read query `13`, ADR-0029 Item 10).
+    public static func decodePlacementDiagnosticsView(_ data: Data) throws -> [ArcaPlacementDiagnosticView] {
+        let rawEntries = try array(try ArcaCborCodec.decodeRoot(data), nil, "placement-diagnostics-view")
+        return try rawEntries.enumerated().map { i, rawEntry in
+            let fields = try array(rawEntry, 4, "placement-diagnostic-view[\(i)]")
+            let rawOp = try array(fields[0], 3, "placement-diagnostic[\(i)].operation_id")
+            let actor = try id16(rawOp[0], "placement-diagnostic[\(i)].operation_id.actor_id")
+            let seq = try uint(rawOp[1], "placement-diagnostic[\(i)].operation_id.actor_sequence")
+            guard seq >= 1 else {
+                throw ArcaError.invalidCbor("Structural: placement-diagnostic operation_id actor_sequence must be at least 1")
+            }
+            let opIdx = try uint(rawOp[2], "placement-diagnostic[\(i)].operation_id.operation_index")
+            guard opIdx <= UInt64(UInt32.max) else {
+                throw ArcaError.invalidCbor("Structural: placement-diagnostic operation_id operation_index exceeds u32")
+            }
+            let componentId = try id16(fields[1], "placement-diagnostic[\(i)].component_id")
+            let reasonCode = try uint(fields[2], "placement-diagnostic[\(i)].reason")
+            guard let reason = ArcaPlacementConflictReason(rawValue: reasonCode) else {
+                throw ArcaError.invalidCbor("Structural: placement-conflict-reason must be 0..=5")
+            }
+            let targetVal: ArcaPlacementTarget?
+            if case .null = fields[3] {
+                targetVal = nil
+            } else {
+                targetVal = try target(fields[3])
+            }
+            return ArcaPlacementDiagnosticView(
+                operationId: ArcaOperationId(actor: actor, sequence: seq, index: opIdx),
+                componentId: componentId,
+                reason: reason,
+                target: targetVal
+            )
+        }
+    }
+
+    /// Decodes a canonical `budget-report-view` payload (`ReadRequest [2]` / native ABI `1.3`, ADR-0029 Item 8).
+    public static func decodeBudgetReportView(_ data: Data) throws -> ArcaBudgetReportView {
+        let items = try array(try ArcaCborCodec.decodeRoot(data), 3, "budget-report-view")
+        let version = try uint(items[0], "budget-report-version")
+        guard version == ArcaBudgetReportView.supportedVersion else {
+            throw ArcaError.invalidCbor("Structural: budget-report-view version must be \(ArcaBudgetReportView.supportedVersion)")
+        }
+        let highestTierCode = try uint(items[1], "budget-report-highest-tier")
+        guard let highestTier = ArcaBudgetTier(rawValue: highestTierCode) else {
+            throw ArcaError.invalidCbor("Structural: budget-tier must be 0..=3")
+        }
+        let rawDims = try array(items[2], nil, "budget-report-dimensions")
+        guard !rawDims.isEmpty else {
+            throw ArcaError.invalidCbor("Structural: budget-report-dimensions must be non-empty")
+        }
+        let dims = try rawDims.enumerated().map { i, rawDim -> ArcaBudgetDimensionView in
+            let dim = try array(rawDim, 5, "budget-dimension-view[\(i)]")
+            let name = try text(dim[0], "budget-dimension[\(i)].name")
+            let used = try uint(dim[1], "budget-dimension[\(i)].used")
+            let hardLimit = try uint(dim[2], "budget-dimension[\(i)].hard_limit")
+            let reserveLimit = try uint(dim[3], "budget-dimension[\(i)].reserve_limit")
+            let tierCode = try uint(dim[4], "budget-dimension[\(i)].tier")
+            guard let tier = ArcaBudgetTier(rawValue: tierCode) else {
+                throw ArcaError.invalidCbor("Structural: budget-tier must be 0..=3")
+            }
+            return ArcaBudgetDimensionView(
+                name: name,
+                used: used,
+                hardLimit: hardLimit,
+                reserveLimit: reserveLimit,
+                tier: tier
+            )
+        }
+        return ArcaBudgetReportView(version: version, highestTier: highestTier, dimensions: dims)
     }
 
     // MARK: - Strict `component-definition-v1` Validation Helpers
@@ -859,11 +1268,14 @@ public enum ArcaReadCodec {
         let kind = try text(rawKind, "\(what).kind")
         switch kind {
         case "owned_resource":
-            try expectExactKeys(
-                map,
-                expected: ["kind", "primitive", "required", "state_class", "text_policy"],
-                what: what
-            )
+            let requiredOwned: Set<String> = ["kind", "primitive", "required", "state_class", "text_policy"]
+            let allowedOwned = requiredOwned.union(["allowed_marks", "allowed_inlines"])
+            for k in map.keys where !allowedOwned.contains(k) {
+                throw ArcaError.invalidCbor("\(what) has unexpected key \(k)")
+            }
+            for req in requiredOwned where map[req] == nil {
+                throw ArcaError.invalidCbor("\(what) missing required key \(req)")
+            }
             guard let stateClassVal = map["state_class"],
                   let primitiveVal = map["primitive"],
                   let requiredVal = map["required"],
@@ -877,12 +1289,33 @@ public enum ArcaReadCodec {
             guard policy == "rich" || policy == "plain" else {
                 throw ArcaError.invalidCbor("\(what).text_policy must be rich or plain")
             }
+            if let marksVal = map["allowed_marks"] {
+                let marks = try array(marksVal, nil, "\(what).allowed_marks")
+                for (i, m) in marks.enumerated() {
+                    let s = try text(m, "\(what).allowed_marks[\(i)]")
+                    guard ArcaHostCommandCodec.scopePolicyMarkCatalogKeys.contains(s) else {
+                        throw ArcaError.invalidCbor("\(what).allowed_marks[\(i)] invalid mark key \(s)")
+                    }
+                }
+            }
+            if let inlinesVal = map["allowed_inlines"] {
+                let inlines = try array(inlinesVal, nil, "\(what).allowed_inlines")
+                for (i, inl) in inlines.enumerated() {
+                    let s = try text(inl, "\(what).allowed_inlines[\(i)]")
+                    guard ArcaInlineKind(rawValue: s) != nil else {
+                        throw ArcaError.invalidCbor("\(what).allowed_inlines[\(i)] invalid inline kind \(s)")
+                    }
+                }
+            }
         case "profile_state":
-            try expectExactKeys(
-                map,
-                expected: ["immutable", "kind", "required", "state_class", "value_schema"],
-                what: what
-            )
+            let requiredProfile: Set<String> = ["immutable", "kind", "required", "state_class", "value_schema"]
+            let allowedProfile = requiredProfile.union(["unique_among_siblings"])
+            for k in map.keys where !allowedProfile.contains(k) {
+                throw ArcaError.invalidCbor("\(what) has unexpected key \(k)")
+            }
+            for req in requiredProfile where map[req] == nil {
+                throw ArcaError.invalidCbor("\(what) missing required key \(req)")
+            }
             guard let stateClassVal = map["state_class"],
                   let requiredVal = map["required"],
                   let immutableVal = map["immutable"],
@@ -892,6 +1325,9 @@ public enum ArcaReadCodec {
             }
             _ = try expectBool(requiredVal, what: "\(what).required")
             _ = try expectBool(immutableVal, what: "\(what).immutable")
+            if let uas = map["unique_among_siblings"] {
+                _ = try expectBool(uas, what: "\(what).unique_among_siblings")
+            }
             try validateValueSchema(schemaVal, depth: 1, what: "\(what).value_schema")
         case "profile_map":
             try expectExactKeys(
@@ -1019,22 +1455,33 @@ public enum ArcaReadCodec {
         for (sname, sval) in slotsMap {
             try validateFieldIdentifier(sname, what: "\(what).slots.\(sname)")
             let smap = try expectTextKeyMap(sval, what: "\(what).slots.\(sname)")
-            let hasFamily = smap["slot_family"] != nil
-            try expectExactKeys(
-                smap,
-                expected: hasFamily
-                    ? ["allowed_definitions", "max", "min", "slot_family"]
-                    : ["allowed_definitions", "max", "min"],
-                what: "\(what).slots.\(sname)"
-            )
+            let requiredSlotKeys: Set<String> = ["allowed_definitions", "max", "min"]
+            let allowedSlotKeys = requiredSlotKeys.union(["slot_family", "allowed_capabilities"])
+            for k in smap.keys where !allowedSlotKeys.contains(k) {
+                throw ArcaError.invalidCbor("\(what).slots.\(sname) has unexpected key \(k)")
+            }
+            for req in requiredSlotKeys where smap[req] == nil {
+                throw ArcaError.invalidCbor("\(what).slots.\(sname) missing slot key \(req)")
+            }
             guard let allowedVal = smap["allowed_definitions"],
                   let minVal = smap["min"],
                   let maxVal = smap["max"] else {
                 throw ArcaError.invalidCbor("\(what).slots.\(sname) missing slot keys")
             }
             let allowed = try array(allowedVal, nil, "\(what).slots.\(sname).allowed_definitions")
-            guard !allowed.isEmpty else {
-                throw ArcaError.invalidCbor("\(what).slots.\(sname).allowed_definitions must be non-empty")
+            var allowedCapCount = 0
+            if let capsVal = smap["allowed_capabilities"] {
+                let capItems = try array(capsVal, nil, "\(what).slots.\(sname).allowed_capabilities")
+                guard !capItems.isEmpty else {
+                    throw ArcaError.invalidCbor("\(what).slots.\(sname).allowed_capabilities must be non-empty when present")
+                }
+                for (i, cap) in capItems.enumerated() {
+                    try validateDottedIdentifier(try text(cap, "\(what).slots.\(sname).allowed_capabilities[\(i)]"), what: "\(what).slots.\(sname).allowed_capabilities[\(i)]")
+                }
+                allowedCapCount = capItems.count
+            }
+            guard !allowed.isEmpty || allowedCapCount > 0 else {
+                throw ArcaError.invalidCbor("\(what).slots.\(sname) requires non-empty allowed_definitions or allowed_capabilities")
             }
             for (i, adef) in allowed.enumerated() {
                 try validateDefinitionKey(adef, what: "\(what).slots.\(sname).allowed_definitions[\(i)]")

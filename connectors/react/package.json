@@ -1,6 +1,6 @@
 {
   "name": "@arca9/react",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.8",
   "private": true,
   "description": "React connector and 24-block library for the Arca-9 collaborative document runtime.",
   "license": "MIT",
@@ -49,15 +49,14 @@
     "build:bundle": "node scripts/build_browser_bundle.mjs",
     "build": "npm run prepare:typescript && node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && npm run build:bundle",
     "build:test": "tsc -p tsconfig.test.json",
-    "test": "npm run build && npm run build:test && node --test out/index.test.js out/blocks.*.test.js"
-  },
-  "dependencies": {
-    "@arca9/collab": "file:../typescript"
+    "test": "npm run build && npm run build:test && node --test out/index.test.js out/wave4.test.js out/blocks.*.test.js"
   },
   "peerDependencies": {
+    "@arca9/collab": "0.1.0-alpha.8",
     "react": ">=18.0.0"
   },
   "devDependencies": {
+    "@arca9/collab": "file:../typescript",
     "@types/jsdom": "^28.0.3",
     "@types/node": "^24.19.4",
     "@types/react": "^19.2.17",

@@ -7,15 +7,16 @@ placement log) for placement and children, the oracle's RText model for a text, 
 thread for a comment. It never reads a view that a runtime produced.
 
 Grammar (schemas/wire-protocol.cddl): read-query, component-view, component-lifecycle-view,
-field-view, component-children, text-view, comment-ids, comment-view, root-texts.
+field-view, component-children, text-view, comment-ids, comment-view, root-texts,
+reference-resolution-view, effective-registry-view, scope-policy-view.
 """
 
-from typing import Any, Callable, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import grammar as g
 from . import reducer as _reducer
 from . import rtext as _rtext
-from .cbor import CborMap
+from .cbor import CborMap, encode as _cbor_encode
 
 Op = Tuple[bytes, int, int]
 
@@ -35,17 +36,15 @@ def _text_map(entries: Dict[str, Any]) -> CborMap:
     return CborMap(ordered)
 
 
-READ_QUERY_TAGS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8)
+READ_QUERY_TAGS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+MAX_READ_BATCH_QUERIES = 256
 
 
-def check_read_query(value: Any) -> int:
-    """read-query = [1, component-id] / [2, placement-target] / [3, text-id] / [4]
-    / [5, comment-id] / [6] / [7, component-id, field-name] / [8]."""
-
+def _check_single_read_query(value: Any, allow_batch: bool) -> int:
     if not isinstance(value, list) or not value or type(value[0]) is not int:
         raise ReadRefused("a read query is an array that starts with its tag")
     tag = value[0]
-    if tag in (4, 6, 8):
+    if tag in (4, 6, 8, 9, 13):
         if len(value) != 1:
             raise ReadRefused(f"read query {tag} takes no argument")
         return tag
@@ -57,9 +56,10 @@ def check_read_query(value: Any) -> int:
         if len(value) != 2 or not isinstance(value[1], list):
             raise ReadRefused("read query 2 takes one placement target")
         target = value[1]
-        root = len(target) == 1 and target[0] == 0
+        root = len(target) == 1 and type(target[0]) is int and target[0] == 0
         slot = (
-            len(target) == 3 and target[0] == 1 and isinstance(target[1], bytes) and len(target[1]) == 16
+            len(target) == 3 and type(target[0]) is int and target[0] == 1
+            and isinstance(target[1], bytes) and len(target[1]) == 16
             and isinstance(target[2], str) and target[2] != ""
         )
         if not (root or slot):
@@ -77,7 +77,42 @@ def check_read_query(value: Any) -> int:
         if field_bytes == 0 or field_bytes > 64:
             raise ReadRefused("read query 7 field-name must be 1..=64 UTF-8 bytes")
         return tag
+    if tag == 10:
+        if (
+            len(value) != 5
+            or not isinstance(value[1], bytes)
+            or len(value[1]) != 16
+            or type(value[2]) is not bool
+            or type(value[3]) is not bool
+            or (value[4] is not None and (type(value[4]) is not int or value[4] < 0 or value[4] > g.U64_MAX))
+        ):
+            raise ReadRefused("read query 10 takes [component-id, include-texts, include-comments, max-depth]")
+        return tag
+    if tag == 11:
+        if (
+            len(value) != 5
+            or type(value[1]) is not bool
+            or type(value[2]) is not bool
+            or type(value[3]) is not bool
+            or type(value[4]) is not bool
+        ):
+            raise ReadRefused("read query 11 takes 4 booleans")
+        return tag
+    if tag == 12:
+        if not allow_batch:
+            raise ReadRefused("read query 12 (ReadBatch) does not nest")
+        if len(value) != 2 or not isinstance(value[1], list) or not (1 <= len(value[1]) <= MAX_READ_BATCH_QUERIES):
+            raise ReadRefused("read query 12 takes 1..=256 non-nesting read queries")
+        for sub in value[1]:
+            _check_single_read_query(sub, allow_batch=False)
+        return tag
     raise ReadRefused(f"read query tag {tag} is outside the closed set")
+
+
+def check_read_query(value: Any) -> int:
+    """Validate one read-query (tags 1..=13, ADR-0022/0027/0029)."""
+
+    return _check_single_read_query(value, allow_batch=True)
 
 
 class State:
@@ -98,6 +133,8 @@ class State:
         self.lifecycles: Dict[bytes, Tuple[Any, ...]] = {
             bytes(item[0]): g._lifecycle_tuple(item[1]) for item in placement["states"]
         }
+        self.placement_log: List[Any] = placement["log"]
+        self.placement_diagnostics: List[Any] = placement["diagnostics"]
 
     def lifecycle(self, component_id: bytes) -> Tuple[Any, ...]:
         # A canonical state claims the lifecycle of every component that it holds, and admission
@@ -290,6 +327,113 @@ def effective_registry_view(state: State) -> List[List[Any]]:
     return [[digest, by_hash[digest]] for digest in sorted(by_hash)]
 
 
+def scope_policy_view(state: State) -> Any:
+    """read-query [9] -> scope-policy-view = scope-policy-state / null (ADR-0027)."""
+
+    if state.state.find("scope_policy") is None:
+        return None
+    return state.state.get("scope_policy")
+
+
+def subtree_view(
+    state: State,
+    component_id: bytes,
+    include_texts: bool,
+    include_comments: bool,
+    max_depth: Optional[int],
+) -> List[Any]:
+    """read-query [10, ...] -> subtree-view (ADR-0029 Item 6)."""
+
+    if component_id not in state.components:
+        raise ReadRefused("the state holds no such component")
+    visited: Set[bytes] = {component_id}
+    queue: List[Tuple[bytes, int]] = [(component_id, 0)]
+    head = 0
+    while head < len(queue):
+        current, depth = queue[head]
+        head += 1
+        if max_depth is not None and depth >= max_depth:
+            continue
+        for _, slot_children in state.slots_of(current):
+            for child in slot_children:
+                if child not in visited:
+                    visited.add(child)
+                    queue.append((child, depth + 1))
+
+    ordered_ids = sorted(visited)
+    components: List[Any] = []
+    owned_text_ids: Set[bytes] = set()
+    for cid in ordered_ids:
+        components.append(component_view(state, cid))
+        if include_texts or include_comments:
+            for tid in state.components[cid]["owned"].values():
+                owned_text_ids.add(bytes(tid))
+
+    texts = [text_view(state, tid) for tid in sorted(owned_text_ids)] if include_texts else []
+    comments: List[Any] = []
+    if include_comments:
+        all_comments = _comments(state)
+        for comment_id in sorted(all_comments):
+            anchor_text = bytes(all_comments[comment_id][1][0][0])
+            if anchor_text in owned_text_ids:
+                comments.append(comment_view(state, comment_id))
+    return [component_id, components, texts, comments]
+
+
+def document_view(
+    state: State,
+    include_texts: bool,
+    include_comments: bool,
+    include_detached: bool,
+    include_registry: bool,
+) -> List[Any]:
+    """read-query [11, ...] -> document-view (ADR-0029 Item 6)."""
+
+    root_children = state.children(("root",))
+    roots = root_texts(state)
+    collect_text_ids = include_texts or include_comments
+    text_ids: Set[bytes] = set(roots) if collect_text_ids else set()
+    components: List[Any] = []
+    for cid in sorted(state.components):
+        lifecycle = state.lifecycle(cid)
+        if lifecycle[0] == "tombstoned":
+            continue
+        if lifecycle[0] == "detached" and not include_detached:
+            continue
+        components.append(component_view(state, cid))
+        if collect_text_ids:
+            for tid in state.components[cid]["owned"].values():
+                text_ids.add(bytes(tid))
+    texts = [text_view(state, tid) for tid in sorted(text_ids)] if include_texts else []
+    comments: List[Any] = []
+    if include_comments:
+        all_comments = _comments(state)
+        for comment_id in sorted(all_comments):
+            anchor_text = bytes(all_comments[comment_id][1][0][0])
+            if anchor_text in text_ids:
+                comments.append(comment_view(state, comment_id))
+    registry = effective_registry_view(state) if include_registry else None
+    return [root_children, roots, components, texts, comments, registry]
+
+
+def placement_diagnostics_view(state: State) -> List[List[Any]]:
+    """read-query [13] -> placement-diagnostics-view (ADR-0029 Item 10)."""
+
+    target_by_op: Dict[Op, Optional[List[Any]]] = {}
+    for entry in state.placement_log:
+        op_id = _op(entry[0])
+        action = entry[2]
+        target_by_op[op_id] = action[1] if action[0] in (0, 1, 4) else None
+    out: List[List[Any]] = []
+    for diag in state.placement_diagnostics:
+        op_id_raw = diag[0]
+        comp_id = bytes(diag[1])
+        reason = int(diag[2][0])
+        target = target_by_op.get(_op(op_id_raw))
+        out.append([op_id_raw, comp_id, reason, target])
+    return out
+
+
 def answer(state: State, query: Any) -> Any:
     """The view that `query` names, as a value to encode in canonical CBOR."""
 
@@ -308,4 +452,14 @@ def answer(state: State, query: Any) -> Any:
         return root_texts(state)
     if tag == 7:
         return resolve_reference_view(state, bytes(query[1]), query[2])
-    return effective_registry_view(state)
+    if tag == 8:
+        return effective_registry_view(state)
+    if tag == 9:
+        return scope_policy_view(state)
+    if tag == 10:
+        return subtree_view(state, bytes(query[1]), query[2], query[3], query[4])
+    if tag == 11:
+        return document_view(state, query[1], query[2], query[3], query[4])
+    if tag == 12:
+        return [_cbor_encode(answer(state, sub)) for sub in query[1]]
+    return placement_diagnostics_view(state)

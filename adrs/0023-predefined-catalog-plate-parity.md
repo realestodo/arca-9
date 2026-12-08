@@ -5,6 +5,7 @@ Accepted: 2026-11-08 (owner, with every owner acceptance point listed in Consequ
 Date: 2026-11-08
 Owners: RM3 pre-SwiftUI library remediation slice
 Amends: ADR-0021 single current contract (in place). Extends ADR-0022 generic component contract (slot families, the `root_placeable` flag, and the text formats of decision 4). Supersedes in part: ADR-0016 (the five initial definitions and their contract-only profiles), ADR-0017 (the typed text-block, dataset, table-view, and chart-view payloads), SPEC-003 section 8 (the built-in table).
+Amended by: Amendment 1 (2026-12-05, official media `alt`, opaque `asset_ref`, and responsive `width` units) and [ADR-0028](./0028-capability-based-slot-admission.md) (`core.flow-block` capability-based slot admission), bundled in the Wave 1 pre-1.0 contract cut.
 
 ## Context
 
@@ -348,6 +349,60 @@ Packages named in the Irrumpe Front plugin list that this table does not cover a
 6. Chart `label_field` and `value_field` values and their match to the source column types are projection-time checks, not admission checks (rule V2).
 7. List invariants are projection rules, not admission rules (decision 3, rules L1 to L3).
 8. Every slot of the catalog has minimum 0 (owner decision of 16-11-2026, decision 1).
+
+## Amendment 1: Official Media `alt`, Opaque `asset_ref`, and Responsive `width` Units (2026-12-05)
+
+Accepted: 2026-12-05 (owner approval of Wave 1 single pre-1.0 contract cut, Irrumpe Cutover Group 1 Item 3)
+Bundled with: [ADR-0027](./0027-document-scope-policy-and-text-catalog-subsets.md) and [ADR-0028](./0028-capability-based-slot-admission.md) under [ADR-0021](./0021-single-current-contract-before-first-release.md) decision 5.
+
+### Context for Amendment 1
+
+Production integration revealed three concrete gaps in the official media definitions of decision 1:
+
+1. **Missing accessibility alternative text (`alt`):** `core.image@1`, `core.video@1`, `core.audio@1`, `core.file@1`, and `core.media-embed@1` declared `caption` (rich owned `RText`) but no `alt` field. React media rendering fell back to a non-existent `name` field on `core.image@1` (always degrading to `provider ?? "Image"`), and SwiftUI image rendering had no accessibility label source.
+2. **Missing opaque host asset identity (`asset_ref`):** `blob` (decision 5) is a closed record requiring content-addressed `sha256` (32 bytes), `byte_length`, and `media_type`. Hosts storing assets in an external media catalog or object store with lazy signed URLs should not fabricate fake hashes or maintain fragile external `ComponentId`-keyed side-tables — especially because `ComponentId` values rotate across [ADR-0026](./0026-sealed-documents-and-successors.md) seals and restores.
+3. **Unitless `width` rejecting percentage widths:** `width` on `core.image@1`, `core.video@1`, `core.file@1`, and `core.media-embed@1` used `format: "decimal"`, rejecting valid responsive widths such as `"50%"` even though `decimal_percent`, `positive_decimal`, and `one_of` already exist in the closed value-schema grammar.
+
+### Decision (Amendment 1)
+
+`schemas/component-registry-official.json` (and its vendored copy in `runtime/crates/collab-snapshot/schemas/component-registry-official.json`) is amended in place with zero CDDL, manifest-schema, or C ABI changes:
+
+1. **Optional `alt` (`profile_state` text, `max_bytes: 2048`):** Added to `core.image@1`, `core.video@1`, `core.audio@1`, `core.file@1`, and `core.media-embed@1` (`required: false`, `immutable: false`, `value_schema: { type: "text", max_bytes: 2048 }`). Kept as a `profile_state` register rather than an additional `RText` per media block; `caption` remains a rich owned `RText`. The empty string `""` is explicitly valid to represent decorative images per WCAG accessibility guidance.
+2. **Optional `asset_ref` (`profile_state` text, `max_bytes: 512`):**
+   - Added as a top-level optional `profile_state` field (`required: false`, `immutable: false`, `value_schema: { type: "text", max_bytes: 512 }`) on `core.image@1`, `core.video@1`, `core.audio@1`, `core.file@1`, and `core.media-embed@1`.
+   - Added as an optional record member (`"asset_ref": { "schema": { "type": "text", "max_bytes": 512 }, "optional": true }`) inside `core.excalidraw@1`'s `files` `profile_map` value record (extending its file entry record without changing the top-level `blob` record schema of `core.image@1`, `core.video@1`, `core.audio@1`, and `core.file@1`).
+   - Top-level `asset_ref` is composable with `blob`, `url`, and `source_url`, requires no fabricated `sha256`/`byte_length`, and survives [ADR-0026](./0026-sealed-documents-and-successors.md) scope seals and restores without external `ComponentId` side-tables.
+3. **Responsive `width` (`one_of[positive_decimal, decimal_percent]`):** Upgraded on `core.image@1`, `core.video@1`, `core.file@1`, and `core.media-embed@1` (`core.audio@1` continues to omit `width`) from `{ "type": "text", "format": "decimal" }` to:
+   ```json
+   {
+     "type": "one_of",
+     "options": [
+       { "type": "text", "max_bytes": 32, "format": "positive_decimal" },
+       { "type": "text", "max_bytes": 32, "format": "decimal_percent" }
+     ]
+   }
+   ```
+   This reuses existing closed text formats (decision 4) and accepts both positive pixel/point measurements (for example `"480"`) and percentage widths (for example `"50%"`).
+4. **Connector resolution and accessibility guidance:** Official connectors expose `resolveAssetURL(assetRef, context)` validated against safe URL schemes (`http`/`https` only), resolving media sources in precedence order `resolveAssetURL(asset_ref)` -> `url` -> `source_url` -> `blob.external_url` -> `resolveBlobURL(blob.sha256, blob.media_type)`. Renderers present explicit `alt` (treating `""` as decorative and falling back only when `alt` is absent/null) and support both pixel/point and clamped percentage widths.
+5. **Single Wave 1 official registry SHA-256 pin (superseded pre-`0.1.0-alpha.4` by Amendment 2):** Bundled with [ADR-0028](./0028-capability-based-slot-admission.md), the Wave 1 cut of `schemas/component-registry-official.json` pinned to SHA-256 `82569df09f976812c0fd9eeaa2404ff84743083f95c22c6aed85103c91100014` (superseded by Amendment 2 below before the first production document).
+
+## Amendment 2: Optional `color` Field and `set_field` Command on `core.toc@1` (2026-12-06)
+
+Accepted: 2026-12-06 (owner approval Decision D1 — final pre-`0.1.0-alpha.4` official registry `O` cut before any production document is written)
+Governed by: [ADR-0021](./0021-single-current-contract-before-first-release.md) decision 5 (followed immediately by re-closing ADR-0021 §7 and reinstating [ADR-0012](./0012-contract-artifact-authority-and-independent-versioning.md)).
+
+### Context for Amendment 2
+
+Pre-production host verification (`briefs/06-12-2026-irrumpe-verification-followup-and-alpha4.md`, Item 17) identified that `core.toc@1` declared `"fields": {}` and omitted `"set_field"` from `commands`, leaving hosts unable to store optional table-of-contents accent/text color on the official `core.toc@1` block without dropping color fidelity or minting a custom block type. Because zero production documents had been written and `0.1.0-alpha.4` was untagged, the owner authorized one final pre-production official registry `O` amendment.
+
+### Decision (Amendment 2)
+
+`schemas/component-registry-official.json` (and its byte-identical vendored mirror `runtime/crates/collab-snapshot/schemas/component-registry-official.json`) is amended in place with zero CDDL, `change-body@2`, `canonical-state@4`, `snapshot-blob@4`, or C ABI changes:
+
+1. **Optional `color` (`profile_state` text, `max_bytes: 64`, `format: "ascii"`):** Added to `core.toc@1.fields` (`required: false`, `immutable: false`, `value_schema: { "type": "text", "max_bytes": 64, "format": "ascii" }`), matching `core.callout@1.background_color` and decision 4's closed text format rules.
+2. **`set_field` command:** Appended `{ "name": "set_field", "runtime_command": "SetField", "atomic": true }` to `core.toc@1.commands` so hosts can create `core.toc@1` with optional `color` and mutate or clear `color` via `SetField`.
+3. **Connector rendering and Plate round-trip:** `@arca9/collab` (`plate_bridge.ts`) round-trips optional `color` on `toc` elements (validating printable ASCII `<= 64` bytes upfront); `@arca9/react/blocks` (`ArcaTocBlock`) sanitizes `color` via `sanitizeCssColor` before applying styles or `data-arca-toc-color`.
+4. **Final pre-`0.1.0-alpha.4` official registry SHA-256 pin:** `schemas/component-registry-official.json` pins to SHA-256 `3f3afde04d930dfa24129a179327bced049ae96c8d6fc28372b5a03e9d1a9282` in `schemas/contract-versions.json` (and its vendored mirror), with all nine conformance golden vector files regenerated and independently verified by `tools/oracle/verify.py`.
 
 ## Revisit when
 

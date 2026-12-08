@@ -229,14 +229,22 @@ public struct ArcaRichTextView: View {
         .frame(maxWidth: .infinity, alignment: frameAlignment)
         .environment(
             \.openURL,
-            OpenURLAction { url in
-                if let onActivateLink = actions.onActivateLink {
-                    onActivateLink(url)
-                    return .handled
-                }
-                return .systemAction
-            }
+            OpenURLAction { activateLink($0) }
         )
+    }
+
+    func activateLink(
+        _ url: URL,
+        systemAction: (URL) -> OpenURLAction.Result = { .systemAction($0) }
+    ) -> OpenURLAction.Result {
+        guard let safeURL = ArcaRichPasteParser.validatedSafeLinkURL(from: url.absoluteString) else {
+            return .discarded
+        }
+        if let onActivateLink = actions.onActivateLink {
+            onActivateLink(safeURL)
+            return .handled
+        }
+        return systemAction(safeURL)
     }
 
     private var swiftUIBaseFont: Font {
@@ -436,10 +444,22 @@ private struct ArcaObservedBlockTextField: View {
     @State private var measuredHeight: CGFloat? = nil
     @State private var isTextEmpty: Bool? = nil
 
+    private var frameAlignment: Alignment {
+        switch textAlignment {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
     var body: some View {
         if context.isEditable {
             let showPlaceholder = isTextEmpty ?? (textProjection.textBuffer.totalUtf16Count == 0)
             let resolvedMinHeight = max(minHeight, measuredHeight ?? minHeight)
+            let hasFootnoteRef = textProjection.inlines.contains {
+                $0.kind == ArcaInlineKind.footnoteReference.rawValue
+            }
+            let activeFootnoteIndex = hasFootnoteRef ? context.derivedStore.footnoteIndex : ArcaFootnoteIndex()
             ZStack(alignment: .topLeading) {
                 ArcaNativeTextEditor(
                     document: document,
@@ -449,6 +469,8 @@ private struct ArcaObservedBlockTextField: View {
                     isEditable: true,
                     isEmbeddedInBlock: true,
                     minHeight: minHeight,
+                    textAlignment: textAlignment,
+                    footnoteIndex: activeFootnoteIndex,
                     editorController: context.editorController,
                     blockActions: context.actions,
                     blockDataSource: context.dataSource,
@@ -478,12 +500,13 @@ private struct ArcaObservedBlockTextField: View {
                     Text(placeholder)
                         .font(Font(font))
                         .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
+                        .multilineTextAlignment(textAlignment)
+                        .padding(.vertical, 1)
+                        .frame(maxWidth: .infinity, alignment: frameAlignment)
                         .allowsHitTesting(false)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: frameAlignment)
         } else {
             let visible = textProjection.visibleText
             let inlines = textProjection.inlines

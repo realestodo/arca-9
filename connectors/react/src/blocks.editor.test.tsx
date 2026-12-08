@@ -36,13 +36,19 @@ import {
   ArcaEditorController,
   ArcaInMemoryBlockDataSource,
   createArcaEmbeddedBlockDataSource,
+  createArcaGuardedBlockDataSource,
   createArcaThinBlockDataSource,
   domPointToUtf16Offset,
   extractCanonicalTextFromDom,
   isArcaMarkActiveAcrossRange,
+  readBlockPrimaryOwnedTextId,
+  readBlockStringField,
   utf16OffsetToDomPoint,
   type ArcaBlockActions,
+  type ArcaBlockCommandIntent,
+  type ArcaBlockDataSource,
   type ArcaEditorSelectionState,
+  type ArcaEditorShortcutOptions,
   type ArcaEmbeddedStoreLike,
   type ArcaMentionTriggerEvent,
   type ArcaSlashTriggerEvent,
@@ -1488,5 +1494,551 @@ describe("Combined E1+E2+E3 Integration: live ArcaReactStore & ArcaThinReactStor
       thinStore.dispose();
       backingRuntime.free();
     }
+  });
+});
+
+describe("Item 15: atomic shortcuts, refusal prefix preservation, and ArcaEditorShortcutOptions", () => {
+  test("ArcaEmbeddedBlockDataSource applyBlockShortcut & replaceTextTriggerWithBlock emit ONE ChangeBody and revert in ONE undo", async () => {
+    const env = createAtomicEmbeddedRuntimeStore(runtimeIds(0x881, 0x882, 0x883));
+    const ds = createArcaEmbeddedBlockDataSource(env.store);
+    try {
+      const p1 = await ds.createBlock({ kind: "paragraph", text: "## Heading" });
+      const changesBeforeHeading = env.committedChanges.length;
+      const hRes = await ds.applyBlockShortcut(p1.blockId, {
+        prefixLengthUtf16: 3,
+        spec: { kind: "heading", level: 2 },
+      });
+      assert.equal(
+        env.committedChanges.length,
+        changesBeforeHeading + 1,
+        "applyBlockShortcut (# -> heading) must emit ONE ChangeBody",
+      );
+      assert.equal(ds.getBlock(hRes.blockId)?.typeId, "core.heading");
+      assert.equal(ds.getText(hRes.textId!)?.visibleText, "Heading");
+      await ds.undo();
+      assert.equal(ds.getBlock(p1.blockId)?.typeId, "core.paragraph");
+      assert.equal(ds.getText(p1.textId!)?.visibleText, "## Heading");
+
+      // --- -> horizontal-rule + trailing paragraph in ONE ChangeBody and ONE undo
+      const pHr = await ds.createBlock({ kind: "paragraph", text: "---" });
+      const changesBeforeHr = env.committedChanges.length;
+      const trailing = await ds.applyBlockShortcut(pHr.blockId, {
+        prefixLengthUtf16: 3,
+        spec: { kind: "horizontal-rule" },
+        createTrailingParagraph: true,
+      });
+      assert.equal(
+        env.committedChanges.length,
+        changesBeforeHr + 1,
+        "applyBlockShortcut (--- -> HR + trailing paragraph) must emit ONE ChangeBody",
+      );
+      const rootsAfterHr = ds.getRootChildren();
+      assert.equal(rootsAfterHr.length, 3);
+      assert.equal(ds.getBlock(rootsAfterHr[1]!)?.typeId, "core.horizontal-rule");
+      assert.equal(rootsAfterHr[2], trailing.blockId);
+      assert.equal(ds.getBlock(trailing.blockId)?.typeId, "core.paragraph");
+      await ds.undo();
+      assert.deepEqual([...ds.getRootChildren()], [p1.blockId, pHr.blockId]);
+      assert.equal(ds.getText(pHr.textId!)?.visibleText, "---");
+
+      // Slash replaceTextTriggerWithBlock (createAfter) in ONE ChangeBody and ONE undo
+      const pSlash = await ds.createBlock({ kind: "paragraph", text: "Note /call" });
+      const changesBeforeSlash = env.committedChanges.length;
+      const callout = await ds.replaceTextTriggerWithBlock(
+        pSlash.blockId,
+        pSlash.textId!,
+        { start: 5, end: 10 },
+        { kind: "callout", icon: "*" },
+        "createAfter",
+      );
+      assert.equal(
+        env.committedChanges.length,
+        changesBeforeSlash + 1,
+        "replaceTextTriggerWithBlock (createAfter) must emit ONE ChangeBody",
+      );
+      assert.equal(ds.getText(pSlash.textId!)?.visibleText, "Note ");
+      assert.equal(ds.getBlock(callout.blockId)?.typeId, "core.callout");
+      await ds.undo();
+      assert.deepEqual([...ds.getRootChildren()], [p1.blockId, pHr.blockId, pSlash.blockId]);
+      assert.equal(ds.getText(pSlash.textId!)?.visibleText, "Note /call");
+    } finally {
+      ds.dispose();
+      env.free();
+    }
+  });
+
+  test("refused Markdown Space, --- Enter, and slash triggers leave typed text intact in ArcaDocumentView (both atomic and custom fallback)", async () => {
+    const testVariant = async (stripCompoundMethods: boolean) => {
+      const inner = new ArcaInMemoryBlockDataSource();
+      const targetSource: ArcaBlockDataSource = stripCompoundMethods
+        ? (new Proxy(inner, {
+            get(target, prop) {
+              if (prop === "applyBlockShortcut" || prop === "replaceTextTriggerWithBlock") {
+                return undefined;
+              }
+              const value = Reflect.get(target, prop, target) as unknown;
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          }) as ArcaBlockDataSource)
+        : inner;
+      const guarded = createArcaGuardedBlockDataSource(targetSource, {
+        canExecute: (intent) => intent.kind !== "convert" && intent.kind !== "create",
+      });
+      const refused: ArcaBlockCommandIntent[] = [];
+      const errors: unknown[] = [];
+      let latestSlash: ArcaSlashTriggerEvent | null = null;
+      const controller = new ArcaEditorController();
+      const mounted = mount();
+
+      try {
+        const pMd = await inner.createBlock({ kind: "paragraph", text: "##" });
+        const pHr = await inner.createBlock({ kind: "paragraph", text: "---" });
+        const pSlashWhole = await inner.createBlock({ kind: "paragraph", text: "" });
+        const pSlashInline = await inner.createBlock({ kind: "paragraph", text: "Hi " });
+
+        const actions: ArcaBlockActions = {
+          onCommandRefused: (intent) => {
+            refused.push(intent);
+          },
+          onError: (err) => {
+            errors.push(err);
+          },
+          onSlashTrigger: (evt) => {
+            latestSlash = evt;
+          },
+        };
+
+        await act(async () => {
+          mounted.root.render(
+            createElement(ArcaDocumentView, {
+              dataSource: guarded,
+              isEditable: true,
+              controller,
+              actions,
+            }),
+          );
+        });
+
+        // 1. Refused Markdown Space shortcut leaves "##" 100% intact (never deletes prefix)
+        const mdEl = mounted.container.querySelector<HTMLElement>(
+          `[data-arca-text-id="${pMd.textId}"]`,
+        )!;
+        await act(async () => {
+          mdEl.focus();
+          setDomSelection(mdEl, 2, 2);
+          mdEl.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "insertText",
+              data: " ",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        assert.equal(inner.getText(pMd.textId!)?.visibleText, "##");
+        assert.equal(inner.getBlock(pMd.blockId)?.typeId, "core.paragraph");
+        assert.equal(refused[refused.length - 1]?.kind, "convert");
+
+        // 2. Refused `---` Enter shortcut leaves "---" 100% intact
+        const hrEl = mounted.container.querySelector<HTMLElement>(
+          `[data-arca-text-id="${pHr.textId}"]`,
+        )!;
+        await act(async () => {
+          hrEl.focus();
+          setDomSelection(hrEl, 3, 3);
+          hrEl.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        assert.equal(inner.getText(pHr.textId!)?.visibleText, "---");
+        assert.equal(inner.getBlock(pHr.blockId)?.typeId, "core.paragraph");
+        assert.equal(refused[refused.length - 1]?.kind, "convert");
+
+        // 3. Refused slash trigger (whole-block convert) leaves "/call" intact and returns null
+        const slashWholeEl = mounted.container.querySelector<HTMLElement>(
+          `[data-arca-text-id="${pSlashWhole.textId}"]`,
+        )!;
+        await act(async () => {
+          slashWholeEl.focus();
+          setDomSelection(slashWholeEl, 0, 0);
+          slashWholeEl.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "insertText",
+              data: "/call",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        });
+        assert.ok(latestSlash !== null);
+        let slashResult: unknown = "unset";
+        await act(async () => {
+          slashResult = await (latestSlash as ArcaSlashTriggerEvent).replaceTriggerWithBlock({
+            kind: "callout",
+          });
+        });
+        assert.equal(slashResult, null);
+        assert.equal(inner.getText(pSlashWhole.textId!)?.visibleText, "/call");
+        assert.equal(inner.getBlock(pSlashWhole.blockId)?.typeId, "core.paragraph");
+        assert.equal(refused[refused.length - 1]?.kind, "convert");
+
+        // 4. Refused slash trigger (inline createAfter) leaves "Hi /head" intact and returns null
+        const slashInlineEl = mounted.container.querySelector<HTMLElement>(
+          `[data-arca-text-id="${pSlashInline.textId}"]`,
+        )!;
+        await act(async () => {
+          slashInlineEl.focus();
+          setDomSelection(slashInlineEl, 3, 3);
+          slashInlineEl.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "insertText",
+              data: "/head",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        });
+        assert.ok(latestSlash !== null);
+        await act(async () => {
+          slashResult = await (latestSlash as ArcaSlashTriggerEvent).replaceTriggerWithBlock({
+            kind: "heading",
+            level: 2,
+          });
+        });
+        assert.equal(slashResult, null);
+        assert.equal(inner.getText(pSlashInline.textId!)?.visibleText, "Hi /head");
+        assert.equal(refused[refused.length - 1]?.kind, "create");
+        assert.equal(errors.length, 0, "policy refusals must never reach onError");
+      } finally {
+        await mounted.unmount();
+        guarded.dispose();
+      }
+    };
+
+    await testVariant(false);
+    await testVariant(true);
+  });
+
+  test("ArcaDocumentView shortcuts option selectively disables markdown, specific markdown kinds, horizontalRule, slashTrigger, and mentionTrigger", async () => {
+    const runWithShortcuts = async (shortcuts: ArcaEditorShortcutOptions) => {
+      const ds = new ArcaInMemoryBlockDataSource();
+      const controller = new ArcaEditorController();
+      const mounted = mount();
+      let slashCalls = 0;
+      let mentionCalls = 0;
+
+      const pHeading = await ds.createBlock({ kind: "paragraph", text: "#" });
+      const pBullet = await ds.createBlock({ kind: "paragraph", text: "-" });
+      const pHr = await ds.createBlock({ kind: "paragraph", text: "---" });
+      const pTrig = await ds.createBlock({ kind: "paragraph", text: "" });
+
+      const actions: ArcaBlockActions = {
+        onSlashTrigger: (evt) => {
+          if (evt !== null) slashCalls += 1;
+        },
+        onMentionTrigger: (evt) => {
+          if (evt !== null) mentionCalls += 1;
+        },
+      };
+
+      try {
+        await act(async () => {
+          mounted.root.render(
+            createElement(ArcaDocumentView, {
+              dataSource: ds,
+              isEditable: true,
+              controller,
+              actions,
+              shortcuts,
+            }),
+          );
+        });
+
+        const dispatchSpace = async (textId: string, offset: number) => {
+          const el = mounted.container.querySelector<HTMLElement>(
+            `[data-arca-text-id="${textId}"]`,
+          )!;
+          await act(async () => {
+            el.focus();
+            setDomSelection(el, offset, offset);
+            el.dispatchEvent(
+              new InputEvent("beforeinput", {
+                inputType: "insertText",
+                data: " ",
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+        };
+
+        await dispatchSpace(pHeading.textId!, 1);
+        await dispatchSpace(pBullet.textId!, 1);
+
+        const hrEl = mounted.container.querySelector<HTMLElement>(
+          `[data-arca-text-id="${pHr.textId}"]`,
+        )!;
+        await act(async () => {
+          hrEl.focus();
+          setDomSelection(hrEl, 3, 3);
+          hrEl.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        const trigEl = mounted.container.querySelector<HTMLElement>(
+          `[data-arca-text-id="${pTrig.textId}"]`,
+        )!;
+        await act(async () => {
+          trigEl.focus();
+          setDomSelection(trigEl, 0, 0);
+          trigEl.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "insertText",
+              data: "/head",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await Promise.resolve();
+        });
+        await act(async () => {
+          setDomSelection(trigEl, 5, 5);
+          trigEl.dispatchEvent(
+            new InputEvent("beforeinput", {
+              inputType: "insertText",
+              data: " @ada",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await Promise.resolve();
+        });
+
+        const rootTypes = ds
+          .getRootChildren()
+          .map((id) => ds.getBlock(id)?.typeId ?? "missing");
+        const bulletBlock = ds.getBlock(pBullet.blockId);
+        const bulletListType =
+          bulletBlock !== null ? readBlockStringField(bulletBlock, "list_type") : null;
+        return {
+          hasHeading: rootTypes.includes("core.heading"),
+          headingLiteralText: ds.getText(pHeading.textId!)?.visibleText ?? null,
+          hasBullet: bulletListType === "bulleted",
+          bulletLiteralText: ds.getText(pBullet.textId!)?.visibleText ?? null,
+          hasHorizontalRule: rootTypes.includes("core.horizontal-rule"),
+          slashCalls,
+          mentionCalls,
+        };
+      } finally {
+        await mounted.unmount();
+        ds.dispose();
+      }
+    };
+
+    // 1. markdown: false disables heading, bullet, and --- Enter while keeping / and @
+    const noMd = await runWithShortcuts({ markdown: false });
+    assert.equal(noMd.hasHeading, false);
+    assert.equal(noMd.headingLiteralText, "# ");
+    assert.equal(noMd.hasBullet, false);
+    assert.equal(noMd.bulletLiteralText, "- ");
+    assert.equal(noMd.hasHorizontalRule, false);
+    assert.ok(noMd.slashCalls > 0);
+    assert.ok(noMd.mentionCalls > 0);
+
+    // 2. markdown allowlist ["heading"] enables only heading
+    const onlyHeading = await runWithShortcuts({ markdown: ["heading"] });
+    assert.equal(onlyHeading.hasHeading, true);
+    assert.equal(onlyHeading.hasBullet, false);
+    assert.equal(onlyHeading.bulletLiteralText, "- ");
+    assert.equal(onlyHeading.hasHorizontalRule, false);
+
+    // 3. horizontalRule: false disables --- while keeping heading & bullet
+    const noHr = await runWithShortcuts({ horizontalRule: false });
+    assert.equal(noHr.hasHeading, true);
+    assert.equal(noHr.hasBullet, true);
+    assert.equal(noHr.hasHorizontalRule, false);
+
+    // 4. slashTrigger: false and mentionTrigger: false suppress trigger callbacks
+    const noTriggers = await runWithShortcuts({
+      markdown: false,
+      slashTrigger: false,
+      mentionTrigger: false,
+    });
+    assert.equal(noTriggers.slashCalls, 0);
+    assert.equal(noTriggers.mentionCalls, 0);
+  });
+});
+
+describe("Column collapse and 1-column column-group unwrap (alpha.7)", () => {
+  async function runColumnCollapseSuite(
+    makeSource: () => { ds: ArcaBlockDataSource; cleanup: () => void },
+  ) {
+    // Case 1: 2-column group (TOC in col 1, text in col 2) -> deleteBlock(toc) unwraps group & promotes text at exact position + single undo restores it
+    {
+      const { ds, cleanup } = makeSource();
+      try {
+        const before = await ds.createBlock({ kind: "paragraph", text: "Before" });
+        const group = await ds.createBlock({ kind: "column-group", columnCount: 2 });
+        const after = await ds.createBlock({ kind: "paragraph", text: "After" });
+
+        const [col1Id, col2Id] = ds.getSlotChildren(group.blockId, "columns");
+        assert.ok(col1Id && col2Id);
+        // Replace default paragraph in col 1 with a TOC block (matching real Irrumpe doc shape!)
+        const col1Initial = ds.getSlotChildren(col1Id, "content")[0]!;
+        const toc = await ds.createBlock(
+          { kind: "toc" },
+          { target: { kind: "slot", parentIdHex: col1Id, slot: "content" } },
+        );
+        await ds.deleteBlock(col1Initial);
+        assert.deepEqual(ds.getSlotChildren(col1Id, "content"), [toc.blockId]);
+
+        const col2ParaId = ds.getSlotChildren(col2Id, "content")[0]!;
+        const col2TextId = readBlockPrimaryOwnedTextId(ds.getBlock(col2ParaId)!)!;
+        await ds.replaceTextUtf16Range(col2TextId, 0, 0, "Surviving text");
+        const col2Extra = await ds.createBlock(
+          { kind: "paragraph", text: "Second line" },
+          { target: { kind: "slot", parentIdHex: col2Id, slot: "content" } },
+        );
+
+        // Delete the TOC -> col 1 becomes empty -> group has 1 col left -> unwrap!
+        const res = await ds.deleteBlock(toc.blockId);
+        assert.equal(res.deleted, true);
+        assert.equal(res.focusBlockId, col2ParaId);
+        assert.equal(res.focusTextId, col2TextId);
+        assert.deepEqual(ds.getRootChildren(), [
+          before.blockId,
+          col2ParaId,
+          col2Extra.blockId,
+          after.blockId,
+        ]);
+        assert.equal(ds.getBlock(group.blockId)?.lifecycle.state ?? "removed", ds.getBlock(group.blockId) ? "tombstoned" : "removed");
+
+        // Single undo() must restore the 2-column group with TOC + surviving text intact!
+        assert.equal(ds.canUndo(), true);
+        await ds.undo();
+        assert.deepEqual(ds.getRootChildren(), [before.blockId, group.blockId, after.blockId]);
+        assert.equal(ds.getSlotChildren(group.blockId, "columns").length, 2);
+        assert.deepEqual(ds.getSlotChildren(col1Id, "content"), [toc.blockId]);
+        assert.deepEqual(ds.getSlotChildren(col2Id, "content"), [col2ParaId, col2Extra.blockId]);
+      } finally {
+        cleanup();
+      }
+    }
+
+    // Case 2: 3-column group -> deleting last child of col 1 removes col 1 and keeps a 2-column group
+    {
+      const { ds, cleanup } = makeSource();
+      try {
+        const group = await ds.createBlock({ kind: "column-group", columnCount: 3 });
+        const [col1Id, col2Id, col3Id] = ds.getSlotChildren(group.blockId, "columns");
+        const col1Only = ds.getSlotChildren(col1Id!, "content")[0]!;
+        await ds.deleteBlock(col1Only);
+        assert.deepEqual(ds.getRootChildren(), [group.blockId]);
+        assert.deepEqual(ds.getSlotChildren(group.blockId, "columns"), [col2Id, col3Id]);
+      } finally {
+        cleanup();
+      }
+    }
+
+    // Case 3: deleteColumn on 2-column group unwraps remaining column to parent slot (even inside a container!)
+    {
+      const { ds, cleanup } = makeSource();
+      try {
+        const callout = await ds.createBlock({ kind: "callout", text: "Head" });
+        const group = await ds.createBlock(
+          { kind: "column-group", columnCount: 2 },
+          { target: { kind: "slot", parentIdHex: callout.blockId, slot: "content" } },
+        );
+        const [col1Id, col2Id] = ds.getSlotChildren(group.blockId, "columns");
+        const col2Only = ds.getSlotChildren(col2Id!, "content")[0]!;
+        await ds.deleteColumn(group.blockId, col1Id!);
+        const calloutChildren = ds.getSlotChildren(callout.blockId, "content");
+        assert.equal(calloutChildren.includes(group.blockId), false);
+        assert.equal(calloutChildren.includes(col2Only), true);
+      } finally {
+        cleanup();
+      }
+    }
+
+    // Case 4: moveBlock dragging the last block out of col 1 -> above group OR into col 2 -> unwraps cleanly!
+    {
+      const { ds, cleanup } = makeSource();
+      try {
+        const group = await ds.createBlock({ kind: "column-group", columnCount: 2 });
+        const [col1Id, col2Id] = ds.getSlotChildren(group.blockId, "columns");
+        const col1Only = ds.getSlotChildren(col1Id!, "content")[0]!;
+        const col2Only = ds.getSlotChildren(col2Id!, "content")[0]!;
+        // Drag col1Only directly above the column-group at root
+        await ds.moveBlock(
+          col1Only,
+          { kind: "scopeRoot" },
+          { kind: "start" },
+          { kind: "component", componentIdHex: group.blockId },
+        );
+        assert.deepEqual(ds.getRootChildren(), [col1Only, col2Only]);
+      } finally {
+        cleanup();
+      }
+    }
+
+    // Case 5: moveBlock dragging the last block of col 1 INTO col 2 -> unwraps both blocks in exact order!
+    {
+      const { ds, cleanup } = makeSource();
+      try {
+        const group = await ds.createBlock({ kind: "column-group", columnCount: 2 });
+        const [col1Id, col2Id] = ds.getSlotChildren(group.blockId, "columns");
+        const col1Only = ds.getSlotChildren(col1Id!, "content")[0]!;
+        const col2Only = ds.getSlotChildren(col2Id!, "content")[0]!;
+        await ds.moveBlock(
+          col1Only,
+          { kind: "slot", parentIdHex: col2Id!, slot: "content" },
+          { kind: "component", componentIdHex: col2Only },
+          { kind: "end" },
+        );
+        assert.deepEqual(ds.getRootChildren(), [col2Only, col1Only]);
+      } finally {
+        cleanup();
+      }
+    }
+  }
+
+  test("ArcaInMemoryBlockDataSource collapses empty columns and unwraps 1-column groups atomically", async () => {
+    await runColumnCollapseSuite(() => {
+      const ds = new ArcaInMemoryBlockDataSource();
+      return { ds, cleanup: () => ds.dispose() };
+    });
+  });
+
+  test("ArcaEmbeddedBlockDataSource collapses empty columns and unwraps 1-column groups in ONE atomic undoable transaction", async () => {
+    let seed = 8800;
+    await runColumnCollapseSuite(() => {
+      const n = seed++;
+      const env = createAtomicEmbeddedRuntimeStore(runtimeIds(n, n + 100, n + 200));
+      const ds = createArcaEmbeddedBlockDataSource(env.store);
+      return {
+        ds,
+        cleanup: () => {
+          ds.dispose();
+          env.free();
+        },
+      };
+    });
   });
 });

@@ -49,8 +49,9 @@ U64_MAX = int(_NUMERIC["positive-u64"]["maximum"])
 U16_MAX = 65_535
 
 # Operations 96 and 112 to 115 are removed without a reader (ADR-0022 decision 1): their tags are
-# unknown tags, so a change that carries one is a schema error.
-OPERATION_TAGS = (0, 32, 33, 34, 35, 36, 80, 81, 82, 128, 129, 130, 131)
+# unknown tags, so a change that carries one is a schema error. Operation 132 (scope-policy-set)
+# is added by ADR-0027.
+OPERATION_TAGS = (0, 32, 33, 34, 35, 36, 80, 81, 82, 128, 129, 130, 131, 132)
 FRAME_TAGS = {
     1: "client-hello",
     2: "server-hello",
@@ -77,6 +78,29 @@ FRAME_TAGS = {
     23: "scope-lineage",
     24: "plan-reapply-request",
     25: "plan-reapply-response",
+    26: "conditional-change-batch",
+    27: "feed-subscribe",
+    28: "feed-batch",
+    29: "feed-cursor-expired",
+    30: "feed-unsubscribe",
+    31: "read-stream-start",
+    32: "read-stream-chunk",
+    33: "bulk-command-start",
+    34: "bulk-command-chunk",
+    35: "bulk-command-commit",
+    36: "change-group-start",
+    37: "change-group-chunk",
+    38: "change-group-commit",
+    39: "checkpoint-request",
+    40: "checkpoint-response",
+    41: "seal-from-checkpoint-request",
+    42: "undo-mark-response",
+    43: "successor-id-map-request",
+    44: "successor-id-map-response",
+    45: "multi-feed-subscribe",
+    46: "multi-feed-batch",
+    47: "multi-feed-cursor-expired",
+    48: "multi-feed-unsubscribe",
 }
 FRAME_ENVELOPE_KEYS = (
     "checksum",
@@ -552,6 +576,10 @@ def check_operation(value: Any, index: int) -> None:
                 raise _structural("registry-append definitions must be maps")
             _check_component_definition_shape(definition, f"{what}.definitions[{position}]")
         return
+    if tag == 132:
+        # scope-policy-set = [132, scope-policy-v1] (ADR-0027).
+        check_scope_policy(payload, f"{what}.scope-policy")
+        return
     raise schema(f"{what} has unhandled tag {tag}")
 
 
@@ -608,6 +636,7 @@ MARK_ASCII_KEY_BOUNDS = {
     "core.font-family": 256,
 }
 MARK_LINK_KEY = "core.link"
+ACTIVE_MARK_KEYS = MARK_FLAG_KEYS + tuple(MARK_ASCII_KEY_BOUNDS) + (MARK_LINK_KEY,)
 MARK_LINK_URL_MAX_BYTES = 2048
 MARK_LINK_TARGET_MAX_BYTES = 64
 # The two suggestion families are recognized and refused: ADR-0024 decision 6 is deferred beyond the first release.
@@ -796,6 +825,9 @@ def _admit_operation(operation: List[Any], index: int) -> None:
                 raise _definition_error(f"{what} repeats a definition hash inside one operation 131")
             seen.add(admitted["hash"])
         return
+    if tag == 132:
+        admit_scope_policy(payload, f"{what}.scope-policy")
+        return
     if tag == 128:
         action = payload[1]
         if action[0] in (0, 1, 4):
@@ -824,25 +856,31 @@ def check_change_apply(value: Any) -> None:
     if dependencies:
         return
     official = official_state()["by_hash"]
-    visible = set(official)
+    visible: Dict[bytes, Dict[str, Any]] = dict(official)
     created: Dict[bytes, Any] = {}
     # ADR-0022 decision 2.3 (RT1): the causal text-creator rule. A fresh document holds no text, and
     # this change has an empty causal past, so a text operation 32 to 35 names a text that an earlier
-    # operation 36 of the same change, or the 129 of an official component of the same change, created.
-    # A definition that is not official makes the owned texts of its components unknown to the bytes,
-    # so the rule is judged only while every 129 of the change is official.
+    # operation 36 of the same change, or the 129 of a visible component of the same change, created.
     created_texts: set = set()
+    created_text_specs: Dict[bytes, Any] = {}
     created_comments: set = set()
-    judge_texts = True
+    saw_scope_policy = False
+    saw_scope_root_placement = False
     for index, operation in enumerate(operations):
         tag, payload = operation[0], operation[1]
         if tag == 36:
             created_texts.add(derive_root_text_id([actor, sequence, index]))
         elif tag in (32, 33, 34, 35):
-            if judge_texts and bytes(payload[0]) not in created_texts:
+            tid = bytes(payload[0])
+            if tid not in created_texts:
                 raise _structural(
                     f"operations[{index}] names a text that no earlier operation of this change created (ADR-0022 decision 2.3)"
                 )
+            spec = created_text_specs.get(tid)
+            if spec is not None and tag == 34:
+                _check_owned_text_mark_policy(spec, payload[3], f"operations[{index}]")
+            elif spec is not None and tag == 35:
+                _check_owned_text_inline_policy(spec, payload[3], f"operations[{index}]")
         elif tag == 80:
             created_comments.add(derive_comment_id([actor, sequence, index]))
         elif tag in (81, 82):
@@ -851,28 +889,58 @@ def check_change_apply(value: Any) -> None:
                     "InvalidRange",
                     f"operations[{index}] names a comment that no earlier operation 80 of this change created",
                 )
-        if tag == 131:
+        elif tag == 128:
+            action = payload[1]
+            if action[0] in (0, 1, 4) and action[1][0] == 0:
+                saw_scope_root_placement = True
+        elif tag == 131:
             for definition in payload[0]:
-                visible.add(_DOMAINS.sha256("component-definition-hash", encode(definition)))
+                admitted = admit_definition(definition, f"operations[{index}].definition")
+                visible[admitted["hash"]] = admitted
+        elif tag == 132:
+            if saw_scope_policy or saw_scope_root_placement:
+                raise _structural(
+                    f"operations[{index}] scope-policy-set violates genesis rule SP2 (ADR-0027)"
+                )
+            saw_scope_policy = True
         elif tag == 129:
             key = payload[0]
             pinned = bytes(key[2])
-            entry = official.get(pinned)
-            if pinned not in visible or (
-                entry is not None and (entry["type_id"], entry["version"]) != (key[0], key[1])
-            ):
+            entry = visible.get(pinned)
+            if entry is None or (entry["type_id"], entry["version"]) != (key[0], key[1]):
                 raise _kernel("UnsupportedComponentVersion", f"operations[{index}] pins a definition that is not in the causal past")
-            if entry is not None and (entry["type_id"], entry["version"]) == (key[0], key[1]):
-                created[derive_component_id([actor, sequence, index])] = entry
-                for name, spec in _map_items(entry["fields"], "definition fields"):
-                    if _schema_get(spec, "kind") == "owned_resource":
-                        created_texts.add(derive_owned_text_id([actor, sequence, index], name))
-            else:
-                judge_texts = False
+            created[derive_component_id([actor, sequence, index])] = entry
+            for name, spec in _map_items(entry["fields"], "definition fields"):
+                if _schema_get(spec, "kind") == "owned_resource":
+                    tid = derive_owned_text_id([actor, sequence, index], name)
+                    created_texts.add(tid)
+                    created_text_specs[tid] = spec
         elif tag == 130:
             entry = created.get(bytes(payload[0]))
             if entry is not None:
                 _check_field_write(entry, payload, f"operations[{index}]")
+
+
+def _check_owned_text_mark_policy(spec: Any, mark_key: str, what: str) -> None:
+    """ADR-0027 Tier 1: owned-resource text_policy (plain or rich allowed_marks) on op 34."""
+
+    policy = _schema_get(spec, "text_policy")
+    if policy == "plain":
+        raise _structural(f"{what} applies a mark to a plain owned text")
+    allowed = _schema_get(spec, "allowed_marks")
+    if allowed is not None and mark_key not in allowed:
+        raise _structural(f"{what} mark {mark_key!r} is outside allowed_marks")
+
+
+def _check_owned_text_inline_policy(spec: Any, inline_kind: str, what: str) -> None:
+    """ADR-0027 Tier 1: owned-resource text_policy (plain or rich allowed_inlines) on op 35."""
+
+    policy = _schema_get(spec, "text_policy")
+    if policy == "plain":
+        raise _structural(f"{what} inserts an inline atom into a plain owned text")
+    allowed = _schema_get(spec, "allowed_inlines")
+    if allowed is not None and inline_kind not in allowed:
+        raise _structural(f"{what} inline {inline_kind!r} is outside allowed_inlines")
 
 
 def _check_field_write(entry: Dict[str, Any], payload: List[Any], what: str) -> None:
@@ -987,9 +1055,11 @@ def check_patch_list(value: Any) -> List[str]:
 
 # Tag 14 is the transaction tag, so the root text command (RT1) took tag 15, and the inline command
 # (ADR-0024 decision 1) took tag 16. The comment reply and status commands (ADR-0024 decision 5)
-# took tags 17 and 18.
-HOST_STEP_TAGS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18)
+# took tags 17 and 18. The scope policy command (ADR-0027) took tag 19.
+HOST_STEP_TAGS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19)
 HOST_TRANSACTION_TAG = 14
+HOST_CONDITIONAL_TRANSACTION_TAG = 20
+MAX_HOST_PRECONDITIONS = 64
 HOST_COMMAND_NAMES = {
     1: "insert-text",
     2: "delete-text",
@@ -1009,6 +1079,8 @@ HOST_COMMAND_NAMES = {
     16: "insert-inline",
     17: "append-comment",
     18: "set-comment-status",
+    19: "set-scope-policy",
+    20: "conditional-transaction",
 }
 CREATED_KINDS = (0, 1, 2, 3)
 
@@ -1026,15 +1098,15 @@ def _check_host_placement(tag: int, body: List[Any], what: str) -> None:
 
 
 def check_host_step(value: Any, what: str = "host-command") -> int:
-    """One step command: [tag, payload] with tag 1 to 13 or 15 to 18. Returns the tag.
+    """One step command: [tag, payload] with tag 1 to 13 or 15 to 19. Returns the tag.
 
-    The payloads of create-component, set-field, and append-registry-definitions are the payloads
-    of operations 129, 130, and 131, so they are checked by the operation rules.
+    The payloads of create-component, set-field, append-registry-definitions, and set-scope-policy
+    match operations 129, 130, 131, and 132, so they are checked by the operation rules.
     """
 
     items = expect_array(value, 2, what)
     tag = items[0]
-    if type(tag) is int and tag == HOST_TRANSACTION_TAG:
+    if type(tag) is int and tag in (HOST_TRANSACTION_TAG, HOST_CONDITIONAL_TRANSACTION_TAG):
         raise schema(f"{what}: a host transaction does not nest")
     if type(tag) is not int or tag not in HOST_STEP_TAGS:
         raise schema(f"{what} has unknown host command tag {tag!r}")
@@ -1106,14 +1178,84 @@ def check_host_step(value: Any, what: str = "host-command") -> int:
         id16(body[0], f"{what}.comment-id")
         if type(body[1]) is not int or body[1] not in (0, 1):
             raise schema(f"{what}.status must be 0 or 1")
+    elif tag == 19:
+        # host-set-scope-policy = [19, [scope-policy-v1]] (ADR-0027, operation 132).
+        body = expect_array(payload, 1, what)
+        check_scope_policy(body[0], f"{what}.scope-policy")
+        admit_scope_policy(body[0], f"{what}.scope-policy")
     else:
         body = expect_array(payload, 1, what)
         id16(body[0], f"{what}.component-id")
     return tag
 
 
+def check_host_precondition(value: Any, what: str = "host-precondition") -> int:
+    """Validate one host-precondition (tags 0..=7, ADR-0029 Item 4). Returns its tag."""
+
+    items = expect_min_array(value, 2, what)
+    tag = items[0]
+    if type(tag) is not int:
+        raise schema(f"{what}.tag must be an integer")
+    if tag == 0:
+        expect_array(value, 2, what)
+        heads = expect_array(items[1], None, f"{what}.heads")
+        for index, head in enumerate(heads):
+            id32(head, f"{what}.heads[{index}]")
+        if any(earlier >= later for earlier, later in zip(heads, heads[1:])):
+            raise schema(f"{what}.heads must be strictly ascending and unique")
+        return tag
+    if tag == 1:
+        expect_array(value, 2, what)
+        id32(items[1], f"{what}.state-hash")
+        return tag
+    if tag == 2:
+        expect_array(value, 3, what)
+        id16(items[1], f"{what}.text-id")
+        expect_text(items[2], f"{what}.expected")
+        return tag
+    if tag == 3:
+        expect_array(value, 3, what)
+        id16(items[1], f"{what}.text-id")
+        id32(items[2], f"{what}.expected-sha256")
+        return tag
+    if tag == 4:
+        expect_array(value, 3, what)
+        id16(items[1], f"{what}.component-id")
+        if type(items[2]) is not int or items[2] not in (0, 1, 2):
+            raise schema(f"{what}.expected must be 0, 1, or 2")
+        return tag
+    if tag == 5:
+        expect_array(value, 5, what)
+        id16(items[1], f"{what}.component-id")
+        _check_operation_field_name(items[2], f"{what}.field")
+        if items[3] is not None:
+            expect_text(items[3], f"{what}.key")
+        check_mark_value(items[4], f"{what}.expected")
+        return tag
+    if tag == 6:
+        expect_array(value, 3, what)
+        check_placement_target(items[1], f"{what}.target")
+        if items[1][0] == 1 and items[1][2] == "":
+            raise semantic("InvalidRange", f"{what}.target slot must not be empty")
+        children = expect_array(items[2], None, f"{what}.expected")
+        for index, child in enumerate(children):
+            id16(child, f"{what}.expected[{index}]")
+        return tag
+    if tag == 7:
+        expect_array(value, 6, what)
+        id16(items[1], f"{what}.component-id")
+        expect_bool(items[2], f"{what}.include-texts")
+        expect_bool(items[3], f"{what}.include-comments")
+        if items[4] is not None:
+            depth = expect_uint(items[4], f"{what}.max-depth")
+            check_range(depth, 0, U64_MAX, f"{what}.max-depth")
+        id32(items[5], f"{what}.expected-subtree-sha256")
+        return tag
+    raise schema(f"{what} has unknown precondition tag {tag!r}")
+
+
 def check_host_command(value: Any) -> int:
-    """host-command = host-step-command / host-transaction. Returns the tag (1 to 18)."""
+    """host-command = host-step-command / host-transaction / host-conditional-transaction."""
 
     items = expect_array(value, 2, "host-command")
     tag = items[0]
@@ -1121,6 +1263,19 @@ def check_host_command(value: Any) -> int:
         members = expect_min_array(items[1], 1, "host-transaction")
         for index, member in enumerate(members):
             check_host_step(member, f"host-transaction[{index}]")
+        return tag
+    if type(tag) is int and tag == HOST_CONDITIONAL_TRANSACTION_TAG:
+        body = expect_array(items[1], 2, "host-conditional-transaction")
+        preconditions = expect_min_array(body[0], 1, "host-conditional-transaction.preconditions")
+        if len(preconditions) > MAX_HOST_PRECONDITIONS:
+            raise schema(
+                f"host-conditional-transaction holds at most {MAX_HOST_PRECONDITIONS} preconditions"
+            )
+        for index, precondition in enumerate(preconditions):
+            check_host_precondition(precondition, f"host-conditional-transaction.preconditions[{index}]")
+        members = expect_min_array(body[1], 1, "host-conditional-transaction.commands")
+        for index, member in enumerate(members):
+            check_host_step(member, f"host-conditional-transaction.commands[{index}]")
         return tag
     return check_host_step(value)
 
@@ -1269,7 +1424,9 @@ def _check_profile_set(value: Any, what: str, minimum: int) -> List[str]:
 
 def _check_frame_payload(tag: int, payload: Any) -> None:
     if tag == 1:
-        items = expect_array(payload, 7, "client-hello.payload")
+        items = expect_array(payload, None, "client-hello.payload")
+        if len(items) not in (7, 8):
+            raise schema(f"client-hello.payload must have 7 or 8 elements, found {len(items)}")
         expect_uint(items[0], "client-hello.max-frame-bytes")
         expect_bool(items[1], "client-hello.presence")
         _check_version_set(items[2], "client-hello.change-body-versions")
@@ -1277,9 +1434,21 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
         _check_version_set(items[4], "client-hello.snapshot-blob-versions")
         id32(items[5], "client-hello.official-registry-sha256")
         _check_profile_set(items[6], "client-hello.state-profiles", 1)
+        if len(items) == 8:
+            options = items[7]
+            if not isinstance(options, CborMap):
+                raise schema("client-hello.options must be a map")
+            for key, item in options.items:
+                if type(key) is not int or key != 0:
+                    raise schema(f"client-hello.options has unknown key {key!r}")
+                device_id = expect_text(item, "client-hello.options.device-id")
+                if not (1 <= len(device_id.encode("utf-8")) <= 128):
+                    raise schema("client-hello.options.device-id must be 1..128 bytes")
         return
     if tag == 2:
-        items = expect_array(payload, 8, "server-hello.payload")
+        items = expect_array(payload, None, "server-hello.payload")
+        if len(items) not in (8, 9):
+            raise schema(f"server-hello.payload must have 8 or 9 elements, found {len(items)}")
         expect_uint(items[0], "server-hello.max-frame-bytes")
         expect_bool(items[1], "server-hello.presence")
         check_uint16(items[2], "server-hello.change-body-version")
@@ -1288,6 +1457,8 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
         id32(items[5], "server-hello.kernel-state-hash")
         id32(items[6], "server-hello.official-registry-sha256")
         _check_profile_set(items[7], "server-hello.state-profiles", 1)
+        if len(items) == 9:
+            id16(items[8], "server-hello.assigned-actor-id")
         return
     if tag == 3:
         items = expect_array(payload, 3, "version-summary.payload")
@@ -1320,9 +1491,25 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
         id32(items[2], "catch-up-batch.kernel-state-hash")
         return
     if tag == 5:
-        items = expect_array(payload, None, "change-batch.payload")
-        for index, item in enumerate(items):
-            expect_bytes(item, f"change-batch.payload[{index}]")
+        if isinstance(payload, CborMap):
+            changes = None
+            for key, item in payload.items:
+                if type(key) is not int or key not in (0, 1):
+                    raise schema(f"change-batch.payload map has unknown key {key!r}")
+                if key == 0:
+                    changes = expect_array(item, None, "change-batch.changes")
+                    for index, change in enumerate(changes):
+                        expect_bytes(change, f"change-batch.changes[{index}]")
+                else:
+                    op_id = expect_text(item, "change-batch.client-operation-id")
+                    if not (1 <= len(op_id.encode("utf-8")) <= 128):
+                        raise schema("change-batch.client-operation-id must be 1..128 bytes")
+            if changes is None:
+                raise schema("change-batch.payload map missing key 0 (changes)")
+        else:
+            items = expect_array(payload, None, "change-batch.payload")
+            for index, item in enumerate(items):
+                expect_bytes(item, f"change-batch.payload[{index}]")
         return
     if tag == 6:
         items = expect_array(payload, 4, "snapshot-start.payload")
@@ -1392,9 +1579,25 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
         expect_literal(payload, None, f"frame {FRAME_TAGS[tag]} payload")
         return
     if tag == 14:
-        items = expect_array(payload, 2, "client-open.payload")
+        items = expect_array(payload, None, "client-open.payload")
+        if len(items) not in (2, 3):
+            raise schema(f"client-open.payload must have 2 or 3 elements, found {len(items)}")
         expect_uint(items[0], "client-open.max-frame-bytes")
         expect_bool(items[1], "client-open.presence")
+        if len(items) == 3:
+            options = items[2]
+            if not isinstance(options, CborMap):
+                raise schema("client-open.options must be a map")
+            for key, item in options.items:
+                if type(key) is not int or key not in (0, 1):
+                    raise schema(f"client-open.options has unknown key {key!r}")
+                if key == 0:
+                    device_id = expect_text(item, "client-open.options.device-id")
+                    if not (1 <= len(device_id.encode("utf-8")) <= 128):
+                        raise schema("client-open.options.device-id must be 1..128 bytes")
+                else:
+                    if type(item) is not int or item not in (0, 1):
+                        raise schema("client-open.options.actor-mode must be 0 or 1")
         return
     if tag == 15:
         items = expect_array(payload, 4, "server-open.payload")
@@ -1417,8 +1620,12 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
             if items[3] is not None:
                 expect_text(items[3], "command-request.undo-group")
             return
-        if kind in (1, 2, 3):
+        if kind in (1, 2, 3, 5):
             expect_array(payload, 1, "command-request.payload")
+            return
+        if kind == 6:
+            expect_array(payload, 2, "command-request.undo-to-mark")
+            expect_uint(items[1], "command-request.mark-id")
             return
         raise schema(f"command-request has unknown kind {kind!r}")
     if tag == 17:
@@ -1440,14 +1647,28 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
             expect_array(payload, 2, "read-request.query")
             expect_bytes(items[1], "read-request.query-bytes")
             return
-        if kind == 1:
-            expect_array(payload, 1, "read-request.registry-keys")
+        if kind in (1, 2):
+            expect_array(payload, 1, "read-request.payload")
+            return
+        if kind == 3:
+            expect_array(payload, 3, "read-request.as-of-read")
+            id16(items[1], "read-request.checkpoint-id")
+            expect_bytes(items[2], "read-request.query-bytes")
             return
         raise schema(f"read-request has unknown kind {kind!r}")
     if tag == 19:
-        items = expect_array(payload, 2, "read-response.payload")
+        items = expect_array(payload, None, "read-response.payload")
+        if len(items) not in (2, 5):
+            raise schema(f"read-response.payload must have 2 or 5 elements, found {len(items)}")
         id32(items[0], "read-response.kernel-state-hash")
         expect_bytes(items[1], "read-response.view-bytes")
+        if len(items) == 5:
+            if items[2] is not None:
+                expect_uint(items[2], "read-response.ingest-cursor")
+            if items[3] is not None:
+                id16(items[3], "read-response.log-id")
+            if items[4] is not None:
+                expect_uint(items[4], "read-response.global-feed-cursor")
         return
     if tag == 20:
         items = expect_array(payload, 3, "patch-push.payload")
@@ -1458,15 +1679,30 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
         expect_bytes(items[2], "patch-push.patches")
         return
     if tag == 21:
-        items = expect_array(payload, 2, "seal-request.payload")
+        items = expect_array(payload, None, "seal-request.payload")
+        if len(items) not in (2, 3):
+            raise schema(f"seal-request.payload must have 2 or 3 elements, found {len(items)}")
         id16(items[0], "seal-request.successor-document-id")
         id16(items[1], "seal-request.successor-scope-id")
+        if len(items) == 3:
+            options = items[2]
+            if not isinstance(options, CborMap):
+                raise schema("seal-request.options must be a map")
+            for key, item in options.items:
+                if type(key) is not int or key not in (0, 1):
+                    raise schema(f"seal-request.options has unknown key {key!r}")
+                if key == 0:
+                    id32(item, "seal-request.options.expected-state-hash")
+                else:
+                    expect_uint(item, "seal-request.options.expected-cursor")
         return
     if tag == 22:
         expect_literal(payload, None, "frame lineage-request payload")
         return
     if tag == 23:
-        items = expect_array(payload, 2, "scope-lineage.payload")
+        items = expect_array(payload, None, "scope-lineage.payload")
+        if len(items) not in (2, 3):
+            raise schema(f"scope-lineage.payload must have 2 or 3 elements, found {len(items)}")
         for link_index, link_label in ((0, "predecessor"), (1, "seal")):
             link = items[link_index]
             if link is None:
@@ -1480,6 +1716,8 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
                 id32(head, f"scope-lineage.{link_label}.heads[{head_index}]")
             if any(earlier >= later for earlier, later in zip(heads, heads[1:])):
                 raise schema(f"scope-lineage.{link_label}.heads must be strictly ascending and unique")
+        if len(items) == 3 and items[2] is not None:
+            expect_bytes(items[2], "scope-lineage.successor-id-map")
         return
     if tag == 24:
         items = expect_min_array(payload, 1, "plan-reapply-request.payload")
@@ -1495,7 +1733,359 @@ def _check_frame_payload(tag: int, payload: Any) -> None:
         items = expect_array(payload, 1, "plan-reapply-response.payload")
         expect_bytes(items[0], "plan-reapply-response.plan-bytes")
         return
+    if tag == 26:
+        items = expect_array(payload, None, "conditional-change-batch.payload")
+        if len(items) not in (2, 3):
+            raise schema(
+                f"conditional-change-batch.payload must have 2 or 3 elements, found {len(items)}"
+            )
+        changes = expect_min_array(items[0], 1, "conditional-change-batch.changes")
+        for position, change in enumerate(changes):
+            expect_bytes(change, f"conditional-change-batch.changes[{position}]")
+        preconditions = expect_min_array(items[1], 1, "conditional-change-batch.preconditions")
+        if len(preconditions) > MAX_HOST_PRECONDITIONS:
+            raise schema(
+                f"conditional-change-batch holds at most {MAX_HOST_PRECONDITIONS} preconditions"
+            )
+        for position, precondition in enumerate(preconditions):
+            check_host_precondition(precondition, f"conditional-change-batch.preconditions[{position}]")
+        if len(items) == 3:
+            op_id = expect_text(items[2], "conditional-change-batch.client-operation-id")
+            if not (1 <= len(op_id.encode("utf-8")) <= 128):
+                raise schema("conditional-change-batch.client-operation-id must be 1..128 bytes")
+        return
+    if tag == 27:
+        items = expect_array(payload, None, "feed-subscribe.payload")
+        if len(items) not in (3, 4):
+            raise schema(f"feed-subscribe.payload must have 3 or 4 elements, found {len(items)}")
+        if items[0] is not None:
+            expect_uint(items[0], "feed-subscribe.after-cursor")
+        if type(items[1]) is not int or items[1] not in (0, 1):
+            raise schema("feed-subscribe.mode must be 0 or 1")
+        max_batch = expect_uint(items[2], "feed-subscribe.max-batch-changes")
+        if not (1 <= max_batch <= 1024):
+            raise schema("feed-subscribe.max-batch-changes must be 1..1024")
+        if len(items) == 4 and items[3] is not None:
+            id16(items[3], "feed-subscribe.expected-log-id")
+        return
+    if tag == 28:
+        items = expect_array(payload, None, "feed-batch.payload")
+        if len(items) not in (4, 5):
+            raise schema(f"feed-batch.payload must have 4 or 5 elements, found {len(items)}")
+        entries = expect_array(items[0], None, "feed-batch.entries")
+        for position, entry in enumerate(entries):
+            _check_feed_entry(entry, f"feed-batch.entries[{position}]")
+        expect_uint(items[1], "feed-batch.next-cursor")
+        expect_bool(items[2], "feed-batch.caught-up")
+        id32(items[3], "feed-batch.kernel-state-hash")
+        if len(items) == 5 and items[4] is not None:
+            id16(items[4], "feed-batch.log-id")
+        return
+    if tag == 29:
+        items = expect_array(payload, None, "feed-cursor-expired.payload")
+        if len(items) not in (3, 4):
+            raise schema(
+                f"feed-cursor-expired.payload must have 3 or 4 elements, found {len(items)}"
+            )
+        expect_uint(items[0], "feed-cursor-expired.pruned-through-cursor")
+        expect_uint(items[1], "feed-cursor-expired.latest-cursor")
+        id32(items[2], "feed-cursor-expired.kernel-state-hash")
+        if len(items) == 4 and items[3] is not None:
+            id16(items[3], "feed-cursor-expired.log-id")
+        return
+    if tag == 30:
+        expect_literal(payload, None, "frame feed-unsubscribe payload")
+        return
+    if tag == 31:
+        items = expect_array(payload, None, "read-stream-start.payload")
+        if len(items) not in (3, 6):
+            raise schema(
+                f"read-stream-start.payload must have 3 or 6 elements, found {len(items)}"
+            )
+        id32(items[0], "read-stream-start.kernel-state-hash")
+        total_bytes = expect_uint(items[1], "read-stream-start.total-bytes")
+        if total_bytes < 1 or total_bytes > U64_MAX:
+            raise schema("read-stream-start.total-bytes must be at least 1")
+        id32(items[2], "read-stream-start.view-sha256")
+        if len(items) == 6:
+            if items[3] is not None:
+                expect_uint(items[3], "read-stream-start.ingest-cursor")
+            if items[4] is not None:
+                id16(items[4], "read-stream-start.log-id")
+            if items[5] is not None:
+                expect_uint(items[5], "read-stream-start.global-feed-cursor")
+        return
+    if tag == 32:
+        items = expect_array(payload, 3, "read-stream-chunk.payload")
+        expect_uint(items[0], "read-stream-chunk.offset")
+        data = expect_bytes(items[1], "read-stream-chunk.data")
+        if not (1 <= len(data) <= 16_777_216):
+            raise schema("read-stream-chunk.data must be 1..16777216 bytes")
+        expect_bool(items[2], "read-stream-chunk.done")
+        return
+    if tag == 33:
+        items = expect_array(payload, 5, "bulk-command-start.payload")
+        expect_uint(items[0], "bulk-command-start.upload-id")
+        total_bytes = expect_uint(items[1], "bulk-command-start.total-bytes")
+        if total_bytes < 1 or total_bytes > U64_MAX:
+            raise schema("bulk-command-start.total-bytes must be at least 1")
+        id32(items[2], "bulk-command-start.sha256")
+        expect_bool(items[3], "bulk-command-start.undoable")
+        if items[4] is not None:
+            expect_text(items[4], "bulk-command-start.undo-group")
+        return
+    if tag == 34:
+        items = expect_array(payload, 4, "bulk-command-chunk.payload")
+        expect_uint(items[0], "bulk-command-chunk.upload-id")
+        expect_uint(items[1], "bulk-command-chunk.offset")
+        data = expect_bytes(items[2], "bulk-command-chunk.data")
+        if not (1 <= len(data) <= 16_777_216):
+            raise schema("bulk-command-chunk.data must be 1..16777216 bytes")
+        expect_bool(items[3], "bulk-command-chunk.done")
+        return
+    if tag == 35:
+        items = expect_array(payload, 1, "bulk-command-commit.payload")
+        expect_uint(items[0], "bulk-command-commit.upload-id")
+        return
+    if tag == 36:
+        items = expect_array(payload, None, "change-group-start.payload")
+        if len(items) not in (3, 4, 5):
+            raise schema(
+                f"change-group-start.payload must have 3, 4, or 5 elements, found {len(items)}"
+            )
+        id16(items[0], "change-group-start.group-id")
+        total_changes = expect_uint(items[1], "change-group-start.total-changes")
+        if total_changes < 1 or total_changes > U64_MAX:
+            raise schema("change-group-start.total-changes must be at least 1")
+        total_bytes = expect_uint(items[2], "change-group-start.total-bytes")
+        if total_bytes < 1 or total_bytes > U64_MAX:
+            raise schema("change-group-start.total-bytes must be at least 1")
+        if len(items) >= 4 and items[3] is not None:
+            preconditions = expect_min_array(items[3], 1, "change-group-start.preconditions")
+            if len(preconditions) > MAX_HOST_PRECONDITIONS:
+                raise schema(
+                    f"change-group-start holds at most {MAX_HOST_PRECONDITIONS} preconditions"
+                )
+            for position, precondition in enumerate(preconditions):
+                check_host_precondition(
+                    precondition, f"change-group-start.preconditions[{position}]"
+                )
+        if len(items) == 5:
+            op_id = expect_text(items[4], "change-group-start.client-operation-id")
+            if not (1 <= len(op_id.encode("utf-8")) <= 128):
+                raise schema("change-group-start.client-operation-id must be 1..128 bytes")
+        return
+    if tag == 37:
+        items = expect_array(payload, 4, "change-group-chunk.payload")
+        id16(items[0], "change-group-chunk.group-id")
+        expect_uint(items[1], "change-group-chunk.index")
+        changes = expect_min_array(items[2], 1, "change-group-chunk.changes")
+        for position, change in enumerate(changes):
+            expect_bytes(change, f"change-group-chunk.changes[{position}]")
+        expect_bool(items[3], "change-group-chunk.done")
+        return
+    if tag == 38:
+        items = expect_array(payload, 1, "change-group-commit.payload")
+        id16(items[0], "change-group-commit.group-id")
+        return
+    if tag == 39:
+        items = expect_min_array(payload, 1, "checkpoint-request.payload")
+        kind = items[0]
+        if type(kind) is not int:
+            raise schema("checkpoint-request.kind must be an integer")
+        if kind == 0:
+            expect_array(payload, 2, "checkpoint-request.create")
+            expect_text(items[1], "checkpoint-request.label")
+            return
+        if kind == 1:
+            expect_array(payload, 1, "checkpoint-request.list")
+            return
+        if kind == 2:
+            expect_array(payload, 2, "checkpoint-request.delete")
+            id16(items[1], "checkpoint-request.checkpoint-id")
+            return
+        raise schema(f"checkpoint-request has unknown kind {kind!r}")
+    if tag == 40:
+        items = expect_min_array(payload, 1, "checkpoint-response.payload")
+        kind = items[0]
+        if type(kind) is not int:
+            raise schema("checkpoint-response.kind must be an integer")
+        if kind == 0:
+            expect_array(payload, 2, "checkpoint-response.created")
+            _check_checkpoint_metadata(items[1], "checkpoint-response.metadata")
+            return
+        if kind == 1:
+            expect_array(payload, 2, "checkpoint-response.list")
+            entries = expect_array(items[1], None, "checkpoint-response.entries")
+            for position, entry in enumerate(entries):
+                _check_checkpoint_metadata(entry, f"checkpoint-response.entries[{position}]")
+            return
+        if kind == 2:
+            expect_array(payload, 3, "checkpoint-response.deleted")
+            id16(items[1], "checkpoint-response.checkpoint-id")
+            expect_bool(items[2], "checkpoint-response.deleted")
+            return
+        raise schema(f"checkpoint-response has unknown kind {kind!r}")
+    if tag == 41:
+        items = expect_array(payload, None, "seal-from-checkpoint-request.payload")
+        if len(items) not in (3, 4):
+            raise schema(
+                f"seal-from-checkpoint-request.payload must have 3 or 4 elements, found {len(items)}"
+            )
+        id16(items[0], "seal-from-checkpoint-request.checkpoint-id")
+        id16(items[1], "seal-from-checkpoint-request.successor-document-id")
+        id16(items[2], "seal-from-checkpoint-request.successor-scope-id")
+        if len(items) == 4:
+            options = items[3]
+            if not isinstance(options, CborMap):
+                raise schema("seal-from-checkpoint-request.options must be a map")
+            for key, item in options.items:
+                if type(key) is not int or key not in (0, 1, 2):
+                    raise schema(f"seal-from-checkpoint-request.options has unknown key {key!r}")
+                if key == 0:
+                    id32(item, "seal-from-checkpoint-request.options.expected-state-hash")
+                elif key == 1:
+                    expect_uint(item, "seal-from-checkpoint-request.options.expected-cursor")
+                else:
+                    id16(item, "seal-from-checkpoint-request.options.source-scope-id")
+        return
+    if tag == 42:
+        items = expect_array(payload, 8, "undo-mark-response.payload")
+        expect_uint(items[0], "undo-mark-response.mark-id")
+        expect_uint(items[1], "undo-mark-response.undo-depth")
+        expect_uint(items[2], "undo-mark-response.redo-depth")
+        change_ids = expect_array(items[3], None, "undo-mark-response.change-ids")
+        for position, change_id in enumerate(change_ids):
+            id32(change_id, f"undo-mark-response.change-ids[{position}]")
+        id32(items[4], "undo-mark-response.kernel-state-hash")
+        expect_bytes(items[5], "undo-mark-response.patches")
+        expect_bool(items[6], "undo-mark-response.can-undo")
+        expect_bool(items[7], "undo-mark-response.can-redo")
+        return
+    if tag == 43:
+        expect_literal(payload, None, "frame successor-id-map-request payload")
+        return
+    if tag == 44:
+        items = expect_array(payload, 4, "successor-id-map-response.payload")
+        id32(items[0], "successor-id-map-response.sealed-state-hash")
+        id16(items[1], "successor-id-map-response.successor-document-id")
+        id16(items[2], "successor-id-map-response.successor-scope-id")
+        expect_bytes(items[3], "successor-id-map-response.map-bytes")
+        return
+    if tag == 45:
+        items = expect_array(payload, 5, "multi-feed-subscribe.payload")
+        if items[0] is not None:
+            expect_uint(items[0], "multi-feed-subscribe.after-cursor")
+        if type(items[1]) is not int or items[1] not in (0, 1):
+            raise schema("multi-feed-subscribe.mode must be 0 or 1")
+        max_batch = expect_uint(items[2], "multi-feed-subscribe.max-batch-events")
+        if not (1 <= max_batch <= 1024):
+            raise schema("multi-feed-subscribe.max-batch-events must be 1..1024")
+        if items[3] is not None:
+            id16(items[3], "multi-feed-subscribe.expected-log-id")
+        if items[4] is not None:
+            docs = expect_array(items[4], None, "multi-feed-subscribe.document-filter")
+            for position, doc in enumerate(docs):
+                id16(doc, f"multi-feed-subscribe.document-filter[{position}]")
+        return
+    if tag == 46:
+        items = expect_array(payload, 4, "multi-feed-batch.payload")
+        events = expect_array(items[0], None, "multi-feed-batch.events")
+        for position, event in enumerate(events):
+            _check_multi_feed_event(event, f"multi-feed-batch.events[{position}]")
+        expect_uint(items[1], "multi-feed-batch.next-cursor")
+        expect_bool(items[2], "multi-feed-batch.caught-up")
+        id16(items[3], "multi-feed-batch.log-id")
+        return
+    if tag == 47:
+        items = expect_array(payload, 3, "multi-feed-cursor-expired.payload")
+        expect_uint(items[0], "multi-feed-cursor-expired.pruned-through-cursor")
+        expect_uint(items[1], "multi-feed-cursor-expired.latest-cursor")
+        id16(items[2], "multi-feed-cursor-expired.log-id")
+        return
+    if tag == 48:
+        expect_literal(payload, None, "frame multi-feed-unsubscribe payload")
+        return
     raise schema(f"frame has unhandled tag {tag}")
+
+
+def _check_change_attribution(value: Any, what: str) -> None:
+    items = expect_array(value, 3, what)
+    for idx, label in ((0, "principal-id"), (1, "origin"), (2, "acting-for")):
+        if items[idx] is not None:
+            expect_text(items[idx], f"{what}.{label}")
+
+
+def _check_multi_feed_event(value: Any, what: str) -> None:
+    items = expect_min_array(value, 1, what)
+    kind = items[0]
+    if type(kind) is not int:
+        raise schema(f"{what}.kind must be an integer")
+    if kind == 0:
+        expect_array(value, 11, f"{what}.change")
+        expect_uint(items[1], f"{what}.global-cursor")
+        id16(items[2], f"{what}.document-id")
+        id16(items[3], f"{what}.scope-id")
+        expect_uint(items[4], f"{what}.ingest-cursor")
+        id32(items[5], f"{what}.change-id")
+        id16(items[6], f"{what}.actor-id")
+        check_actor_sequence(items[7], f"{what}.actor-sequence")
+        id16(items[8], f"{what}.transaction-id")
+        if items[9] is not None:
+            expect_bytes(items[9], f"{what}.canonical-bytes")
+        if items[10] is not None:
+            _check_change_attribution(items[10], f"{what}.attribution")
+        return
+    if kind == 1:
+        expect_array(value, 9, f"{what}.scope-sealed")
+        expect_uint(items[1], f"{what}.global-cursor")
+        id16(items[2], f"{what}.document-id")
+        id16(items[3], f"{what}.scope-id")
+        expect_uint(items[4], f"{what}.sealed-ingest-cursor")
+        id16(items[5], f"{what}.successor-document-id")
+        id16(items[6], f"{what}.successor-scope-id")
+        if items[7] is not None:
+            id32(items[7], f"{what}.sealed-state-hash")
+        expect_bool(items[8], f"{what}.is-checkpoint-restore")
+        return
+    if kind == 2:
+        expect_array(value, 5, f"{what}.scope-purged")
+        expect_uint(items[1], f"{what}.global-cursor")
+        id16(items[2], f"{what}.document-id")
+        id16(items[3], f"{what}.scope-id")
+        if type(items[4]) is not int or items[4] not in (0, 1):
+            raise schema(f"{what}.purge-mode must be 0 or 1")
+        return
+    raise schema(f"{what} has unknown kind {kind!r}")
+
+
+def _check_feed_entry(value: Any, what: str) -> None:
+    items = expect_array(value, None, what)
+    if len(items) not in (6, 7):
+        raise schema(f"{what} must have 6 or 7 elements, found {len(items)}")
+    expect_uint(items[0], f"{what}.ingest-cursor")
+    id32(items[1], f"{what}.change-id")
+    id16(items[2], f"{what}.actor-id")
+    check_actor_sequence(items[3], f"{what}.actor-sequence")
+    id16(items[4], f"{what}.transaction-id")
+    if items[5] is not None:
+        expect_bytes(items[5], f"{what}.canonical-bytes")
+    if len(items) == 7 and items[6] is not None:
+        _check_change_attribution(items[6], f"{what}.attribution")
+
+
+def _check_checkpoint_metadata(value: Any, what: str) -> None:
+    # checkpoint-metadata = [checkpoint-id, snapshot-generation: uint, kernel-state-hash,
+    #   ingest-cursor: uint, label: tstr, created-by: (tstr / null), created-at-unix-secs: uint]
+    items = expect_array(value, 7, what)
+    id16(items[0], f"{what}.checkpoint-id")
+    expect_uint(items[1], f"{what}.snapshot-generation")
+    id32(items[2], f"{what}.kernel-state-hash")
+    expect_uint(items[3], f"{what}.ingest-cursor")
+    expect_text(items[4], f"{what}.label")
+    if items[5] is not None:
+        expect_text(items[5], f"{what}.created-by")
+    expect_uint(items[6], f"{what}.created-at-unix-secs")
 
 
 def check_frame(value: Any, supported_versions: Sequence[int] = (FRAME_VERSION,)) -> int:
@@ -1574,6 +2164,7 @@ CANONICAL_STATE_KEYS = (
     "scope_id",
     "texts",
 )
+CANONICAL_STATE_OPTIONAL_KEYS = ("scope_policy",)
 SNAPSHOT_KEYS = ("actor_clock", "canonical_state", "canonical_state_epoch", "snapshot_format_version")
 
 
@@ -1620,6 +2211,10 @@ MAX_SLOTS = 32
 SLOT_FAMILY_PREFIX = "cell"
 MAX_COMMANDS = 64
 MAX_CAPABILITIES = 64
+MAX_SLOT_ALLOWED = 64
+MAX_SCOPE_POLICY_ITEMS = 64
+MAX_SCOPE_ROOT_MAX = 65_536
+PROTECTED_ACTIONS = ("create", "attach", "move", "detach", "tombstone", "restore", "set_field")
 MAX_TYPE_ID_BYTES = 128
 MAX_FIELD_NAME_BYTES = 64
 MAX_VALUE_BOUND = 65_536
@@ -1690,6 +2285,7 @@ def official_state() -> Dict[str, Any]:
                 "version": definition.get("schema_version"),
                 "profile": definition.get("state_profile"),
                 "fields": definition.get("fields"),
+                "capabilities": list(definition.get("capabilities")),
             }
         _OFFICIAL_STATE = {
             "hashes": sorted(by_hash),
@@ -1725,6 +2321,16 @@ def _check_type_id(value: str, what: str) -> str:
         raise _definition_error(f"{what} is not ASCII") from None
     if not 1 <= len(encoded) <= MAX_TYPE_ID_BYTES or TYPE_ID_PATTERN.fullmatch(value) is None:
         raise _definition_error(f"{what} is outside the type identifier grammar")
+    return value
+
+
+def _check_capability_id(value: str, what: str) -> str:
+    """Capability identifier grammar (ADR-0028 + Decision D5): valid type_id grammar, and any
+    `core.*` capability must belong to the closed official `core.*` capability set declared in O."""
+
+    _check_type_id(value, what)
+    if value.startswith("core.") and value not in _official.OFFICIAL_CORE_CAPABILITIES:
+        raise _definition_error(f"{what} uses an undeclared core.* capability identifier: {value!r}")
     return value
 
 
@@ -1855,6 +2461,28 @@ def check_key_schema(value: Any, what: str) -> None:
     _check_bound(fields.get("max_bytes"), f"{what}.max_bytes", MAX_KEY_BOUND)
 
 
+def _expect_map_with_optional(
+    value: Any, required: Sequence[str], optional: Sequence[str], what: str
+) -> CborMap:
+    """Closed map with required keys and optional keys; rejects non-text or unknown keys."""
+
+    if not isinstance(value, CborMap):
+        raise schema(f"{what} must be a map")
+    names: List[str] = []
+    for key in value.keys():
+        if not isinstance(key, str):
+            raise schema(f"{what} has a non-text key")
+        names.append(key)
+    req_set = set(required)
+    opt_set = set(optional)
+    present_set = set(names)
+    if not req_set.issubset(present_set) or not present_set.issubset(req_set | opt_set):
+        raise schema(
+            f"{what} must have keys {sorted(req_set)} and optional {sorted(opt_set)}, found {sorted(present_set)}"
+        )
+    return value
+
+
 def _check_component_field(value: Any, what: str) -> None:
     """component-field shape (CDDL): kinds, state classes, and policies."""
 
@@ -1862,20 +2490,38 @@ def _check_component_field(value: Any, what: str) -> None:
         raise schema(f"{what} must be a map")
     kind = value.get("kind")
     if kind == "owned_resource":
-        expect_map(value, ("kind", "primitive", "required", "state_class", "text_policy"), what)
+        _expect_map_with_optional(
+            value,
+            ("kind", "primitive", "required", "state_class", "text_policy"),
+            ("allowed_marks", "allowed_inlines"),
+            what,
+        )
         expect_literal(value.get("state_class"), "replicated", f"{what}.state_class")
         expect_literal(value.get("primitive"), "RText", f"{what}.primitive")
         expect_bool(value.get("required"), f"{what}.required")
         if value.get("text_policy") not in ("rich", "plain"):
             raise schema(f"{what}.text_policy must be rich or plain")
+        if value.find("allowed_marks") is not None:
+            for index, mark_key in enumerate(expect_array(value.get("allowed_marks"), None, f"{what}.allowed_marks")):
+                expect_text(mark_key, f"{what}.allowed_marks[{index}]")
+        if value.find("allowed_inlines") is not None:
+            for index, inline_kind in enumerate(expect_array(value.get("allowed_inlines"), None, f"{what}.allowed_inlines")):
+                expect_text(inline_kind, f"{what}.allowed_inlines[{index}]")
         return
     if kind == "profile_state":
-        expect_map(value, ("immutable", "kind", "required", "state_class", "value_schema"), what)
+        _expect_map_with_optional(
+            value,
+            ("immutable", "kind", "required", "state_class", "value_schema"),
+            ("unique_among_siblings",),
+            what,
+        )
         expect_literal(value.get("state_class"), "replicated", f"{what}.state_class")
         expect_bool(value.get("required"), f"{what}.required")
         expect_bool(value.get("immutable"), f"{what}.immutable")
         if not isinstance(value.get("value_schema"), CborMap):
             raise schema(f"{what}.value_schema must be a map")
+        if value.find("unique_among_siblings") is not None:
+            expect_bool(value.get("unique_among_siblings"), f"{what}.unique_among_siblings")
         return
     if kind == "profile_map":
         expect_map(value, ("key_schema", "kind", "required", "state_class", "value_schema"), what)
@@ -1938,18 +2584,25 @@ def _check_component_definition_shape(value: Any, what: str) -> None:
         raise schema(f"{what}.slots must be a map")
     for key, slot in slot_map.items:
         expect_text(key, f"{what}.slots key")
-        # ADR-0023 decision 2: a slot may carry the optional key slot_family.
-        has_family = isinstance(slot, CborMap) and slot.find("slot_family") is not None
-        family_keys = ("slot_family",) if has_family else ()
-        slot_fields = expect_map(slot, ("allowed_definitions", "max", "min") + family_keys, f"{what}.slots.{key}")
-        allowed = expect_min_array(slot_fields.get("allowed_definitions"), 1, f"{what}.slots.{key}.allowed")
+        # ADR-0023 decision 2 (slot_family) and ADR-0028 (allowed_capabilities; relaxed allowed_definitions).
+        slot_fields = _expect_map_with_optional(
+            slot,
+            ("allowed_definitions", "max", "min"),
+            ("allowed_capabilities", "slot_family"),
+            f"{what}.slots.{key}",
+        )
+        allowed = expect_array(slot_fields.get("allowed_definitions"), None, f"{what}.slots.{key}.allowed")
         for index, definition in enumerate(allowed):
             _check_definition_key(definition, f"{what}.slots.{key}.allowed[{index}]")
+        if slot_fields.find("allowed_capabilities") is not None:
+            caps = expect_array(slot_fields.get("allowed_capabilities"), None, f"{what}.slots.{key}.allowed_capabilities")
+            for index, cap in enumerate(caps):
+                expect_text(cap, f"{what}.slots.{key}.allowed_capabilities[{index}]")
         expect_uint(slot_fields.get("min"), f"{what}.slots.{key}.min")
         maximum = slot_fields.get("max")
         if maximum is not None:
             expect_uint(maximum, f"{what}.slots.{key}.max")
-        if has_family:
+        if slot_fields.find("slot_family") is not None:
             rule = expect_map(slot_fields.get("slot_family"), ("key_definition", "key_slot", "prefix"), f"{what}.slots.{key}.slot_family")
             expect_text(rule.get("prefix"), f"{what}.slots.{key}.slot_family.prefix")
             expect_text(rule.get("key_slot"), f"{what}.slots.{key}.slot_family.key_slot")
@@ -1972,7 +2625,30 @@ def _check_component_definition_shape(value: Any, what: str) -> None:
 def _check_field_semantics(field: CborMap, name: str, what: str) -> None:
     _check_field_name(name, f"{what} name")
     kind = field.get("kind")
-    if kind == "profile_state":
+    if kind == "owned_resource":
+        policy = field.get("text_policy")
+        has_marks = field.find("allowed_marks") is not None
+        has_inlines = field.find("allowed_inlines") is not None
+        if policy == "plain" and (has_marks or has_inlines):
+            raise _definition_error(f"{what} with text_policy 'plain' must not declare allowed_marks or allowed_inlines")
+        if has_marks:
+            marks = field.get("allowed_marks")
+            if len(marks) > len(ACTIVE_MARK_KEYS) or len(set(marks)) != len(marks):
+                raise _definition_error(f"{what}.allowed_marks must contain unique active mark keys")
+            for mark_key in marks:
+                if mark_key not in ACTIVE_MARK_KEYS:
+                    raise _definition_error(f"{what}.allowed_marks contains unknown or disallowed key {mark_key!r}")
+        if has_inlines:
+            inlines = field.get("allowed_inlines")
+            if len(inlines) > len(INLINE_KINDS) or len(set(inlines)) != len(inlines):
+                raise _definition_error(f"{what}.allowed_inlines must contain unique inline kind ids")
+            for inline_kind in inlines:
+                if inline_kind not in INLINE_KINDS:
+                    raise _definition_error(f"{what}.allowed_inlines contains unknown inline kind {inline_kind!r}")
+    elif kind == "profile_state":
+        if field.find("unique_among_siblings") is not None and field.get("unique_among_siblings") is True:
+            if not (field.get("required") is True and field.get("immutable") is True):
+                raise _definition_error(f"{what}.unique_among_siblings requires required=true and immutable=true")
         check_value_schema(field.get("value_schema"), f"{what}.value_schema")
     elif kind == "profile_map":
         check_key_schema(field.get("key_schema"), f"{what}.key_schema")
@@ -2013,8 +2689,23 @@ def admit_definition(value: Any, what: str) -> Dict[str, Any]:
         # A slot name is a plain slot identifier, so no static slot carries the family separator
         # (ADR-0023 rule F1).
         _check_slot_identifier(name, f"{what}.slots name")
-        for index, target in enumerate(slot.get("allowed_definitions")):
+        allowed_defs = slot.get("allowed_definitions")
+        if len(allowed_defs) > MAX_SLOT_ALLOWED:
+            raise _definition_error(f"{what}.slots.{name}.allowed_definitions exceeds {MAX_SLOT_ALLOWED}")
+        for index, target in enumerate(allowed_defs):
             _check_definition_key_semantics(target, f"{what}.slots.{name}.allowed[{index}]")
+        allowed_caps: List[str] = []
+        if slot.find("allowed_capabilities") is not None:
+            raw_caps = slot.get("allowed_capabilities")
+            if len(raw_caps) == 0 or len(raw_caps) > MAX_SLOT_ALLOWED:
+                raise _definition_error(f"{what}.slots.{name}.allowed_capabilities must have 1..{MAX_SLOT_ALLOWED} entries")
+            if len(set(raw_caps)) != len(raw_caps):
+                raise _definition_error(f"{what}.slots.{name}.allowed_capabilities must be unique")
+            for index, cap in enumerate(raw_caps):
+                _check_capability_id(cap, f"{what}.slots.{name}.allowed_capabilities[{index}]")
+            allowed_caps = list(raw_caps)
+        if len(allowed_defs) == 0 and len(allowed_caps) == 0:
+            raise _definition_error(f"{what}.slots.{name} requires at least one allowed_definition or allowed_capability")
         family: Optional[Dict[str, Any]] = None
         if slot.find("slot_family") is not None:
             rule = slot.get("slot_family")
@@ -2038,7 +2729,8 @@ def admit_definition(value: Any, what: str) -> Dict[str, Any]:
                 "key_definition": (key_definition.get("type_id"), key_definition.get("schema_version")),
             }
         parsed_slots[name] = {
-            "allowed": [(item.get("type_id"), item.get("schema_version")) for item in slot.get("allowed_definitions")],
+            "allowed": [(item.get("type_id"), item.get("schema_version")) for item in allowed_defs],
+            "allowed_capabilities": allowed_caps,
             "min": slot.get("min"),
             "max": slot.get("max"),
             "family": family,
@@ -2052,7 +2744,7 @@ def admit_definition(value: Any, what: str) -> Dict[str, Any]:
     if len(capabilities) > MAX_CAPABILITIES:
         raise semantic("LimitExceeded", f"{what} has more than {MAX_CAPABILITIES} capabilities")
     for index, capability in enumerate(capabilities):
-        _check_type_id(capability, f"{what}.capabilities[{index}]")
+        _check_capability_id(capability, f"{what}.capabilities[{index}]")
     digest = _DOMAINS.sha256("component-definition-hash", encoded)
     if type_id.startswith("core.") and digest not in official_state()["by_hash"]:
         raise _definition_error(f"{what} is a core. type identifier whose hash is not in O")
@@ -2064,6 +2756,7 @@ def admit_definition(value: Any, what: str) -> Dict[str, Any]:
         "profile": profile,
         "fields": fields,
         "slots": parsed_slots,
+        "capabilities": list(capabilities),
         "root_placeable": root_placeable,
     }
 
@@ -2087,6 +2780,7 @@ def _official_entries() -> List[Dict[str, Any]]:
                     "profile": admitted["profile"],
                     "fields": admitted["fields"],
                     "slots": admitted["slots"],
+                    "capabilities": admitted["capabilities"],
                     "root_placeable": admitted["root_placeable"],
                     "introduced_by": [],
                 }
@@ -2161,6 +2855,7 @@ def admit_registry(value: Any, clock_keys: set) -> Dict[str, Any]:
                 "profile": admitted["profile"],
                 "fields": admitted["fields"],
                 "slots": admitted["slots"],
+                "capabilities": admitted["capabilities"],
                 "root_placeable": admitted["root_placeable"],
                 "introduced_by": [op_key(member) for member in members],
             }
@@ -2474,7 +3169,7 @@ def _unpack_placement_diagnostics(diag_parts: List[Any]) -> List[Any]:
             comp_id = bytes(diag_entries_bytes[offset : offset + 16])
             reason = diag_entries_bytes[offset + 16]
             offset += 17
-            if reason not in (0, 1, 2, 3, 4):
+            if reason not in (0, 1, 2, 3, 4, 5):
                 raise _kernel("InvalidComponentPlacement", f"unknown placement conflict reason {reason}")
             unpacked_diagnostics.append([[diag_actors[actor_idx], actor_seq, op_index], comp_id, [reason]])
         if offset != len(diag_entries_bytes):
@@ -2943,27 +3638,60 @@ def _check_snapshot_text(value: Any, index: int) -> Tuple[bytes, List[Any], Dict
             raise _structural("snapshot text inline entry names no run of the text")
 
     validated = _validate_snapshot_text_records(raw_runs, packed["raw_deletions"], marks_raw, what)
-    formatting = any(mark_key_class(mark[1]) != "suggestion" for mark in marks_raw)
+    mark_keys = {str(mark[1]) for mark in marks_raw}
+    inline_kinds_present = {str(entry[1]) for entry in inlines_raw}
+    # ADR-0027 §2.3: TextPolicy::Plain rejects ALL marks (including suggestion keys while deferred)
+    # and all inline atoms uniformly across command lowering, materialization, and snapshot admission.
     return text_id, operation_ids, {
-        "formatting": formatting,
+        "formatting": bool(marks_raw),
         "inlines": bool(inline_keys),
+        "mark_keys": mark_keys,
+        "inline_kinds": inline_kinds_present,
         "canonical": validated["runs_and_dels_canonical"] and marks_canonical,
     }
 
 
-def admit_text_policies(components: List[Dict[str, Any]], text_content_by_id: Dict[bytes, Dict[str, bool]]) -> None:
+def admit_text_policies(components: List[Dict[str, Any]], text_content_by_id: Dict[bytes, Dict[str, Any]]) -> None:
     """The text policy of an owned text (ADR-0022 decision 4; ADR-0024 decision 1 rule I4 and decision 3
-    rule M3): a text whose owning field is plain holds no formatting mark and no inline atom. The
-    insert and delete suggestion marks are review metadata and stay admissible. The violation is
-    InvalidSnapshot with the invariant text_ownership."""
+    rule M3; ADR-0027 §2): a text whose owning field is plain holds no mark and no inline atom; a rich
+    field with allowed_marks or allowed_inlines holds only marks/inlines in its declared subsets.
+    The violation is InvalidSnapshot with the invariant text_ownership."""
 
     for envelope in components:
+        field_map = dict(_map_items(envelope["fields"], "definition fields"))
         for name, text in envelope["owned"].items():
-            spec = dict(_map_items(envelope["fields"], "definition fields")).get(name)
+            spec = field_map.get(name)
             content = text_content_by_id.get(bytes(text))
-            if spec is not None and content is not None and _schema_get(spec, "text_policy") == "plain":
-                if content["formatting"] or content["inlines"]:
-                    raise _invalid("text_ownership", "a plain text holds a formatting mark or an inline atom")
+            if spec is None or content is None:
+                continue
+            policy = _schema_get(spec, "text_policy")
+            if policy == "plain":
+                if (
+                    content.get("formatting")
+                    or content.get("mark_keys")
+                    or content.get("inlines")
+                    or content.get("inline_kinds")
+                ):
+                    raise _invalid("text_ownership", "a plain text holds a mark or an inline atom")
+            elif policy == "rich":
+                allowed_marks = _schema_get(spec, "allowed_marks")
+                if allowed_marks is not None:
+                    allowed_mark_set = set(allowed_marks)
+                    present_marks = content.get("mark_keys")
+                    if present_marks is not None:
+                        if not present_marks <= allowed_mark_set:
+                            raise _invalid("text_ownership", f"owned text {name} holds a mark outside allowed_marks")
+                    elif not allowed_mark_set and content.get("formatting"):
+                        raise _invalid("text_ownership", f"owned text {name} holds a mark when allowed_marks is empty")
+                allowed_inlines = _schema_get(spec, "allowed_inlines")
+                if allowed_inlines is not None:
+                    allowed_inline_set = set(allowed_inlines)
+                    present_inlines = content.get("inline_kinds")
+                    if present_inlines is not None:
+                        if not present_inlines <= allowed_inline_set:
+                            raise _invalid("text_ownership", f"owned text {name} holds an inline outside allowed_inlines")
+                    elif not allowed_inline_set and content.get("inlines"):
+                        raise _invalid("text_ownership", f"owned text {name} holds an inline when allowed_inlines is empty")
 
 
 def _admit_actor_clock_entries(raw_streams: List[Any]) -> Dict[str, Any]:
@@ -3308,11 +4036,15 @@ def admit_snapshot(
         nested = decode(nested_bytes, snapshot_limits())
     except CborError as error:
         raise Reject("semantic", "Codec", f"nested canonical_state: {error.kind}") from None
-    state = expect_map(nested, CANONICAL_STATE_KEYS, "canonical-state")
+    state = _expect_map_with_optional(nested, CANONICAL_STATE_KEYS, CANONICAL_STATE_OPTIONAL_KEYS, "canonical-state")
     expect_literal(state.get("canonical_state_epoch"), CANONICAL_STATE_EPOCH, "canonical_state_epoch")
     if state.get("canonical_state_epoch") != wrapper_epoch:
         raise _structural("snapshot wrapper and nested canonical-state epochs differ")
     registry = admit_registry(state.get("component_registry"), clock_keys)
+    scope_policy_admitted: Optional[Dict[str, Any]] = None
+    if state.find("scope_policy") is not None:
+        scope_policy_admitted = admit_scope_policy_state(state.get("scope_policy"), clock_keys)
+    effective_scope_policy = None if scope_policy_admitted is None else scope_policy_admitted["effective"]
     scope = expect_bytes(state.get("scope_id"), "scope_id")
     id16(state.get("scope_id"), "scope_id")
     components: List[Dict[str, Any]] = []
@@ -3454,8 +4186,9 @@ def admit_snapshot(
             raise _kernel("InvalidComponentPlacement", "placement operation is not covered by the actor clock")
     # The placement reduction: the oracle's own naive batch reducer recomputes (states, diagnostics)
     # from the log and the actor clock, and the claimed ones must equal them (ADR-0022 decision 8,
-    # rules O1 and the table of 8.2, RM4.6 P2). It runs where the reference encodes the kernel state.
-    admit_placement_reduction(placement, components, registry, entries)
+    # rules O1 and the table of 8.2, RM4.6 P2; ADR-0027; ADR-0028). It runs where the reference
+    # encodes the kernel state.
+    admit_placement_reduction(placement, components, registry, entries, effective_scope_policy=effective_scope_policy)
     if any(seq == 0 for (_, seq), _, _ in entries):
         raise _invalid("actor_clock", "actor sequence must start at 1")
     # The creator of every root text is part of the accepted history that the actor clock records
@@ -3487,7 +4220,24 @@ def admit_snapshot(
         if created_by.get(entry[1]) != op_key(entry[0]):
             operation_ids.append(entry[0])
     operation_ids.extend(comment_operations)
+    if scope_policy_admitted is not None:
+        operation_ids.extend(scope_policy_admitted["operation_ids"])
     _admit_operation_identities(operation_ids, clock_keys)
+    # ADR-0027 SP4 causal invariants for scope_policy: all entries are pairwise concurrent, and
+    # no ScopeRoot placement in component_placement.log causally precedes any scope_policy entry.
+    if scope_policy_admitted is not None:
+        sp_keys = [op_key(item[0]) for item in scope_policy_admitted["entries"]]
+        for position, left in enumerate(sp_keys):
+            for right in sp_keys[position + 1 :]:
+                if left[0] == right[0] or happens_before(left, right) or happens_before(right, left):
+                    raise _structural("scope_policy entries must be pairwise concurrent (ADR-0027 SP4)")
+        for pl_entry in placement["log"]:
+            pl_action = pl_entry[2]
+            if pl_action[0] in (0, 1, 4) and pl_action[1][0] == 0:
+                pl_key = op_key(pl_entry[0])
+                for sp_key in sp_keys:
+                    if happens_before(pl_key, sp_key):
+                        raise _structural("a ScopeRoot placement causally precedes a scope_policy entry (ADR-0027 SP4)")
     # The actor clock is admitted: the registers are checked against it (rule R1), as the reference
     # does after the wrapper validation, so a malformed clock reports the wrapper class.
     for envelope in components:
@@ -3553,6 +4303,7 @@ def admit_snapshot(
         "actor_max": actor_max,
         "entries": entries,
         "quarantined": quarantined,
+        "scope_policy": scope_policy_admitted,
     }
 
 
@@ -3906,6 +4657,7 @@ def admit_placement_reduction(
     components: Sequence[Dict[str, Any]],
     registry: Dict[str, Any],
     clock_entries: List[Tuple[Tuple[bytes, int], bytes, List[bytes]]],
+    effective_scope_policy: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Recomputes (states, diagnostics) of the placement log with the independent naive batch reducer
     and requires the claimed ones to equal them (InvalidComponentPlacement otherwise)."""
@@ -3920,10 +4672,32 @@ def admit_placement_reduction(
     world: Dict[bytes, Dict[str, Any]] = {}
     for component in components:
         entry = registry["by_hash"][component["definition_hash"]]
+        unique_fields: Dict[str, bytes] = {}
+        immutable_fields: Dict[str, bytes] = {}
+        immutable_field_names: set = set()
+        durable_map = dict(_map_items(component["durable"], "durable-state"))
+        for fname, fspec in _map_items(entry["fields"], "definition fields"):
+            if _schema_get(fspec, "kind") == "profile_state":
+                is_imm = _schema_get(fspec, "immutable") is True
+                is_uniq = _schema_get(fspec, "unique_among_siblings") is True
+                if is_imm:
+                    immutable_field_names.add(fname)
+                if (is_imm or is_uniq) and fname in durable_map:
+                    reg = durable_map[fname]
+                    if reg and reg[0][1][0] == 1:
+                        val_bytes = encode(reg[0][1][1])
+                        if is_imm:
+                            immutable_fields[fname] = val_bytes
+                        if is_uniq:
+                            unique_fields[fname] = val_bytes
         world[component["component_id"]] = {
             "created_by": op_key(component["created_by"]),
             "key": (component["type_id"], component["version"]),
             "slots": entry["slots"],
+            "capabilities": set(entry.get("capabilities", ())),
+            "unique_fields": unique_fields,
+            "immutable_fields": immutable_fields,
+            "immutable_field_names": immutable_field_names,
             "root_placeable": entry["root_placeable"],
         }
     entries = [(op_key(item[0]), bytes(item[1]), _action_tuple(item[2])) for item in log]
@@ -3938,7 +4712,9 @@ def admit_placement_reduction(
         for identity in named:
             if identity in world and not happens_before(world[identity]["created_by"], operation):
                 raise _kernel("InvalidComponentPlacement", "a placement entry does not follow the creation of a component it names")
-    states, diagnostics = _reducer.reduce_log(entries, world, happens_before)
+    states, diagnostics = _reducer.reduce_log(
+        entries, world, happens_before, effective_scope_policy=effective_scope_policy
+    )
     claimed_states = {bytes(item[0]): _lifecycle_tuple(item[1]) for item in placement["states"]}
     if claimed_states != states:
         raise _kernel("InvalidComponentPlacement", "the claimed lifecycle states differ from the replay of the placement log")
@@ -4187,8 +4963,10 @@ def snapshot_happens_before(
 # ---------------------------------------------------------------------------
 # successor-reapply-plan v1 (ADR-0026, RM10)
 
+# ADR-0027 §5: reapply-step intentionally excludes host-set-scope-policy (tag 19) because
+# successor genesis seeding carries the predecessor's effective scope_policy forward directly.
 SUCCESSOR_REAPPLY_PLAN_VERSION = int(_CONTRACT["supporting_profiles"]["successor-reapply-plan"]["version"])
-REAPPLY_STEP_TAGS = HOST_STEP_TAGS
+REAPPLY_STEP_TAGS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18)
 REAPPLY_SKIP_REASONS = (0, 1, 2, 3, 4, 5)
 
 
@@ -4701,8 +5479,21 @@ def check_effective_registry_view(value: Any) -> None:
             _check_field_semantics(field, fname, f"{what}.definition.fields.{fname}")
         for sname, slot in definition.get("slots").items:
             _check_field_name(sname, f"{what}.definition.slots name")
-            for a_idx, target in enumerate(slot.get("allowed_definitions")):
+            allowed_defs = slot.get("allowed_definitions")
+            for a_idx, target in enumerate(allowed_defs):
                 _check_definition_key_semantics(target, f"{what}.definition.slots.{sname}.allowed[{a_idx}]")
+            allowed_caps = slot.get("allowed_capabilities") if slot.find("allowed_capabilities") is not None else []
+            if slot.find("allowed_capabilities") is not None:
+                if len(allowed_caps) == 0 or len(allowed_caps) > MAX_SLOT_ALLOWED or len(set(allowed_caps)) != len(allowed_caps):
+                    raise _structural(f"{what}.definition.slots.{sname}.allowed_capabilities must be 1..{MAX_SLOT_ALLOWED} unique capability ids")
+                for c_idx, cap in enumerate(allowed_caps):
+                    _check_type_id(cap, f"{what}.definition.slots.{sname}.allowed_capabilities[{c_idx}]")
+                    if cap.startswith("core.") and cap not in _official.OFFICIAL_CORE_CAPABILITIES:
+                        raise _structural(
+                            f"{what}.definition.slots.{sname}.allowed_capabilities[{c_idx}] uses an undeclared core.* capability identifier: {cap!r}"
+                        )
+            if len(allowed_defs) == 0 and len(allowed_caps) == 0:
+                raise _structural(f"{what}.definition.slots.{sname} requires at least one allowed_definition or allowed_capability")
             if slot.find("slot_family") is not None:
                 rule = slot.get("slot_family")
                 if rule.get("prefix") != SLOT_FAMILY_PREFIX:
@@ -4711,6 +5502,330 @@ def check_effective_registry_view(value: Any) -> None:
                 _check_definition_key_semantics(rule.get("key_definition"), f"{what}.definition.slots.{sname}.slot_family.key_definition")
         for c_idx, command in enumerate(definition.get("commands")):
             _check_field_name(command.get("name"), f"{what}.definition.commands[{c_idx}].name")
+        for cap_idx, cap in enumerate(definition.get("capabilities")):
+            _check_type_id(cap, f"{what}.definition.capabilities[{cap_idx}]")
+            if cap.startswith("core.") and cap not in _official.OFFICIAL_CORE_CAPABILITIES:
+                raise _structural(
+                    f"{what}.definition.capabilities[{cap_idx}] uses an undeclared core.* capability identifier: {cap!r}"
+                )
         recomputed = _DOMAINS.sha256("component-definition-hash", encode(definition))
         if recomputed != digest:
             raise _structural(f"{what} definition-hash does not match recomputed SHA-256")
+
+
+# ---------------------------------------------------------------------------
+# Document scope policy (ADR-0027, operation 132, canonical-state.scope_policy, read query 9)
+
+
+def _check_policy_type_id(value: str, what: str) -> str:
+    try:
+        encoded = value.encode("ascii", "strict")
+    except UnicodeEncodeError:
+        raise _structural(f"{what} is not ASCII") from None
+    if not 1 <= len(encoded) <= MAX_TYPE_ID_BYTES or TYPE_ID_PATTERN.fullmatch(value) is None:
+        raise _structural(f"{what} is outside the type identifier grammar")
+    return value
+
+
+def _check_policy_field_name(value: str, what: str) -> str:
+    if _SLOT_IDENTIFIER.fullmatch(value) is None:
+        raise _structural(f"{what} {value!r} is outside the field-name identifier grammar")
+    return value
+
+
+def check_scope_policy(value: Any, what: str = "scope-policy-v1") -> None:
+    """Validate the CDDL shape of scope-policy-v1 (schemas/wire-protocol.cddl)."""
+
+    policy = _expect_map_with_optional(
+        value, (), ("scope_root", "protected_definitions", "text_policy_overrides"), what
+    )
+    if policy.find("scope_root") is not None:
+        sr = _expect_map_with_optional(
+            policy.get("scope_root"),
+            ("allowed_definitions",),
+            ("allowed_capabilities", "max", "leading"),
+            f"{what}.scope_root",
+        )
+        for idx, item in enumerate(expect_array(sr.get("allowed_definitions"), None, f"{what}.scope_root.allowed_definitions")):
+            _check_definition_key(item, f"{what}.scope_root.allowed_definitions[{idx}]")
+        if sr.find("allowed_capabilities") is not None:
+            caps = expect_min_array(sr.get("allowed_capabilities"), 1, f"{what}.scope_root.allowed_capabilities")
+            for idx, cap in enumerate(caps):
+                cap_text = expect_text(cap, f"{what}.scope_root.allowed_capabilities[{idx}]")
+                if not 1 <= len(cap_text.encode("utf-8", "strict")) <= MAX_TYPE_ID_BYTES:
+                    raise schema(f"{what}.scope_root.allowed_capabilities[{idx}] must be 1..{MAX_TYPE_ID_BYTES} bytes")
+        if sr.find("max") is not None:
+            sr_max = expect_uint(sr.get("max"), f"{what}.scope_root.max")
+            check_range(sr_max, 0, U64_MAX, f"{what}.scope_root.max")
+        if sr.find("leading") is not None:
+            ld = expect_map(sr.get("leading"), ("entries", "max"), f"{what}.scope_root.leading")
+            ld_max = expect_uint(ld.get("max"), f"{what}.scope_root.leading.max")
+            if ld_max < 1:
+                raise schema(f"{what}.scope_root.leading.max must be > 0")
+            check_range(ld_max, 1, U64_MAX, f"{what}.scope_root.leading.max")
+            ld_entries = expect_min_array(ld.get("entries"), 1, f"{what}.scope_root.leading.entries")
+            for idx, entry in enumerate(ld_entries):
+                ent_what = f"{what}.scope_root.leading.entries[{idx}]"
+                ent_map = _expect_map_with_optional(entry, ("definition",), ("field_equals", "empty_texts"), ent_what)
+                _check_definition_key(ent_map.get("definition"), f"{ent_what}.definition")
+                if ent_map.find("field_equals") is not None:
+                    _check_operation_name_map(ent_map.get("field_equals"), f"{ent_what}.field_equals", check_canonical_value)
+                if ent_map.find("empty_texts") is not None:
+                    et = expect_min_array(ent_map.get("empty_texts"), 1, f"{ent_what}.empty_texts")
+                    for f_idx, fname in enumerate(et):
+                        _check_operation_field_name(fname, f"{ent_what}.empty_texts[{f_idx}]")
+    if policy.find("protected_definitions") is not None:
+        rules = expect_min_array(policy.get("protected_definitions"), 1, f"{what}.protected_definitions")
+        for idx, rule in enumerate(rules):
+            r_what = f"{what}.protected_definitions[{idx}]"
+            r_map = _expect_map_with_optional(rule, ("definition", "protected_actions"), ("protected_fields",), r_what)
+            _check_definition_key(r_map.get("definition"), f"{r_what}.definition")
+            actions = expect_array(r_map.get("protected_actions"), None, f"{r_what}.protected_actions")
+            for a_idx, action in enumerate(actions):
+                act_str = expect_text(action, f"{r_what}.protected_actions[{a_idx}]")
+                if act_str not in PROTECTED_ACTIONS:
+                    raise schema(f"{r_what}.protected_actions[{a_idx}] is not a protected-action: {act_str!r}")
+            if r_map.find("protected_fields") is not None:
+                pfields = expect_min_array(r_map.get("protected_fields"), 1, f"{r_what}.protected_fields")
+                for f_idx, fname in enumerate(pfields):
+                    _check_operation_field_name(fname, f"{r_what}.protected_fields[{f_idx}]")
+    if policy.find("text_policy_overrides") is not None:
+        overrides = expect_min_array(policy.get("text_policy_overrides"), 1, f"{what}.text_policy_overrides")
+        for idx, override in enumerate(overrides):
+            o_what = f"{what}.text_policy_overrides[{idx}]"
+            o_map = _expect_map_with_optional(
+                override, ("definition", "field"), ("allowed_marks", "allowed_inlines"), o_what
+            )
+            _check_definition_key(o_map.get("definition"), f"{o_what}.definition")
+            _check_operation_field_name(o_map.get("field"), f"{o_what}.field")
+            if o_map.find("allowed_marks") is not None:
+                marks = expect_array(o_map.get("allowed_marks"), None, f"{o_what}.allowed_marks")
+                for m_idx, mk in enumerate(marks):
+                    mk_str = expect_text(mk, f"{o_what}.allowed_marks[{m_idx}]")
+                    if mk_str not in ACTIVE_MARK_KEYS:
+                        raise schema(f"{o_what}.allowed_marks[{m_idx}] is not a mark-catalog-key: {mk_str!r}")
+            if o_map.find("allowed_inlines") is not None:
+                inlines = expect_array(o_map.get("allowed_inlines"), None, f"{o_what}.allowed_inlines")
+                for i_idx, ik in enumerate(inlines):
+                    ik_str = expect_text(ik, f"{o_what}.allowed_inlines[{i_idx}]")
+                    if ik_str not in INLINE_KINDS:
+                        raise schema(f"{o_what}.allowed_inlines[{i_idx}] is not an inline-kind-id: {ik_str!r}")
+
+
+def admit_scope_policy(value: CborMap, what: str = "scope-policy-v1") -> Dict[str, Any]:
+    """Validate ADR-0027 SP1 semantic/canonical rules on a shape-checked scope-policy-v1 map
+    and return its parsed representation for placement reduction and inspection."""
+
+    has_sr = value.find("scope_root") is not None
+    has_pd = value.find("protected_definitions") is not None
+    has_to = value.find("text_policy_overrides") is not None
+    if not (has_sr or has_pd or has_to):
+        raise _structural(f"{what} must declare at least one of scope_root, protected_definitions, or text_policy_overrides")
+
+    parsed_scope_root: Optional[Dict[str, Any]] = None
+    if has_sr:
+        sr = value.get("scope_root")
+        raw_defs = sr.get("allowed_definitions")
+        if len(raw_defs) > MAX_SCOPE_POLICY_ITEMS:
+            raise _structural(f"{what}.scope_root.allowed_definitions exceeds {MAX_SCOPE_POLICY_ITEMS}")
+        def_keys: List[Tuple[str, int]] = []
+        for idx, item in enumerate(raw_defs):
+            tid = _check_policy_type_id(item.get("type_id"), f"{what}.scope_root.allowed_definitions[{idx}].type_id")
+            ver = int(item.get("schema_version"))
+            def_keys.append((tid, ver))
+        if any(left >= right for left, right in zip(def_keys, def_keys[1:])):
+            raise _structural(f"{what}.scope_root.allowed_definitions must be strictly ascending and unique")
+
+        cap_list: List[str] = []
+        if sr.find("allowed_capabilities") is not None:
+            raw_caps = sr.get("allowed_capabilities")
+            if not 1 <= len(raw_caps) <= MAX_SCOPE_POLICY_ITEMS:
+                raise _structural(f"{what}.scope_root.allowed_capabilities must have 1..{MAX_SCOPE_POLICY_ITEMS} entries")
+            for idx, cap in enumerate(raw_caps):
+                cap_list.append(_check_policy_type_id(cap, f"{what}.scope_root.allowed_capabilities[{idx}]"))
+            if any(left >= right for left, right in zip(cap_list, cap_list[1:])):
+                raise _structural(f"{what}.scope_root.allowed_capabilities must be strictly ascending and unique")
+
+        sr_max: Optional[int] = None
+        if sr.find("max") is not None:
+            sr_max = int(sr.get("max"))
+            if not 0 <= sr_max <= MAX_SCOPE_ROOT_MAX:
+                raise _structural(f"{what}.scope_root.max {sr_max} outside 0..{MAX_SCOPE_ROOT_MAX}")
+
+        parsed_leading: Optional[Dict[str, Any]] = None
+        if sr.find("leading") is not None:
+            ld = sr.get("leading")
+            ld_max = int(ld.get("max"))
+            if not 1 <= ld_max <= MAX_SCOPE_ROOT_MAX:
+                raise _structural(f"{what}.scope_root.leading.max {ld_max} outside 1..{MAX_SCOPE_ROOT_MAX}")
+            raw_entries = ld.get("entries")
+            if not 1 <= len(raw_entries) <= MAX_SCOPE_POLICY_ITEMS:
+                raise _structural(f"{what}.scope_root.leading.entries must have 1..{MAX_SCOPE_POLICY_ITEMS} entries")
+            seen_entries: set = set()
+            parsed_entries: List[Dict[str, Any]] = []
+            for idx, ent in enumerate(raw_entries):
+                ent_what = f"{what}.scope_root.leading.entries[{idx}]"
+                ent_bytes = encode(ent)
+                if ent_bytes in seen_entries:
+                    raise _structural(f"{what}.scope_root.leading.entries contains a duplicate entry")
+                seen_entries.add(ent_bytes)
+                dk = ent.get("definition")
+                ent_def = (_check_policy_type_id(dk.get("type_id"), f"{ent_what}.definition.type_id"), int(dk.get("schema_version")))
+                field_equals: Dict[str, bytes] = {}
+                if ent.find("field_equals") is not None:
+                    fe_map = ent.get("field_equals")
+                    if not 1 <= len(fe_map.items) <= MAX_SCOPE_POLICY_ITEMS:
+                        raise _structural(f"{ent_what}.field_equals must have 1..{MAX_SCOPE_POLICY_ITEMS} entries")
+                    for fname, fval in fe_map.items:
+                        _check_policy_field_name(fname, f"{ent_what}.field_equals.{fname}")
+                        field_equals[fname] = encode(fval)
+                empty_texts: List[str] = []
+                if ent.find("empty_texts") is not None:
+                    raw_et = ent.get("empty_texts")
+                    if not 1 <= len(raw_et) <= MAX_SCOPE_POLICY_ITEMS:
+                        raise _structural(f"{ent_what}.empty_texts must have 1..{MAX_SCOPE_POLICY_ITEMS} entries")
+                    for f_idx, fname in enumerate(raw_et):
+                        _check_policy_field_name(fname, f"{ent_what}.empty_texts[{f_idx}]")
+                        if fname in field_equals:
+                            raise _structural(f"{ent_what}.empty_texts[{f_idx}] {fname!r} overlaps field_equals")
+                        empty_texts.append(fname)
+                    if any(left >= right for left, right in zip(empty_texts, empty_texts[1:])):
+                        raise _structural(f"{ent_what}.empty_texts must be strictly ascending and unique")
+                parsed_entries.append({
+                    "definition": ent_def,
+                    "field_equals": field_equals,
+                    "empty_texts": set(empty_texts),
+                })
+            parsed_leading = {"max": ld_max, "entries": parsed_entries}
+
+        parsed_scope_root = {
+            "allowed_definitions": set(def_keys),
+            "allowed_capabilities": set(cap_list),
+            "max": sr_max,
+            "leading": parsed_leading,
+        }
+
+    parsed_protected: List[Dict[str, Any]] = []
+    if has_pd:
+        raw_rules = value.get("protected_definitions")
+        if not 1 <= len(raw_rules) <= MAX_SCOPE_POLICY_ITEMS:
+            raise _structural(f"{what}.protected_definitions must have 1..{MAX_SCOPE_POLICY_ITEMS} entries")
+        rule_defs: List[Tuple[str, int]] = []
+        for idx, rule in enumerate(raw_rules):
+            r_what = f"{what}.protected_definitions[{idx}]"
+            dk = rule.get("definition")
+            r_def = (_check_policy_type_id(dk.get("type_id"), f"{r_what}.definition.type_id"), int(dk.get("schema_version")))
+            rule_defs.append(r_def)
+            acts = list(rule.get("protected_actions"))
+            if any(left >= right for left, right in zip(acts, acts[1:])):
+                raise _structural(f"{r_what}.protected_actions must be strictly ascending and unique")
+            pfields: List[str] = []
+            if rule.find("protected_fields") is not None:
+                raw_pf = rule.get("protected_fields")
+                if not 1 <= len(raw_pf) <= MAX_SCOPE_POLICY_ITEMS:
+                    raise _structural(f"{r_what}.protected_fields must have 1..{MAX_SCOPE_POLICY_ITEMS} entries")
+                for f_idx, fname in enumerate(raw_pf):
+                    pfields.append(_check_policy_field_name(fname, f"{r_what}.protected_fields[{f_idx}]"))
+                if any(left >= right for left, right in zip(pfields, pfields[1:])):
+                    raise _structural(f"{r_what}.protected_fields must be strictly ascending and unique")
+            if not acts and not pfields:
+                raise _structural(f"{r_what} must declare at least one protected action or protected field")
+            parsed_protected.append({
+                "definition": r_def,
+                "protected_actions": set(acts),
+                "protected_fields": set(pfields),
+            })
+        if any(left >= right for left, right in zip(rule_defs, rule_defs[1:])):
+            raise _structural(f"{what}.protected_definitions must be strictly ascending and unique by definition")
+
+    parsed_overrides: List[Dict[str, Any]] = []
+    if has_to:
+        raw_ovs = value.get("text_policy_overrides")
+        if not 1 <= len(raw_ovs) <= MAX_SCOPE_POLICY_ITEMS:
+            raise _structural(f"{what}.text_policy_overrides must have 1..{MAX_SCOPE_POLICY_ITEMS} entries")
+        ov_targets: List[Tuple[str, int, str]] = []
+        for idx, ov in enumerate(raw_ovs):
+            o_what = f"{what}.text_policy_overrides[{idx}]"
+            dk = ov.get("definition")
+            o_tid = _check_policy_type_id(dk.get("type_id"), f"{o_what}.definition.type_id")
+            o_ver = int(dk.get("schema_version"))
+            o_field = _check_policy_field_name(ov.get("field"), f"{o_what}.field")
+            ov_targets.append((o_tid, o_ver, o_field))
+            has_am = ov.find("allowed_marks") is not None
+            has_ai = ov.find("allowed_inlines") is not None
+            if not (has_am or has_ai):
+                raise _structural(f"{o_what} must specify at least one of allowed_marks or allowed_inlines")
+            am_set: Optional[set] = None
+            if has_am:
+                marks = list(ov.get("allowed_marks"))
+                if len(marks) > len(ACTIVE_MARK_KEYS) or any(left >= right for left, right in zip(marks, marks[1:])):
+                    raise _structural(f"{o_what}.allowed_marks must be strictly ascending and unique")
+                am_set = set(marks)
+            ai_set: Optional[set] = None
+            if has_ai:
+                inlines = list(ov.get("allowed_inlines"))
+                if len(inlines) > len(INLINE_KINDS) or any(left >= right for left, right in zip(inlines, inlines[1:])):
+                    raise _structural(f"{o_what}.allowed_inlines must be strictly ascending and unique")
+                ai_set = set(inlines)
+            parsed_overrides.append({
+                "definition": (o_tid, o_ver),
+                "field": o_field,
+                "allowed_marks": am_set,
+                "allowed_inlines": ai_set,
+            })
+        if any(left >= right for left, right in zip(ov_targets, ov_targets[1:])):
+            raise _structural(f"{what}.text_policy_overrides must be strictly ascending and unique by (definition, field)")
+
+    return {
+        "scope_root": parsed_scope_root,
+        "protected_definitions": parsed_protected,
+        "text_policy_overrides": parsed_overrides,
+    }
+
+
+def check_scope_policy_state(value: Any, what: str = "scope_policy") -> List[Tuple[List[Any], CborMap]]:
+    """scope-policy-state = [entries: [+ [operation-id, scope-policy-v1]]] (ADR-0027)."""
+
+    outer = expect_array(value, 1, what)
+    raw_entries = expect_min_array(outer[0], 1, f"{what}.entries")
+    entries: List[Tuple[List[Any], CborMap]] = []
+    for idx, raw_entry in enumerate(raw_entries):
+        pair = expect_array(raw_entry, 2, f"{what}.entries[{idx}]")
+        check_operation_id(pair[0], f"{what}.entries[{idx}].operation-id")
+        check_scope_policy(pair[1], f"{what}.entries[{idx}].policy")
+        entries.append((pair[0], pair[1]))
+    return entries
+
+
+def admit_scope_policy_state(value: Any, clock_keys: set, what: str = "scope_policy") -> Dict[str, Any]:
+    """Admit canonical-state.scope_policy (ADR-0027 SP1, SP3, SP4)."""
+
+    entries = check_scope_policy_state(value, what)
+    keys = [op_key(op_id) for op_id, _ in entries]
+    if any(left >= right for left, right in zip(keys, keys[1:])):
+        raise _structural(f"{what}.entries must be strictly ascending and unique by OperationId")
+    for idx, (op_id, _) in enumerate(entries):
+        if (op_id[0], op_id[1]) not in clock_keys:
+            raise _invalid("operation_identity", f"{what}.entries[{idx}] operation id is not covered by the actor clock")
+    parsed_entries = [
+        (op_id, policy_map, admit_scope_policy(policy_map, f"{what}.entries[{idx}].policy"))
+        for idx, (op_id, policy_map) in enumerate(entries)
+    ]
+    return {
+        "entries": parsed_entries,
+        "effective": parsed_entries[0][2],
+        "operation_ids": [op_id for op_id, _, _ in parsed_entries],
+    }
+
+
+def check_scope_policy_view(value: Any) -> None:
+    """Validate a decoded scope-policy-view = scope-policy-state / null (read-query tag 9)."""
+
+    if value is None:
+        return
+    entries = check_scope_policy_state(value, "scope-policy-view")
+    keys = [op_key(op_id) for op_id, _ in entries]
+    if any(left >= right for left, right in zip(keys, keys[1:])):
+        raise _structural("scope-policy-view entries must be strictly ascending and unique by OperationId")
+    for idx, (_, policy_map) in enumerate(entries):
+        admit_scope_policy(policy_map, f"scope-policy-view.entries[{idx}].policy")

@@ -1,5 +1,5 @@
 /*
- * ArcaNine Native C ABI v1 Header (`native-abi` 1.2)
+ * ArcaNine Native C ABI v1 Header (`native-abi` 1.3)
  *
  * GENERATED FILE - DO NOT EDIT MANUALLY.
  * Regenerate with: python3 tools/generate_native_abi.py
@@ -30,7 +30,7 @@ extern "C" {
  * ========================================================================== */
 
 #define ARCA_ABI_VERSION_MAJOR ((uint16_t)1u)
-#define ARCA_ABI_VERSION_MINOR ((uint16_t)2u)
+#define ARCA_ABI_VERSION_MINOR ((uint16_t)3u)
 
 #define ARCA_PATCH_FORMAT_VERSION_V1 ((uint16_t)1u)
 #define ARCA_TEXT_ANCHOR_VERSION_V1  ((uint16_t)1u)
@@ -80,7 +80,8 @@ typedef uint32_t arca_status_t;
 #define ARCA_CAP_COMPONENT_REGISTRY_ATTESTATION ((uint32_t)(1u << 5))
 #define ARCA_CAP_GENERIC_HOST_COMMANDS          ((uint32_t)(1u << 6))
 #define ARCA_CAP_GENERIC_READS                  ((uint32_t)(1u << 7))
-#define ARCA_CAP_ALL                            ((uint32_t)0x000000E5u)
+#define ARCA_CAP_NATIVE_ABI_V1_3                ((uint32_t)(1u << 8))
+#define ARCA_CAP_ALL                            ((uint32_t)0x000001E5u)
 
 #define ARCA_MARK_BOUNDARY_FIXED     ((uint32_t)0u)
 #define ARCA_MARK_BOUNDARY_EXPANDING ((uint32_t)1u)
@@ -128,6 +129,8 @@ typedef uint32_t arca_status_t;
 #define ARCA_SUBCODE_STALE_TRANSACTION         ((uint32_t)0u)
 #define ARCA_SUBCODE_STALE_PRECONDITION_FAILED ((uint32_t)1u)
 #define ARCA_SUBCODE_STALE_DOCUMENT_SEALED     ((uint32_t)2u)
+#define ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED   ((uint32_t)3u)
+#define ARCA_SUBCODE_STALE_UNDO_MARK_STALE     ((uint32_t)4u)
 
 /* Subcodes for ARCA_STATUS_EMPTY_TRANSACTION (14) */
 #define ARCA_SUBCODE_EMPTY_OPERATIONS ((uint32_t)0u)
@@ -325,6 +328,50 @@ typedef struct ArcaSnapshotArtifact {
     ArcaHash32 kernel_state_hash;
 } ArcaSnapshotArtifact;
 
+typedef struct ArcaDeferredCommitResult {
+    ArcaHash32 change_id;
+    uint16_t patch_format_version;
+    uint16_t reserved_u16[3];
+    ArcaByteBuffer outbound_change;
+    ArcaByteBuffer patch_list_cbor;
+    ArcaByteBuffer created_cbor;
+} ArcaDeferredCommitResult;
+
+typedef struct ArcaDeferredApplyResult {
+    uint64_t accepted_changes;
+    uint64_t pending_changes;
+    uint16_t patch_format_version;
+    uint16_t reserved_u16[3];
+    ArcaByteBuffer patch_list_cbor;
+} ArcaDeferredApplyResult;
+
+typedef struct ArcaChunkedCommitResult {
+    ArcaId16 group_id;
+    ArcaByteBuffer change_ids_cbor;
+    ArcaByteBuffer changes_cbor;
+    ArcaByteBuffer created_cbor;
+    ArcaByteBuffer patches_cbor;
+    uint16_t patch_format_version;
+    uint8_t has_state_hash;
+    uint8_t _reserved[5];
+    ArcaHash32 state_hash;
+} ArcaChunkedCommitResult;
+
+typedef struct ArcaUndoToMarkResult {
+    uint64_t mark_id;
+    uint64_t undo_depth;
+    uint64_t redo_depth;
+    ArcaByteBuffer change_ids_cbor;
+    ArcaByteBuffer changes_cbor;
+    ArcaByteBuffer patches_cbor;
+    uint16_t patch_format_version;
+    uint8_t can_undo;
+    uint8_t can_redo;
+    uint8_t has_state_hash;
+    uint8_t _reserved[3];
+    ArcaHash32 state_hash;
+} ArcaUndoToMarkResult;
+
 /* ==========================================================================
  * 6. Compile-Time Layout Verification (64-bit Reference Targets)
  * ========================================================================== */
@@ -441,6 +488,50 @@ ARCA_STATIC_ASSERT(offsetof(ArcaSnapshotArtifact, snapshot_blob_bytes) == 8u, "A
 ARCA_STATIC_ASSERT(offsetof(ArcaSnapshotArtifact, snapshot_blob_hash) == 32u, "ArcaSnapshotArtifact.snapshot_blob_hash offset");
 ARCA_STATIC_ASSERT(offsetof(ArcaSnapshotArtifact, canonical_state_bytes) == 64u, "ArcaSnapshotArtifact.canonical_state_bytes offset");
 ARCA_STATIC_ASSERT(offsetof(ArcaSnapshotArtifact, kernel_state_hash) == 88u, "ArcaSnapshotArtifact.kernel_state_hash offset");
+
+ARCA_STATIC_ASSERT(sizeof(ArcaDeferredCommitResult) == 112u, "ArcaDeferredCommitResult size must be 112");
+ARCA_STATIC_ASSERT(ARCA_ALIGNOF(ArcaDeferredCommitResult) == 8u, "ArcaDeferredCommitResult align must be 8");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredCommitResult, change_id) == 0u, "ArcaDeferredCommitResult.change_id offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredCommitResult, patch_format_version) == 32u, "ArcaDeferredCommitResult.patch_format_version offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredCommitResult, reserved_u16) == 34u, "ArcaDeferredCommitResult.reserved_u16 offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredCommitResult, outbound_change) == 40u, "ArcaDeferredCommitResult.outbound_change offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredCommitResult, patch_list_cbor) == 64u, "ArcaDeferredCommitResult.patch_list_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredCommitResult, created_cbor) == 88u, "ArcaDeferredCommitResult.created_cbor offset");
+
+ARCA_STATIC_ASSERT(sizeof(ArcaDeferredApplyResult) == 48u, "ArcaDeferredApplyResult size must be 48");
+ARCA_STATIC_ASSERT(ARCA_ALIGNOF(ArcaDeferredApplyResult) == 8u, "ArcaDeferredApplyResult align must be 8");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredApplyResult, accepted_changes) == 0u, "ArcaDeferredApplyResult.accepted_changes offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredApplyResult, pending_changes) == 8u, "ArcaDeferredApplyResult.pending_changes offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredApplyResult, patch_format_version) == 16u, "ArcaDeferredApplyResult.patch_format_version offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredApplyResult, reserved_u16) == 18u, "ArcaDeferredApplyResult.reserved_u16 offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaDeferredApplyResult, patch_list_cbor) == 24u, "ArcaDeferredApplyResult.patch_list_cbor offset");
+
+ARCA_STATIC_ASSERT(sizeof(ArcaChunkedCommitResult) == 152u, "ArcaChunkedCommitResult size must be 152");
+ARCA_STATIC_ASSERT(ARCA_ALIGNOF(ArcaChunkedCommitResult) == 8u, "ArcaChunkedCommitResult align must be 8");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, group_id) == 0u, "ArcaChunkedCommitResult.group_id offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, change_ids_cbor) == 16u, "ArcaChunkedCommitResult.change_ids_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, changes_cbor) == 40u, "ArcaChunkedCommitResult.changes_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, created_cbor) == 64u, "ArcaChunkedCommitResult.created_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, patches_cbor) == 88u, "ArcaChunkedCommitResult.patches_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, patch_format_version) == 112u, "ArcaChunkedCommitResult.patch_format_version offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, has_state_hash) == 114u, "ArcaChunkedCommitResult.has_state_hash offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, _reserved) == 115u, "ArcaChunkedCommitResult._reserved offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaChunkedCommitResult, state_hash) == 120u, "ArcaChunkedCommitResult.state_hash offset");
+
+ARCA_STATIC_ASSERT(sizeof(ArcaUndoToMarkResult) == 136u, "ArcaUndoToMarkResult size must be 136");
+ARCA_STATIC_ASSERT(ARCA_ALIGNOF(ArcaUndoToMarkResult) == 8u, "ArcaUndoToMarkResult align must be 8");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, mark_id) == 0u, "ArcaUndoToMarkResult.mark_id offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, undo_depth) == 8u, "ArcaUndoToMarkResult.undo_depth offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, redo_depth) == 16u, "ArcaUndoToMarkResult.redo_depth offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, change_ids_cbor) == 24u, "ArcaUndoToMarkResult.change_ids_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, changes_cbor) == 48u, "ArcaUndoToMarkResult.changes_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, patches_cbor) == 72u, "ArcaUndoToMarkResult.patches_cbor offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, patch_format_version) == 96u, "ArcaUndoToMarkResult.patch_format_version offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, can_undo) == 98u, "ArcaUndoToMarkResult.can_undo offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, can_redo) == 99u, "ArcaUndoToMarkResult.can_redo offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, has_state_hash) == 100u, "ArcaUndoToMarkResult.has_state_hash offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, _reserved) == 101u, "ArcaUndoToMarkResult._reserved offset");
+ARCA_STATIC_ASSERT(offsetof(ArcaUndoToMarkResult, state_hash) == 104u, "ArcaUndoToMarkResult.state_hash offset");
 #endif
 
 /* ==========================================================================
@@ -800,6 +891,171 @@ void arca_apply_result_free(
 
 void arca_snapshot_artifact_free(
     ArcaSnapshotArtifact *artifact
+);
+
+arca_status_t arca_runtime_set_authoring_privileges(
+    ArcaRuntime *runtime,
+    uint8_t structural
+);
+
+arca_status_t arca_runtime_has_structural_privilege(
+    const ArcaRuntime *runtime,
+    uint8_t *out_structural
+);
+
+arca_status_t arca_runtime_last_error_message(
+    const ArcaRuntime *runtime,
+    ArcaByteBuffer *out_utf8
+);
+
+arca_status_t arca_runtime_budget_report(
+    const ArcaRuntime *runtime,
+    ArcaByteBuffer *out_report_cbor
+);
+
+arca_status_t arca_runtime_tombstone_subtree_deferred_hash(
+    ArcaRuntime *runtime,
+    ArcaId16 component_id,
+    uint8_t undoable,
+    ArcaDeferredCommitResult *out_result
+);
+
+arca_status_t arca_runtime_undo_depth(
+    const ArcaRuntime *runtime,
+    uint64_t *out_depth
+);
+
+arca_status_t arca_runtime_redo_depth(
+    const ArcaRuntime *runtime,
+    uint64_t *out_depth
+);
+
+arca_status_t arca_runtime_undo_mark(
+    ArcaRuntime *runtime,
+    uint64_t *out_mark_id
+);
+
+arca_status_t arca_runtime_undo_to_mark_deferred_hash(
+    ArcaRuntime *runtime,
+    uint64_t mark_id,
+    ArcaUndoToMarkResult *out_result
+);
+
+arca_status_t arca_runtime_commit_transaction_deferred_hash(
+    ArcaRuntime *runtime,
+    uint64_t tx_handle,
+    ArcaDeferredCommitResult *out_result
+);
+
+arca_status_t arca_runtime_transact_host_command_deferred_hash(
+    ArcaRuntime *runtime,
+    uint8_t undoable,
+    const uint8_t *command_ptr,
+    uint64_t command_len,
+    ArcaDeferredCommitResult *out_result
+);
+
+arca_status_t arca_runtime_apply_changes_deferred_hash(
+    ArcaRuntime *runtime,
+    const ArcaByteSlice *changes_ptr,
+    uint64_t changes_len,
+    ArcaDeferredApplyResult *out_result
+);
+
+arca_status_t arca_runtime_undo_deferred_hash(
+    ArcaRuntime *runtime,
+    uint8_t *out_performed,
+    ArcaDeferredCommitResult *out_result
+);
+
+arca_status_t arca_runtime_redo_deferred_hash(
+    ArcaRuntime *runtime,
+    uint8_t *out_performed,
+    ArcaDeferredCommitResult *out_result
+);
+
+arca_status_t arca_runtime_commit_transaction_chunked_deferred_hash(
+    ArcaRuntime *runtime,
+    uint64_t tx_handle,
+    ArcaChunkedCommitResult *out_result
+);
+
+arca_status_t arca_runtime_transact_host_command_chunked_deferred_hash(
+    ArcaRuntime *runtime,
+    uint8_t undoable,
+    const uint8_t *command_ptr,
+    uint64_t command_len,
+    ArcaChunkedCommitResult *out_result
+);
+
+arca_status_t arca_runtime_seed_successor_with_id_map(
+    const ArcaRuntime *runtime,
+    ArcaId16 successor_document_id,
+    ArcaId16 successor_scope_id,
+    ArcaId16 seed_actor_id,
+    ArcaByteBuffer *out_seed_changes_cbor,
+    ArcaByteBuffer *out_successor_id_map_cbor
+);
+
+void arca_deferred_commit_result_free(
+    ArcaDeferredCommitResult *result
+);
+
+void arca_deferred_apply_result_free(
+    ArcaDeferredApplyResult *result
+);
+
+void arca_chunked_commit_result_free(
+    ArcaChunkedCommitResult *result
+);
+
+void arca_undo_to_mark_result_free(
+    ArcaUndoToMarkResult *result
+);
+
+arca_status_t arca_runtime_set_principal_id(
+    ArcaRuntime *runtime,
+    const uint8_t *principal_utf8_ptr,
+    uint64_t principal_utf8_len
+);
+
+arca_status_t arca_runtime_principal_id(
+    const ArcaRuntime *runtime,
+    ArcaByteBuffer *out_principal_utf8
+);
+
+arca_status_t arca_runtime_tombstone_subtree_chunked_deferred_hash(
+    ArcaRuntime *runtime,
+    ArcaId16 component_id,
+    uint8_t undoable,
+    ArcaChunkedCommitResult *out_result
+);
+
+arca_status_t arca_runtime_exact_budget_report(
+    ArcaRuntime *runtime,
+    ArcaByteBuffer *out_report_cbor
+);
+
+arca_status_t arca_runtime_set_origin(
+    ArcaRuntime *runtime,
+    const uint8_t *origin_utf8_ptr,
+    uint64_t origin_utf8_len
+);
+
+arca_status_t arca_runtime_origin(
+    const ArcaRuntime *runtime,
+    ArcaByteBuffer *out_origin_utf8
+);
+
+arca_status_t arca_runtime_set_acting_for(
+    ArcaRuntime *runtime,
+    const uint8_t *acting_for_utf8_ptr,
+    uint64_t acting_for_utf8_len
+);
+
+arca_status_t arca_runtime_acting_for(
+    const ArcaRuntime *runtime,
+    ArcaByteBuffer *out_acting_for_utf8
 );
 
 #ifdef __cplusplus

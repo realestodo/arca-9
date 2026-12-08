@@ -1,5 +1,6 @@
 import {
   Cbor,
+  createArcaError,
   encodeHostStep,
   encodeHostTransaction,
   type BlockRef,
@@ -20,12 +21,29 @@ import {
   type TextView,
 } from "@arca9/collab/client";
 
+import type { ArcaBlockCommandIntent } from "./command_refusal";
 import {
   createArcaSerialQueue,
   createHostBackedBlockOps,
   type ArcaAtomicTxSession,
   type ArcaSerialQueue,
 } from "./data_source_ops";
+import {
+  buildArcaDuplicateAttachments,
+  buildArcaDuplicateIdMap,
+  planBlockDuplicate,
+  remapDuplicateMapKey,
+  type ArcaDuplicateCreated,
+} from "./duplicate_plan";
+import {
+  ArcaUndoCheckpointInvalidError,
+  classifyArcaUndoMarkError,
+  createArcaUndoCheckpointToken,
+  nextArcaUndoCheckpointSourceId,
+  runArcaUndoUntilEmpty,
+  validateArcaUndoCheckpoint,
+  type ArcaUndoCheckpoint,
+} from "./undo_checkpoint";
 import {
   computeFlatListOrdinals,
   computeFootnoteIndex,
@@ -36,15 +54,19 @@ import {
 } from "./derivations";
 import {
   blockTypeIdForSpec,
+  clampArcaColumnGroupCount,
   computeMoveByDeltaNeighbors,
   countUnicodeScalars,
   inheritedSplitFields,
   initialFieldsForBlockSpec,
   isArcaMarkActiveAcrossRange,
   isTableRowHeader,
+  planColumnCollapseAfterRemoval,
   resolveArcaPlacement,
+  samePlacementTarget,
   textPolicyForBlockType,
   withCellAttributeHeader,
+  type ArcaApplyBlockShortcutOptions,
   type ArcaBlockCreateSpec,
   type ArcaBlockPlacement,
   type ArcaColumnResult,
@@ -57,7 +79,17 @@ import {
   type ArcaSplitBlockResult,
   type ArcaTableColumnResult,
   type ArcaTableRowResult,
+  type ArcaTextTriggerRange,
+  type ArcaTextTriggerReplaceMode,
 } from "./editor_commands";
+import {
+  computeNextInMemoryIdCounter,
+  deserializeInMemoryDocument,
+  exportInMemoryDocumentHtml,
+  exportInMemoryDocumentPlainText,
+  serializeInMemoryDocument,
+  type ArcaInMemoryDocumentSnapshotV1,
+} from "./in_memory_snapshot";
 import {
   applyInMemoryClearMark,
   applyInMemorySetMark,
@@ -85,6 +117,24 @@ import {
   type ArcaTextNodeSnapshot,
   type ArcaTocEntry,
 } from "./types";
+import type { ArcaDocumentRangeReplacement } from "./clipboard_serializer";
+import {
+  ARCA_DOCUMENT_RANGE_NOOP,
+  buildDocumentRangeScript,
+  type ArcaDocumentRangeResult,
+} from "./document_range_script";
+import {
+  markableTextSlices,
+  type ArcaDocumentRange,
+  type ArcaDocumentRangeDecisions,
+  type ArcaDocumentRangeMarkRequest,
+} from "./document_selection";
+import {
+  createArcaListId,
+  isArcaTextMergeTarget,
+  resolveNumberedListIdForNewItem,
+} from "./editor_commands";
+import { resolveContainerExitContext } from "./editor_commands";
 
 export type ArcaUnsubscribe = () => void;
 
@@ -177,6 +227,8 @@ export interface ArcaBlockDataSource {
     inlineKind: InlineKind,
     value: CborValue,
     replaceEndScalar?: number,
+    /** Text inserted right after the atom in the same transaction (used by the mention `appendSpace` option). */
+    trailingText?: string,
   ): Promise<void>;
 
   createBlock(
@@ -193,6 +245,32 @@ export interface ArcaBlockDataSource {
     blockId: string,
     targetSpec: ArcaBlockCreateSpec,
   ): Promise<ArcaConvertBlockResult>;
+  /**
+   * Optional (Item 15). Strips the leading markdown prefix `[0, prefixLengthUtf16)`, converts
+   * `blockId` to `options.spec`, and optionally creates a trailing paragraph — all in ONE
+   * atomic transaction (embedded), ONE undo group (thin), or ONE undo point (in-memory).
+   */
+  applyBlockShortcut?(
+    blockId: string,
+    options: ArcaApplyBlockShortcutOptions,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult>;
+  /**
+   * Optional (Item 15). Removes the inline trigger range `[rangeUtf16.start, rangeUtf16.end)`
+   * from `textId` and either converts `blockId` (`"convert"`) or creates a block immediately
+   * after `blockId` (`"createAfter"`) — all in ONE atomic transaction / undo group / undo point.
+   */
+  replaceTextTriggerWithBlock?(
+    blockId: string,
+    textId: string,
+    rangeUtf16: ArcaTextTriggerRange,
+    spec: ArcaBlockCreateSpec,
+    mode: ArcaTextTriggerReplaceMode,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult>;
+  /**
+   * Optional synchronous pre-flight predicate implemented by `createArcaGuardedBlockDataSource`.
+   * Returns `false` when the host policy or block read-only state would refuse `intent`.
+   */
+  canExecuteCommand?(intent: ArcaBlockCommandIntent): boolean;
   moveBlock(
     blockId: string,
     target: PlacementTarget,
@@ -202,6 +280,23 @@ export interface ArcaBlockDataSource {
   moveBlockByDelta(blockId: string, delta: -1 | 1): Promise<boolean>;
   deleteBlock(blockId: string): Promise<ArcaDeleteBlockResult>;
   indentBlock(blockId: string, delta: -1 | 1): Promise<number>;
+
+  /**
+   * Optional (G1). Deletes, clears, merges and replaces a range that spans several blocks as ONE atomic
+   * transaction (one undo step). `replacement === null` deletes only. `decisions` carries what a command
+   * guard refused. Hosts that do not implement it keep the single-editor behaviour.
+   */
+  replaceDocumentRange?(
+    range: ArcaDocumentRange,
+    replacement: ArcaDocumentRangeReplacement | null,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<ArcaDocumentRangeResult>;
+  /** Optional (G1). Sets, clears or toggles one mark over every covered rich text in ONE transaction; resolves to `true` when the mark ended up applied. */
+  applyDocumentRangeMark?(
+    range: ArcaDocumentRange,
+    request: ArcaDocumentRangeMarkRequest,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<boolean>;
 
   addTableRow(tableId: string, afterRowId?: string): Promise<ArcaTableRowResult>;
   deleteTableRow(tableId: string, rowId: string): Promise<void>;
@@ -217,6 +312,30 @@ export interface ArcaBlockDataSource {
   undo(): Promise<void>;
   redo(): Promise<void>;
   closeUndoGroup(): Promise<void>;
+
+  /**
+   * Copies the attached subtree of `blockId` (fields, owned text with marks and inline atoms, child slots recursively) right
+   * after it, in ONE transaction (embedded), ONE undo group (thin) or ONE undo point (in-memory). Optional so that existing
+   * implementers keep compiling; the three in-tree sources and the guard implement it.
+   */
+  duplicateBlock?(blockId: string): Promise<ArcaCreatedBlockResult>;
+  /**
+   * Marks the current point of the local history. Embedded and thin sources need an EMPTY session undo stack (the runtime
+   * exposes no undo depth) and throw `ArcaUndoCheckpointInvalidError` otherwise; the in-memory source accepts any state.
+   */
+  createUndoCheckpoint?(): ArcaUndoCheckpoint;
+  /**
+   * Undoes every local change made since `checkpoint` and resolves the number of undo steps applied. Changes written by other
+   * replicas are kept (undo is selective). Rejects with `ArcaUndoCheckpointInvalidError` for a stale or foreign token.
+   * The runtime keeps at most the newest 1000 undo entries; if more than 1000 entries were recorded since the checkpoint, the
+   * oldest local changes remain applied and `undoToCheckpoint` cannot detect it. Re-create the checkpoint (for example after
+   * saving and reloading the replica) in long sessions.
+   */
+  undoToCheckpoint?(checkpoint: ArcaUndoCheckpoint): Promise<number>;
+  /** `true` when the host policy of a guarded data source marked the block read-only: renderers show it non-editable. */
+  isBlockReadOnly?(blockId: string): boolean;
+  /** Notifies `listener` when `isBlockReadOnly(blockId)` may have changed. */
+  subscribeBlockReadOnly?(blockId: string, listener: () => void): ArcaUnsubscribe;
 
   dispose(): void;
 }
@@ -270,6 +389,10 @@ export interface ArcaEmbeddedStoreLike {
   undoSession(): unknown;
   redoSession(): unknown;
   closeUndoGroup(): void;
+  undoMark?(): bigint;
+  undoToMark?(markId: number | bigint): {
+    readonly changeIdsHex: readonly string[];
+  };
 }
 
 /** Structural thin-store snapshot interface satisfied by `ArcaThinReactStore.getSnapshot()`. */
@@ -323,6 +446,10 @@ export interface ArcaThinStoreLike {
   undo(): Promise<unknown>;
   redo(): Promise<unknown>;
   closeUndoGroup(): Promise<unknown>;
+  undoMark?(): Promise<{ readonly markId: bigint }>;
+  undoToMark?(markId: number | bigint): Promise<{
+    readonly changeIdsHex: readonly string[];
+  }>;
 }
 
 // MARK: - Structural Equality Helpers (Guarantee Object.is Stability)
@@ -1187,6 +1314,10 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
   private lastHandledPatchRevision: number | null = null;
   private attached = false;
   private disposed = false;
+  private readonly checkpointSourceId = nextArcaUndoCheckpointSourceId();
+  private checkpointEpoch = 0;
+  private checkpointSerial = 0;
+  private readonly checkpointMarks = new Map<number, bigint>();
 
   constructor(
     store: ArcaEmbeddedStoreLike,
@@ -1217,23 +1348,54 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
       typeof this.store.executeHostCommand === "function" &&
       typeof this.store.commitTransaction === "function"
     ) {
-      const txHandle = this.store.beginTransaction(true);
+      // Buffer steps that do not need runtime-assigned IDs so single-shot and
+      // multi-step mutations (move, tombstone, marks, inlines, same-type edits)
+      // dispatch via `transactHostCommand` (`transact_in_window_deferred_hash`,
+      // zero `PlacementReducer` clones) instead of opening an explicit transaction.
+      // Open `beginTransaction` lazily only when a creating step actually runs.
+      const needsCreatedId = (cmd: HostStepCommand): boolean =>
+        cmd.kind === "createComponent" ||
+        cmd.kind === "createRootText" ||
+        cmd.kind === "createComment";
+      let txHandle: bigint | null = null;
       let stepCount = 0;
+      const buffered: HostStepCommand[] = [];
+      const ensureTx = (): bigint => {
+        if (txHandle === null) {
+          txHandle = this.store.beginTransaction!(true);
+          for (const prev of buffered) {
+            this.store.executeHostCommand!(txHandle, encodeHostStep(prev));
+            stepCount += 1;
+          }
+          buffered.length = 0;
+        }
+        return txHandle;
+      };
       try {
         const result = await fn({
           step: async (cmd) => {
-            const res = this.store.executeHostCommand!(
-              txHandle,
-              encodeHostStep(cmd),
-            );
-            stepCount += 1;
-            return res?.created ?? [];
+            if (txHandle !== null || needsCreatedId(cmd)) {
+              const handle = ensureTx();
+              const res = this.store.executeHostCommand!(
+                handle,
+                encodeHostStep(cmd),
+              );
+              stepCount += 1;
+              return res?.created ?? [];
+            }
+            buffered.push(cmd);
+            return [];
           },
           steps: async (cmds) => {
+            if (txHandle === null && !cmds.some(needsCreatedId)) {
+              buffered.push(...cmds);
+              return [];
+            }
+            const handle = ensureTx();
             const allCreated: CreatedIdentity[] = [];
             for (const cmd of cmds) {
               const res = this.store.executeHostCommand!(
-                txHandle,
+                handle,
                 encodeHostStep(cmd),
               );
               stepCount += 1;
@@ -1244,17 +1406,25 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
             return allCreated;
           },
         });
-        if (stepCount === 0) {
-          this.store.abortTransaction?.(txHandle);
-        } else {
-          this.store.commitTransaction(txHandle);
+        if (txHandle !== null) {
+          if (stepCount === 0) {
+            this.store.abortTransaction?.(txHandle);
+          } else {
+            this.store.commitTransaction(txHandle);
+          }
+        } else if (buffered.length === 1) {
+          this.store.transactHostCommand(true, encodeHostStep(buffered[0]!));
+        } else if (buffered.length > 1) {
+          this.store.transactHostCommand(true, encodeHostTransaction(buffered));
         }
         return result;
       } catch (error) {
-        try {
-          this.store.abortTransaction?.(txHandle);
-        } catch {
-          // Ignore secondary abort failure
+        if (txHandle !== null) {
+          try {
+            this.store.abortTransaction?.(txHandle);
+          } catch {
+            // Ignore secondary abort failure
+          }
         }
         throw error;
       }
@@ -1352,6 +1522,8 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
       return;
     }
     this.attached = false;
+    this.checkpointEpoch += 1;
+    this.checkpointMarks.clear();
     const unsubPatches = this.unsubPatches;
     const unsubState = this.unsubState;
     this.unsubPatches = null;
@@ -1556,6 +1728,7 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
     inlineKind: InlineKind,
     value: CborValue,
     replaceEndScalar?: number,
+    trailingText?: string,
   ): Promise<void> {
     return this.ops.insertTextInline(
       textId,
@@ -1563,6 +1736,7 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
       inlineKind,
       value,
       replaceEndScalar,
+      trailingText,
     );
   }
 
@@ -1590,6 +1764,23 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
     targetSpec: ArcaBlockCreateSpec,
   ): Promise<ArcaConvertBlockResult> {
     return this.ops.convertBlock(blockId, targetSpec);
+  }
+
+  applyBlockShortcut(
+    blockId: string,
+    options: ArcaApplyBlockShortcutOptions,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    return this.ops.applyBlockShortcut(blockId, options);
+  }
+
+  replaceTextTriggerWithBlock(
+    blockId: string,
+    textId: string,
+    rangeUtf16: ArcaTextTriggerRange,
+    spec: ArcaBlockCreateSpec,
+    mode: ArcaTextTriggerReplaceMode,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    return this.ops.replaceTextTriggerWithBlock(blockId, textId, rangeUtf16, spec, mode);
   }
 
   moveBlock(
@@ -1642,6 +1833,91 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
 
   deleteColumn(groupId: string, columnId: string): Promise<void> {
     return this.ops.deleteColumn(groupId, columnId);
+  }
+
+  duplicateBlock(blockId: string): Promise<ArcaCreatedBlockResult> {
+    return this.ops.duplicateBlock(blockId);
+  }
+
+  createUndoCheckpoint(): ArcaUndoCheckpoint {
+    if (this.disposed) {
+      throw new ArcaUndoCheckpointInvalidError("disposed");
+    }
+    const supportsMark =
+      typeof this.store.undoMark === "function" &&
+      typeof this.store.undoToMark === "function";
+    if (!supportsMark && this.store.canUndo()) {
+      throw new ArcaUndoCheckpointInvalidError("floor-not-empty");
+    }
+    this.checkpointSerial += 1;
+    const serial = this.checkpointSerial;
+    if (supportsMark) {
+      const markId = this.store.undoMark!();
+      this.checkpointMarks.set(serial, markId);
+    }
+    return createArcaUndoCheckpointToken(
+      this.checkpointSourceId,
+      this.checkpointEpoch,
+      serial,
+    );
+  }
+
+  async undoToCheckpoint(checkpoint: ArcaUndoCheckpoint): Promise<number> {
+    const validate = (): void =>
+      validateArcaUndoCheckpoint(checkpoint, {
+        sourceId: this.checkpointSourceId,
+        epoch: this.checkpointEpoch,
+        disposed: this.disposed,
+      });
+    validate();
+    const supportsMark =
+      typeof this.store.undoMark === "function" &&
+      typeof this.store.undoToMark === "function";
+    if (supportsMark && !this.checkpointMarks.has(checkpoint.serial)) {
+      throw new ArcaUndoCheckpointInvalidError("unknown-token");
+    }
+    return this.enqueueOp(() => {
+      validate();
+      if (supportsMark) {
+        const markId = this.checkpointMarks.get(checkpoint.serial);
+        if (markId === undefined) {
+          throw new ArcaUndoCheckpointInvalidError("unknown-token");
+        }
+        try {
+          const result = this.store.undoToMark!(markId);
+          return result.changeIdsHex.length;
+        } catch (err) {
+          const classified = classifyArcaUndoMarkError(err);
+          if (classified !== null) {
+            throw classified;
+          }
+          throw err;
+        }
+      }
+      return runArcaUndoUntilEmpty(
+        () => this.store.canUndo(),
+        async () => {
+          const result = this.store.undoSession();
+          return result !== null && result !== undefined;
+        },
+      );
+    });
+  }
+
+  replaceDocumentRange(
+    range: ArcaDocumentRange,
+    replacement: ArcaDocumentRangeReplacement | null,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<ArcaDocumentRangeResult> {
+    return this.ops.replaceDocumentRange(range, replacement, decisions);
+  }
+
+  applyDocumentRangeMark(
+    range: ArcaDocumentRange,
+    request: ArcaDocumentRangeMarkRequest,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<boolean> {
+    return this.ops.applyDocumentRangeMark(range, request, decisions);
   }
 
   undo(): Promise<void> {
@@ -1795,6 +2071,11 @@ export class ArcaEmbeddedBlockDataSource implements ArcaBlockDataSource {
   }
 
   private handlePatchEvent(event: ArcaEmbeddedPatchEventLike): void {
+    if (event.source === "resync") {
+      // The session was replaced from a snapshot: its undo stack is new, so older checkpoints no longer mean anything.
+      this.checkpointEpoch += 1;
+      this.checkpointMarks.clear();
+    }
     if (event.source === "resync" || event.patches.length === 0) {
       this.fullSync(true);
       return;
@@ -2076,6 +2357,10 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
   private readonly enqueueOp: ArcaSerialQueue = createArcaSerialQueue();
   private attached = false;
   private disposed = false;
+  private readonly checkpointSourceId = nextArcaUndoCheckpointSourceId();
+  private checkpointEpoch = 0;
+  private checkpointSerial = 0;
+  private readonly checkpointMarkPromises = new Map<number, Promise<bigint>>();
 
   constructor(
     store: ArcaThinStoreLike,
@@ -2220,6 +2505,13 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
         this.lastStatus !== "connected" && nextStatus === "connected";
       const reconnected =
         nextStatus === "connected" && nextReconnectCount > this.lastReconnectCount;
+      if (
+        (this.lastStatus === "connected" && nextStatus !== "connected") ||
+        nextReconnectCount > this.lastReconnectCount
+      ) {
+        this.checkpointEpoch += 1;
+        this.checkpointMarkPromises.clear();
+      }
       this.lastStatus = nextStatus;
       this.lastReconnectCount = nextReconnectCount;
       if (this.autoHydrateOnConnect && (becameConnected || reconnected)) {
@@ -2242,6 +2534,8 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
     }
     this.attached = false;
     this.hydrateGeneration += 1;
+    this.checkpointEpoch += 1;
+    this.checkpointMarkPromises.clear();
     const unsubPatches = this.unsubPatches;
     const unsubState = this.unsubState;
     this.unsubPatches = null;
@@ -2655,6 +2949,7 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
     inlineKind: InlineKind,
     value: CborValue,
     replaceEndScalar?: number,
+    trailingText?: string,
   ): Promise<void> {
     return this.ops.insertTextInline(
       textId,
@@ -2662,6 +2957,7 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
       inlineKind,
       value,
       replaceEndScalar,
+      trailingText,
     );
   }
 
@@ -2689,6 +2985,23 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
     targetSpec: ArcaBlockCreateSpec,
   ): Promise<ArcaConvertBlockResult> {
     return this.ops.convertBlock(blockId, targetSpec);
+  }
+
+  applyBlockShortcut(
+    blockId: string,
+    options: ArcaApplyBlockShortcutOptions,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    return this.ops.applyBlockShortcut(blockId, options);
+  }
+
+  replaceTextTriggerWithBlock(
+    blockId: string,
+    textId: string,
+    rangeUtf16: ArcaTextTriggerRange,
+    spec: ArcaBlockCreateSpec,
+    mode: ArcaTextTriggerReplaceMode,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    return this.ops.replaceTextTriggerWithBlock(blockId, textId, rangeUtf16, spec, mode);
   }
 
   moveBlock(
@@ -2741,6 +3054,117 @@ export class ArcaThinBlockDataSource implements ArcaBlockDataSource {
 
   deleteColumn(groupId: string, columnId: string): Promise<void> {
     return this.ops.deleteColumn(groupId, columnId);
+  }
+
+  duplicateBlock(blockId: string): Promise<ArcaCreatedBlockResult> {
+    return this.ops.duplicateBlock(blockId);
+  }
+
+  createUndoCheckpoint(): ArcaUndoCheckpoint {
+    if (this.disposed) {
+      throw new ArcaUndoCheckpointInvalidError("disposed");
+    }
+    const snapshot = this.store.getSnapshot();
+    if (snapshot.status !== "connected") {
+      throw new ArcaUndoCheckpointInvalidError("not-connected");
+    }
+    const supportsMark =
+      typeof this.store.undoMark === "function" &&
+      typeof this.store.undoToMark === "function";
+    if (!supportsMark && snapshot.canUndo) {
+      throw new ArcaUndoCheckpointInvalidError("floor-not-empty");
+    }
+    this.checkpointSerial += 1;
+    const serial = this.checkpointSerial;
+    if (supportsMark) {
+      const markPromise = this.enqueueOp(async () => {
+        if (this.disposed) {
+          throw new ArcaUndoCheckpointInvalidError("disposed");
+        }
+        if (this.store.getSnapshot().status !== "connected") {
+          throw new ArcaUndoCheckpointInvalidError("not-connected");
+        }
+        const outcome = await this.store.undoMark!();
+        return outcome.markId;
+      });
+      void markPromise.catch(() => {});
+      this.checkpointMarkPromises.set(serial, markPromise);
+    }
+    return createArcaUndoCheckpointToken(
+      this.checkpointSourceId,
+      this.checkpointEpoch,
+      serial,
+    );
+  }
+
+  async undoToCheckpoint(checkpoint: ArcaUndoCheckpoint): Promise<number> {
+    const validate = (): void => {
+      validateArcaUndoCheckpoint(checkpoint, {
+        sourceId: this.checkpointSourceId,
+        epoch: this.checkpointEpoch,
+        disposed: this.disposed,
+      });
+      if (this.store.getSnapshot().status !== "connected") {
+        throw new ArcaUndoCheckpointInvalidError("not-connected");
+      }
+    };
+    validate();
+    const supportsMark =
+      typeof this.store.undoMark === "function" &&
+      typeof this.store.undoToMark === "function";
+    if (supportsMark && !this.checkpointMarkPromises.has(checkpoint.serial)) {
+      throw new ArcaUndoCheckpointInvalidError("unknown-token");
+    }
+    return this.enqueueOp(async () => {
+      validate();
+      if (supportsMark) {
+        const markPromise = this.checkpointMarkPromises.get(checkpoint.serial);
+        if (markPromise === undefined) {
+          throw new ArcaUndoCheckpointInvalidError("unknown-token");
+        }
+        const markId = await markPromise;
+        validate();
+        try {
+          const outcome = await this.store.undoToMark!(markId);
+          await this.enqueueWork(async () => {});
+          return outcome.changeIdsHex.length;
+        } catch (err) {
+          const classified = classifyArcaUndoMarkError(err);
+          if (classified !== null) {
+            throw classified;
+          }
+          throw err;
+        }
+      }
+      const steps = await runArcaUndoUntilEmpty(
+        () => this.store.getSnapshot().canUndo,
+        async () => {
+          const outcome = (await this.store.undo()) as
+            | { readonly changeIdHex?: string | null }
+            | null
+            | undefined;
+          return outcome?.changeIdHex !== null;
+        },
+      );
+      await this.enqueueWork(async () => {});
+      return steps;
+    });
+  }
+
+  replaceDocumentRange(
+    range: ArcaDocumentRange,
+    replacement: ArcaDocumentRangeReplacement | null,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<ArcaDocumentRangeResult> {
+    return this.ops.replaceDocumentRange(range, replacement, decisions);
+  }
+
+  applyDocumentRangeMark(
+    range: ArcaDocumentRange,
+    request: ArcaDocumentRangeMarkRequest,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<boolean> {
+    return this.ops.applyDocumentRangeMark(range, request, decisions);
   }
 
   undo(): Promise<void> {
@@ -3096,45 +3520,182 @@ export interface ArcaInMemoryBlockDataSourceInit {
   readonly canEditInline?: boolean;
 }
 
+/** Options for `ArcaInMemoryBlockDataSource.importDocument`. */
+export interface ArcaInMemoryImportOptions {
+  /** Resets undo/redo history and invalidates prior undo checkpoints when `true` (default: `true`). */
+  readonly clearHistory?: boolean;
+}
+
+/** Options for `ArcaInMemoryBlockDataSource.fromDocument`. */
+export interface ArcaInMemoryFromDocumentOptions {
+  readonly canEditInline?: boolean;
+}
+
 interface InMemoryHistorySnapshot {
   readonly rootChildren: readonly string[];
   readonly blocks: ReadonlyMap<string, ArcaBlockNodeSnapshot>;
   readonly texts: ReadonlyMap<string, ArcaTextNodeSnapshot>;
+  readonly comments: ReadonlyMap<string, readonly CommentView[]>;
 }
 
 export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
   public readonly canEditInline: boolean;
   private readonly cache = new GranularBlockCache();
-  private idCounter = 0x1000_0000;
+  private idCounter = 0x1000_0000n;
   private readonly undoStack: InMemoryHistorySnapshot[] = [];
   private readonly redoStack: InMemoryHistorySnapshot[] = [];
+  private undoDropped = 0;
+  private disposed = false;
+  private readonly checkpointSourceId = nextArcaUndoCheckpointSourceId();
+  private checkpointEpoch = 0;
+  private checkpointSerial = 0;
+  private readonly checkpointStates = new WeakMap<
+    ArcaUndoCheckpoint,
+    { readonly snapshot: InMemoryHistorySnapshot; readonly logicalDepth: number }
+  >();
 
   constructor(init?: ArcaInMemoryBlockDataSourceInit) {
     this.canEditInline = init?.canEditInline ?? true;
     const silent = new Set<() => void>();
+    const initialIds: string[] = [];
     if (init?.rootChildren) {
       this.cache.setRootChildren(init.rootChildren, silent);
+      initialIds.push(...init.rootChildren);
     }
     if (init?.blocks) {
       for (const block of init.blocks) {
         this.cache.upsertBlock(block, silent);
+        initialIds.push(block.id);
       }
     }
     if (init?.texts) {
       for (const text of init.texts) {
         this.cache.upsertText(text, silent);
+        initialIds.push(text.id);
       }
     }
     if (init?.comments) {
       this.cache.replaceAllComments(init.comments, silent);
+      for (const [textId, list] of init.comments) {
+        initialIds.push(textId);
+        for (const comment of list) {
+          initialIds.push(comment.commentIdHex);
+        }
+      }
     }
+    this.idCounter = computeNextInMemoryIdCounter(this.idCounter, initialIds);
     this.cache.recomputeDocumentDerivations(silent);
     this.cache.recomputeDatasetProjections(silent);
   }
 
+  /** Creates a new `ArcaInMemoryBlockDataSource` hydrated from an exported v1 snapshot or JSON string. */
+  static fromDocument(
+    snapshot: ArcaInMemoryDocumentSnapshotV1 | string,
+    options?: ArcaInMemoryFromDocumentOptions,
+  ): ArcaInMemoryBlockDataSource {
+    const ds = new ArcaInMemoryBlockDataSource({ canEditInline: options?.canEditInline });
+    ds.importDocument(snapshot, { clearHistory: true });
+    return ds;
+  }
+
+  /** Exports the entire document (blocks, slots, fields, texts, marks, inlines, comments) as a deterministic JSON-safe v1 snapshot. */
+  exportDocument(): ArcaInMemoryDocumentSnapshotV1 {
+    return serializeInMemoryDocument({
+      rootChildren: this.cache.rootChildren,
+      blocks: this.cache.blocks,
+      texts: this.cache.texts,
+      comments: this.cache.commentsByText,
+    });
+  }
+
+  /** Exports the entire document as a deterministic JSON string suitable for dirty-checking and standalone persistence. */
+  exportDocumentJson(): string {
+    return JSON.stringify(this.exportDocument());
+  }
+
+  /**
+   * Atomically replaces the in-memory document state from a validated v1 snapshot or JSON string.
+   * Advances `idCounter` past imported IDs, recomputes derivations & dataset projections, resets
+   * undo/redo history when `options.clearHistory !== false`, and flushes granular subscriber notifications.
+   */
+  importDocument(
+    snapshot: ArcaInMemoryDocumentSnapshotV1 | string,
+    options?: ArcaInMemoryImportOptions,
+  ): void {
+    const decoded = deserializeInMemoryDocument(snapshot);
+    const clearHistory = options?.clearHistory !== false;
+    if (clearHistory) {
+      this.undoStack.length = 0;
+      this.redoStack.length = 0;
+      this.undoDropped = 0;
+      this.checkpointEpoch += 1;
+    } else {
+      this.pushUndoPoint();
+    }
+
+    const importedIds: string[] = [
+      ...decoded.rootChildren,
+      ...decoded.blocks.keys(),
+      ...decoded.texts.keys(),
+    ];
+    for (const [textId, list] of decoded.comments) {
+      importedIds.push(textId);
+      for (const comment of list) {
+        importedIds.push(comment.commentIdHex);
+      }
+    }
+    this.idCounter = computeNextInMemoryIdCounter(this.idCounter, importedIds);
+
+    const notify = new Set<() => void>();
+    this.cache.setRootChildren(decoded.rootChildren, notify);
+    for (const block of decoded.blocks.values()) {
+      this.cache.upsertBlock(block, notify);
+    }
+    for (const id of Array.from(this.cache.blocks.keys())) {
+      if (!decoded.blocks.has(id)) {
+        this.cache.removeBlock(id, notify);
+      }
+    }
+    for (const text of decoded.texts.values()) {
+      this.cache.upsertText(text, notify);
+    }
+    for (const id of Array.from(this.cache.texts.keys())) {
+      if (!decoded.texts.has(id)) {
+        this.cache.removeText(id, notify);
+      }
+    }
+    this.cache.replaceAllComments(decoded.comments, notify);
+    this.cache.recomputeDocumentDerivations(notify);
+    this.cache.recomputeDatasetProjections(notify);
+    this.cache.flush(notify);
+  }
+
+  /** Convenience helper exporting the document's visible text in canonical traversal order. */
+  exportPlainText(): string {
+    return exportInMemoryDocumentPlainText(
+      this.cache.rootChildren,
+      (id) => this.cache.getBlock(id),
+      (id) => this.cache.getText(id),
+    );
+  }
+
+  /** Convenience helper exporting the document as escaped semantic HTML in canonical traversal order. */
+  exportHtml(): string {
+    return exportInMemoryDocumentHtml(
+      this.cache.rootChildren,
+      (id) => this.cache.getBlock(id),
+      (id) => this.cache.getText(id),
+    );
+  }
+
   private nextHexId(): string {
-    this.idCounter += 1;
-    return this.idCounter.toString(16).padStart(32, "0");
+    while (true) {
+      this.idCounter += 1n;
+      const candidate = this.idCounter.toString(16).padStart(32, "0");
+      if (!this.cache.blocks.has(candidate) && !this.cache.texts.has(candidate)) {
+        return candidate;
+      }
+    }
   }
 
   private captureHistorySnapshot(): InMemoryHistorySnapshot {
@@ -3142,6 +3703,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
       rootChildren: [...this.cache.rootChildren],
       blocks: new Map(this.cache.blocks),
       texts: new Map(this.cache.texts),
+      comments: new Map(this.cache.commentsByText),
     };
   }
 
@@ -3149,6 +3711,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     this.undoStack.push(this.captureHistorySnapshot());
     if (this.undoStack.length > 200) {
       this.undoStack.shift();
+      this.undoDropped += 1;
     }
     this.redoStack.length = 0;
   }
@@ -3172,6 +3735,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
         this.cache.removeText(id, notify);
       }
     }
+    this.cache.replaceAllComments(snap.comments, notify);
     this.cache.recomputeDocumentDerivations(notify);
     this.cache.recomputeDatasetProjections(notify);
     this.cache.flush(notify);
@@ -3530,7 +4094,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     }
 
     if (spec.kind === "column-group") {
-      const count = Math.max(1, Math.min(6, Math.trunc(spec.columnCount ?? 2)));
+      const count = clampArcaColumnGroupCount(spec.columnCount);
       const group = this.createOwnedTextBlockInMemory("core.column-group", null, [], null, notify);
       this.attachInMemory(group.blockId, placement.target, placement.before, placement.after, notify);
       const colIds: string[] = [];
@@ -3833,6 +4397,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     inlineKind: InlineKind,
     value: CborValue,
     replaceEndScalar?: number,
+    trailingText?: string,
   ): Promise<void> {
     const existing = this.cache.getText(textId);
     if (!existing) {
@@ -3843,11 +4408,14 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
       replaceEndScalar !== undefined && replaceEndScalar > scalarIndex
         ? replaceEndScalar
         : scalarIndex;
+    const withInline = spliceInMemoryText(existing, scalarIndex, endScalar, "", {
+      kind: inlineKind,
+      value,
+    });
     this.upsertText(
-      spliceInMemoryText(existing, scalarIndex, endScalar, "", {
-        kind: inlineKind,
-        value,
-      }),
+      trailingText !== undefined && trailingText.length > 0
+        ? spliceInMemoryText(withInline, scalarIndex + 1, scalarIndex + 1, trailingText)
+        : withInline,
     );
   }
 
@@ -3939,6 +4507,62 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
         focusTextId: textId,
         focusUtf16Offset: 0,
         action: "exit-list",
+      });
+    }
+
+    if (block.typeId === "core.heading" && clampedUtf16 === 0 && visible.length > 0) {
+      const above = await this.createBlock({ kind: "paragraph" }, { beforeBlockId: bid });
+      return Object.freeze({
+        newBlockId: above.blockId,
+        newTextId: above.textId,
+        focusBlockId: bid,
+        focusTextId: textId,
+        focusUtf16Offset: 0,
+        action: "paragraph-before-heading",
+      });
+    }
+
+    const exitContext =
+      visible.length === 0
+        ? resolveContainerExitContext(
+            block,
+            (id) => this.cache.getBlock(id),
+            (parentId, slot) => this.cache.getSlotChildren(parentId, slot),
+          )
+        : null;
+    if (exitContext !== null) {
+      this.pushUndoPoint();
+      const exitNotify = new Set<() => void>();
+      const exitPlacement = resolveArcaPlacement(
+        { afterBlockId: exitContext.containerId },
+        (id) => this.cache.getBlock(id),
+        (target) => this.getChildrenForTarget(target),
+      );
+      const exitCreated = this.createOwnedTextBlockInMemory(
+        "core.paragraph",
+        "text",
+        [],
+        "",
+        exitNotify,
+      );
+      this.attachInMemory(
+        exitCreated.blockId,
+        exitPlacement.target,
+        exitPlacement.before,
+        exitPlacement.after,
+        exitNotify,
+      );
+      if (!exitContext.isSoleChild) {
+        this.detachAndRemoveInMemory(bid, exitNotify);
+      }
+      this.finalizeInMemoryMutation(exitNotify);
+      return Object.freeze({
+        newBlockId: exitCreated.blockId,
+        newTextId: exitCreated.textId,
+        focusBlockId: exitCreated.blockId,
+        focusTextId: exitCreated.textId,
+        focusUtf16Offset: 0,
+        action: "exit-container",
       });
     }
 
@@ -4044,6 +4668,14 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
       const prevId = siblings[idx - 1]!;
       const prevBlock = this.cache.getBlock(prevId);
       const prevTextId = prevBlock ? readBlockPrimaryOwnedTextId(prevBlock) : null;
+      if (prevBlock && !isArcaTextMergeTarget(prevBlock)) {
+        return Object.freeze({
+          targetBlockId: prevId,
+          targetTextId: null,
+          joinUtf16Offset: 0,
+          action: "previous-not-text",
+        });
+      }
       if (prevBlock && prevTextId) {
         const prevText = this.cache.getText(prevTextId);
         const curText = this.cache.getText(curTextId);
@@ -4076,6 +4708,165 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     });
   }
 
+  private buildInMemoryInPlaceConvertFields(
+    bid: string,
+    block: ArcaBlockNodeSnapshot,
+    targetSpec: ArcaBlockCreateSpec,
+  ): Map<string, FieldView> {
+    const targetTypeId = blockTypeIdForSpec(targetSpec);
+    const nextFields = new Map(block.fields);
+    if (targetTypeId === "core.paragraph") {
+      let lt: string | null = null;
+      let chk: boolean | null = null;
+      if (targetSpec.kind === "bulleted-list") lt = "bulleted";
+      else if (targetSpec.kind === "numbered-list") lt = "numbered";
+      else if (targetSpec.kind === "task-list") {
+        lt = "task";
+        chk = targetSpec.checked ?? false;
+      } else if (targetSpec.kind === "paragraph") {
+        lt = targetSpec.listType ?? null;
+        chk = lt === "task" ? (targetSpec.checked ?? false) : null;
+      }
+      nextFields.set(
+        "list_type",
+        lt
+          ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(lt) })
+          : Object.freeze({ kind: "value", isSet: false }),
+      );
+      nextFields.set(
+        "checked",
+        chk !== null
+          ? Object.freeze({ kind: "value", isSet: true, value: Cbor.bool(chk) })
+          : Object.freeze({ kind: "value", isSet: false }),
+      );
+      if (
+        (targetSpec.kind === "paragraph" ||
+          targetSpec.kind === "bulleted-list" ||
+          targetSpec.kind === "numbered-list" ||
+          targetSpec.kind === "task-list") &&
+        targetSpec.indent !== undefined
+      ) {
+        const clamped = Math.max(0, Math.min(8, Math.trunc(targetSpec.indent)));
+        nextFields.set(
+          "indent",
+          clamped > 0
+            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.int(clamped) })
+            : Object.freeze({ kind: "value", isSet: false }),
+        );
+      }
+      if (
+        lt === "numbered" &&
+        readBlockStringField(block, "list_type") !== "numbered" &&
+        block.lifecycle.state === "attached"
+      ) {
+        const siblingIds = this.getChildrenForTarget(block.lifecycle.target).map(
+          normalizeArcaHexId,
+        );
+        const siblingAt = siblingIds.indexOf(bid);
+        const previousId = siblingAt > 0 ? siblingIds[siblingAt - 1] : undefined;
+        const numberedListId = resolveNumberedListIdForNewItem({
+          currentKind: readBlockStringField(block, "list_type"),
+          indent:
+            (targetSpec.kind === "paragraph" ||
+              targetSpec.kind === "bulleted-list" ||
+              targetSpec.kind === "numbered-list" ||
+              targetSpec.kind === "task-list") &&
+            targetSpec.indent !== undefined
+              ? Math.max(0, Math.min(8, Math.trunc(targetSpec.indent)))
+              : (readBlockIntField(block, "indent") ?? 0),
+          explicitListId:
+            targetSpec.kind === "paragraph" || targetSpec.kind === "numbered-list"
+              ? targetSpec.listId
+              : undefined,
+          previousSibling: previousId !== undefined ? this.cache.getBlock(previousId) : null,
+          createListId: createArcaListId,
+        });
+        if (numberedListId !== undefined) {
+          nextFields.set(
+            "list_id",
+            Object.freeze({ kind: "value", isSet: true, value: Cbor.text(numberedListId) }),
+          );
+        }
+      }
+    } else if (targetTypeId === "core.heading" && targetSpec.kind === "heading") {
+      nextFields.set(
+        "level",
+        Object.freeze({ kind: "value", isSet: true, value: Cbor.int(targetSpec.level) }),
+      );
+    } else if (targetTypeId === "core.callout" && targetSpec.kind === "callout") {
+      if (targetSpec.icon !== undefined) {
+        nextFields.set(
+          "icon",
+          targetSpec.icon
+            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.icon) })
+            : Object.freeze({ kind: "value", isSet: false }),
+        );
+      }
+      if (targetSpec.variant !== undefined) {
+        nextFields.set(
+          "variant",
+          targetSpec.variant
+            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.variant) })
+            : Object.freeze({ kind: "value", isSet: false }),
+        );
+      }
+      if (targetSpec.backgroundColor !== undefined) {
+        nextFields.set(
+          "background_color",
+          targetSpec.backgroundColor
+            ? Object.freeze({
+                kind: "value",
+                isSet: true,
+                value: Cbor.text(targetSpec.backgroundColor),
+              })
+            : Object.freeze({ kind: "value", isSet: false }),
+        );
+      }
+    } else if (targetTypeId === "core.code-block" && targetSpec.kind === "code-block") {
+      if (targetSpec.language !== undefined) {
+        nextFields.set(
+          "language",
+          targetSpec.language
+            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.language) })
+            : Object.freeze({ kind: "value", isSet: false }),
+        );
+      }
+    }
+    return nextFields;
+  }
+
+  private resolveInMemoryCrossTypeConvertSpec(
+    bid: string,
+    block: ArcaBlockNodeSnapshot,
+    targetSpec: ArcaBlockCreateSpec,
+  ): ArcaBlockCreateSpec {
+    if (
+      block.lifecycle.state === "attached" &&
+      (targetSpec.kind === "numbered-list" ||
+        (targetSpec.kind === "paragraph" && targetSpec.listType === "numbered"))
+    ) {
+      const siblingIds = this.getChildrenForTarget(block.lifecycle.target).map(
+        normalizeArcaHexId,
+      );
+      const siblingAt = siblingIds.indexOf(bid);
+      const previousId = siblingAt > 0 ? siblingIds[siblingAt - 1] : undefined;
+      const numberedListId = resolveNumberedListIdForNewItem({
+        currentKind: readBlockStringField(block, "list_type"),
+        indent:
+          targetSpec.indent !== undefined
+            ? Math.max(0, Math.min(8, Math.trunc(targetSpec.indent)))
+            : 0,
+        explicitListId: targetSpec.listId,
+        previousSibling: previousId !== undefined ? this.cache.getBlock(previousId) : null,
+        createListId: createArcaListId,
+      });
+      if (numberedListId !== undefined) {
+        return { ...targetSpec, listId: numberedListId };
+      }
+    }
+    return targetSpec;
+  }
+
   async convertBlock(
     blockId: string,
     targetSpec: ArcaBlockCreateSpec,
@@ -4088,63 +4879,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     const targetTypeId = blockTypeIdForSpec(targetSpec);
     if (block.typeId === targetTypeId) {
       this.pushUndoPoint();
-      const nextFields = new Map(block.fields);
-      if (targetTypeId === "core.paragraph") {
-        let lt: string | null = null;
-        let chk: boolean | null = null;
-        if (targetSpec.kind === "bulleted-list") lt = "bulleted";
-        else if (targetSpec.kind === "numbered-list") lt = "numbered";
-        else if (targetSpec.kind === "task-list") {
-          lt = "task";
-          chk = targetSpec.checked ?? false;
-        } else if (targetSpec.kind === "paragraph") {
-          lt = targetSpec.listType ?? null;
-          chk = lt === "task" ? (targetSpec.checked ?? false) : null;
-        }
-        nextFields.set(
-          "list_type",
-          lt
-            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(lt) })
-            : Object.freeze({ kind: "value", isSet: false }),
-        );
-        nextFields.set(
-          "checked",
-          chk !== null
-            ? Object.freeze({ kind: "value", isSet: true, value: Cbor.bool(chk) })
-            : Object.freeze({ kind: "value", isSet: false }),
-        );
-      } else if (targetTypeId === "core.heading" && targetSpec.kind === "heading") {
-        nextFields.set(
-          "level",
-          Object.freeze({ kind: "value", isSet: true, value: Cbor.int(targetSpec.level) }),
-        );
-      } else if (targetTypeId === "core.callout" && targetSpec.kind === "callout") {
-        if (targetSpec.icon !== undefined) {
-          nextFields.set(
-            "icon",
-            targetSpec.icon
-              ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.icon) })
-              : Object.freeze({ kind: "value", isSet: false }),
-          );
-        }
-        if (targetSpec.variant !== undefined) {
-          nextFields.set(
-            "variant",
-            targetSpec.variant
-              ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.variant) })
-              : Object.freeze({ kind: "value", isSet: false }),
-          );
-        }
-      } else if (targetTypeId === "core.code-block" && targetSpec.kind === "code-block") {
-        if (targetSpec.language !== undefined) {
-          nextFields.set(
-            "language",
-            targetSpec.language
-              ? Object.freeze({ kind: "value", isSet: true, value: Cbor.text(targetSpec.language) })
-              : Object.freeze({ kind: "value", isSet: false }),
-          );
-        }
-      }
+      const nextFields = this.buildInMemoryInPlaceConvertFields(bid, block, targetSpec);
       this.upsertBlock(Object.freeze({ ...block, fields: nextFields }));
       return Object.freeze({
         blockId: bid,
@@ -4162,7 +4897,8 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
       (id) => this.cache.getBlock(id),
       (target) => this.getChildrenForTarget(target),
     );
-    const created = this.createSpecInMemory(targetSpec, resolved, sourceText, notify);
+    const effectiveSpec = this.resolveInMemoryCrossTypeConvertSpec(bid, block, targetSpec);
+    const created = this.createSpecInMemory(effectiveSpec, resolved, sourceText, notify);
     this.detachAndRemoveInMemory(bid, notify);
     this.finalizeInMemoryMutation(notify);
     return Object.freeze({
@@ -4170,6 +4906,219 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
       textId: created.textId,
       replaced: true,
     });
+  }
+
+  async applyBlockShortcut(
+    blockId: string,
+    options: ArcaApplyBlockShortcutOptions,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const block = this.cache.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") {
+      throw createArcaError("InvalidRange", `Block ${bid} is not attached`);
+    }
+    const directTextId = readBlockPrimaryOwnedTextId(block);
+    const sourceText = directTextId ? this.cache.getText(directTextId) : null;
+    const visible = sourceText?.visibleText ?? "";
+    const prefixUtf16 = Math.max(0, Math.min(visible.length, Math.trunc(options.prefixLengthUtf16)));
+    const prefixScalar = utf16OffsetToScalarIndex(visible, prefixUtf16);
+    const targetTypeId = blockTypeIdForSpec(options.spec);
+
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+
+    if (!options.createTrailingParagraph && block.typeId === targetTypeId) {
+      if (sourceText && prefixScalar > 0) {
+        this.cache.upsertText(spliceInMemoryText(sourceText, 0, prefixScalar, ""), notify);
+      }
+      const nextFields = this.buildInMemoryInPlaceConvertFields(bid, block, options.spec);
+      this.cache.upsertBlock(Object.freeze({ ...block, fields: nextFields }), notify);
+      this.finalizeInMemoryMutation(notify);
+      return Object.freeze({
+        blockId: bid,
+        textId: directTextId,
+        replaced: false,
+      });
+    }
+
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => this.cache.getBlock(id),
+      (target) => this.getChildrenForTarget(target),
+    );
+    const strippedText =
+      sourceText !== null
+        ? prefixScalar > 0
+          ? spliceInMemoryText(sourceText, 0, prefixScalar, "")
+          : sourceText
+        : null;
+    const effectiveSpec = this.resolveInMemoryCrossTypeConvertSpec(bid, block, options.spec);
+
+    if (options.createTrailingParagraph) {
+      if (block.typeId === targetTypeId) {
+        if (sourceText && prefixScalar > 0) {
+          this.cache.upsertText(spliceInMemoryText(sourceText, 0, prefixScalar, ""), notify);
+        }
+        const nextFields = this.buildInMemoryInPlaceConvertFields(bid, block, options.spec);
+        this.cache.upsertBlock(Object.freeze({ ...block, fields: nextFields }), notify);
+        const trailing = this.createSpecInMemory({ kind: "paragraph" }, resolved, null, notify);
+        this.finalizeInMemoryMutation(notify);
+        return trailing;
+      }
+
+      const primary = this.createSpecInMemory(effectiveSpec, resolved, null, notify);
+      const trailing = this.createSpecInMemory(
+        { kind: "paragraph" },
+        {
+          target: resolved.target,
+          before: { kind: "component", componentIdHex: primary.blockId },
+          after: resolved.after,
+        },
+        strippedText && strippedText.visibleText.length > 0 ? strippedText : null,
+        notify,
+      );
+      this.detachAndRemoveInMemory(bid, notify);
+      this.finalizeInMemoryMutation(notify);
+      return trailing;
+    }
+
+    const created = this.createSpecInMemory(
+      effectiveSpec,
+      resolved,
+      strippedText && strippedText.visibleText.length > 0 ? strippedText : null,
+      notify,
+    );
+    this.detachAndRemoveInMemory(bid, notify);
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({
+      blockId: created.blockId,
+      textId: created.textId,
+      replaced: true,
+    });
+  }
+
+  async replaceTextTriggerWithBlock(
+    blockId: string,
+    textId: string,
+    rangeUtf16: ArcaTextTriggerRange,
+    spec: ArcaBlockCreateSpec,
+    mode: ArcaTextTriggerReplaceMode,
+  ): Promise<ArcaConvertBlockResult | ArcaCreatedBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const tid = normalizeArcaHexId(textId);
+    const block = this.cache.getBlock(bid);
+    if (!block || block.lifecycle.state !== "attached") {
+      throw createArcaError("InvalidRange", `Block ${bid} is not attached`);
+    }
+    const triggerText = this.cache.getText(tid);
+    const visible = triggerText?.visibleText ?? "";
+    const rStart = Math.max(0, Math.min(visible.length, Math.trunc(rangeUtf16.start)));
+    const rEnd = Math.max(rStart, Math.min(visible.length, Math.trunc(rangeUtf16.end)));
+    const startScalar = utf16OffsetToScalarIndex(visible, rStart);
+    const endScalar = utf16OffsetToScalarIndex(visible, rEnd);
+
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+
+    if (mode === "createAfter") {
+      if (triggerText && endScalar > startScalar) {
+        this.cache.upsertText(spliceInMemoryText(triggerText, startScalar, endScalar, ""), notify);
+      }
+      const resolved = resolveArcaPlacement(
+        { afterBlockId: bid },
+        (id) => this.cache.getBlock(id),
+        (target) => this.getChildrenForTarget(target),
+      );
+      const created = this.createSpecInMemory(spec, resolved, null, notify);
+      this.finalizeInMemoryMutation(notify);
+      return created;
+    }
+
+    const targetTypeId = blockTypeIdForSpec(spec);
+    if (block.typeId === targetTypeId) {
+      if (triggerText && endScalar > startScalar) {
+        this.cache.upsertText(spliceInMemoryText(triggerText, startScalar, endScalar, ""), notify);
+      }
+      const nextFields = this.buildInMemoryInPlaceConvertFields(bid, block, spec);
+      this.cache.upsertBlock(Object.freeze({ ...block, fields: nextFields }), notify);
+      this.finalizeInMemoryMutation(notify);
+      return Object.freeze({
+        blockId: bid,
+        textId: readBlockPrimaryOwnedTextId(block),
+        replaced: false,
+      });
+    }
+
+    const directTextId = readBlockPrimaryOwnedTextId(block);
+    const sourceText = directTextId ? this.cache.getText(directTextId) : null;
+    const sameText = directTextId !== null && normalizeArcaHexId(directTextId) === tid;
+    const strippedText =
+      sourceText !== null
+        ? sameText && endScalar > startScalar
+          ? spliceInMemoryText(sourceText, startScalar, endScalar, "")
+          : sourceText
+        : null;
+    if (!sameText && triggerText && endScalar > startScalar) {
+      this.cache.upsertText(spliceInMemoryText(triggerText, startScalar, endScalar, ""), notify);
+    }
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => this.cache.getBlock(id),
+      (target) => this.getChildrenForTarget(target),
+    );
+    const effectiveSpec = this.resolveInMemoryCrossTypeConvertSpec(bid, block, spec);
+    const created = this.createSpecInMemory(
+      effectiveSpec,
+      resolved,
+      strippedText && strippedText.visibleText.length > 0 ? strippedText : null,
+      notify,
+    );
+    this.detachAndRemoveInMemory(bid, notify);
+    this.finalizeInMemoryMutation(notify);
+    return Object.freeze({
+      blockId: created.blockId,
+      textId: created.textId,
+      replaced: true,
+    });
+  }
+
+  private applyColumnCollapseInMemory(
+    plan: ReturnType<typeof planColumnCollapseAfterRemoval>,
+    notify: Set<() => void>,
+  ): void {
+    if (!plan) return;
+    if (plan.kind === "remove-column") {
+      this.detachAndRemoveInMemory(plan.columnId, notify);
+      return;
+    }
+    if (plan.kind === "remove-group") {
+      this.detachAndRemoveInMemory(plan.columnId, notify);
+      this.detachAndRemoveInMemory(plan.groupId, notify);
+      return;
+    }
+    // unwrap-group: promote surviving column children right before groupId, then remove empty columns + group.
+    const survivingChildren = this.cache
+      .getSlotChildren(plan.survivingColumnId, "content")
+      .map(normalizeArcaHexId);
+    this.setChildrenForTarget(
+      { kind: "slot", parentIdHex: plan.survivingColumnId, slot: "content" },
+      [],
+      notify,
+    );
+    const groupSiblings = this.getChildrenForTarget(plan.groupTarget).map(normalizeArcaHexId);
+    const gIdx = groupSiblings.indexOf(plan.groupId);
+    let prevRef: BlockRef =
+      gIdx > 0
+        ? { kind: "component", componentIdHex: groupSiblings[gIdx - 1]! }
+        : { kind: "start" };
+    const groupAnchorAfter: BlockRef = { kind: "component", componentIdHex: plan.groupId };
+    for (const childId of survivingChildren) {
+      this.attachInMemory(childId, plan.groupTarget, prevRef, groupAnchorAfter, notify);
+      prevRef = { kind: "component", componentIdHex: childId };
+    }
+    this.detachAndRemoveInMemory(plan.removedColumnId, notify);
+    this.detachAndRemoveInMemory(plan.survivingColumnId, notify);
+    this.detachAndRemoveInMemory(plan.groupId, notify);
   }
 
   async moveBlock(
@@ -4181,16 +5130,30 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     const bid = normalizeArcaHexId(blockId);
     const block = this.cache.getBlock(bid);
     if (!block) return;
+    const oldTarget = block.lifecycle.state === "attached" ? block.lifecycle.target : null;
+    const collapsePlan =
+      oldTarget !== null &&
+      oldTarget.kind === "slot" &&
+      oldTarget.slot === "content" &&
+      !samePlacementTarget(oldTarget, target)
+        ? planColumnCollapseAfterRemoval({
+            columnId: oldTarget.parentIdHex,
+            removedChildId: bid,
+            getBlock: (id) => this.cache.getBlock(id),
+            getSlotChildren: (parentId, slot) => this.cache.getSlotChildren(parentId, slot),
+          })
+        : null;
+
     this.pushUndoPoint();
     const notify = new Set<() => void>();
-    if (block.lifecycle.state === "attached") {
-      const oldTarget = block.lifecycle.target;
+    if (oldTarget !== null) {
       const oldSiblings = this.getChildrenForTarget(oldTarget)
         .map(normalizeArcaHexId)
         .filter((id) => id !== bid);
       this.setChildrenForTarget(oldTarget, oldSiblings, notify);
     }
     this.attachInMemory(bid, target, before, after, notify);
+    this.applyColumnCollapseInMemory(collapsePlan, notify);
     this.finalizeInMemoryMutation(notify);
   }
 
@@ -4211,9 +5174,37 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     if (!block) {
       return Object.freeze({ deleted: false, focusBlockId: null, focusTextId: null });
     }
+    const collapsePlan =
+      block.typeId === "core.column"
+        ? planColumnCollapseAfterRemoval({
+            columnId: bid,
+            removedChildId: null,
+            getBlock: (id) => this.cache.getBlock(id),
+            getSlotChildren: (parentId, slot) => this.cache.getSlotChildren(parentId, slot),
+          })
+        : block.lifecycle.state === "attached" &&
+            block.lifecycle.target.kind === "slot" &&
+            block.lifecycle.target.slot === "content"
+          ? planColumnCollapseAfterRemoval({
+              columnId: block.lifecycle.target.parentIdHex,
+              removedChildId: bid,
+              getBlock: (id) => this.cache.getBlock(id),
+              getSlotChildren: (parentId, slot) => this.cache.getSlotChildren(parentId, slot),
+            })
+          : null;
+
     let focusBlockId: string | null = null;
     let focusTextId: string | null = null;
-    if (block.lifecycle.state === "attached") {
+    if (collapsePlan?.kind === "unwrap-group") {
+      const firstSurvivor = this.cache
+        .getSlotChildren(collapsePlan.survivingColumnId, "content")
+        .map(normalizeArcaHexId)[0] ?? null;
+      if (firstSurvivor) {
+        const candBlock = this.cache.getBlock(firstSurvivor);
+        focusBlockId = firstSurvivor;
+        focusTextId = candBlock ? readBlockPrimaryOwnedTextId(candBlock) : null;
+      }
+    } else if (block.lifecycle.state === "attached") {
       const siblings = this.getChildrenForTarget(block.lifecycle.target).map(normalizeArcaHexId);
       const idx = siblings.indexOf(bid);
       const candidate =
@@ -4231,6 +5222,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     this.pushUndoPoint();
     const notify = new Set<() => void>();
     this.detachAndRemoveInMemory(bid, notify);
+    this.applyColumnCollapseInMemory(collapsePlan, notify);
     this.finalizeInMemoryMutation(notify);
     return Object.freeze({ deleted: true, focusBlockId, focusTextId });
   }
@@ -4365,10 +5357,353 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
     const gid = normalizeArcaHexId(groupId);
     const cid = normalizeArcaHexId(columnId);
     if (!this.cache.getSlotChildren(gid, "columns").map(normalizeArcaHexId).includes(cid)) return;
+    await this.deleteBlock(cid);
+  }
+
+  async duplicateBlock(blockId: string): Promise<ArcaCreatedBlockResult> {
+    const bid = normalizeArcaHexId(blockId);
+    const plan = planBlockDuplicate(
+      bid,
+      (id) => this.cache.getBlock(id),
+      (id) => this.cache.getText(id),
+    );
+    const resolved = resolveArcaPlacement(
+      { afterBlockId: bid },
+      (id) => this.cache.getBlock(id),
+      (target) => this.getChildrenForTarget(target),
+    );
     this.pushUndoPoint();
     const notify = new Set<() => void>();
-    this.detachAndRemoveInMemory(cid, notify);
+    const created = new Map<string, ArcaDuplicateCreated>();
+    for (const node of plan.nodes) {
+      created.set(node.sourceId, {
+        componentId: this.nextHexId(),
+        textId: node.text !== null ? this.nextHexId() : null,
+      });
+    }
+    const idMap = buildArcaDuplicateIdMap(plan, created);
+    for (const node of plan.nodes) {
+      const made = created.get(node.sourceId);
+      if (made === undefined) {
+        continue;
+      }
+      const fields = new Map<string, FieldView>();
+      for (const [name, value] of node.initialFields) {
+        fields.set(name, Object.freeze({ kind: "value", isSet: true, value }));
+      }
+      for (const [name, reference] of node.references) {
+        fields.set(name, Object.freeze({ kind: "reference", reference }));
+      }
+      const mapFields = new Map<string, Map<string, CborValue>>();
+      for (const entry of node.mapEntries) {
+        let entries = mapFields.get(entry.field);
+        if (entries === undefined) {
+          entries = new Map<string, CborValue>();
+          mapFields.set(entry.field, entries);
+        }
+        entries.set(remapDuplicateMapKey(entry.key, idMap), entry.value);
+      }
+      for (const [name, entries] of mapFields) {
+        fields.set(name, Object.freeze({ kind: "map", entries }));
+      }
+      if (node.text !== null && made.textId !== null) {
+        fields.set(
+          node.text.fieldName,
+          Object.freeze({ kind: "ownedText", textIdHex: made.textId }),
+        );
+        const source = node.text.snapshot;
+        const copy: ArcaTextNodeSnapshot =
+          source === null
+            ? Object.freeze({
+                id: made.textId,
+                visibleText: "",
+                marks: Object.freeze([]),
+                inlines: Object.freeze([]),
+              })
+            : sliceInMemoryTextSnapshot(
+                source,
+                0,
+                countUnicodeScalars(source.visibleText),
+                made.textId,
+                0,
+                textPolicyForBlockType(node.typeId) === "plain",
+              );
+        this.cache.upsertText(copy, notify);
+      }
+      const block: ArcaBlockNodeSnapshot = Object.freeze({
+        id: made.componentId,
+        typeId: node.typeId,
+        schemaVersion: node.schemaVersion,
+        lifecycle: Object.freeze({ state: "detached" }),
+        fields,
+        slots: new Map(),
+      });
+      this.cache.upsertBlock(block, notify);
+    }
+    for (const attachment of buildArcaDuplicateAttachments(plan, created, resolved)) {
+      const made = created.get(attachment.sourceId);
+      if (made !== undefined) {
+        this.attachInMemory(
+          made.componentId,
+          attachment.target,
+          attachment.before,
+          attachment.after,
+          notify,
+        );
+      }
+    }
     this.finalizeInMemoryMutation(notify);
+    const root = created.get(plan.rootSourceId);
+    return Object.freeze({
+      blockId: root?.componentId ?? bid,
+      textId: root?.textId ?? null,
+      childBlockIds: Object.freeze(
+        plan.nodes
+          .filter((node) => node.parentSourceId === plan.rootSourceId)
+          .map((node) => created.get(node.sourceId)?.componentId ?? node.sourceId),
+      ),
+    });
+  }
+
+  createUndoCheckpoint(): ArcaUndoCheckpoint {
+    if (this.disposed) {
+      throw new ArcaUndoCheckpointInvalidError("disposed");
+    }
+    this.checkpointSerial += 1;
+    const token = createArcaUndoCheckpointToken(
+      this.checkpointSourceId,
+      this.checkpointEpoch,
+      this.checkpointSerial,
+    );
+    this.checkpointStates.set(token, {
+      snapshot: this.captureHistorySnapshot(),
+      logicalDepth: this.undoDropped + this.undoStack.length,
+    });
+    return token;
+  }
+
+  async undoToCheckpoint(checkpoint: ArcaUndoCheckpoint): Promise<number> {
+    validateArcaUndoCheckpoint(checkpoint, {
+      sourceId: this.checkpointSourceId,
+      epoch: this.checkpointEpoch,
+      disposed: this.disposed,
+    });
+    const state = this.checkpointStates.get(checkpoint);
+    if (state === undefined) {
+      throw new ArcaUndoCheckpointInvalidError("unknown-token");
+    }
+    const current = this.captureHistorySnapshot();
+    if (this.historySnapshotsEqual(current, state.snapshot)) {
+      return 0;
+    }
+    const targetDepth = Math.max(0, state.logicalDepth - this.undoDropped);
+    const undone = Math.max(0, this.undoStack.length - targetDepth);
+    this.redoStack.push(current);
+    this.undoStack.length = Math.min(this.undoStack.length, targetDepth);
+    this.restoreHistorySnapshot(state.snapshot);
+    return undone;
+  }
+
+  private historySnapshotsEqual(
+    a: InMemoryHistorySnapshot,
+    b: InMemoryHistorySnapshot,
+  ): boolean {
+    if (a.rootChildren.length !== b.rootChildren.length) {
+      return false;
+    }
+    for (let i = 0; i < a.rootChildren.length; i += 1) {
+      if (a.rootChildren[i] !== b.rootChildren[i]) {
+        return false;
+      }
+    }
+    if (
+      a.blocks.size !== b.blocks.size ||
+      a.texts.size !== b.texts.size ||
+      a.comments.size !== b.comments.size
+    ) {
+      return false;
+    }
+    for (const [id, block] of a.blocks) {
+      const other = b.blocks.get(id);
+      if (other === undefined || !blockSnapshotEqual(block, other)) {
+        return false;
+      }
+    }
+    for (const [id, text] of a.texts) {
+      const other = b.texts.get(id);
+      if (other === undefined || !textSnapshotEqual(text, other)) {
+        return false;
+      }
+    }
+    for (const [id, list] of a.comments) {
+      const other = b.comments.get(id);
+      if (other === undefined || !commentsEqual(list, other)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async replaceDocumentRange(
+    range: ArcaDocumentRange,
+    replacement: ArcaDocumentRangeReplacement | null,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<ArcaDocumentRangeResult> {
+    const script = buildDocumentRangeScript(range, replacement, decisions ?? null, this);
+    if (script === null) {
+      return ARCA_DOCUMENT_RANGE_NOOP;
+    }
+    const startText = this.cache.getText(script.start.textId);
+    if (startText === null) {
+      return ARCA_DOCUMENT_RANGE_NOOP;
+    }
+    this.pushUndoPoint();
+    const notify = new Set<() => void>();
+
+    let nextStart: ArcaTextNodeSnapshot = startText;
+    if (script.start.deleteToScalar > script.start.deleteFromScalar) {
+      nextStart = spliceInMemoryText(
+        nextStart,
+        script.start.deleteFromScalar,
+        script.start.deleteToScalar,
+        "",
+      );
+    }
+    const insertAt = script.start.insertAtScalar;
+    if (script.start.insertSnapshot !== null) {
+      const fragment = script.start.insertSnapshot;
+      const plain = script.start.policy === "plain";
+      const left = sliceInMemoryTextSnapshot(nextStart, 0, insertAt, nextStart.id, 0, false);
+      const right = sliceInMemoryTextSnapshot(
+        nextStart,
+        insertAt,
+        countUnicodeScalars(nextStart.visibleText),
+        nextStart.id,
+        0,
+        false,
+      );
+      const middle = sliceInMemoryTextSnapshot(
+        fragment,
+        0,
+        countUnicodeScalars(fragment.visibleText),
+        nextStart.id,
+        0,
+        plain,
+      );
+      nextStart = concatInMemoryTextSnapshots(
+        concatInMemoryTextSnapshots(left, middle, plain),
+        right,
+        plain,
+      );
+    } else if (script.start.insertText.length > 0) {
+      nextStart = spliceInMemoryText(nextStart, insertAt, insertAt, script.start.insertText);
+    }
+    this.cache.upsertText(nextStart, notify);
+
+    let previousId = script.start.blockId;
+    let lastCreated: ArcaCreatedBlockResult | null = null;
+    for (const creation of script.creations) {
+      const resolved = resolveArcaPlacement(
+        { afterBlockId: previousId },
+        (id) => this.cache.getBlock(id),
+        (target) => this.getChildrenForTarget(target),
+      );
+      const created = this.createSpecInMemory(
+        creation.spec,
+        resolved,
+        creation.snapshot.visibleText.length > 0 ? creation.snapshot : null,
+        notify,
+      );
+      previousId = created.blockId;
+      lastCreated = created;
+    }
+
+    if (script.tail !== null) {
+      const destTextId =
+        script.tail.into === "start" ? script.start.textId : (lastCreated?.textId ?? null);
+      const dest = destTextId === null ? null : this.cache.getText(destTextId);
+      if (dest !== null) {
+        const plainTail = script.tail.policy === "plain";
+        const slice = sliceInMemoryTextSnapshot(
+          script.tail.copy.source,
+          script.tail.copy.fromScalar,
+          script.tail.copy.toScalar,
+          dest.id,
+          0,
+          plainTail,
+        );
+        this.cache.upsertText(concatInMemoryTextSnapshots(dest, slice, plainTail), notify);
+      }
+    }
+
+    if (script.endDelete !== null) {
+      const endSnapshot = this.cache.getText(script.endDelete.textId);
+      if (endSnapshot !== null) {
+        this.cache.upsertText(
+          spliceInMemoryText(endSnapshot, 0, script.endDelete.toScalar, ""),
+          notify,
+        );
+      }
+    }
+    for (const clear of script.clears) {
+      const snapshot = this.cache.getText(clear.textId);
+      if (snapshot !== null) {
+        this.cache.upsertText(spliceInMemoryText(snapshot, 0, clear.lengthScalar, ""), notify);
+      }
+    }
+    for (const blockId of script.tombstones) {
+      this.detachAndRemoveInMemory(blockId, notify);
+    }
+    this.finalizeInMemoryMutation(notify);
+
+    const atLast = script.caret.where === "lastCreation";
+    return Object.freeze({
+      applied: true,
+      focusBlockId: atLast ? (lastCreated?.blockId ?? null) : script.start.blockId,
+      focusTextId: atLast ? (lastCreated?.textId ?? null) : script.start.textId,
+      focusUtf16Offset: script.caret.utf16,
+    });
+  }
+
+  async applyDocumentRangeMark(
+    range: ArcaDocumentRange,
+    request: ArcaDocumentRangeMarkRequest,
+    decisions?: ArcaDocumentRangeDecisions,
+  ): Promise<boolean> {
+    const slices = markableTextSlices(range, this, decisions ?? null);
+    if (slices.length === 0) {
+      return false;
+    }
+    const set =
+      request.mode === "toggle"
+        ? !slices.every((slice) =>
+            isArcaMarkActiveAcrossRange(
+              slice.text.marks,
+              slice.startScalar,
+              slice.endScalar,
+              request.key,
+            ),
+          )
+        : request.mode === "set";
+    this.pushUndoPoint();
+    for (const slice of slices) {
+      const marks = set
+        ? applyInMemorySetMark(
+            slice.text.marks,
+            slice.startScalar,
+            slice.endScalar,
+            request.key,
+            request.value ?? true,
+          )
+        : applyInMemoryClearMark(
+            slice.text.marks,
+            slice.startScalar,
+            slice.endScalar,
+            request.key,
+          );
+      this.upsertText(Object.freeze({ ...slice.text, marks }));
+    }
+    return set;
   }
 
   async undo(): Promise<void> {
@@ -4388,6 +5723,7 @@ export class ArcaInMemoryBlockDataSource implements ArcaBlockDataSource {
   async closeUndoGroup(): Promise<void> {}
 
   dispose(): void {
+    this.disposed = true;
     this.cache.clearListeners();
   }
 }

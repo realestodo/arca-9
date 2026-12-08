@@ -14,6 +14,7 @@ import { type CborValue } from "./cbor_codec";
 import {
   ArcaArtifactKind,
   ArcaBrowserWorkerClient,
+  ArcaDeviceActorLeaseManager,
   ArcaDocumentSession,
   ArcaRelaySyncSession,
   ArcaRuntime,
@@ -21,8 +22,11 @@ import {
   ArcaWebRuntimeHost,
   ArcaWireFrameType,
   ArcaWorkerRuntimeClient,
+  ARCANINE_ROOM_TICKET_PERMISSIONS,
   ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
   ARCANINE_WS_SUBPROTOCOL,
+  ATOMIC_GROUP_EXTENSION_KIND,
+  BUDGET_REPORT_VIEW_VERSION,
   CANONICAL_STATE_EPOCH,
   CBOR_MAX_INPUT_BYTES,
   CBOR_MAX_NESTING_DEPTH,
@@ -31,48 +35,87 @@ import {
   Cbor,
   DEFAULT_MAX_FRAME_BYTES,
   EXPECTED_ABI_LAYOUT,
+  HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG,
   IMECompositionState,
+  MAX_HOST_PRECONDITIONS,
+  MAX_READ_BATCH_QUERIES,
   MAX_SCALAR_INDEX,
   MAX_SNAPSHOT_CHUNK_DATA_BYTES,
   PROJECTION_PATCH_BATCH_VERSION,
   SNAPSHOT_BLOB_VERSION,
+  SUCCESSOR_ID_MAP_VERSION,
   WIRE_PROTOCOL_VERSION,
   assertValidScalarIndex,
   attachBrowserWorkerHost,
   buildArcaWebSocketProtocols,
   computeChangeIdHex,
   computeSnapshotBlobHashHex,
+  computeSubtreeViewHashHex,
+  computeTextViewHashHex,
+  conditionalTransactionStep,
+  createArcaError,
+  createBrowserLocalStorageDeviceActorStorage,
   createCatchUpBatchFrame,
   createChangeBatchFrame,
   createClientHelloFrame,
   createCloseFrame,
+  createMemoryDeviceActorLock,
+  createMemoryDeviceActorStorage,
   createPingFrame,
   createPresenceUpdateFrame,
   createSnapshotChunkFrame,
   createSnapshotStartFrame,
   createVersionSummaryFrame,
+  createWebLocksDeviceActorLock,
   createWorkerRequestDispatcher,
+  decodeBudgetReportView,
   decodeCborRoot,
   decodeCommentIds,
   decodeCommentView,
   decodeComponentChildren,
   decodeComponentView,
+  decodeDocumentView,
   decodeEffectiveRegistryView,
+  decodeHostPrecondition,
+  decodePlacementDiagnosticsView,
   decodeProjectionPatchBatch,
+  decodeReadBatchView,
   decodeReferenceResolutionView,
   decodeRootTexts,
+  decodeScopePolicyV1,
+  decodeScopePolicyView,
+  decodeSubtreeView,
+  decodeSuccessorIdMap,
   decodeTextView,
   decodeWireFrame,
   defaultWebSocketFactory,
   encodeCborValue,
   encodeChangeBatchCbor,
+  encodeHostConditionalTransaction,
+  encodeHostPrecondition,
   encodePatchListV1,
   encodeProjectionPatchBatch,
   encodeReadQuery,
+  encodeScopePolicyV1,
+  encodeSuccessorIdMap,
   encodeWireFrame,
+  extractAtomicGroupExtension,
   extractCanonicalStateMetadata,
+  extractSnapshotCoverage,
   extractSnapshotMetadata,
+  preconditionComponentLifecycle,
+  preconditionFieldValueEquals,
+  preconditionFrontierEquals,
+  preconditionSlotChildrenEquals,
+  preconditionStateHashEquals,
+  preconditionSubtreeHashEquals,
+  preconditionTextEquals,
+  preconditionTextHashEquals,
+  randomNonZeroId16Hex,
+  readSubtreeStep,
+  sha256Hex,
   isArcaError,
+  isArcaRoomTicketPermission,
   isTransientNackCode,
   normalizeArcaError,
   commandBaseIdentities,
@@ -97,6 +140,8 @@ import {
   scopeIdHexOfSnapshot,
   setCommentStatusStep,
   setDatasetCellStep,
+  setScopePolicyStep,
+  validateArcaRoomTicketPermissions,
   validateServerHello,
   verifyBindingLayout,
   ArcaThinClient,
@@ -157,6 +202,7 @@ import {
   type ReplicationV1VectorFile,
   type RuntimeCommandSpec,
   type RuntimeIds,
+  type ScopePolicyV1Input,
   type WebSocketLike,
   type TextV1VectorFile,
   type WasmWebModuleBindings,
@@ -173,6 +219,11 @@ import {
   type ArcaRetryScheduler as ClientRetryScheduler,
   type ArcaThinRefreshOptions as ClientThinRefreshOptions,
 } from "./thin_client";
+import {
+  classifyArcaReconnectNack,
+  computeArcaReconnectDelayMs,
+  normalizeArcaReconnectPolicy,
+} from "./relay_reconnect";
 import type {
   CustomPlateBlockImportPlan,
   PlateDescendant,
@@ -191,10 +242,10 @@ const importEsm = new Function(
   "return import(moduleUrl);",
 ) as (moduleUrl: string) => Promise<WasmWebModuleBindings>;
 
-const WEB_WASM_JS_PATH = join(__dirname, "../generated/web/collab_wasm.js");
+const WEB_WASM_JS_PATH = join(__dirname, "../dist/esm/collab_wasm.mjs");
 const WEB_WASM_BIN_PATH = join(
   __dirname,
-  "../generated/web/collab_wasm_bg.wasm",
+  "../dist/collab_wasm_bg.wasm",
 );
 
 test("inserts visible text and restores from a snapshot", () => {
@@ -760,9 +811,9 @@ test("RM4.5 R4 generic host commands, created identities, and the state-profile 
     assert.throws(() => web.transactHostCommand(true, new Uint8Array(0)), check("Codec"));
     await assert.rejects(worker.transactHostCommand("host-rt", true, new Uint8Array(0)), check("Codec"));
     const unknownTag = Uint8Array.from(createComponent);
-    // Tag 15 is the root text creation, tag 16 the inline atom, and tags 17 and 18 the comment reply
-    // and status, so the step tags end at 18 and the first unknown tag is 19.
-    unknownTag[1] = 0x13;
+    // Tag 15 is the root text creation, tag 16 the inline atom, tags 17 and 18 the comment reply
+    // and status, and tag 19 SetScopePolicy, so the step tags end at 19 and the first unknown tag is 20.
+    unknownTag[1] = 0x14;
     assert.throws(() => node.transactHostCommand(true, unknownTag), check("Structural"));
     const stepTx = node.beginTransaction(true);
     assert.throws(() => node.executeHostCommand(stepTx, batch), check("Structural"));
@@ -891,9 +942,9 @@ test("RM4.5 R5 host-command builders reproduce the goldens, and key resolution n
   }
   assert.deepEqual(
     [...tags].sort((a, b) => a - b),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18],
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19],
   );
-  // The comment reply and status builders reproduce their goldens.
+  // The comment reply, status, and scope-policy builders reproduce their goldens.
   assert.equal(
     bytesToHex(encodeHostStep(appendCommentStep("07".repeat(16), "agreed", "reviewer"))),
     byId.get("append-comment")!.canonical_cbor_hex,
@@ -901,6 +952,49 @@ test("RM4.5 R5 host-command builders reproduce the goldens, and key resolution n
   assert.equal(
     bytesToHex(encodeHostStep(setCommentStatusStep("07".repeat(16), "resolved"))),
     byId.get("set-comment-status")!.canonical_cbor_hex,
+  );
+  assert.equal(
+    bytesToHex(
+      encodeHostStep(
+        setScopePolicyStep({
+          scopeRoot: {
+            allowedDefinitions: [{ typeId: "com.example.section", schemaVersion: 1 }],
+            allowedCapabilities: ["core.flow-block"],
+            max: 32,
+            leading: {
+              max: 2,
+              entries: [
+                {
+                  definition: { typeId: "core.heading", schemaVersion: 1 },
+                  fieldEquals: { level: Cbor.int(1) },
+                },
+                {
+                  definition: { typeId: "core.paragraph", schemaVersion: 1 },
+                  emptyTexts: ["text"],
+                },
+              ],
+            },
+          },
+          protectedDefinitions: [
+            {
+              definition: { typeId: "com.example.section", schemaVersion: 1 },
+              // Deliberately unsorted to verify canonical ascending wire-string sort.
+              protectedActions: ["tombstone", "create", "restore", "attach", "move", "detach"],
+              protectedFields: ["section_key"],
+            },
+          ],
+          textPolicyOverrides: [
+            {
+              definition: { typeId: "core.heading", schemaVersion: 1 },
+              field: "text",
+              allowedMarks: ["core.italic", "core.bold"],
+              allowedInlines: [],
+            },
+          ],
+        }),
+      ),
+    ),
+    byId.get("set-scope-policy")!.canonical_cbor_hex,
   );
   for (const entry of goldens.transactions) {
     const decoded = decodeHostCommand(hexToBytes(entry.canonical_cbor_hex));
@@ -2196,9 +2290,11 @@ function idHex(byte: number): string {
  * 2.3, RT1) and returns the identity that the commit reports together with the commit. A host never
  * chooses a text identity, and a text command on any identity that no change created is refused.
  */
-function createRootText(runtime: { createRootText(): CommitResult }): {
+function createRootText<T extends { readonly created: CommitResult["created"] }>(runtime: {
+  createRootText(): T;
+}): {
   readonly textIdHex: string;
-  readonly commit: CommitResult;
+  readonly commit: T;
 } {
   const commit = runtime.createRootText();
   assert.equal(commit.created.length, 1);
@@ -4433,7 +4529,7 @@ test("Step 2 the read coverage scenario returns the recorded views and decodes e
       assert.equal(bytesToHex(commit.outboundChange), step.outbound_change_cbor_hex, step.id);
     }
     assert.equal(author.stateHashHex(), scenario.kernel_state_hash);
-    assert.equal(scenario.reads.length, 9);
+    assert.equal(scenario.reads.length, 10);
     const view = new Map<string, Uint8Array>();
     for (const read of scenario.reads) {
       for (const [who, runtime] of [["author", author], ["restored", restored]] as const) {
@@ -4493,6 +4589,8 @@ test("Step 2 the read coverage scenario returns the recorded views and decodes e
     assert.equal(comment.messages[0]!.author, "ana");
     assert.deepEqual(comment.messages[1]!.author, Uint8Array.of(1, 2));
     assert.equal(comment.quotedContext, "Hello");
+    assert.equal(decodeScopePolicyView(view.get("scope-policy")!), null);
+    assert.equal(author.readScopePolicy(), null);
   } finally {
     author.free();
     restored.free();
@@ -6587,6 +6685,73 @@ describe("RM5d catch-up, diverged, B-5 recovery, and live relay convergence", ()
     }
   });
 
+  test("embedded snapshot catch-up bounds the announced byte length", async () => {
+    const snapshotLimit = 64 * 1024 * 1024;
+    for (const [totalBytes, expectedCode] of [
+      [snapshotLimit, "InvalidCbor"],
+      [snapshotLimit + 1, "LimitExceeded"],
+    ] as const) {
+      const doc = ArcaDocumentSession.create(runtimeIds(0xa5, 0xa6, 0xa7));
+      const socket = new FakeRelaySocket();
+      let retriesScheduled = 0;
+      const sync = await connectToFakeRelay(doc, socket, {
+        autoReconnect: true,
+        retryScheduler: () => {
+          retriesScheduled++;
+          return () => {};
+        },
+      });
+
+      try {
+        const outcome = sync.catchUp("snapshot").then(
+          () => null,
+          (error: unknown) => error,
+        );
+        const summary = socket.frame(socket.sent.length - 1);
+        const localChange = doc.createRootText();
+        const localHash = doc.stateHashHex();
+        const identity = {
+          sessionIdHex: sync.sessionIdHex,
+          documentIdHex: sync.documentIdHex,
+          scopeIdHex: sync.scopeIdHex,
+          requestId: summary.requestId!,
+        };
+        await socket.deliver(
+          createSnapshotStartFrame({
+            ...identity,
+            generation: 1,
+            snapshotBlobHashHex: "00".repeat(32),
+            totalBytes,
+            stateHashHex: localHash,
+          }),
+        );
+
+        assert.equal(
+          sync.getSnapshot().status,
+          totalBytes === snapshotLimit ? "connected" : "failed",
+        );
+        // No snapshot chunks are sent. Only the accepted announcement can reach this incomplete-stream check.
+        await socket.deliver(
+          createCatchUpBatchFrame({
+            ...identity,
+            changes: [],
+            done: true,
+            stateHashHex: localHash,
+          }),
+        );
+        const error = await outcome;
+        assert.ok(isArcaError(error) && error.code === expectedCode);
+        assert.equal(sync.getSnapshot().status, "failed");
+        assert.equal(doc.stateHashHex(), localHash);
+        assert.deepEqual(doc.drainOutboundChanges(), [localChange.outboundChange]);
+        assert.equal(retriesScheduled, 0);
+      } finally {
+        sync.dispose();
+        doc.free();
+      }
+    }
+  });
+
   test("arcanine-relay --provider filesystem recovers snapshots and tail changes across process restart", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "arcanine-rm5d-ts-fs-"));
     const documentIdHex = idHex(0xb8);
@@ -7149,8 +7314,9 @@ describe("RM5 fix pass: B2, M2, M3, m1, m2", () => {
     try {
       const c1 = docAuthor.createRootText();
       const textIdHex = c1.created[0]!.idHex;
-      const baseHashAfterC1 = c1.stateHashHex;
+      const baseHashAfterC1 = docAuthor.stateHashHex();
       const c2 = docAuthor.insertText(textIdHex, 0, "Buffered Fanout Text");
+      const hashAfterC2 = docAuthor.stateHashHex();
 
       const connectP = syncClient.connect("ws://fake-m2");
       sock.open();
@@ -7185,7 +7351,7 @@ describe("RM5 fix pass: B2, M2, M3, m1, m2", () => {
       );
       const snap = await connectP;
       assert.equal(docClient.visibleText(textIdHex), "Buffered Fanout Text");
-      assert.equal(snap.serverStateHashHex, c2.stateHashHex);
+      assert.equal(snap.serverStateHashHex, hashAfterC2);
       assert.equal(syncClient.getSnapshot().serverStateHashHex, docClient.stateHashHex());
     } finally {
       syncClient.dispose();
@@ -8643,15 +8809,15 @@ describe("RM4.11c: extractSnapshotCoverage compact actor_clock streams", () => {
     assert.equal(placedCov.actorClock.size, 3);
     assert.equal(
       placedCov.actorClock.get(`${"01".repeat(16)}:1`),
-      "506818ab5402bbcd5e66853876f9ffedddff3fee1df1c1a9260f266ef515813c",
+      "bf24271ae78a3a9be2257105d3e4079d39993f084d52f7890211ee2fe06166fa",
     );
     assert.equal(
       placedCov.actorClock.get(`${"01".repeat(16)}:2`),
-      "f0ca28d97d5bd77ecbaf4885d272dc0aa588b5e19f24d0f199732bb9ee7586be",
+      "fe0fa0d536ad616e0733eb1972eff196d1c1f7447c00cf6d374d23de36f25702",
     );
     assert.equal(
       placedCov.actorClock.get(`${"02".repeat(16)}:1`),
-      "9d2a31251ee7a40885a1b66318e695074f1b9e0201d68311dbf50214e7e8c05f",
+      "3ddb8ca85b3c224d56f2b91fbd9a13a385af1f98854c8fa85615ac95a4088ab6",
     );
 
     const hostGoldens = JSON.parse(
@@ -10426,15 +10592,17 @@ describe("RM10c: sealed documents, clean-genesis successors, and reapply plans",
         "initial text replicated to peer B",
       );
 
-      // Verify thin client retains refusedCommands on LimitExceeded too (> 262,144 bytes insert run)
-      const hugeInsertCmd = encodeHostStep({
-        kind: "insertText",
-        textIdHex: oldTextId,
-        scalarIndex: 0,
-        text: "x".repeat(263_000),
-      });
+      // Verify thin client retains refusedCommands on LimitExceeded too (> 4,096 ops per single non-bulk change)
+      const overOpLimitCmd = encodeHostTransaction(
+        Array.from({ length: 4_097 }, () => ({
+          kind: "insertText" as const,
+          textIdHex: oldTextId,
+          scalarIndex: 0,
+          text: "x",
+        })),
+      );
       await assert.rejects(
-        () => thin1.executeHostCommandBytes(hugeInsertCmd),
+        () => thin1.executeHostCommandBytes(overOpLimitCmd),
         (err: unknown) => isArcaError(err) && err.code === "LimitExceeded",
       );
       assert.equal(thin1.getSnapshot().refusedCommands.length, 1);
@@ -11468,7 +11636,7 @@ describe("RM6c Deliverable 2: Read queries 7 (resolveReference) & 8 (effectiveRe
 
     const worker = new ArcaWorkerRuntimeClient();
     const wasmBytes = readFileSync(
-      join(__dirname, "../generated/web/collab_wasm_bg.wasm"),
+      join(__dirname, "../dist/collab_wasm_bg.wasm"),
     );
 
     try {
@@ -11875,6 +12043,9 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
 
       // 1. Local commit + automatic outbound drain + sync publish makes 0 stateHashHex WASM calls
       const localCommit = docSession.insertText(textIdHex, 0, "LocalHello");
+      assert.equal(localCommit.stateHashHex, null);
+      assert.equal(docSession.getSnapshot().stateHashHex, null);
+      assert.equal(sync.getSnapshot().localStateHashHex, null);
       assert.equal(
         stateHashWasmCalls,
         0,
@@ -11948,7 +12119,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
       assert.equal(docSession.visibleText(textIdHex), "LocalHello One Two Three");
       assert.equal(stateHashWasmCalls, 0);
 
-      // 4. Multi-change CatchUpBatch applies in 1 batched applyChanges call with 0 stateHashHex WASM calls
+      // 4. Multi-change CatchUpBatch applies in 1 batched applyChanges call and computes stateHashHex once at the sync boundary
       const p4 = peerSession.insertText(textIdHex, 24, " Four");
       const p5 = peerSession.insertText(textIdHex, 29, " Five");
       const catchUpP = sync.catchUp("auto");
@@ -11972,8 +12143,18 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
       assert.equal(applyChangesCalls, 2, "multi-change CatchUpBatch must call document.applyChanges once");
       assert.equal(applyChangeCalls, 0);
       assert.equal(docSession.visibleText(textIdHex), "LocalHello One Two Three Four Five");
+      assert.equal(
+        stateHashWasmCalls,
+        1,
+        "deferred mode computes stateHashHex once at the CatchUpBatch(done=true) sync boundary",
+      );
+      assert.equal(sync.getSnapshot().localStateHashHex, peerSession.stateHashHex());
       assert.equal(docSession.stateHashHex(), peerSession.stateHashHex());
-      assert.equal(stateHashWasmCalls, 0);
+      assert.equal(
+        stateHashWasmCalls,
+        1,
+        "repeated stateHashHex() calls after sync boundary must hit session cache",
+      );
     } finally {
       sync.dispose();
       docSession.free();
@@ -12104,7 +12285,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
 
   test("WB5: Node worker unexpected exit and terminate reject pending requests with WorkerTerminated, and ArcaBrowserWorkerClient + attachBrowserWorkerHost execute v1.1 protocol with zero node imports", async () => {
     const wasmBytes = readFileSync(
-      join(__dirname, "../generated/web/collab_wasm_bg.wasm"),
+      join(__dirname, "../dist/collab_wasm_bg.wasm"),
     );
 
     // 1. Unexpected Node Worker process.exit(17) rejects pending request via .on("exit", ...)
@@ -12564,7 +12745,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
 
     // 2. Browser ESM bundle runtime host
     const wasmBytes = readFileSync(
-      join(__dirname, "../generated/web/collab_wasm_bg.wasm"),
+      join(__dirname, "../dist/collab_wasm_bg.wasm"),
     );
     const browserBundlePath = join(__dirname, "../dist/browser.bundle.mjs");
     const browserExports = (await (new Function("u", "return import(u);") as (
@@ -12759,8 +12940,11 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
         unsub();
 
         assert.equal(session.visibleText(textId), "hi!");
+        const snapBefore = session.getSnapshot();
+        assert.equal(snapBefore.stateHashHex, null);
         assert.equal(session.stateHashHex(), rtA.stateHashHex());
-        assert.equal(session.getSnapshot().stateHashHex, session.stateHashHex());
+        assert.equal(Object.is(session.getSnapshot(), snapBefore), true);
+        assert.equal(session.getSnapshot().stateHashHex, null);
         assert.equal(stateNotified, 1);
       } finally {
         session.free();
@@ -12801,7 +12985,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
         session.abortTransaction(tx1);
         assert.equal(session.visibleText(textId), "hi!");
         assert.equal(session.stateHashHex(), rtB.stateHashHex());
-        assert.equal(session.getSnapshot().stateHashHex, rtB.stateHashHex());
+        assert.equal(session.getSnapshot().stateHashHex, null);
 
         // Stale commitTransaction failure when local insertText ran while txStale was open
         const txStale = session.beginTransaction();
@@ -12823,7 +13007,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
         );
         assert.equal(session.visibleText(textId), rtB.visibleText(textId));
         assert.equal(session.stateHashHex(), rtB.stateHashHex());
-        assert.equal(session.getSnapshot().stateHashHex, rtB.stateHashHex());
+        assert.equal(session.getSnapshot().stateHashHex, null);
 
         // Failed commitTransaction that itself drains queued_remote_changes:
         // a concurrent change from the same actor_id at the same sequence is queued while txDrainFail is live,
@@ -12863,7 +13047,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
 
         assert.equal(session.visibleText(textId), rtB.visibleText(textId));
         assert.equal(session.stateHashHex(), rtB.stateHashHex());
-        assert.equal(session.getSnapshot().stateHashHex, rtB.stateHashHex());
+        assert.equal(session.getSnapshot().stateHashHex, null);
         assert.equal(drainFailNotified, 1);
 
         peer.applyChange(sameActorRemote.outboundChange);
@@ -12881,7 +13065,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
         session.commitTransaction(txOk);
         assert.equal(session.visibleText(textId), rtB.visibleText(textId));
         assert.equal(session.stateHashHex(), rtB.stateHashHex());
-        assert.equal(session.getSnapshot().stateHashHex, rtB.stateHashHex());
+        assert.equal(session.getSnapshot().stateHashHex, null);
       } finally {
         session.free();
         peer.free();
@@ -12918,13 +13102,13 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
       const [winnerChange, loserChange] =
         winnerText === "base-ONE" ? [ch1, ch2] : [ch2, ch1];
 
-      // Subcase c1: winner first, then loser (acceptedChanges === 0, patches empty, stateHashHex changed)
+      // Subcase c1: winner first, then loser (acceptedChanges === 0, patches empty, runtime revision bumped & hash invalidated)
       const rtC1 = ArcaRuntime.fromSnapshot(baseSnap, idHex(0x8d));
       const sessionC1 = new ArcaDocumentSession(rtC1);
       try {
         sessionC1.applyChanges([winnerChange]);
         assert.equal(sessionC1.visibleText(textId), winnerText);
-        const preLoserHash = sessionC1.getSnapshot().stateHashHex;
+        const preLoserHash = sessionC1.stateHashHex();
         let c1StateNotified = 0;
         const unsubC1 = sessionC1.subscribe(() => {
           c1StateNotified += 1;
@@ -12932,9 +13116,11 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
         const loserRes = sessionC1.applyChanges([loserChange]);
         unsubC1();
         assert.equal(loserRes.acceptedChanges, 0);
-        assert.notEqual(loserRes.stateHashHex, preLoserHash);
-        assert.equal(sessionC1.getSnapshot().stateHashHex, sessionC1.stateHashHex());
-        assert.equal(sessionC1.getSnapshot().stateHashHex, rtC1.stateHashHex());
+        assert.equal(loserRes.stateHashHex, null);
+        assert.equal(sessionC1.getSnapshot().stateHashHex, null);
+        assert.notEqual(sessionC1.stateHashHex(), preLoserHash);
+        assert.equal(sessionC1.stateHashHex(), rtC1.stateHashHex());
+        assert.equal(sessionC1.getSnapshot().stateHashHex, null);
         assert.equal(c1StateNotified, 1);
       } finally {
         sessionC1.free();
@@ -12998,7 +13184,9 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
         assert.equal(settleRes.patches.length > 0, true);
         assert.equal(sessionC2.visibleText(textId), lowWinnerText);
         assert.equal(sessionC2.visibleText(textId), rtC2.visibleText(textId));
-        assert.equal(sessionC2.getSnapshot().stateHashHex, rtC2.stateHashHex());
+        assert.equal(sessionC2.getSnapshot().stateHashHex, null);
+        assert.equal(sessionC2.stateHashHex(), rtC2.stateHashHex());
+        assert.equal(sessionC2.getSnapshot().stateHashHex, null);
         assert.equal(c2StateNotified, 1);
         assert.equal(c2PatchEvents, 1);
       } finally {
@@ -13011,9 +13199,9 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
       try {
         sessionC3.applyChanges([highAcceptedChange]);
         assert.equal(sessionC3.visibleText(textId), highAcceptedText);
-        const origApplyChanges = rtC3.applyChanges.bind(rtC3);
-        rtC3.applyChanges = (arg: readonly Uint8Array[] | Uint8Array) => {
-          const inner = origApplyChanges(arg);
+        const origApplyChangesDeferred = rtC3.applyChangesDeferredHash.bind(rtC3);
+        rtC3.applyChangesDeferredHash = (arg: readonly Uint8Array[] | Uint8Array) => {
+          const inner = origApplyChangesDeferred(arg);
           return Object.freeze({
             ...inner,
             acceptedChanges: 0,
@@ -13037,7 +13225,9 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
         assert.equal(zeroAcceptedWithPatches.acceptedChanges, 0);
         assert.equal(zeroAcceptedWithPatches.patches.length > 0, true);
         assert.equal(sessionC3.visibleText(textId), lowWinnerText);
-        assert.equal(sessionC3.getSnapshot().stateHashHex, rtC3.stateHashHex());
+        assert.equal(sessionC3.getSnapshot().stateHashHex, null);
+        assert.equal(sessionC3.stateHashHex(), rtC3.stateHashHex());
+        assert.equal(sessionC3.getSnapshot().stateHashHex, null);
         assert.equal(c3StateNotified, 1);
         assert.equal(c3PatchEvents, 1);
       } finally {
@@ -13048,7 +13238,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
 
   test("RM6 M3: independent Worker instances restoring equal-length and identical snapshots mint distinct ProjectionInstance IDs", async () => {
     const wasmBytes = readFileSync(
-      join(__dirname, "../generated/web/collab_wasm_bg.wasm"),
+      join(__dirname, "../dist/collab_wasm_bg.wasm"),
     );
     const sharedDoc = idHex(0xd1);
     const sharedScope = idHex(0xd2);
@@ -13142,7 +13332,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
 
   test("RM6 M4: Worker transferBuffer safely handles shared-arena subarrays, pooled Node Buffers, and SharedArrayBuffer views", async () => {
     const wasmBytes = readFileSync(
-      join(__dirname, "../generated/web/collab_wasm_bg.wasm"),
+      join(__dirname, "../dist/collab_wasm_bg.wasm"),
     );
     const docHex = idHex(0xe1);
     const scopeHex = idHex(0xe2);
@@ -13244,7 +13434,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
     // 2. Browser ArcaBrowserWorkerClient over MessageChannel
     const channel = new MessageChannel();
     const webModuleUrl = pathToFileURL(
-      join(__dirname, "../generated/web/collab_wasm.js"),
+      join(__dirname, "../dist/esm/collab_wasm.mjs"),
     ).href;
     const importEsm = new Function("u", "return import(u);") as (
       u: string,
@@ -14272,7 +14462,7 @@ describe("RM8c: Plate v53 decimal parity & catalog-parity-v1-goldens", () => {
     }
   });
 
-  test("RM8c: catalog-parity-v1-goldens.json converges all 49 families across Node ArcaRuntime, Browser ESM bundle, and Web Worker client", async () => {
+  test("RM8c: catalog-parity-v1-goldens.json converges all 51 families across Node ArcaRuntime, Browser ESM bundle, and Web Worker client", async () => {
     interface CatalogParityChange {
       readonly id: string;
       readonly change_id: string;
@@ -14318,7 +14508,7 @@ describe("RM8c: Plate v53 decimal parity & catalog-parity-v1-goldens", () => {
     );
     const goldens = JSON.parse(readFileSync(goldenPath, "utf8")) as CatalogParityGoldenFile;
     assert.equal(goldens.format_version, 1);
-    assert.equal(goldens.families.length, 49);
+    assert.equal(goldens.families.length, 51);
 
     const hexBytes = (hex: string): Uint8Array => Uint8Array.from(Buffer.from(hex, "hex"));
     const bytesHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
@@ -14398,6 +14588,14 @@ describe("RM8c: Plate v53 decimal parity & catalog-parity-v1-goldens", () => {
         case 8: {
           const eff = decodeEffectiveRegistryView(viewBytes);
           assert.ok(eff.length >= 24, `${label} effectiveRegistry view`);
+          break;
+        }
+        case 9: {
+          const sp = decodeScopePolicyView(viewBytes);
+          assert.ok(
+            sp === null || (sp.entries.length >= 1 && sp.effective === sp.entries[0]!.policy),
+            `${label} scopePolicy view`,
+          );
           break;
         }
         default:
@@ -14568,12 +14766,12 @@ describe("RM8c: Plate v53 decimal parity & catalog-parity-v1-goldens", () => {
       return totalPermutations;
     };
 
-    // 1. Node ArcaRuntime — all 49 families x 618 N! permutations
-    assert.equal(verifySynchronousFactory("node", ArcaRuntime), 618);
+    // 1. Node ArcaRuntime — all 51 families x 648 N! permutations
+    assert.equal(verifySynchronousFactory("node", ArcaRuntime), 648);
 
-    // 2. Browser ESM bundle — all 49 families x 618 N! permutations
+    // 2. Browser ESM bundle — all 51 families x 648 N! permutations
     const wasmBytes = readFileSync(
-      join(__dirname, "../generated/web/collab_wasm_bg.wasm"),
+      join(__dirname, "../dist/collab_wasm_bg.wasm"),
     );
     const browserBundlePath = join(__dirname, "../dist/browser.bundle.mjs");
     const browserExports = (await (new Function("u", "return import(u);") as (
@@ -14586,9 +14784,9 @@ describe("RM8c: Plate v53 decimal parity & catalog-parity-v1-goldens", () => {
       browserExports.bundledWebWasmBindings,
     );
     webHost.initSync(wasmBytes);
-    assert.equal(verifySynchronousFactory("browser-bundle", webHost), 618);
+    assert.equal(verifySynchronousFactory("browser-bundle", webHost), 648);
 
-    // 3. Web Worker client — single reused worker across all 49 families
+    // 3. Web Worker client — single reused worker across all 51 families
     const worker = new ArcaWorkerRuntimeClient();
     try {
       await worker.initSync(wasmBytes);
@@ -17225,6 +17423,4053 @@ describe("E1: Embedded executeHostCommand transactions & ArcaThinClient automati
       } finally {
         client.dispose();
       }
+    }
+  });
+});
+
+describe("G3 relay reconnect policy (pure functions)", () => {
+  test("G3.P1: the default policy is 250 ms, a 10 s cap, factor 2, jitter 0.2 and unlimited attempts", () => {
+    const expected = {
+      initialDelayMs: 250,
+      maxDelayMs: 10000,
+      factor: 2,
+      jitterRatio: 0.2,
+      maxAttempts: Number.POSITIVE_INFINITY,
+    };
+    assert.deepEqual(normalizeArcaReconnectPolicy(undefined), expected);
+    assert.deepEqual(normalizeArcaReconnectPolicy({}), expected);
+  });
+
+  test("G3.P2: invalid values fall back to the defaults, ranges are clamped and maxAttempts is truncated", () => {
+    assert.deepEqual(
+      normalizeArcaReconnectPolicy({
+        initialDelayMs: -1,
+        maxDelayMs: Number.NaN,
+        factor: 0.5,
+        jitterRatio: Number.NaN,
+        maxAttempts: -3,
+      }),
+      {
+        initialDelayMs: 250,
+        maxDelayMs: 10000,
+        factor: 2,
+        jitterRatio: 0.2,
+        maxAttempts: Number.POSITIVE_INFINITY,
+      },
+    );
+    assert.equal(normalizeArcaReconnectPolicy({ jitterRatio: 7 }).jitterRatio, 1);
+    assert.equal(normalizeArcaReconnectPolicy({ jitterRatio: -1 }).jitterRatio, 0);
+    assert.equal(
+      normalizeArcaReconnectPolicy({ factor: Number.POSITIVE_INFINITY }).factor,
+      2,
+    );
+    assert.equal(
+      normalizeArcaReconnectPolicy({ initialDelayMs: Number.POSITIVE_INFINITY })
+        .initialDelayMs,
+      250,
+    );
+    assert.equal(normalizeArcaReconnectPolicy({ maxAttempts: 2.9 }).maxAttempts, 2);
+    assert.equal(normalizeArcaReconnectPolicy({ maxAttempts: 0 }).maxAttempts, 0);
+    assert.equal(
+      normalizeArcaReconnectPolicy({ maxAttempts: Number.NaN }).maxAttempts,
+      Number.POSITIVE_INFINITY,
+    );
+    assert.equal(
+      normalizeArcaReconnectPolicy({ maxAttempts: Number.POSITIVE_INFINITY })
+        .maxAttempts,
+      Number.POSITIVE_INFINITY,
+    );
+  });
+
+  test("G3.P3: maxDelayMs below initialDelayMs is raised to initialDelayMs", () => {
+    const policy = normalizeArcaReconnectPolicy({
+      initialDelayMs: 500,
+      maxDelayMs: 100,
+    });
+    assert.equal(policy.initialDelayMs, 500);
+    assert.equal(policy.maxDelayMs, 500);
+  });
+
+  test("G3.P4: a maxDelayMs above the timer limit is capped at 2147483647 ms", () => {
+    assert.equal(normalizeArcaReconnectPolicy({ maxDelayMs: 3e9 }).maxDelayMs, 2147483647);
+  });
+
+  test("G3.D1: without jitter the delay doubles per attempt and stops at maxDelayMs", () => {
+    const policy = normalizeArcaReconnectPolicy({
+      initialDelayMs: 100,
+      maxDelayMs: 1000,
+      factor: 2,
+      jitterRatio: 0,
+    });
+    const delays = [1, 2, 3, 4, 5, 6].map((attempt) =>
+      computeArcaReconnectDelayMs(attempt, policy, () => 0.123),
+    );
+    assert.deepEqual(delays, [100, 200, 400, 800, 1000, 1000]);
+  });
+
+  test("G3.D2: jitter stays inside [1 - ratio, 1 + ratio] of the capped delay and is rounded", () => {
+    const policy = normalizeArcaReconnectPolicy({
+      initialDelayMs: 1000,
+      maxDelayMs: 10000,
+      factor: 2,
+      jitterRatio: 0.2,
+    });
+    assert.equal(computeArcaReconnectDelayMs(1, policy, () => 0), 800);
+    assert.equal(computeArcaReconnectDelayMs(1, policy, () => 0.5), 1000);
+    assert.equal(computeArcaReconnectDelayMs(1, policy, () => 0.999999), 1200);
+    assert.equal(computeArcaReconnectDelayMs(3, policy, () => 0), 3200);
+    assert.equal(computeArcaReconnectDelayMs(3, policy, () => 0.5), 4000);
+    assert.equal(computeArcaReconnectDelayMs(3, policy, () => 0.999999), 4800);
+  });
+
+  test("G3.D3: the jittered delay never exceeds maxDelayMs", () => {
+    const policy = normalizeArcaReconnectPolicy({
+      initialDelayMs: 1000,
+      maxDelayMs: 10000,
+      factor: 2,
+      jitterRatio: 0.2,
+    });
+    assert.equal(computeArcaReconnectDelayMs(10, policy, () => 0.999999), 10000);
+    assert.equal(computeArcaReconnectDelayMs(10, policy, () => 0.5), 10000);
+    assert.equal(computeArcaReconnectDelayMs(10, policy, () => 0), 8000);
+  });
+
+  test("G3.D4: an overflowing exponent is capped at maxDelayMs", () => {
+    const policy = normalizeArcaReconnectPolicy({
+      initialDelayMs: 1000,
+      maxDelayMs: 10000,
+      factor: 2,
+      jitterRatio: 0.2,
+    });
+    assert.equal(computeArcaReconnectDelayMs(5000, policy, () => 0.5), 10000);
+  });
+
+  test("G3.D5: a misbehaving random source is clamped or treated as 0.5", () => {
+    const policy = normalizeArcaReconnectPolicy({
+      initialDelayMs: 1000,
+      maxDelayMs: 10000,
+      factor: 2,
+      jitterRatio: 0.2,
+    });
+    assert.equal(computeArcaReconnectDelayMs(1, policy, () => Number.NaN), 1000);
+    assert.equal(
+      computeArcaReconnectDelayMs(1, policy, () => Number.POSITIVE_INFINITY),
+      1000,
+    );
+    assert.equal(computeArcaReconnectDelayMs(1, policy, () => -5), 800);
+    assert.equal(computeArcaReconnectDelayMs(1, policy, () => 7), 1200);
+  });
+
+  test("G3.D6: a zero initial delay stays zero, even for a huge attempt number", () => {
+    const policy = normalizeArcaReconnectPolicy({ initialDelayMs: 0 });
+    for (const attempt of [1, 2, 50, 5000]) {
+      assert.equal(computeArcaReconnectDelayMs(attempt, policy, () => 0.5), 0);
+    }
+  });
+
+  test("G3.D7: attempt numbers below 1 or not finite count as attempt 1", () => {
+    const policy = normalizeArcaReconnectPolicy({
+      initialDelayMs: 100,
+      maxDelayMs: 1000,
+      factor: 2,
+      jitterRatio: 0,
+    });
+    for (const attempt of [0, -4, Number.NaN, 1.9, Number.POSITIVE_INFINITY]) {
+      assert.equal(computeArcaReconnectDelayMs(attempt, policy, () => 0.5), 100);
+    }
+  });
+
+  test("G3.N1: Nack classification retries only transient codes, SlowConsumer and a refreshable TokenExpired", () => {
+    const base = {
+      hasTicketFunction: true,
+      tokenRefreshAttempts: 0,
+      maxTokenRefreshAttempts: 3,
+    };
+    for (const code of [
+      "BlockingCapacityExhausted",
+      "PendingDependencies",
+      "ProviderUnavailable",
+      "AllocationFailed",
+      "SlowConsumer",
+      "InvalidHello",
+      "SessionCapacityExceeded",
+    ]) {
+      assert.equal(classifyArcaReconnectNack({ ...base, code }), "retry", code);
+      assert.equal(
+        classifyArcaReconnectNack({ ...base, code, hasTicketFunction: false }),
+        "retry",
+        `${code} with a static ticket`,
+      );
+    }
+    assert.equal(classifyArcaReconnectNack({ ...base, code: "TokenExpired" }), "retry");
+    assert.equal(
+      classifyArcaReconnectNack({ ...base, code: "TokenExpired", tokenRefreshAttempts: 2 }),
+      "retry",
+    );
+    assert.equal(
+      classifyArcaReconnectNack({ ...base, code: "TokenExpired", tokenRefreshAttempts: 3 }),
+      "terminal",
+    );
+    assert.equal(
+      classifyArcaReconnectNack({ ...base, code: "TokenExpired", hasTicketFunction: false }),
+      "terminal",
+    );
+    for (const code of [
+      "Forbidden",
+      "Unauthorized",
+      "DocumentSealed",
+      "UnsupportedStateProfile",
+      "ComponentRegistryMismatch",
+      "LimitExceeded",
+      "SomethingNew",
+    ]) {
+      assert.equal(classifyArcaReconnectNack({ ...base, code }), "terminal", code);
+    }
+  });
+});
+
+describe("G3 ArcaRelaySyncSession automatic reconnection (mocked WebSocket)", () => {
+  type G3Listener = (event: unknown) => void;
+  type G3SocketEvent = "open" | "message" | "error" | "close";
+
+  /** Scripted WebSocket (style of E1's MockReconnectWebSocket). `close()` also simulates a relay-side drop. */
+  class G3Socket implements WebSocketLike {
+    binaryType = "arraybuffer";
+    readyState = 0;
+    readonly protocols: readonly string[];
+    readonly sent: ArcaWireFrame[] = [];
+    private readonly listeners: Record<G3SocketEvent, Set<G3Listener>> = {
+      open: new Set<G3Listener>(),
+      message: new Set<G3Listener>(),
+      error: new Set<G3Listener>(),
+      close: new Set<G3Listener>(),
+    };
+    private readonly onSendFrame: (frame: ArcaWireFrame, socket: G3Socket) => void;
+
+    constructor(
+      protocols: readonly string[] | undefined,
+      onSendFrame: (frame: ArcaWireFrame, socket: G3Socket) => void,
+    ) {
+      this.protocols = protocols ? [...protocols] : [];
+      this.onSendFrame = onSendFrame;
+    }
+
+    addEventListener(type: G3SocketEvent, listener: G3Listener): void {
+      this.listeners[type].add(listener);
+    }
+
+    removeEventListener(type: G3SocketEvent, listener: G3Listener): void {
+      this.listeners[type].delete(listener);
+    }
+
+    send(data: Uint8Array | ArrayBuffer): void {
+      const frame = decodeWireFrame(
+        data instanceof Uint8Array ? data : new Uint8Array(data),
+      );
+      this.sent.push(frame);
+      this.onSendFrame(frame, this);
+    }
+
+    close(): void {
+      if (this.readyState === 3) {
+        return;
+      }
+      this.readyState = 3;
+      for (const listener of [...this.listeners.close]) {
+        listener({});
+      }
+    }
+
+    open(): void {
+      if (this.readyState !== 0) {
+        return;
+      }
+      this.readyState = 1;
+      for (const listener of [...this.listeners.open]) {
+        listener({});
+      }
+    }
+
+    emitError(): void {
+      for (const listener of [...this.listeners.error]) {
+        listener({});
+      }
+    }
+
+    deliver(frame: ArcaWireFrame): void {
+      const encoded = encodeWireFrame(frame);
+      for (const listener of [...this.listeners.message]) {
+        listener({ data: encoded });
+      }
+    }
+  }
+
+  type G3HelloBehavior = (
+    index: number,
+    hello: ArcaWireFrame,
+    socket: G3Socket,
+    relay: G3Relay,
+  ) => void;
+
+  /** In-process mini relay: a mirror document supplies hashes, catch-up replies and Acks. */
+  class G3Relay {
+    readonly sockets: G3Socket[] = [];
+    readonly serverDoc: ArcaDocumentSession;
+    /** When true, ChangeBatch frames are neither applied nor acknowledged (they stay in flight). */
+    swallowChangeBatches = false;
+    /** When set, catch-up replies carry this state hash instead of the mirror's. */
+    catchUpStateHashHex: string | null = null;
+    /** Sockets (1-based) that are closed by the relay when they send a VersionSummary. */
+    readonly closeOnVersionSummary = new Set<number>();
+    stopped = false;
+    /**
+     * When true, a ChangeBatch is applied to the mirror and its ids are remembered, but no Ack is sent (the Ack was
+     * lost). A later ChangeBatch that resubmits a remembered id is answered with existingIdsHex.
+     */
+    applyWithoutAck = false;
+    /** When true, a ClientHello whose session_id an open socket of this relay still holds is answered InvalidHello (SPEC-007). */
+    rejectDuplicateSessionId = false;
+    private readonly helloBehavior: G3HelloBehavior | undefined;
+    private readonly unackedIds = new Set<string>();
+    private readonly helloSessionIdBySocket = new Map<G3Socket, string>();
+
+    constructor(serverDoc: ArcaDocumentSession, helloBehavior?: G3HelloBehavior) {
+      this.serverDoc = serverDoc;
+      this.helloBehavior = helloBehavior;
+    }
+
+    readonly factory = (
+      _url: string,
+      protocols?: readonly string[],
+    ): G3Socket => {
+      const index = this.sockets.length + 1;
+      const socket = new G3Socket(protocols, (frame, sock) =>
+        this.handleFrame(index, frame, sock),
+      );
+      this.sockets.push(socket);
+      queueMicrotask(() => socket.open());
+      return socket;
+    };
+
+    replyHello(hello: ArcaWireFrame, socket: G3Socket): void {
+      socket.deliver(relayReply(hello, fakeServerHelloPayload(this.serverDoc)));
+    }
+
+    private holdsOpenSession(socket: G3Socket, sessionIdHex: string): boolean {
+      for (const [other, heldSessionIdHex] of this.helloSessionIdBySocket) {
+        if (other !== socket && other.readyState !== 3 && heldSessionIdHex === sessionIdHex) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private handleFrame(index: number, frame: ArcaWireFrame, socket: G3Socket): void {
+      const payload = frame.payload;
+      if (payload.kind === "clientHello") {
+        this.helloSessionIdBySocket.set(socket, frame.sessionIdHex);
+        queueMicrotask(() => {
+          if (this.stopped) {
+            return;
+          }
+          if (this.rejectDuplicateSessionId && this.holdsOpenSession(socket, frame.sessionIdHex)) {
+            socket.deliver(
+              relayReply(frame, nackPayload("InvalidHello", "duplicate live session_id is not allowed")),
+            );
+            return;
+          }
+          if (this.helloBehavior) {
+            this.helloBehavior(index, frame, socket, this);
+          } else {
+            this.replyHello(frame, socket);
+          }
+        });
+      } else if (payload.kind === "versionSummary") {
+        queueMicrotask(() => {
+          if (this.stopped) {
+            return;
+          }
+          if (this.closeOnVersionSummary.has(index)) {
+            socket.close();
+            return;
+          }
+          socket.deliver(
+            createCatchUpBatchFrame({
+              sessionIdHex: frame.sessionIdHex,
+              documentIdHex: frame.documentIdHex,
+              scopeIdHex: frame.scopeIdHex!,
+              requestId: frame.requestId!,
+              changes: [],
+              done: true,
+              stateHashHex:
+                this.catchUpStateHashHex ?? this.serverDoc.stateHashHex(),
+            }),
+          );
+        });
+      } else if (payload.kind === "changeBatch" && !this.swallowChangeBatches) {
+        if (this.stopped) {
+          return;
+        }
+        const ids = payload.changes.map((change) => computeChangeIdHex(change));
+        const existingIdsHex = ids.filter((id) => this.unackedIds.has(id));
+        const fresh = payload.changes.filter((_change, k) => !this.unackedIds.has(ids[k]!));
+        if (fresh.length > 0) {
+          this.serverDoc.applyChanges(fresh);
+        }
+        if (this.applyWithoutAck) {
+          for (const id of ids) {
+            this.unackedIds.add(id);
+          }
+          return;
+        }
+        const durableIdsHex = ids.filter((id) => !this.unackedIds.has(id));
+        queueMicrotask(() => {
+          if (this.stopped) {
+            return;
+          }
+          socket.deliver(
+            relayReply(frame, { kind: "ack", durableIdsHex, existingIdsHex }),
+          );
+        });
+      }
+    }
+  }
+
+  function makeG3Scheduler(): {
+    readonly scheduler: ArcaRetryScheduler;
+    readonly scheduledDelays: number[];
+    readonly pendingCount: () => number;
+    readonly cancelCount: () => number;
+    readonly flushNext: () => boolean;
+    readonly forceFireLast: () => void;
+  } {
+    const queue: Array<{ readonly fn: () => void; cancelled: boolean }> = [];
+    const scheduledDelays: number[] = [];
+    let cancels = 0;
+    let lastEntry: { readonly fn: () => void; cancelled: boolean } | null = null;
+    const scheduler: ArcaRetryScheduler = (retry, delayMs) => {
+      scheduledDelays.push(delayMs);
+      const entry = { fn: retry, cancelled: false };
+      queue.push(entry);
+      lastEntry = entry;
+      return () => {
+        if (!entry.cancelled) {
+          entry.cancelled = true;
+          cancels += 1;
+        }
+      };
+    };
+    return {
+      scheduler,
+      scheduledDelays,
+      pendingCount: () => queue.filter((entry) => !entry.cancelled).length,
+      cancelCount: () => cancels,
+      flushNext: () => {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          if (!next.cancelled) {
+            next.cancelled = true;
+            next.fn();
+            return true;
+          }
+        }
+        return false;
+      },
+      forceFireLast: () => {
+        lastEntry?.fn();
+      },
+    };
+  }
+
+  type G3SessionOptions = Omit<
+    ConstructorParameters<typeof ArcaRelaySyncSession>[0],
+    "sessionIdHex" | "document" | "webSocketFactory" | "retryScheduler"
+  >;
+
+  /** Client and mirror documents that start from the same state (one root text, "base"), nothing pending. */
+  function seedG3Documents(byte: number): {
+    readonly clientDoc: ArcaDocumentSession;
+    readonly serverDoc: ArcaDocumentSession;
+    readonly textIdHex: string;
+  } {
+    const clientDoc = ArcaDocumentSession.create(runtimeIds(byte, byte + 1, byte + 2));
+    const serverDoc = ArcaDocumentSession.create(runtimeIds(byte, byte + 1, byte + 3));
+    const textIdHex = clientDoc.createRootText().created[0]!.idHex;
+    clientDoc.insertText(textIdHex, 0, "base");
+    serverDoc.applyChanges(clientDoc.drainOutboundChanges());
+    assert.equal(
+      serverDoc.stateHashHex(),
+      clientDoc.stateHashHex(),
+      "the mini relay starts from the client's state",
+    );
+    return { clientDoc, serverDoc, textIdHex };
+  }
+
+  function makeG3Rig(
+    byte: number,
+    hello: G3HelloBehavior | undefined,
+    sessionOptions: G3SessionOptions,
+  ) {
+    const { clientDoc, serverDoc, textIdHex } = seedG3Documents(byte);
+    const manual = makeG3Scheduler();
+    const relay = new G3Relay(serverDoc, hello);
+    const sync = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(byte + 4),
+      document: clientDoc,
+      webSocketFactory: relay.factory,
+      retryScheduler: manual.scheduler,
+      ...sessionOptions,
+    });
+    const statuses: string[] = [];
+    const unsubscribe = sync.subscribe(() => {
+      const status = sync.getSnapshot().status;
+      if (statuses.at(-1) !== status) {
+        statuses.push(status);
+      }
+    });
+    return {
+      clientDoc,
+      serverDoc,
+      textIdHex,
+      relay,
+      manual,
+      sync,
+      statuses,
+      dispose(): void {
+        relay.stopped = true;
+        unsubscribe();
+        sync.dispose();
+        clientDoc.free();
+        serverDoc.free();
+      },
+    };
+  }
+
+  type G3Rig = ReturnType<typeof makeG3Rig>;
+
+  /** Socket 1 completes the handshake, every later socket runs `later`. */
+  function afterFirst(
+    later: (hello: ArcaWireFrame, socket: G3Socket, relay: G3Relay) => void,
+  ): G3HelloBehavior {
+    return (index, hello, socket, relay) => {
+      if (index === 1) {
+        relay.replyHello(hello, socket);
+      } else {
+        later(hello, socket, relay);
+      }
+    };
+  }
+
+  test("G3.1: a dropped socket reconnects with exponential backoff and a fresh ticket per attempt, resubmits the unacknowledged and the queued changes exactly once, keeps the undo stack, and never publishes failed or disconnected", async () => {
+    let ticketCalls = 0;
+    const rig = makeG3Rig(
+      0x30,
+      (index, hello, socket, relay) => {
+        if (index === 2) {
+          socket.emitError(); // transport error during the handshake
+        } else if (index === 3) {
+          socket.close(); // closed before ServerHello
+        } else if (index === 4) {
+          socket.deliver(
+            relayReply(hello, nackPayload("ProviderUnavailable", "storage hiccup")),
+          ); // transient Nack at ClientHello
+        } else {
+          relay.replyHello(hello, socket); // sockets 1 and 5 complete the handshake
+        }
+      },
+      {
+        autoReconnect: true,
+        reconnectPolicy: {
+          initialDelayMs: 100,
+          maxDelayMs: 400,
+          factor: 2,
+          jitterRatio: 0.2,
+        },
+        random: () => 0.5,
+        ticket: async () => {
+          ticketCalls += 1;
+          return `aaa.bbb.ccc${ticketCalls}`;
+        },
+      },
+    );
+    try {
+      const connected = await rig.sync.connect("ws://g3.mock");
+      assert.equal(connected.status, "connected");
+      assert.equal(connected.reconnectCount, 0);
+      assert.equal(connected.isReconnecting, false);
+      assert.equal(connected.reconnectAttempt, 0);
+      assert.equal(ticketCalls, 1);
+
+      // A change the relay never acknowledges stays in flight when the connection drops.
+      rig.relay.swallowChangeBatches = true;
+      rig.clientDoc.insertText(rig.textIdHex, 4, "-A");
+      assert.equal(rig.sync.getSnapshot().inFlightRequestCount, 1);
+      rig.relay.sockets[0]!.close();
+      rig.relay.swallowChangeBatches = false;
+
+      assert.equal(rig.sync.getSnapshot().status, "connecting");
+      assert.equal(rig.sync.getSnapshot().isReconnecting, true);
+      assert.equal(rig.sync.getSnapshot().reconnectAttempt, 1);
+      assert.equal(rig.sync.getSnapshot().reconnectCount, 0);
+      assert.equal(rig.sync.getSnapshot().lastError, "WebSocket closed unexpectedly");
+      assert.deepEqual(rig.manual.scheduledDelays, [100]);
+      assert.equal(
+        rig.clientDoc.pendingOutboundChangeCount(),
+        1,
+        "the unacknowledged change is queued again",
+      );
+
+      // A change committed during the outage is queued, not sent.
+      rig.clientDoc.insertText(rig.textIdHex, 6, "-B");
+      assert.equal(rig.clientDoc.pendingOutboundChangeCount(), 2);
+      assert.equal(rig.relay.sockets.length, 1);
+
+      // Attempt 1 -> socket 2: transport error during the handshake -> attempt 2 after 200 ms.
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 2,
+        2000,
+        "attempt 2 scheduled after the transport error",
+      );
+      assert.deepEqual(rig.manual.scheduledDelays, [100, 200]);
+      assert.equal(rig.sync.getSnapshot().reconnectAttempt, 2);
+
+      // Attempt 2 -> socket 3: closed before ServerHello -> attempt 3 after 400 ms (the cap).
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 3,
+        2000,
+        "attempt 3 scheduled after the early close",
+      );
+      assert.deepEqual(rig.manual.scheduledDelays, [100, 200, 400]);
+
+      // Attempt 3 -> socket 4: transient Nack at ClientHello -> attempt 4 after 400 ms (capped).
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 4,
+        2000,
+        "attempt 4 scheduled after the transient Nack",
+      );
+      assert.deepEqual(rig.manual.scheduledDelays, [100, 200, 400, 400]);
+      assert.equal(rig.sync.getSnapshot().reconnectAttempt, 4);
+      assert.equal(rig.sync.getSnapshot().reconnectCount, 0);
+
+      // Attempt 4 -> socket 5 completes the handshake and the catch-up; the queued changes flush.
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () =>
+          rig.sync.getSnapshot().status === "connected" &&
+          rig.clientDoc.pendingOutboundChangeCount() === 0 &&
+          rig.sync.getSnapshot().inFlightRequestCount === 0,
+        3000,
+        "reconnected on socket 5 with the queue flushed",
+      );
+      const snapshot = rig.sync.getSnapshot();
+      assert.equal(snapshot.reconnectCount, 1);
+      assert.equal(snapshot.isReconnecting, false);
+      assert.equal(snapshot.reconnectAttempt, 0);
+      assert.equal(snapshot.lastError, null);
+      assert.equal(ticketCalls, 5, "the ticket function runs for every attempt");
+      for (const [index, socket] of rig.relay.sockets.entries()) {
+        assert.deepEqual(socket.protocols, [
+          ARCANINE_WS_SUBPROTOCOL,
+          `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}aaa.bbb.ccc${index + 1}`,
+        ]);
+      }
+      await waitForCondition(
+        () => rig.serverDoc.stateHashHex() === rig.clientDoc.stateHashHex(),
+        3000,
+        "the relay holds both changes",
+      );
+      const sent = rig.relay.sockets.flatMap((s, i) =>
+        s.sent.flatMap((f) =>
+          f.payload.kind === "changeBatch"
+            ? f.payload.changes.map((c) => ({ i, id: computeChangeIdHex(c) }))
+            : [],
+        ),
+      );
+      const idA = sent.find((entry) => entry.i === 0)!.id;
+      const idB = sent.find((entry) => entry.i === 4 && entry.id !== idA)!.id;
+      assert.deepEqual(
+        sent.filter((entry) => entry.id === idA).map((entry) => entry.i),
+        [0, 4],
+        "the -A change is sent on the swallowed socket and resubmitted once on the accepting socket",
+      );
+      assert.deepEqual(
+        sent.filter((entry) => entry.id === idB).map((entry) => entry.i),
+        [4],
+        "the -B change is sent exactly once, on the accepting socket",
+      );
+      assert.equal(
+        sent.filter((entry) => entry.i >= 1 && entry.i <= 3).length,
+        0,
+        "nothing is sent on sockets 1 to 3",
+      );
+      assert.equal(rig.serverDoc.visibleText(rig.textIdHex), "base-A-B");
+      assert.equal(rig.clientDoc.visibleText(rig.textIdHex), "base-A-B");
+      assert.equal(rig.clientDoc.canUndoLocal(), true, "the local undo stack is untouched");
+      assert.deepEqual(
+        [...new Set(rig.statuses)].sort(),
+        ["connected", "connecting"],
+        "no failed or disconnected status was ever published",
+      );
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.2: the delay uses the injected random source (jitter 0.2, random 0 gives 80, 160 and 320 ms)", async () => {
+    const rig = makeG3Rig(
+      0x40,
+      afterFirst((_hello, socket) => socket.close()),
+      {
+        autoReconnect: true,
+        reconnectPolicy: { initialDelayMs: 100, jitterRatio: 0.2 },
+        random: () => 0,
+      },
+    );
+    try {
+      await rig.sync.connect("ws://g3.jitter");
+      rig.relay.sockets[0]!.close();
+      assert.deepEqual(rig.manual.scheduledDelays, [80]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 2,
+        2000,
+        "second delay scheduled",
+      );
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 3,
+        2000,
+        "third delay scheduled",
+      );
+      assert.deepEqual(rig.manual.scheduledDelays, [80, 160, 320]);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.3: maxAttempts bounds the consecutive failed attempts, then the session becomes failed", async () => {
+    const rig = makeG3Rig(
+      0x50,
+      afterFirst((_hello, socket) => socket.close()),
+      {
+        autoReconnect: true,
+        reconnectPolicy: {
+          initialDelayMs: 25,
+          maxDelayMs: 100,
+          jitterRatio: 0,
+          maxAttempts: 2,
+        },
+      },
+    );
+    try {
+      await rig.sync.connect("ws://g3.bounded");
+      rig.relay.sockets[0]!.close();
+      assert.deepEqual(rig.manual.scheduledDelays, [25]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 2,
+        2000,
+        "second attempt scheduled",
+      );
+      assert.deepEqual(rig.manual.scheduledDelays, [25, 50]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.sync.getSnapshot().status === "failed",
+        2000,
+        "failed once the attempts are exhausted",
+      );
+      const snapshot = rig.sync.getSnapshot();
+      assert.equal(snapshot.isReconnecting, false);
+      assert.equal(snapshot.reconnectAttempt, 0);
+      assert.equal(snapshot.reconnectCount, 0);
+      assert.match(snapshot.lastError ?? "", /closed before ServerHello/);
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.equal(rig.relay.sockets.length, 3);
+      assert.equal(rig.statuses.includes("disconnected"), false);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.4: a connect() that never reached connected is not retried", async () => {
+    const rig = makeG3Rig(0x60, (_index, _hello, socket) => socket.emitError(), {
+      autoReconnect: true,
+    });
+    try {
+      await assert.rejects(
+        () => rig.sync.connect("ws://g3.first"),
+        (error: unknown) => isArcaError(error) && error.code === "RelayHandshakeFailed",
+      );
+      assert.equal(rig.sync.getSnapshot().status, "failed");
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.deepEqual(rig.manual.scheduledDelays, []);
+      assert.equal(rig.relay.sockets.length, 1);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.5: disconnect(), dispose() and a host connect() cancel the reconnect timer and abandon the attempt", async () => {
+    // (a) disconnect() during the backoff wait.
+    {
+      const rig = makeG3Rig(0x70, undefined, { autoReconnect: true });
+      try {
+        await rig.sync.connect("ws://g3.disconnect");
+        rig.relay.sockets[0]!.close();
+        assert.equal(rig.manual.pendingCount(), 1);
+        rig.sync.disconnect();
+        assert.equal(rig.manual.pendingCount(), 0);
+        assert.equal(rig.manual.cancelCount(), 1);
+        assert.equal(rig.sync.getSnapshot().status, "disconnected");
+        assert.equal(rig.sync.getSnapshot().isReconnecting, false);
+        assert.equal(rig.sync.getSnapshot().reconnectAttempt, 0);
+        rig.manual.forceFireLast(); // even a stale timer callback must not open a socket
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.equal(rig.relay.sockets.length, 1);
+        assert.equal(rig.sync.getSnapshot().status, "disconnected");
+      } finally {
+        rig.dispose();
+      }
+    }
+    // (b) dispose() while the ticket of an attempt is still pending.
+    {
+      const gate: { release: ((ticket: string) => void) | null } = { release: null };
+      let ticketCalls = 0;
+      const rig = makeG3Rig(0x71, undefined, {
+        autoReconnect: true,
+        ticket: () => {
+          ticketCalls += 1;
+          if (ticketCalls === 1) {
+            return "aaa.bbb.ccc1";
+          }
+          return new Promise<string>((resolve) => {
+            gate.release = resolve;
+          });
+        },
+      });
+      try {
+        await rig.sync.connect("ws://g3.dispose");
+        rig.relay.sockets[0]!.close();
+        assert.equal(rig.manual.flushNext(), true);
+        assert.equal(ticketCalls, 2);
+        rig.sync.dispose();
+        assert.equal(rig.manual.pendingCount(), 0);
+        gate.release!("aaa.bbb.ccc2");
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.equal(rig.relay.sockets.length, 1, "no socket is opened for an abandoned attempt");
+      } finally {
+        rig.dispose();
+      }
+    }
+    // (c) a host connect() during the backoff wait cancels the timer and is not counted as a reconnect.
+    {
+      const rig = makeG3Rig(0x72, undefined, { autoReconnect: true });
+      try {
+        await rig.sync.connect("ws://g3.host-connect");
+        rig.relay.sockets[0]!.close();
+        assert.equal(rig.manual.pendingCount(), 1);
+        const snapshot = await rig.sync.connect("ws://g3.host-connect");
+        assert.equal(snapshot.status, "connected");
+        assert.equal(rig.manual.pendingCount(), 0);
+        assert.equal(snapshot.reconnectCount, 0);
+        assert.equal(snapshot.isReconnecting, false);
+        assert.equal(rig.relay.sockets.length, 2);
+      } finally {
+        rig.dispose();
+      }
+    }
+  });
+
+  test("G3.6: terminal causes are never retried", async () => {
+    interface G3TerminalScenario {
+      readonly label: string;
+      readonly status: "failed" | "diverged";
+      readonly sockets: number;
+      readonly later?: (hello: ArcaWireFrame, socket: G3Socket, relay: G3Relay) => void;
+      readonly makeOptions?: () => G3SessionOptions;
+      readonly check: (rig: G3Rig) => void;
+    }
+    const scenarios: readonly G3TerminalScenario[] = [
+      {
+        label: "Forbidden Nack at ClientHello",
+        status: "failed",
+        sockets: 2,
+        later: (hello, socket) =>
+          socket.deliver(relayReply(hello, nackPayload("Forbidden", "room access revoked"))),
+        check: (rig) =>
+          assert.equal(rig.sync.getSnapshot().lastTerminalNack?.code, "Forbidden"),
+      },
+      {
+        label: "Unauthorized Nack at ClientHello",
+        status: "failed",
+        sockets: 2,
+        later: (hello, socket) =>
+          socket.deliver(relayReply(hello, nackPayload("Unauthorized", "ticket refused"))),
+        check: (rig) =>
+          assert.equal(rig.sync.getSnapshot().lastTerminalNack?.code, "Unauthorized"),
+      },
+      {
+        label: "DocumentSealed Nack at ClientHello",
+        status: "failed",
+        sockets: 2,
+        later: (hello, socket) =>
+          socket.deliver(relayReply(hello, nackPayload("DocumentSealed", "document sealed"))),
+        check: (rig) =>
+          assert.equal(rig.sync.getSnapshot().lastTerminalNack?.code, "DocumentSealed"),
+      },
+      {
+        label: "UnsupportedStateProfile Nack at ClientHello",
+        status: "failed",
+        sockets: 2,
+        // The wire codec requires a non-empty `requiredStateProfiles` for this code (wireValidateNackFields).
+        later: (hello, socket) =>
+          socket.deliver(
+            relayReply(hello, {
+              kind: "nack",
+              code: "UnsupportedStateProfile",
+              diagnostic: "profile refused",
+              artifact: null,
+              offeredVersions: [],
+              supportedVersions: [],
+              requiredStateProfiles: ["unknown.profile"],
+              requiredOfficialRegistrySha256Hex: null,
+            }),
+          ),
+        check: (rig) =>
+          assert.equal(
+            rig.sync.getSnapshot().lastTerminalNack?.code,
+            "UnsupportedStateProfile",
+          ),
+      },
+      {
+        label: "ServerHello that names a state profile the client does not execute",
+        status: "failed",
+        sockets: 2,
+        later: (hello, socket, relay) =>
+          socket.deliver(
+            relayReply(hello, {
+              ...fakeServerHelloPayload(relay.serverDoc),
+              stateProfiles: ["unknown.profile"],
+            }),
+          ),
+        check: (rig) =>
+          assert.match(rig.sync.getSnapshot().lastError ?? "", /state profiles/),
+      },
+      {
+        label: "state hash divergence after catch-up",
+        status: "diverged",
+        sockets: 2,
+        later: (hello, socket, relay) => {
+          relay.catchUpStateHashHex = "cd".repeat(32);
+          socket.deliver(
+            relayReply(hello, {
+              ...fakeServerHelloPayload(relay.serverDoc),
+              stateHashHex: "ab".repeat(32),
+            }),
+          );
+        },
+        check: (rig) =>
+          assert.match(rig.sync.getSnapshot().lastError ?? "", /StateHashDiverged/),
+      },
+    ];
+    for (const [index, scenario] of scenarios.entries()) {
+      const options = scenario.makeOptions?.() ?? { autoReconnect: true };
+      const rig = makeG3Rig(
+        0x80 + index,
+        afterFirst((hello, socket, relay) =>
+          scenario.later ? scenario.later(hello, socket, relay) : socket.close(),
+        ),
+        options,
+      );
+      try {
+        await rig.sync.connect("ws://g3.terminal");
+        rig.relay.sockets[0]!.close();
+        assert.equal(rig.manual.scheduledDelays.length, 1, scenario.label);
+        assert.equal(rig.manual.flushNext(), true, scenario.label);
+        await waitForCondition(
+          () => rig.sync.getSnapshot().status === scenario.status,
+          3000,
+          `${scenario.label}: status ${scenario.status}`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const snapshot = rig.sync.getSnapshot();
+        assert.equal(snapshot.status, scenario.status, scenario.label);
+        assert.equal(rig.manual.pendingCount(), 0, `${scenario.label}: no timer`);
+        assert.equal(rig.manual.scheduledDelays.length, 1, `${scenario.label}: no second schedule`);
+        assert.equal(rig.relay.sockets.length, scenario.sockets, `${scenario.label}: sockets`);
+        assert.equal(snapshot.isReconnecting, false, scenario.label);
+        assert.equal(snapshot.reconnectAttempt, 0, scenario.label);
+        assert.equal(snapshot.reconnectCount, 0, scenario.label);
+        scenario.check(rig);
+      } finally {
+        rig.dispose();
+      }
+    }
+
+    // A ticket function that throws a plain Error is retried with the reconnect backoff (option (b)).
+    {
+      let calls = 0;
+      const rig = makeG3Rig(
+        0x86,
+        afterFirst((_hello, socket) => socket.close()),
+        {
+          autoReconnect: true,
+          ticket: async () => {
+            calls += 1;
+            if (calls >= 2) {
+              throw new Error("ticket mint refused");
+            }
+            return "aaa.bbb.ccc1";
+          },
+        },
+      );
+      try {
+        await rig.sync.connect("ws://g3.ticket-throws");
+        rig.relay.sockets[0]!.close();
+        assert.equal(rig.manual.flushNext(), true);
+        await waitForCondition(
+          () => rig.manual.scheduledDelays.length === 2,
+          3000,
+          "a throwing ticket function schedules the next attempt",
+        );
+        const snapshot = rig.sync.getSnapshot();
+        assert.equal(snapshot.status, "connecting");
+        assert.equal(snapshot.isReconnecting, true);
+        assert.equal(snapshot.reconnectAttempt, 2);
+        assert.equal(snapshot.lastError, "ticket mint refused");
+        assert.equal(calls, 2);
+        assert.equal(rig.relay.sockets.length, 1);
+        assert.equal(rig.statuses.includes("failed"), false);
+      } finally {
+        rig.dispose();
+      }
+    }
+  });
+
+  test("G3.7: a mid-session TokenExpired refreshes a function ticket in place (counted as a reconnect) and is terminal for a static ticket", async () => {
+    for (const autoReconnect of [false, true]) {
+      let ticketCalls = 0;
+      const rig = makeG3Rig(autoReconnect ? 0x91 : 0x90, undefined, {
+        autoReconnect,
+        ticket: async () => {
+          ticketCalls += 1;
+          return `aaa.bbb.ccc${ticketCalls}`;
+        },
+      });
+      try {
+        await rig.sync.connect("ws://g3.token");
+        const first = rig.relay.sockets[0]!;
+        first.deliver({
+          ...relayReply(first.sent[0]!, nackPayload("TokenExpired", "room ticket has expired")),
+          requestId: null,
+        });
+        await waitForCondition(
+          () =>
+            rig.relay.sockets.length === 2 &&
+            rig.sync.getSnapshot().status === "connected",
+          3000,
+          `autoReconnect ${String(autoReconnect)}: refreshed on a second socket`,
+        );
+        const snapshot = rig.sync.getSnapshot();
+        assert.equal(ticketCalls, 2);
+        assert.equal(snapshot.reconnectCount, 1);
+        assert.equal(snapshot.isReconnecting, false);
+        assert.deepEqual(
+          rig.manual.scheduledDelays,
+          [],
+          "the refresh reconnects at once, without a backoff timer",
+        );
+      } finally {
+        rig.dispose();
+      }
+    }
+    const rig = makeG3Rig(0x92, undefined, {
+      autoReconnect: true,
+      ticket: "aaa.bbb.ccc",
+    });
+    try {
+      await rig.sync.connect("ws://g3.static");
+      const first = rig.relay.sockets[0]!;
+      first.deliver({
+        ...relayReply(first.sent[0]!, nackPayload("TokenExpired", "room ticket has expired")),
+        requestId: null,
+      });
+      await waitForCondition(
+        () => rig.sync.getSnapshot().status === "failed",
+        3000,
+        "a static ticket cannot be refreshed",
+      );
+      assert.equal(rig.sync.getSnapshot().lastTerminalNack?.code, "TokenExpired");
+      assert.equal(rig.relay.sockets.length, 1);
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.deepEqual(rig.manual.scheduledDelays, []);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.8: refreshAndReconnect() rotates the ticket on a fresh socket, counts one reconnect each time and keeps the document", async () => {
+    let ticketCalls = 0;
+    const rig = makeG3Rig(0xa0, undefined, {
+      ticket: async () => {
+        ticketCalls += 1;
+        return `aaa.bbb.ccc${ticketCalls}`;
+      },
+    });
+    try {
+      await assert.rejects(
+        () => rig.sync.refreshAndReconnect(),
+        (error: unknown) => isArcaError(error) && error.code === "InvalidState",
+      );
+      await rig.sync.connect("ws://g3.refresh");
+      rig.clientDoc.insertText(rig.textIdHex, 4, "-A");
+      await waitForCondition(
+        () =>
+          rig.serverDoc.visibleText(rig.textIdHex) === "base-A" &&
+          rig.sync.getSnapshot().inFlightRequestCount === 0,
+        3000,
+        "the first change is acknowledged",
+      );
+      const refreshed = await rig.sync.refreshAndReconnect();
+      assert.equal(refreshed.status, "connected");
+      assert.equal(refreshed.reconnectCount, 1);
+      assert.equal(refreshed.isReconnecting, false);
+      assert.equal(refreshed.reconnectAttempt, 0);
+      assert.equal(ticketCalls, 2);
+      assert.equal(rig.relay.sockets.length, 2);
+      assert.deepEqual(rig.relay.sockets[1]!.protocols, [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}aaa.bbb.ccc2`,
+      ]);
+      const overridden = await rig.sync.refreshAndReconnect({ ticket: "override.jwt.v9" });
+      assert.equal(overridden.status, "connected");
+      assert.equal(overridden.reconnectCount, 2);
+      assert.deepEqual(rig.relay.sockets[2]!.protocols, [
+        ARCANINE_WS_SUBPROTOCOL,
+        `${ARCANINE_TICKET_SUBPROTOCOL_PREFIX}override.jwt.v9`,
+      ]);
+      assert.equal(rig.clientDoc.visibleText(rig.textIdHex), "base-A");
+      assert.equal(rig.clientDoc.canUndoLocal(), true);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.9: a relay Close frame and the SlowConsumer Nack reconnect when enabled and keep today's statuses when disabled", async () => {
+    let scenarioIndex = 0;
+    for (const enabled of [true, false]) {
+      for (const kind of ["close", "slow-consumer"] as const) {
+        const rig = makeG3Rig(0xb0 + scenarioIndex * 8, undefined, {
+          autoReconnect: enabled,
+        });
+        scenarioIndex += 1;
+        const label = `${kind} (autoReconnect ${String(enabled)})`;
+        try {
+          await rig.sync.connect("ws://g3.relay-close");
+          const first = rig.relay.sockets[0]!;
+          const hello = first.sent[0]!;
+          if (kind === "slow-consumer") {
+            first.deliver({
+              ...relayReply(hello, nackPayload("SlowConsumer", "outbound queue overflow")),
+              requestId: null,
+            });
+          }
+          first.deliver(
+            createCloseFrame({
+              sessionIdHex: hello.sessionIdHex,
+              documentIdHex: hello.documentIdHex,
+              scopeIdHex: hello.scopeIdHex!,
+            }),
+          );
+          if (enabled) {
+            await waitForCondition(
+              () => rig.manual.pendingCount() === 1,
+              2000,
+              `${label}: a reconnect is scheduled`,
+            );
+            assert.equal(rig.sync.getSnapshot().status, "connecting", label);
+            assert.equal(rig.sync.getSnapshot().isReconnecting, true, label);
+            assert.equal(rig.sync.getSnapshot().reconnectAttempt, 1, label);
+            assert.equal(rig.manual.scheduledDelays.length, 1, label);
+            assert.equal(rig.manual.flushNext(), true, label);
+            await waitForCondition(
+              () =>
+                rig.sync.getSnapshot().status === "connected" &&
+                rig.relay.sockets.length === 2,
+              3000,
+              `${label}: reconnected`,
+            );
+            assert.equal(rig.sync.getSnapshot().reconnectCount, 1, label);
+            assert.equal(rig.sync.getSnapshot().lastTerminalNack, null, label);
+          } else if (kind === "close") {
+            await waitForCondition(
+              () => rig.sync.getSnapshot().status === "disconnected",
+              2000,
+              `${label}: disconnected`,
+            );
+            assert.deepEqual(rig.manual.scheduledDelays, [], label);
+          } else {
+            await waitForCondition(
+              () => rig.sync.getSnapshot().status === "failed",
+              2000,
+              `${label}: failed`,
+            );
+            assert.equal(rig.sync.getSnapshot().lastTerminalNack?.code, "SlowConsumer", label);
+            assert.deepEqual(rig.manual.scheduledDelays, [], label);
+          }
+        } finally {
+          rig.dispose();
+        }
+      }
+    }
+  });
+
+  test("G3.10: without autoReconnect a dropped socket keeps today's statuses and schedules nothing", async () => {
+    {
+      const rig = makeG3Rig(0xc0, undefined, {});
+      try {
+        await rig.sync.connect("ws://g3.default-close");
+        rig.relay.sockets[0]!.close();
+        const snapshot = rig.sync.getSnapshot();
+        assert.equal(snapshot.status, "disconnected");
+        assert.equal(snapshot.isReconnecting, false);
+        assert.equal(snapshot.reconnectAttempt, 0);
+        assert.equal(snapshot.reconnectCount, 0);
+        assert.deepEqual(rig.manual.scheduledDelays, []);
+      } finally {
+        rig.dispose();
+      }
+    }
+    {
+      const rig = makeG3Rig(0xc8, undefined, {});
+      try {
+        await rig.sync.connect("ws://g3.default-error");
+        rig.relay.sockets[0]!.emitError();
+        const snapshot = rig.sync.getSnapshot();
+        assert.equal(snapshot.status, "failed");
+        assert.equal(snapshot.lastError, "WebSocket transport error");
+        assert.equal(snapshot.isReconnecting, false);
+        assert.deepEqual(rig.manual.scheduledDelays, []);
+      } finally {
+        rig.dispose();
+      }
+    }
+  });
+
+  test("G3.11: a drop during the catch-up of a reconnect attempt schedules the next attempt without publishing failed", async () => {
+    const rig = makeG3Rig(0xd0, undefined, {
+      autoReconnect: true,
+      reconnectPolicy: { initialDelayMs: 50, jitterRatio: 0 },
+    });
+    try {
+      await rig.sync.connect("ws://g3.catch-up");
+      rig.relay.sockets[0]!.close();
+      // The relay lacks this change, so the next handshake needs a catch-up exchange.
+      rig.clientDoc.insertText(rig.textIdHex, 4, "-A");
+      rig.relay.closeOnVersionSummary.add(2);
+      assert.deepEqual(rig.manual.scheduledDelays, [50]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 2,
+        2000,
+        "the second attempt is scheduled after the drop during catch-up",
+      );
+      assert.deepEqual(rig.manual.scheduledDelays, [50, 100]);
+      assert.equal(rig.sync.getSnapshot().reconnectAttempt, 2);
+      assert.equal(rig.sync.getSnapshot().status, "connecting");
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () =>
+          rig.sync.getSnapshot().status === "connected" &&
+          rig.clientDoc.pendingOutboundChangeCount() === 0 &&
+          rig.sync.getSnapshot().inFlightRequestCount === 0,
+        3000,
+        "reconnected on socket 3",
+      );
+      await waitForCondition(
+        () => rig.serverDoc.visibleText(rig.textIdHex) === "base-A",
+        3000,
+        "the relay holds the queued change",
+      );
+      assert.equal(rig.sync.getSnapshot().reconnectCount, 1);
+      assert.equal(rig.statuses.includes("failed"), false);
+      assert.equal(rig.statuses.includes("disconnected"), false);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.12: TokenExpired at the handshake of a reconnect attempt refreshes the ticket until maxTokenRefreshAttempts, then fails", async () => {
+    let ticketCalls = 0;
+    const rig = makeG3Rig(
+      0xe0,
+      afterFirst((hello, socket) =>
+        socket.deliver(relayReply(hello, nackPayload("TokenExpired", "room ticket has expired"))),
+      ),
+      {
+        autoReconnect: true,
+        maxTokenRefreshAttempts: 2,
+        reconnectPolicy: { initialDelayMs: 10, jitterRatio: 0 },
+        ticket: async () => {
+          ticketCalls += 1;
+          return `aaa.bbb.ccc${ticketCalls}`;
+        },
+      },
+    );
+    try {
+      await rig.sync.connect("ws://g3.token-loop");
+      rig.relay.sockets[0]!.close();
+      assert.deepEqual(rig.manual.scheduledDelays, [10]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 2,
+        2000,
+        "second attempt after the first TokenExpired",
+      );
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 3,
+        2000,
+        "third attempt after the second TokenExpired",
+      );
+      assert.deepEqual(rig.manual.scheduledDelays, [10, 20, 40]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.sync.getSnapshot().status === "failed",
+        3000,
+        "failed once the refresh budget is spent",
+      );
+      assert.equal(rig.sync.getSnapshot().lastTerminalNack?.code, "TokenExpired");
+      assert.equal(ticketCalls, 4);
+      assert.equal(rig.relay.sockets.length, 4);
+      assert.equal(rig.manual.pendingCount(), 0);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.13: maxAttempts 0 disables automatic reconnection: a drop gives disconnected with no timer, and a SlowConsumer Nack on refreshAndReconnect() is terminal", async () => {
+    const rig = makeG3Rig(
+      0xa8,
+      (index, hello, socket, relay) => {
+        if (index === 2) {
+          socket.deliver(relayReply(hello, nackPayload("SlowConsumer", "outbound queue overflow")));
+        } else {
+          relay.replyHello(hello, socket);
+        }
+      },
+      { autoReconnect: true, reconnectPolicy: { maxAttempts: 0 } },
+    );
+    try {
+      await rig.sync.connect("ws://g3.max-zero");
+      rig.relay.sockets[0]!.close();
+      assert.equal(rig.sync.getSnapshot().status, "disconnected");
+      assert.equal(rig.sync.getSnapshot().isReconnecting, false);
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.deepEqual(rig.manual.scheduledDelays, []);
+      await assert.rejects(() => rig.sync.refreshAndReconnect());
+      assert.equal(rig.sync.getSnapshot().status, "failed");
+      assert.equal(rig.sync.getSnapshot().lastTerminalNack?.code, "SlowConsumer");
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.deepEqual(rig.manual.scheduledDelays, []);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.14: maxAttempts 1 allows one retry, then the session becomes failed", async () => {
+    const rig = makeG3Rig(
+      0xd8,
+      afterFirst((_hello, socket) => socket.close()),
+      {
+        autoReconnect: true,
+        reconnectPolicy: { initialDelayMs: 40, jitterRatio: 0, maxAttempts: 1 },
+      },
+    );
+    try {
+      await rig.sync.connect("ws://g3.one-retry");
+      rig.relay.sockets[0]!.close();
+      assert.deepEqual(rig.manual.scheduledDelays, [40]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.sync.getSnapshot().status === "failed",
+        2000,
+        "failed once the single retry is spent",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.deepEqual(rig.manual.scheduledDelays, [40]);
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.equal(rig.relay.sockets.length, 2);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.15: a ticket function that throws a terminal ArcaError gives failed with no second schedule", async () => {
+    let ticketCalls = 0;
+    const rig = makeG3Rig(0xe8, undefined, {
+      autoReconnect: true,
+      reconnectPolicy: { initialDelayMs: 20, jitterRatio: 0 },
+      ticket: async () => {
+        ticketCalls += 1;
+        if (ticketCalls === 1) {
+          return "aaa.bbb.ccc1";
+        }
+        throw createArcaError("Unauthorized", "ticket refused");
+      },
+    });
+    try {
+      await rig.sync.connect("ws://g3.terminal-ticket");
+      rig.relay.sockets[0]!.close();
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.sync.getSnapshot().status === "failed",
+        2000,
+        "failed when the ticket function throws a terminal code",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(ticketCalls, 2);
+      assert.equal(rig.manual.scheduledDelays.length, 1);
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.equal(rig.relay.sockets.length, 1);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.16: a ticket function that throws TokenExpired spends maxTokenRefreshAttempts and then fails instead of retrying for ever", async () => {
+    let ticketCalls = 0;
+    const rig = makeG3Rig(0xf0, undefined, {
+      autoReconnect: true,
+      maxTokenRefreshAttempts: 2,
+      reconnectPolicy: { initialDelayMs: 10, jitterRatio: 0 },
+      ticket: async () => {
+        ticketCalls += 1;
+        if (ticketCalls === 1) {
+          return "aaa.bbb.ccc1";
+        }
+        throw createArcaError("TokenExpired", "login expired");
+      },
+    });
+    try {
+      await rig.sync.connect("ws://g3.ticket-expired");
+      rig.relay.sockets[0]!.close();
+      assert.deepEqual(rig.manual.scheduledDelays, [10]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 2,
+        2000,
+        "second attempt after the first TokenExpired",
+      );
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 3,
+        2000,
+        "third attempt after the second TokenExpired",
+      );
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.sync.getSnapshot().status === "failed",
+        3000,
+        "failed once the refresh budget is spent",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      // The initial ticket, the two refreshes that the budget allows, and the call that finds the budget spent.
+      assert.equal(ticketCalls, 4);
+      assert.deepEqual(rig.manual.scheduledDelays, [10, 20, 40]);
+      assert.equal(rig.manual.pendingCount(), 0);
+      assert.equal(rig.relay.sockets.length, 1);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.17: a transport error followed by close on the same socket schedules exactly one reconnect", async () => {
+    const rig = makeG3Rig(0x98, undefined, {
+      autoReconnect: true,
+      reconnectPolicy: { initialDelayMs: 30, jitterRatio: 0 },
+    });
+    try {
+      await rig.sync.connect("ws://g3.error-then-close");
+      const socket = rig.relay.sockets[0]!;
+      socket.emitError();
+      socket.close();
+      assert.equal(rig.manual.scheduledDelays.length, 1);
+      assert.equal(rig.manual.pendingCount(), 1);
+      assert.equal(rig.sync.getSnapshot().status, "connecting");
+      assert.equal(rig.sync.getSnapshot().reconnectAttempt, 1);
+    } finally {
+      rig.dispose();
+    }
+  });
+
+  test("G3.18: a ProviderUnavailable Nack or a relay Close frame during the catch-up of a reconnect attempt gives connecting, then connected", async () => {
+    for (const scenario of ["nack", "close"] as const) {
+      const rig = makeG3Rig(
+        scenario === "nack" ? 0x38 : 0x48,
+        (index, hello, socket, relay) => {
+          relay.replyHello(hello, socket);
+          if (index === 2) {
+            // Delivered right after the ServerHello, so it arrives while the catch-up exchange is active.
+            socket.deliver(
+              scenario === "nack"
+                ? {
+                    ...relayReply(hello, nackPayload("ProviderUnavailable", "storage hiccup")),
+                    requestId: null,
+                  }
+                : createCloseFrame({
+                    sessionIdHex: hello.sessionIdHex,
+                    documentIdHex: hello.documentIdHex,
+                    scopeIdHex: hello.scopeIdHex!,
+                  }),
+            );
+          }
+        },
+        { autoReconnect: true, reconnectPolicy: { initialDelayMs: 50, jitterRatio: 0 } },
+      );
+      try {
+        await rig.sync.connect(`ws://g3.catch-up-${scenario}`);
+        rig.relay.sockets[0]!.close();
+        // The relay lacks this change, so the next handshake needs a catch-up exchange.
+        rig.clientDoc.insertText(rig.textIdHex, 4, "-A");
+        assert.deepEqual(rig.manual.scheduledDelays, [50], scenario);
+        assert.equal(rig.manual.flushNext(), true, scenario);
+        await waitForCondition(
+          () => rig.manual.scheduledDelays.length === 2,
+          2000,
+          `${scenario}: the catch-up loss schedules the next attempt`,
+        );
+        assert.equal(rig.sync.getSnapshot().status, "connecting", scenario);
+        assert.equal(rig.manual.flushNext(), true, scenario);
+        await waitForCondition(
+          () =>
+            rig.sync.getSnapshot().status === "connected" &&
+            rig.clientDoc.pendingOutboundChangeCount() === 0 &&
+            rig.sync.getSnapshot().inFlightRequestCount === 0,
+          3000,
+          `${scenario}: reconnected with the queue flushed`,
+        );
+        assert.equal(rig.sync.getSnapshot().reconnectCount, 1, scenario);
+        assert.equal(rig.statuses.includes("failed"), false, scenario);
+      } finally {
+        rig.dispose();
+      }
+    }
+  });
+
+  test("G3.19: an InvalidHello Nack at the handshake of a reconnect (the old socket still holds the session_id) is retried, not terminal", async () => {
+    const rig = makeG3Rig(
+      0x68,
+      (index, hello, socket, relay) => {
+        if (index === 2) {
+          socket.deliver(
+            relayReply(hello, nackPayload("InvalidHello", "duplicate live session_id is not allowed")),
+          );
+        } else {
+          relay.replyHello(hello, socket);
+        }
+      },
+      { autoReconnect: true, reconnectPolicy: { initialDelayMs: 100, jitterRatio: 0 } },
+    );
+    try {
+      await rig.sync.connect("ws://g3.invalid-hello");
+      rig.relay.sockets[0]!.close();
+      assert.deepEqual(rig.manual.scheduledDelays, [100]);
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.manual.scheduledDelays.length === 2,
+        2000,
+        "the InvalidHello Nack schedules the next attempt",
+      );
+      assert.equal(rig.sync.getSnapshot().status, "connecting");
+      assert.equal(rig.manual.flushNext(), true);
+      await waitForCondition(
+        () => rig.sync.getSnapshot().status === "connected",
+        3000,
+        "reconnected on socket 3",
+      );
+      const snapshot = rig.sync.getSnapshot();
+      assert.equal(snapshot.reconnectCount, 1);
+      assert.equal(snapshot.lastTerminalNack, null);
+      assert.equal(rig.statuses.includes("failed"), false);
+    } finally {
+      rig.dispose();
+    }
+  });
+});
+
+describe("Wave 1: Scope Policy (ADR-0027 + Addition B), Capabilities (ADR-0028), Media (ADR-0023 Amd. 1), and Structural Authz (SPEC-013)", () => {
+  const wave1SectionManifest = manifestJsonToCborValue({
+    manifest_format: 1,
+    type_id: "com.example.section",
+    schema_version: 1,
+    state_profile: "core.generic.v1",
+    fields: {
+      section_key: {
+        kind: "profile_state",
+        state_class: "replicated",
+        required: true,
+        immutable: true,
+        unique_among_siblings: true,
+        value_schema: { type: "text", max_bytes: 64 },
+      },
+    },
+    slots: {
+      content: {
+        allowed_definitions: [],
+        allowed_capabilities: ["core.flow-block"],
+        min: 0,
+        max: null,
+      },
+    },
+    commands: [],
+    anchors: [],
+    capabilities: [],
+    migration_policy: "explicit_only",
+  });
+
+  const wave1FlowCardManifest = manifestJsonToCborValue({
+    manifest_format: 1,
+    type_id: "com.example.flow-card",
+    schema_version: 1,
+    state_profile: "core.generic.v1",
+    fields: {
+      text: {
+        kind: "owned_resource",
+        state_class: "replicated",
+        required: true,
+        primitive: "RText",
+        text_policy: "rich",
+        allowed_marks: ["core.bold"],
+        allowed_inlines: [],
+      },
+    },
+    slots: {},
+    commands: [],
+    anchors: [],
+    capabilities: ["core.flow-block"],
+    migration_policy: "explicit_only",
+  });
+
+  const wave1NonFlowManifest = manifestJsonToCborValue({
+    manifest_format: 1,
+    type_id: "com.example.non-flow",
+    schema_version: 1,
+    state_profile: "core.generic.v1",
+    fields: {},
+    slots: {},
+    commands: [],
+    anchors: [],
+    capabilities: [],
+    migration_policy: "explicit_only",
+  });
+
+  const samplePolicy: ScopePolicyV1Input = {
+    scopeRoot: {
+      allowedDefinitions: [{ typeId: "com.example.section", schemaVersion: 1 }],
+      max: 16,
+      leading: {
+        max: 2,
+        entries: [
+          {
+            definition: { typeId: "core.heading", schemaVersion: 1 },
+            fieldEquals: { level: Cbor.int(1) },
+          },
+          {
+            definition: { typeId: "core.paragraph", schemaVersion: 1 },
+            emptyTexts: ["text"],
+          },
+        ],
+      },
+    },
+    protectedDefinitions: [
+      {
+        definition: { typeId: "com.example.section", schemaVersion: 1 },
+        protectedActions: ["tombstone", "create", "restore", "attach", "move", "detach"],
+        protectedFields: ["section_key"],
+      },
+    ],
+    textPolicyOverrides: [
+      {
+        definition: { typeId: "core.heading", schemaVersion: 1 },
+        field: "text",
+        allowedMarks: ["core.bold"],
+        allowedInlines: [],
+      },
+    ],
+  };
+
+  test("Wave 1A: room ticket structural permission, scope-policy codec, local authoring privileges, PermissionDenied (4/0), and worker parity", async () => {
+    // 1. SPEC-013 room ticket permissions include "structural".
+    assert.deepEqual(ARCANINE_ROOM_TICKET_PERMISSIONS, [
+      "read",
+      "write",
+      "comment",
+      "seal",
+      "presence",
+      "structural",
+    ]);
+    assert.equal(isArcaRoomTicketPermission("structural"), true);
+    assert.equal(isArcaRoomTicketPermission("admin"), false);
+    assert.deepEqual(validateArcaRoomTicketPermissions(["read", "write", "structural"]), [
+      "read",
+      "write",
+      "structural",
+    ]);
+    assert.throws(
+      () => validateArcaRoomTicketPermissions([]),
+      (err: unknown) => isArcaError(err) && err.code === "InvalidRoomTicket",
+    );
+    assert.throws(
+      () => validateArcaRoomTicketPermissions(["read", "superuser"]),
+      (err: unknown) => isArcaError(err) && err.code === "InvalidRoomTicket",
+    );
+    assert.equal(isTransientNackCode("PolicyRefused"), false);
+    assert.equal(isTransientNackCode("PermissionDenied"), false);
+
+    // 2. Canonical CBOR encode/decode + strict rejection of malformed scope-policy-v1.
+    const encodedPolicy = encodeScopePolicyV1(samplePolicy);
+    const decodedPolicy = decodeScopePolicyV1(encodedPolicy);
+    assert.deepEqual(decodedPolicy.protectedDefinitions[0]!.protectedActions, [
+      "attach",
+      "create",
+      "detach",
+      "move",
+      "restore",
+      "tombstone",
+    ]);
+    assert.deepEqual(decodedPolicy.textPolicyOverrides[0]!.allowedMarks, ["core.bold"]);
+    assert.deepEqual(decodedPolicy.textPolicyOverrides[0]!.allowedInlines, []);
+    assert.deepEqual(
+      decodedPolicy.scopeRoot?.leading?.entries[0]?.fieldEquals.get("level"),
+      Cbor.uint(1),
+    );
+    assert.deepEqual(decodedPolicy.scopeRoot?.leading?.entries[1]?.emptyTexts, ["text"]);
+    // Round-trip via encodeScopePolicyV1(decodedPolicy) is byte-identical.
+    assert.equal(
+      bytesToHex(encodeScopePolicyV1(decodedPolicy)),
+      bytesToHex(encodedPolicy),
+    );
+    // Strict decoder rejects empty policy and unsorted protected_actions.
+    assert.throws(
+      () => decodeScopePolicyV1(encodeCborValue(Cbor.map([]))),
+      (err: unknown) => isArcaError(err) && err.code === "Structural",
+    );
+    assert.throws(
+      () =>
+        decodeScopePolicyV1(
+          encodeCborValue(
+            Cbor.map([
+              [
+                Cbor.text("protected_definitions"),
+                Cbor.array([
+                  Cbor.map([
+                    [
+                      Cbor.text("definition"),
+                      Cbor.map([
+                        [Cbor.text("type_id"), Cbor.text("com.example.section")],
+                        [Cbor.text("schema_version"), Cbor.uint(1)],
+                      ]),
+                    ],
+                    [
+                      Cbor.text("protected_actions"),
+                      Cbor.array([Cbor.text("create"), Cbor.text("attach")]),
+                    ],
+                  ]),
+                ]),
+              ],
+            ]),
+          ),
+        ),
+      (err: unknown) => isArcaError(err) && err.code === "Structural",
+    );
+    // Tag 9 query encoding is [9] -> 8109.
+    assert.equal(bytesToHex(encodeReadQuery({ kind: "scopePolicy" })), "8109");
+
+    // 3. ArcaRuntime & ArcaDocumentSession authoring privileges + PermissionDenied (status 4, subcode 0).
+    const session = ArcaDocumentSession.create({
+      documentIdHex: idHex(0x81),
+      scopeIdHex: idHex(0x82),
+      actorIdHex: idHex(0x83),
+    });
+    const worker = new ArcaWorkerRuntimeClient();
+    try {
+      assert.equal(session.hasStructuralPrivilege(), false);
+      assert.equal(session.readScopePolicy(), null);
+      assert.throws(
+        () => session.setScopePolicy(samplePolicy),
+        (err: unknown) =>
+          isArcaError(err) &&
+          err.code === "PermissionDenied" &&
+          err.status === 4 &&
+          err.subcode === 0,
+      );
+
+      session.setAuthoringPrivileges(true);
+      assert.equal(session.hasStructuralPrivilege(), true);
+      session.setScopePolicy(samplePolicy);
+
+      const readState = session.readScopePolicy();
+      assert.ok(readState !== null);
+      assert.equal(readState.entries.length, 1);
+      assert.equal(readState.entries[0]!.operationId.actorIdHex, idHex(0x83));
+      assert.deepEqual(readState.effective, decodedPolicy);
+
+      // Append custom definitions and verify effectiveRegistry decodes Wave 1 manifest fields.
+      session.transactHostCommand(
+        false,
+        encodeHostStep({
+          kind: "appendRegistryDefinitions",
+          definitions: [wave1SectionManifest, wave1FlowCardManifest, wave1NonFlowManifest],
+        }),
+      );
+      const effReg = session.effectiveRegistry();
+      assert.ok(effReg.some((e) => e.typeId === "com.example.section"));
+      assert.ok(effReg.some((e) => e.typeId === "com.example.flow-card"));
+
+      const sectionDef = session.resolveDefinition("com.example.section", 1);
+      // With structural privilege, creating com.example.section succeeds.
+      const createdSection = session.transactHostCommand(
+        true,
+        encodeHostStep({
+          kind: "createComponent",
+          definition: sectionDef,
+          initialFields: [["section_key", Cbor.text("overview")]],
+          references: [],
+        }),
+      );
+      assert.equal(createdSection.created[0]!.kind, "component");
+
+      // Dropping structural privilege blocks creating protected com.example.section with PermissionDenied (4/0).
+      session.setAuthoringPrivileges(false);
+      assert.equal(session.hasStructuralPrivilege(), false);
+      assert.throws(
+        () =>
+          session.transactHostCommand(
+            true,
+            encodeHostStep({
+              kind: "createComponent",
+              definition: sectionDef,
+              initialFields: [["section_key", Cbor.text("unauthorized")]],
+              references: [],
+            }),
+          ),
+        (err: unknown) =>
+          isArcaError(err) &&
+          err.code === "PermissionDenied" &&
+          err.status === 4 &&
+          err.subcode === 0,
+      );
+
+      // 4. Worker client parity for setAuthoringPrivileges / hasStructuralPrivilege / readScopePolicy.
+      const wasmBytes = new Uint8Array(readFileSync(WEB_WASM_BIN_PATH));
+      await worker.initSync(wasmBytes);
+      await worker.create("w1-rt", {
+        documentIdHex: idHex(0x84),
+        scopeIdHex: idHex(0x85),
+        actorIdHex: idHex(0x86),
+      });
+      assert.equal(await worker.hasStructuralPrivilege("w1-rt"), false);
+      assert.equal(await worker.readScopePolicy("w1-rt"), null);
+      await worker.setAuthoringPrivileges("w1-rt", true);
+      assert.equal(await worker.hasStructuralPrivilege("w1-rt"), true);
+      await worker.transactHostCommand(
+        "w1-rt",
+        false,
+        encodeHostStep(setScopePolicyStep(samplePolicy)),
+      );
+      const workerPolicy = await worker.readScopePolicy("w1-rt");
+      assert.ok(workerPolicy !== null);
+      assert.deepEqual(workerPolicy.effective, decodedPolicy);
+    } finally {
+      session.free();
+      await worker.close();
+    }
+
+    // 5. Verify both browser.bundle.mjs and WASM-free client.bundle.mjs export Wave 1 helpers.
+    const clientBundleMod = (await import(
+      pathToFileURL(join(__dirname, "../dist/client.bundle.mjs")).href
+    )) as Record<string, unknown>;
+    const browserBundleMod = (await import(
+      pathToFileURL(join(__dirname, "../dist/browser.bundle.mjs")).href
+    )) as Record<string, unknown>;
+    for (const mod of [clientBundleMod, browserBundleMod]) {
+      assert.equal(typeof mod.setScopePolicyStep, "function");
+      assert.equal(typeof mod.encodeScopePolicyV1, "function");
+      assert.equal(typeof mod.decodeScopePolicyV1, "function");
+      assert.equal(typeof mod.decodeScopePolicyView, "function");
+      assert.equal(typeof mod.isArcaRoomTicketPermission, "function");
+      assert.equal(typeof mod.validateArcaRoomTicketPermissions, "function");
+      assert.ok(Array.isArray(mod.ARCANINE_ROOM_TICKET_PERMISSIONS));
+    }
+  });
+
+  test("Wave 1B: live authenticated relay E2E — structural ticket, PolicyRefused (duplicate key, Addition B h2 & leading paragraph, mark override), Item 2 flow-block in callout, Item 3 media fields", async () => {
+    const docHex = "d1".repeat(16);
+    const scopeHex = "d2".repeat(16);
+    const secret = "arcanine-wave1-live-relay-hs256-secret-key-at-least-32-bytes!";
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const relay = await startLiveRelayServer(
+      docHex,
+      scopeHex,
+      [
+        "--require-auth",
+        "--auth-hs256-secret-env",
+        "ARCANINE_WAVE1_HS256_SECRET",
+        "--auth-clock-skew-secs",
+        "0",
+      ],
+      { ARCANINE_WAVE1_HS256_SECRET: secret },
+    );
+
+    const structuralTicket = mintTestRoomTicketHs256(secret, {
+      sub: "seeder-admin",
+      doc: docHex,
+      scope: scopeHex,
+      perms: ["read", "write", "structural"],
+      exp: nowSec + 300,
+    });
+    const writerTicket = mintTestRoomTicketHs256(secret, {
+      sub: "ordinary-writer",
+      doc: docHex,
+      scope: scopeHex,
+      perms: ["read", "write"],
+      exp: nowSec + 300,
+    });
+
+    const thinAdmin = new ArcaThinClient({
+      documentIdHex: docHex,
+      scopeIdHex: scopeHex,
+      ticket: structuralTicket,
+    });
+    const thinWriter = new ArcaThinClient({
+      documentIdHex: docHex,
+      scopeIdHex: scopeHex,
+      ticket: writerTicket,
+    });
+    const embeddedWriterDoc = ArcaDocumentSession.create({
+      documentIdHex: docHex,
+      scopeIdHex: scopeHex,
+      actorIdHex: "e1".repeat(16),
+    });
+    let embeddedSocketCalls = 0;
+    const embeddedWriterSync = new ArcaRelaySyncSession({
+      sessionIdHex: "e2".repeat(16),
+      document: embeddedWriterDoc,
+      ticket: writerTicket,
+      autoReconnect: true,
+      webSocketFactory: (url, protocols) => {
+        embeddedSocketCalls += 1;
+        return defaultWebSocketFactory(url, protocols);
+      },
+    });
+
+    try {
+      await thinAdmin.connect(relay.url);
+      await thinWriter.connect(relay.url);
+
+      // Initially no scope policy set.
+      assert.equal(await thinWriter.readScopePolicy(), null);
+
+      // 1. Write-only ticket CANNOT setScopePolicy (tag 19) -> Forbidden.
+      await assert.rejects(
+        () => thinWriter.setScopePolicy(samplePolicy),
+        (err: unknown) => isArcaError(err) && err.code === "Forbidden",
+      );
+      assert.equal(await thinWriter.readScopePolicy(), null);
+
+      // 2. Structural ticket sets genesis scope policy -> readable via tag 9 on both clients!
+      await thinAdmin.setScopePolicy(samplePolicy);
+      const thinPolicy = await thinWriter.readScopePolicy();
+      assert.ok(thinPolicy !== null);
+      assert.equal(thinPolicy.entries.length, 1);
+      assert.deepEqual(
+        thinPolicy.effective.protectedDefinitions[0]!.protectedFields,
+        ["section_key"],
+      );
+      assert.deepEqual(
+        thinPolicy.effective.textPolicyOverrides[0]!.allowedMarks,
+        ["core.bold"],
+      );
+
+      // Append Wave 1 custom definitions (section, flow-card, non-flow).
+      await thinAdmin.executeStep({
+        kind: "appendRegistryDefinitions",
+        definitions: [wave1SectionManifest, wave1FlowCardManifest, wave1NonFlowManifest],
+      });
+      const keys = await thinAdmin.readRegistryKeys();
+      const sectionDef = resolveDefinition(keys, "com.example.section", 1);
+      const headingDef = resolveDefinition(keys, "core.heading", 1);
+      const paraDef = resolveDefinition(keys, "core.paragraph", 1);
+      const calloutDef = resolveDefinition(keys, "core.callout", 1);
+      const flowCardDef = resolveDefinition(keys, "com.example.flow-card", 1);
+      const nonFlowDef = resolveDefinition(keys, "com.example.non-flow", 1);
+      const imageDef = resolveDefinition(keys, "core.image", 1);
+
+      // 3. Write-only ticket CANNOT create protected com.example.section -> Forbidden.
+      await assert.rejects(
+        () =>
+          thinWriter.executeStep({
+            kind: "createComponent",
+            definition: sectionDef,
+            initialFields: [["section_key", Cbor.text("blocked-by-writer")]],
+            references: [],
+          }),
+        (err: unknown) => isArcaError(err) && err.code === "Forbidden",
+      );
+
+      // 4. Structural ticket seeds leading H1, leading empty paragraph, and section "intro".
+      const h1Created = await thinAdmin.executeStep({
+        kind: "createComponent",
+        definition: headingDef,
+        initialFields: [["level", Cbor.int(1)]],
+        references: [],
+      });
+      const h1Id = h1Created.created[0]!.idHex;
+      const h1TextId = h1Created.created[1]!.idHex;
+      await thinAdmin.executeStep({
+        kind: "attachComponent",
+        componentIdHex: h1Id,
+        target: { kind: "scopeRoot" },
+        before: { kind: "start" },
+        after: { kind: "end" },
+      });
+      await thinAdmin.executeStep({
+        kind: "insertText",
+        textIdHex: h1TextId,
+        scalarIndex: 0,
+        text: "Document Title",
+      });
+
+      const leadParaCreated = await thinAdmin.executeStep({
+        kind: "createComponent",
+        definition: paraDef,
+        initialFields: [],
+        references: [],
+      });
+      const leadParaId = leadParaCreated.created[0]!.idHex;
+      const leadParaTextId = leadParaCreated.created[1]!.idHex;
+      await thinAdmin.executeStep({
+        kind: "attachComponent",
+        componentIdHex: leadParaId,
+        target: { kind: "scopeRoot" },
+        before: { kind: "component", componentIdHex: h1Id },
+        after: { kind: "end" },
+      });
+
+      const introCreated = await thinAdmin.executeStep({
+        kind: "createComponent",
+        definition: sectionDef,
+        initialFields: [["section_key", Cbor.text("intro")]],
+        references: [],
+      });
+      const introId = introCreated.created[0]!.idHex;
+      await thinAdmin.executeStep({
+        kind: "attachComponent",
+        componentIdHex: introId,
+        target: { kind: "scopeRoot" },
+        before: { kind: "component", componentIdHex: leadParaId },
+        after: { kind: "end" },
+      });
+
+      // 5. PolicyRefused cases (zero persistence on relay):
+      const hashBeforeRefusals = (await thinAdmin.readChildren({ kind: "scopeRoot" })).join(",");
+      assert.equal(hashBeforeRefusals, [h1Id, leadParaId, introId].join(","));
+
+      // 5a. Duplicate section_key ("intro") -> PolicyRefused!
+      const dupSection = await thinAdmin.executeStep({
+        kind: "createComponent",
+        definition: sectionDef,
+        initialFields: [["section_key", Cbor.text("intro")]],
+        references: [],
+      });
+      await assert.rejects(
+        () =>
+          thinAdmin.executeStep({
+            kind: "attachComponent",
+            componentIdHex: dupSection.created[0]!.idHex,
+            target: { kind: "scopeRoot" },
+            before: { kind: "component", componentIdHex: introId },
+            after: { kind: "end" },
+          }),
+        (err: unknown) => isArcaError(err) && err.code === "PolicyRefused",
+      );
+
+      // 5b. Addition B: H2 heading at scope root (only level=1 allowed in leading) -> PolicyRefused!
+      const h2Created = await thinWriter.executeStep({
+        kind: "createComponent",
+        definition: headingDef,
+        initialFields: [["level", Cbor.int(2)]],
+        references: [],
+      });
+      await assert.rejects(
+        () =>
+          thinWriter.executeStep({
+            kind: "attachComponent",
+            componentIdHex: h2Created.created[0]!.idHex,
+            target: { kind: "scopeRoot" },
+            before: { kind: "start" },
+            after: { kind: "component", componentIdHex: h1Id },
+          }),
+        (err: unknown) => isArcaError(err) && err.code === "PolicyRefused",
+      );
+
+      // 5c. Addition B: inserting text into empty_texts leading paragraph -> PolicyRefused!
+      await assert.rejects(
+        () =>
+          thinWriter.executeStep({
+            kind: "insertText",
+            textIdHex: leadParaTextId,
+            scalarIndex: 0,
+            text: "illegal text in empty leading paragraph",
+          }),
+        (err: unknown) => isArcaError(err) && err.code === "PolicyRefused",
+      );
+      assert.equal((await thinWriter.readText(leadParaTextId)).visible, "");
+
+      // 5d. text_policy_overrides: core.bold allowed on H1, core.italic refused with PolicyRefused!
+      await thinWriter.executeStep({
+        kind: "setMark",
+        textIdHex: h1TextId,
+        startScalar: 0,
+        endScalar: 8,
+        key: "core.bold",
+        value: Cbor.bool(true),
+        boundaryMode: "Expanding",
+      });
+      await assert.rejects(
+        () =>
+          thinWriter.executeStep({
+            kind: "setMark",
+            textIdHex: h1TextId,
+            startScalar: 0,
+            endScalar: 8,
+            key: "core.italic",
+            value: Cbor.bool(true),
+            boundaryMode: "Expanding",
+          }),
+        (err: unknown) => isArcaError(err) && err.code === "PolicyRefused",
+      );
+
+      // 6. Item 2 (ADR-0028): custom block with "core.flow-block" attaches inside core.callout.content!
+      const calloutCreated = await thinWriter.executeStep({
+        kind: "createComponent",
+        definition: calloutDef,
+        initialFields: [],
+        references: [],
+      });
+      const calloutId = calloutCreated.created[0]!.idHex;
+      await thinWriter.executeStep({
+        kind: "attachComponent",
+        componentIdHex: calloutId,
+        target: { kind: "slot", parentIdHex: introId, slot: "content" },
+        before: { kind: "start" },
+        after: { kind: "end" },
+      });
+
+      const flowCardCreated = await thinWriter.executeStep({
+        kind: "createComponent",
+        definition: flowCardDef,
+        initialFields: [],
+        references: [],
+      });
+      const flowCardId = flowCardCreated.created[0]!.idHex;
+      await thinWriter.executeStep({
+        kind: "attachComponent",
+        componentIdHex: flowCardId,
+        target: { kind: "slot", parentIdHex: calloutId, slot: "content" },
+        before: { kind: "start" },
+        after: { kind: "end" },
+      });
+      assert.deepEqual(
+        await thinWriter.readChildren({
+          kind: "slot",
+          parentIdHex: calloutId,
+          slot: "content",
+        }),
+        [flowCardId],
+      );
+
+      // Non-flow custom block is rejected in core.callout.content.
+      const nonFlowCreated = await thinWriter.executeStep({
+        kind: "createComponent",
+        definition: nonFlowDef,
+        initialFields: [],
+        references: [],
+      });
+      await assert.rejects(
+        () =>
+          thinWriter.executeStep({
+            kind: "attachComponent",
+            componentIdHex: nonFlowCreated.created[0]!.idHex,
+            target: { kind: "slot", parentIdHex: calloutId, slot: "content" },
+            before: { kind: "component", componentIdHex: flowCardId },
+            after: { kind: "end" },
+          }),
+        (err: unknown) => isArcaError(err),
+      );
+
+      // 7. Item 3 (ADR-0023 Amd. 1): core.image alt, asset_ref, and width: "50%" & decorative alt: "".
+      const imageCreated = await thinWriter.executeStep({
+        kind: "createComponent",
+        definition: imageDef,
+        initialFields: [
+          ["alt", Cbor.text("Hero diagram")],
+          ["asset_ref", Cbor.text("asset://hero-1")],
+          ["width", Cbor.text("50%")],
+        ],
+        references: [],
+      });
+      const imageId = imageCreated.created[0]!.idHex;
+      await thinWriter.executeStep({
+        kind: "attachComponent",
+        componentIdHex: imageId,
+        target: { kind: "slot", parentIdHex: calloutId, slot: "content" },
+        before: { kind: "component", componentIdHex: flowCardId },
+        after: { kind: "end" },
+      });
+      const imgView = await thinWriter.readComponent(imageId);
+      assert.deepEqual(imgView.fields.get("alt"), {
+        kind: "value",
+        isSet: true,
+        value: Cbor.text("Hero diagram"),
+      });
+      assert.deepEqual(imgView.fields.get("asset_ref"), {
+        kind: "value",
+        isSet: true,
+        value: Cbor.text("asset://hero-1"),
+      });
+      assert.deepEqual(imgView.fields.get("width"), {
+        kind: "value",
+        isSet: true,
+        value: Cbor.text("50%"),
+      });
+
+      const decorativeImg = await thinWriter.executeStep({
+        kind: "createComponent",
+        definition: imageDef,
+        initialFields: [
+          ["alt", Cbor.text("")],
+          ["width", Cbor.text("480")],
+        ],
+        references: [],
+      });
+      const decoView = await thinWriter.readComponent(decorativeImg.created[0]!.idHex);
+      assert.deepEqual(decoView.fields.get("alt"), {
+        kind: "value",
+        isSet: true,
+        value: Cbor.text(""),
+      });
+
+      // 8. Embedded replica without "structural" ticket attempting protected create -> terminal Forbidden, 0 reconnect loop!
+      await embeddedWriterSync.connect(relay.url);
+      assert.ok(embeddedWriterDoc.readScopePolicy() !== null);
+      embeddedWriterDoc.setAuthoringPrivileges(true);
+      embeddedWriterDoc.transactHostCommand(
+        true,
+        encodeHostStep({
+          kind: "createComponent",
+          definition: sectionDef,
+          initialFields: [["section_key", Cbor.text("spoofed-local")]],
+          references: [],
+        }),
+      );
+      await waitForCondition(
+        () =>
+          embeddedWriterSync.getSnapshot().status === "failed" &&
+          embeddedWriterSync.getSnapshot().lastTerminalNack?.code === "Forbidden",
+        5000,
+        "embedded writer fails terminally with Forbidden on protected definition without structural ticket",
+      );
+      assert.equal(
+        embeddedSocketCalls,
+        1,
+        "Forbidden on structural violation must never trigger reconnect loop",
+      );
+    } finally {
+      embeddedWriterSync.dispose();
+      embeddedWriterDoc.free();
+      thinAdmin.disconnect();
+      thinWriter.disconnect();
+      await relay.close();
+    }
+  });
+});
+
+describe("Wave 0 Item 11 & Item 13: Deferred state_hash and single-binary WASM dist layout", () => {
+  test("ArcaRuntime deferred-hash methods produce byte-identical changes, patches, and on-demand stateHashHex to eager methods", () => {
+    const docId = idHex(0x71);
+    const scopeId = idHex(0x72);
+    const authorId = idHex(0x73);
+    const peerId = idHex(0x74);
+
+    const eager = ArcaRuntime.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: authorId,
+    });
+    const deferred = ArcaRuntime.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: authorId,
+    });
+    const peerEager = ArcaRuntime.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: peerId,
+    });
+    const peerDeferred = ArcaRuntime.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: peerId,
+    });
+
+    try {
+      const createCmd = encodeHostStep(createRootTextStep());
+      const eCreate = eager.transactHostCommand(true, createCmd);
+      const dCreate = deferred.transactHostCommandDeferredHash(true, createCmd);
+      assert.equal(dCreate.changeIdHex, eCreate.changeIdHex);
+      assert.deepEqual(dCreate.outboundChange, eCreate.outboundChange);
+      assert.deepEqual(dCreate.patchesBytes, eCreate.patchesBytes);
+      assert.deepEqual(dCreate.createdBytes, eCreate.createdBytes);
+      const textIdHex = dCreate.created[0]!.idHex;
+      assert.equal(deferred.stateHashHex(), eCreate.stateHashHex);
+
+      eager.closeUndoGroup();
+      deferred.closeUndoGroup();
+      const txE = eager.beginTransaction(true);
+      const txD = deferred.beginTransaction(true);
+      eager.executeCommand(txE, {
+        kind: "insertText",
+        textIdHex,
+        scalarIndex: 0,
+        text: "hello",
+      });
+      deferred.executeCommand(txD, {
+        kind: "insertText",
+        textIdHex,
+        scalarIndex: 0,
+        text: "hello",
+      });
+      const eTx = eager.commitTransaction(txE);
+      const dTx = deferred.commitTransactionDeferredHash(txD);
+      assert.equal(dTx.changeIdHex, eTx.changeIdHex);
+      assert.deepEqual(dTx.outboundChange, eTx.outboundChange);
+      assert.deepEqual(dTx.patchesBytes, eTx.patchesBytes);
+      assert.equal(deferred.stateHashHex(), eTx.stateHashHex);
+
+      eager.closeUndoGroup();
+      deferred.closeUndoGroup();
+      const eBatch = eager.transact(true, [
+        { kind: "insertText", textIdHex, scalarIndex: 5, text: " deferred" },
+      ]);
+      const dBatch = deferred.transactDeferredHash(true, [
+        { kind: "insertText", textIdHex, scalarIndex: 5, text: " deferred" },
+      ]);
+      assert.equal(dBatch.changeIdHex, eBatch.changeIdHex);
+      assert.deepEqual(dBatch.outboundChange, eBatch.outboundChange);
+      assert.deepEqual(dBatch.patchesBytes, eBatch.patchesBytes);
+      assert.equal(deferred.stateHashHex(), eBatch.stateHashHex);
+
+      const eUndo = eager.undoSession()!;
+      const dUndo = deferred.undoSessionDeferredHash()!;
+      assert.equal(dUndo.changeIdHex, eUndo.changeIdHex);
+      assert.deepEqual(dUndo.outboundChange, eUndo.outboundChange);
+      assert.equal(deferred.stateHashHex(), eUndo.stateHashHex);
+
+      const eRedo = eager.redoSession()!;
+      const dRedo = deferred.redoSessionDeferredHash()!;
+      assert.equal(dRedo.changeIdHex, eRedo.changeIdHex);
+      assert.deepEqual(dRedo.outboundChange, eRedo.outboundChange);
+      assert.equal(deferred.stateHashHex(), eRedo.stateHashHex);
+
+      const eUndoChange = eager.undoChange(eRedo.changeIdHex);
+      const dUndoChange = deferred.undoChangeDeferredHash(dRedo.changeIdHex);
+      assert.equal(dUndoChange.changeIdHex, eUndoChange.changeIdHex);
+      assert.deepEqual(dUndoChange.outboundChange, eUndoChange.outboundChange);
+      assert.equal(deferred.stateHashHex(), eUndoChange.stateHashHex);
+
+      const projStep = encodeHostStep({
+        kind: "insertText",
+        textIdHex,
+        scalarIndex: 5,
+        text: "!",
+      });
+      const eCur = eager.projectionCursor();
+      const dCur = deferred.projectionCursor();
+      const eProj = eager.transactProjectedHostCommand(
+        eCur.instanceIdHex,
+        eCur.revision,
+        true,
+        projStep,
+      );
+      const dProj = deferred.transactProjectedHostCommandDeferredHash(
+        dCur.instanceIdHex,
+        dCur.revision,
+        true,
+        projStep,
+      );
+      assert.equal(dProj.commit.changeIdHex, eProj.commit.changeIdHex);
+      assert.deepEqual(dProj.commit.outboundChange, eProj.commit.outboundChange);
+      assert.deepEqual(dProj.commit.patchesBytes, eProj.commit.patchesBytes);
+      assert.equal(deferred.stateHashHex(), eProj.commit.stateHashHex);
+
+      const eApply1 = peerEager.applyChange(dCreate.outboundChange);
+      const dApply1 = peerDeferred.applyChangeDeferredHash(dCreate.outboundChange);
+      assert.equal(dApply1.acceptedChanges, eApply1.acceptedChanges);
+      assert.deepEqual(dApply1.patchesBytes, eApply1.patchesBytes);
+      assert.equal(peerDeferred.stateHashHex(), eApply1.stateHashHex);
+
+      const midChanges = [dTx.outboundChange, dBatch.outboundChange, dUndo.outboundChange];
+      const eApplyMid = peerEager.applyChanges(midChanges);
+      const dApplyMid = peerDeferred.applyChangesDeferredHash(midChanges);
+      assert.equal(dApplyMid.acceptedChanges, eApplyMid.acceptedChanges);
+      assert.deepEqual(dApplyMid.patchesBytes, eApplyMid.patchesBytes);
+      assert.equal(peerDeferred.stateHashHex(), eApplyMid.stateHashHex);
+
+      const tailChanges = [
+        dRedo.outboundChange,
+        dUndoChange.outboundChange,
+        dProj.commit.outboundChange,
+      ];
+      const eApplyTail = peerEager.applyChangesProjected(tailChanges);
+      const dApplyTail = peerDeferred.applyChangesProjectedDeferredHash(tailChanges);
+      assert.equal(dApplyTail.apply.acceptedChanges, eApplyTail.apply.acceptedChanges);
+      assert.deepEqual(dApplyTail.apply.patchesBytes, eApplyTail.apply.patchesBytes);
+      assert.equal(peerDeferred.stateHashHex(), deferred.stateHashHex());
+      assert.equal(peerDeferred.visibleText(textIdHex), "hello!");
+    } finally {
+      eager.free();
+      deferred.free();
+      peerEager.free();
+      peerDeferred.free();
+    }
+  });
+
+  test("ArcaDocumentSession deferred mode avoids eager hashing, caches explicit stateHashHex(), and eager mode preserves legacy per-edit hashing", () => {
+    const ids = runtimeIds(0x75, 0x76, 0x77);
+    const rtDeferred = ArcaRuntime.create(ids);
+    const origStateHash = rtDeferred.stateHashHex.bind(rtDeferred);
+    let deferredHashCalls = 0;
+    rtDeferred.stateHashHex = () => {
+      deferredHashCalls += 1;
+      return origStateHash();
+    };
+
+    const deferredSession = new ArcaDocumentSession(rtDeferred, ids);
+    const eagerSession = ArcaDocumentSession.create(ids, undefined, {
+      hashMode: "eager",
+    });
+
+    try {
+      assert.equal(deferredSession.hashMode, "deferred");
+      assert.equal(eagerSession.hashMode, "eager");
+      assert.equal(deferredHashCalls, 0);
+      assert.equal(deferredSession.getSnapshot().stateHashHex, null);
+      assert.equal(typeof eagerSession.getSnapshot().stateHashHex, "string");
+      assert.equal(eagerSession.getSnapshot().stateHashHex!.length, 64);
+
+      const patchEvents: ArcaPatchStreamEvent[] = [];
+      const unsub = deferredSession.subscribePatches((ev) => patchEvents.push(ev));
+
+      const dRoot = deferredSession.createRootText();
+      const eRoot = eagerSession.createRootText();
+      const textIdHex = dRoot.created[0]!.idHex;
+      assert.equal(dRoot.stateHashHex, null);
+      assert.equal(typeof eRoot.stateHashHex, "string");
+
+      deferredSession.closeUndoGroup();
+      eagerSession.closeUndoGroup();
+      deferredSession.insertText(textIdHex, 0, "typing");
+      eagerSession.insertText(textIdHex, 0, "typing");
+      deferredSession.setMark(textIdHex, 0, 6, "core.bold", true, "Expanding");
+      eagerSession.setMark(textIdHex, 0, 6, "core.bold", true, "Expanding");
+      deferredSession.createParagraph(0);
+      eagerSession.createParagraph(0);
+
+      const txD = deferredSession.beginTransaction(true);
+      deferredSession.executeCommand(txD, {
+        kind: "insertText",
+        textIdHex,
+        scalarIndex: 6,
+        text: " fast",
+      });
+      deferredSession.abortTransaction(txD);
+
+      deferredSession.undoSession();
+      eagerSession.undoSession();
+      deferredSession.redoSession();
+      eagerSession.redoSession();
+
+      unsub();
+      assert.equal(
+        deferredHashCalls,
+        0,
+        "deferred mode must execute 0 runtime.stateHashHex() calls across local mutations, abort, undo, and redo",
+      );
+      assert.equal(deferredSession.getSnapshot().stateHashHex, null);
+      assert.ok(patchEvents.every((ev) => ev.stateHashHex === null));
+
+      const snapBeforeHash = deferredSession.getSnapshot();
+      let stateNotifDuringHash = 0;
+      const offState = deferredSession.subscribe(() => {
+        stateNotifDuringHash += 1;
+      });
+      const computedHash = deferredSession.stateHashHex();
+      offState();
+      assert.equal(deferredHashCalls, 1);
+      assert.equal(computedHash, eagerSession.stateHashHex());
+      assert.equal(
+        Object.is(deferredSession.getSnapshot(), snapBeforeHash),
+        true,
+        "stateHashHex() must be purely read-only and never replace getSnapshot() identity out-of-band",
+      );
+      assert.equal(
+        deferredSession.getSnapshot().stateHashHex,
+        null,
+        "deferred getSnapshot().stateHashHex must stay null across read-only stateHashHex()",
+      );
+      assert.equal(
+        stateNotifDuringHash,
+        0,
+        "stateHashHex() must not emit state listener notifications",
+      );
+      // Repeated reads hit private cache without replacing snapshot identity
+      assert.equal(deferredSession.stateHashHex(), computedHash);
+      assert.equal(deferredHashCalls, 1);
+      assert.equal(Object.is(deferredSession.getSnapshot(), snapBeforeHash), true);
+
+      // Draining outbound changes in deferred mode still keeps getSnapshot().stateHashHex === null
+      deferredSession.drainOutboundChanges();
+      assert.equal(deferredSession.getSnapshot().stateHashHex, null);
+
+      // Next mutation invalidates cached hash without computing a new one
+      deferredSession.insertText(textIdHex, 6, "!");
+      eagerSession.insertText(textIdHex, 6, "!");
+      assert.equal(deferredHashCalls, 1);
+      assert.equal(deferredSession.getSnapshot().stateHashHex, null);
+      const snapBeforeSecondHash = deferredSession.getSnapshot();
+      assert.equal(deferredSession.stateHashHex(), eagerSession.stateHashHex());
+      assert.equal(deferredHashCalls, 2);
+      assert.equal(
+        Object.is(deferredSession.getSnapshot(), snapBeforeSecondHash),
+        true,
+      );
+      assert.equal(deferredSession.getSnapshot().stateHashHex, null);
+
+      // replaceFromSnapshot updates the private hash cache without leaving stale hash and keeps deferred snapshot pure
+      const freshSnapBytes = eagerSession.snapshot().snapshotBlobBytes;
+      const replaceRes = deferredSession.replaceFromSnapshot(freshSnapBytes);
+      assert.equal(replaceRes.finalStateHashHex, eagerSession.stateHashHex());
+      assert.equal(deferredSession.getSnapshot().stateHashHex, null);
+      const snapAfterReplace = deferredSession.getSnapshot();
+      assert.equal(deferredSession.stateHashHex(), eagerSession.stateHashHex());
+      assert.equal(Object.is(deferredSession.getSnapshot(), snapAfterReplace), true);
+    } finally {
+      deferredSession.free();
+      eagerSession.free();
+    }
+  });
+
+  test("ArcaRelaySyncSession with default deferred ArcaDocumentSession avoids per-edit hashing over live arca9-relay and converges bit-for-bit", async () => {
+    const relay = await startMultiRoomLiveRelayServer();
+    const docId = idHex(0x78);
+    const scopeId = idHex(0x79);
+
+    const rtA = ArcaRuntime.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: idHex(0x7a),
+    });
+    const rtB = ArcaRuntime.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: idHex(0x7b),
+    });
+    const origHashA = rtA.stateHashHex.bind(rtA);
+    const origHashB = rtB.stateHashHex.bind(rtB);
+    let hashCallsA = 0;
+    let hashCallsB = 0;
+    rtA.stateHashHex = () => {
+      hashCallsA += 1;
+      return origHashA();
+    };
+    rtB.stateHashHex = () => {
+      hashCallsB += 1;
+      return origHashB();
+    };
+
+    const docA = new ArcaDocumentSession(rtA);
+    const docB = new ArcaDocumentSession(rtB);
+    const syncA = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(0x7c),
+      document: docA,
+    });
+    const syncB = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(0x7d),
+      document: docB,
+    });
+
+    try {
+      await syncA.connect(relay.url);
+      await syncB.connect(relay.url);
+
+      // Reset counters after handshake sync boundaries.
+      hashCallsA = 0;
+      hashCallsB = 0;
+
+      const rootCommit = docA.createRootText();
+      const textIdHex = rootCommit.created[0]!.idHex;
+      for (let i = 0; i < 10; i += 1) {
+        docA.insertText(textIdHex, i, String(i));
+      }
+
+      await waitForCondition(
+        () => docB.visibleText(textIdHex) === "0123456789",
+        5000,
+        "deferred replica B receives all live edits from A",
+      );
+      await waitForCondition(
+        () =>
+          syncA.getSnapshot().inFlightRequestCount === 0 &&
+          docA.pendingOutboundChangeCount() === 0,
+        5000,
+        "deferred replica A drains all outbound changes",
+      );
+
+      assert.equal(
+        hashCallsA,
+        0,
+        "replica A must not compute stateHashHex during live interactive edits and acks",
+      );
+      assert.equal(
+        hashCallsB,
+        0,
+        "replica B must not compute stateHashHex during live fanout ChangeBatch delivery",
+      );
+      assert.equal(syncA.getSnapshot().localStateHashHex, null);
+      assert.equal(syncB.getSnapshot().localStateHashHex, null);
+
+      const finalHashA = docA.stateHashHex();
+      const finalHashB = docB.stateHashHex();
+      assert.equal(finalHashA, finalHashB);
+      assert.equal(hashCallsA, 1);
+      assert.equal(hashCallsB, 1);
+    } finally {
+      syncA.dispose();
+      syncB.dispose();
+      docA.free();
+      docB.free();
+      await relay.close();
+    }
+  });
+
+  test("Item 13 single-binary dist layout emits exactly one collab_wasm_bg.wasm and zero ../generated/ references in dist/index.js", () => {
+    const distDir = join(__dirname, "../dist");
+    assert.equal(existsSync(join(distDir, "collab_wasm_bg.wasm")), true);
+    assert.equal(existsSync(join(distDir, "esm/collab_wasm_bg.wasm")), false);
+    assert.equal(existsSync(join(distDir, "collab_wasm_node.js")), true);
+    assert.equal(existsSync(join(distDir, "esm/collab_wasm.mjs")), true);
+
+    const distIndexSource = readFileSync(join(distDir, "index.js"), "utf8");
+    assert.doesNotMatch(distIndexSource, /\.\.\/generated\//);
+
+    const esmGlueSource = readFileSync(join(distDir, "esm/collab_wasm.mjs"), "utf8");
+    assert.match(esmGlueSource, /\.\.\/collab_wasm_bg\.wasm/);
+  });
+});
+
+describe("Wave 3 (ADR-0029 Group 2A): Bulk Reads, Conditional Writes, UndoMark, Budget, SuccessorIdMap, Device Actor Reuse, and Large Writes", () => {
+  const START_REF = { kind: "start" } as const;
+  const END_REF = { kind: "end" } as const;
+  const blockRef = (componentIdHex: string) => ({ kind: "component", componentIdHex } as const);
+  const createCompStep = (definition: ReturnType<typeof resolveDefinition>): HostStepCommand => ({
+    kind: "createComponent",
+    definition,
+    initialFields: [],
+    references: [],
+  });
+
+  test("Item 6: readSubtree, readDocument, readBatch, and >1 MiB DocumentRead streaming over live arca9-relay", async () => {
+    const docId = idHex(0x81);
+    const scopeId = idHex(0x82);
+    const relay = await startLiveRelayServer(docId, scopeId);
+    let streamStartFrames = 0;
+    let streamChunkFrames = 0;
+
+    const observingWsFactory = (
+      url: string,
+      protocols?: readonly string[],
+    ): WebSocketLike => {
+      const ws = defaultWebSocketFactory(url, protocols);
+      return {
+        get binaryType() {
+          return ws.binaryType;
+        },
+        set binaryType(v: string) {
+          ws.binaryType = v;
+        },
+        get readyState() {
+          return ws.readyState;
+        },
+        send(data: Uint8Array) {
+          ws.send(data);
+        },
+        close(code?: number, reason?: string) {
+          ws.close(code, reason);
+        },
+        addEventListener(type: any, listener: any) {
+          if (type === "message") {
+            ws.addEventListener("message", (event: any) => {
+              const raw = event?.data;
+              if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+                const bytes =
+                  raw instanceof ArrayBuffer
+                    ? new Uint8Array(raw)
+                    : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+                try {
+                  const frame = decodeWireFrame(bytes);
+                  if (frame.frameType === ArcaWireFrameType.ReadStreamStart) {
+                    streamStartFrames += 1;
+                  } else if (frame.frameType === ArcaWireFrameType.ReadStreamChunk) {
+                    streamChunkFrames += 1;
+                  }
+                } catch {
+                  // Ignore non-wire frames in observer.
+                }
+              }
+              listener(event);
+            });
+            return;
+          }
+          ws.addEventListener(type, listener);
+        },
+        removeEventListener(type: any, listener: any) {
+          ws.removeEventListener(type, listener);
+        },
+      } as WebSocketLike;
+    };
+
+    const thin = new ArcaThinClient({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      webSocketFactory: observingWsFactory,
+    });
+    const embeddedSession = ArcaDocumentSession.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: idHex(0x83),
+    });
+    const sync = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(0x84),
+      document: embeddedSession,
+    });
+
+    try {
+      await thin.connect(relay.url);
+      await sync.connect(relay.url);
+      const keys = await thin.readRegistryKeys();
+      const calloutDef = resolveDefinition(keys, "core.callout", 1);
+      const paraDef = resolveDefinition(keys, "core.paragraph", 1);
+
+      // Build a section (core.callout) with a child paragraph + comment.
+      const createdCallout = await thin.executeStep(createCompStep(calloutDef));
+      const calloutId = createdCallout.created.find((c) => c.kind === "component")!.idHex;
+      await thin.executeStep(attachToScopeRootStep(calloutId, START_REF, END_REF));
+
+      const createdPara = await thin.executeStep(createCompStep(paraDef));
+      const paraId = createdPara.created.find((c) => c.kind === "component")!.idHex;
+      const paraTextId = createdPara.created.find((c) => c.kind === "text")!.idHex;
+      await thin.executeTransaction([
+        {
+          kind: "attachComponent",
+          componentIdHex: paraId,
+          target: { kind: "slot", parentIdHex: calloutId, slot: "content" },
+          before: START_REF,
+          after: END_REF,
+        },
+        { kind: "insertText", textIdHex: paraTextId, scalarIndex: 0, text: "Section body" },
+        {
+          kind: "createComment",
+          textIdHex: paraTextId,
+          startScalar: 0,
+          endScalar: 7,
+          body: "Check section",
+          createdBy: "alice",
+          quotedContext: "Section",
+        },
+      ]);
+
+      await waitForCondition(
+        () => embeddedSession.rootChildren().includes(calloutId),
+        5000,
+        "embedded session catches up section",
+      );
+
+      // Verify readSubtree, readDocument, readBatch across thin + embedded.
+      const thinSubtree = await thin.readSubtree(calloutId, {
+        includeTexts: true,
+        includeComments: true,
+      });
+      const embSubtree = embeddedSession.readSubtree(calloutId, {
+        includeTexts: true,
+        includeComments: true,
+      });
+      assert.equal(thinSubtree.rootComponentIdHex, calloutId);
+      assert.equal(thinSubtree.components.length, 2);
+      assert.equal(embSubtree.components.length, 2);
+      assert.equal(
+        thinSubtree.texts.find((t) => t.textIdHex === paraTextId)?.visible,
+        "Section body",
+      );
+      assert.equal(thinSubtree.comments.length, 1);
+      assert.equal(thinSubtree.comments[0]!.messages[0]!.body, "Check section");
+
+      const thinDoc = await thin.readDocument({
+        includeTexts: true,
+        includeComments: true,
+      });
+      const embDoc = embeddedSession.readDocument({
+        includeTexts: true,
+        includeComments: true,
+      });
+      assert.deepEqual(thinDoc.rootChildrenIdHex, [calloutId]);
+      assert.deepEqual(embDoc.rootChildrenIdHex, [calloutId]);
+      assert.equal(
+        thinDoc.texts.find((t) => t.textIdHex === paraTextId)?.visible,
+        "Section body",
+      );
+
+      const batchViews = await thin.readBatch([
+        { kind: "component", componentIdHex: calloutId },
+        { kind: "text", textIdHex: paraTextId },
+        readSubtreeStep(calloutId, { includeTexts: true }),
+      ]);
+      assert.equal(batchViews.length, 3);
+      assert.equal(decodeComponentView(batchViews[0]!).componentIdHex, calloutId);
+      assert.equal(decodeTextView(batchViews[1]!).visible, "Section body");
+      assert.equal(decodeSubtreeView(batchViews[2]!).components.length, 2);
+
+      // Populate >1.1 MiB of text across 6 paragraphs so DocumentRead exceeds the 1 MiB frame cap
+      // and forces ReadStreamStart (31) + ReadStreamChunk (32) streaming with SHA-256 verification.
+      const chunkPayload = "A".repeat(200_000);
+      const bigTextIds: string[] = [];
+      for (let i = 0; i < 6; i += 1) {
+        const p = await thin.executeStep(createCompStep(paraDef));
+        const pid = p.created.find((c) => c.kind === "component")!.idHex;
+        const tid = p.created.find((c) => c.kind === "text")!.idHex;
+        bigTextIds.push(tid);
+        await thin.executeStep(attachToScopeRootStep(pid, START_REF, END_REF));
+        await thin.executeStep({
+          kind: "insertText",
+          textIdHex: tid,
+          scalarIndex: 0,
+          text: chunkPayload,
+        });
+      }
+
+      streamStartFrames = 0;
+      streamChunkFrames = 0;
+      const streamedDoc = await thin.readDocument({ includeTexts: true });
+      assert.equal(
+        streamStartFrames >= 1,
+        true,
+        `expected >=1 ReadStreamStart frame for >1.2 MiB DocumentRead, got ${streamStartFrames}`,
+      );
+      assert.equal(
+        streamChunkFrames >= 2,
+        true,
+        `expected >=2 ReadStreamChunk frames for >1.2 MiB DocumentRead, got ${streamChunkFrames}`,
+      );
+      for (const tid of bigTextIds) {
+        assert.equal(
+          streamedDoc.texts.find((t) => t.textIdHex === tid)?.visible.length,
+          200_000,
+        );
+      }
+      assert.equal(
+        streamedDoc.texts.find((t) => t.textIdHex === paraTextId)?.visible,
+        "Section body",
+      );
+    } finally {
+      thin.disconnect();
+      sync.dispose();
+      embeddedSession.free();
+      await relay.close();
+    }
+  });
+
+  test("Item 4: all 8 host-precondition codecs, SubtreeHashEquals CAS on concurrent sections, and ConditionalChangeBatch (frame 26)", async () => {
+    // 1. Round-trip all 8 precondition builders (tags 0..=7).
+    const sampleId = idHex(0x11);
+    const sampleHash = "ab".repeat(32);
+    const allPreconditions = [
+      preconditionFrontierEquals([sampleHash]),
+      preconditionStateHashEquals(sampleHash),
+      preconditionTextEquals(sampleId, "hello"),
+      preconditionTextHashEquals(sampleId, computeTextViewHashHex(new Uint8Array([0x80]))),
+      preconditionComponentLifecycle(sampleId, "attached"),
+      preconditionFieldValueEquals(sampleId, "level", null, { kind: "set", value: Cbor.uint(2) }),
+      preconditionSlotChildrenEquals({ kind: "scopeRoot" }, [sampleId]),
+      preconditionSubtreeHashEquals(sampleId, sampleHash),
+    ];
+    for (const precond of allPreconditions) {
+      const encoded = encodeHostPrecondition(precond);
+      const decoded = decodeHostPrecondition(encoded);
+      assert.equal(decoded.kind, precond.kind);
+    }
+
+    const docId = idHex(0x85);
+    const scopeId = idHex(0x86);
+    const relay = await startLiveRelayServer(docId, scopeId);
+    const thinA = new ArcaThinClient({ documentIdHex: docId, scopeIdHex: scopeId });
+    const thinB = new ArcaThinClient({ documentIdHex: docId, scopeIdHex: scopeId });
+    const embSession = ArcaDocumentSession.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: idHex(0x87),
+    });
+    const sync = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(0x88),
+      document: embSession,
+    });
+
+    try {
+      await thinA.connect(relay.url);
+      await thinB.connect(relay.url);
+      await sync.connect(relay.url);
+
+      const keys = await thinA.readRegistryKeys();
+      const calloutDef = resolveDefinition(keys, "core.callout", 1);
+      const paraDef = resolveDefinition(keys, "core.paragraph", 1);
+
+      const makeSection = async (label: string) => {
+        const sec = await thinA.executeStep(createCompStep(calloutDef));
+        const secId = sec.created.find((c) => c.kind === "component")!.idHex;
+        await thinA.executeStep(attachToScopeRootStep(secId, START_REF, END_REF));
+        const p = await thinA.executeStep(createCompStep(paraDef));
+        const pId = p.created.find((c) => c.kind === "component")!.idHex;
+        const tId = p.created.find((c) => c.kind === "text")!.idHex;
+        await thinA.executeTransaction([
+          {
+            kind: "attachComponent",
+            componentIdHex: pId,
+            target: { kind: "slot", parentIdHex: secId, slot: "content" },
+            before: START_REF,
+            after: END_REF,
+          },
+          { kind: "insertText", textIdHex: tId, scalarIndex: 0, text: label },
+        ]);
+        return { secId, pId, tId };
+      };
+
+      const secA = await makeSection("Section A v1");
+      const secB = await makeSection("Section B v1");
+
+      // Capture Section A subtree hash before concurrent Section B mutation.
+      const snapA = await thinA.readSubtreeWithHash(secA.secId);
+
+      // Client B concurrently edits Section B.
+      await thinB.executeStep({
+        kind: "insertText",
+        textIdHex: secB.tId,
+        scalarIndex: "Section B v1".length,
+        text: " + concurrent B edit",
+      });
+
+      // Client A CAS on Section A MUST SUCCEED even though Section B changed!
+      const casOk = await thinA.executeConditionalTransaction(
+        [preconditionSubtreeHashEquals(secA.secId, snapA.subtreeHashHex)],
+        [
+          {
+            kind: "insertText",
+            textIdHex: secA.tId,
+            scalarIndex: "Section A v1".length,
+            text: " + CAS ok",
+          },
+        ],
+      );
+      assert.ok(casOk.changeIdHex);
+      assert.equal((await thinA.readText(secA.tId)).visible, "Section A v1 + CAS ok");
+
+      // Reusing stale snapA.subtreeHashHex MUST fail with PreconditionFailed without mutating or closing thinA!
+      await assert.rejects(
+        () =>
+          thinA.executeConditionalTransaction(
+            [preconditionSubtreeHashEquals(secA.secId, snapA.subtreeHashHex)],
+            [{ kind: "insertText", textIdHex: secA.tId, scalarIndex: 0, text: "STALE!" }],
+          ),
+        (err: unknown) =>
+          isArcaError(err) &&
+          (err.code === "PreconditionFailed" || err.message.includes("PreconditionFailed")),
+      );
+      assert.equal(thinA.getSnapshot().status, "connected");
+      assert.equal((await thinA.readText(secA.tId)).visible, "Section A v1 + CAS ok");
+
+      // Subsequent edit on the same thinA session still succeeds.
+      await thinA.executeStep({
+        kind: "insertText",
+        textIdHex: secA.tId,
+        scalarIndex: "Section A v1 + CAS ok".length,
+        text: "!",
+      });
+      assert.equal((await thinA.readText(secA.tId)).visible, "Section A v1 + CAS ok!");
+
+      // Embedded local ConditionalTransaction failure returns PreconditionFailed (12, 1) without mutating.
+      await waitForCondition(
+        () => embSession.visibleText(secA.tId) === "Section A v1 + CAS ok!",
+        5000,
+        "embedded catches up Section A",
+      );
+      const embSnapA = embSession.readSubtreeWithHash(secA.secId);
+      assert.throws(
+        () =>
+          embSession.transactConditionalHostCommand(
+            true,
+            [preconditionSubtreeHashEquals(secA.secId, snapA.subtreeHashHex)],
+            [{ kind: "insertText", textIdHex: secA.tId, scalarIndex: 0, text: "NOPE" }],
+          ),
+        (err: unknown) =>
+          isArcaError(err) &&
+          err.code === "PreconditionFailed" &&
+          err.status === 12 &&
+          err.subcode === 1,
+      );
+      assert.equal(embSession.visibleText(secA.tId), "Section A v1 + CAS ok!");
+
+      // ConditionalChangeBatch (frame 26) on ArcaRelaySyncSession:
+      // Build a local change on an isolated runtime forked from current snapshot so we control sending it.
+      const helperRt = ArcaRuntime.fromSnapshot(
+        embSession.snapshot().snapshotBlobBytes,
+        idHex(0x89),
+      );
+      try {
+        const goodChange = helperRt.insertText(secA.tId, 0, "[frame26] ").outboundChange;
+        // First try with stale hash -> Nack PreconditionFailed, session stays connected.
+        await assert.rejects(
+          () =>
+            sync.sendConditionalChanges(
+              [goodChange],
+              [preconditionSubtreeHashEquals(secA.secId, snapA.subtreeHashHex)],
+            ),
+          (err: unknown) =>
+            isArcaError(err) &&
+            (err.code === "PreconditionFailed" || err.message.includes("PreconditionFailed")),
+        );
+        assert.equal(sync.getSnapshot().status, "connected");
+        // Now send with current Section A subtree hash -> accepted & broadcast to peers!
+        const ack = await sync.sendConditionalChanges(
+          [goodChange],
+          [preconditionSubtreeHashEquals(secA.secId, embSnapA.subtreeHashHex)],
+        );
+        assert.equal(ack.durableIdsHex.length, 1);
+        assert.equal(
+          (await thinA.readText(secA.tId)).visible,
+          "[frame26] Section A v1 + CAS ok!",
+        );
+        assert.equal(
+          (await thinB.readText(secA.tId)).visible,
+          "[frame26] Section A v1 + CAS ok!",
+        );
+      } finally {
+        helperRt.free();
+      }
+    } finally {
+      thinA.disconnect();
+      thinB.disconnect();
+      sync.dispose();
+      embSession.free();
+      await relay.close();
+    }
+  });
+
+  test("Item 10: UndoMark / UndoToMark mid-session, UndoMarkEvicted, UndoMarkStale, placement diagnostics, and structured refusal messages", async () => {
+    // 1. Embedded deferred + eager UndoMark/UndoToMark + UndoMarkStale + UndoMarkEvicted.
+    for (const hashMode of ["deferred", "eager"] as const) {
+      const session = ArcaDocumentSession.create(
+        { documentIdHex: idHex(0x8a), scopeIdHex: idHex(0x8b), actorIdHex: idHex(0x8c) },
+        undefined,
+        { hashMode },
+      );
+      try {
+        const textId = session.createRootText().created[0]!.idHex;
+        session.closeUndoGroup();
+        session.insertText(textId, 0, "Base");
+        session.closeUndoGroup();
+        const baseDepth = session.undoDepth();
+        assert.equal(baseDepth >= 1, true);
+
+        const markMid = session.undoMark();
+        session.insertText(textId, 4, " +A");
+        session.closeUndoGroup();
+        session.insertText(textId, 7, " +B");
+        session.closeUndoGroup();
+        assert.equal(session.visibleText(textId), "Base +A +B");
+        assert.equal(session.undoDepth(), baseDepth + 2);
+
+        const unwound = session.undoToMark(markMid);
+        assert.equal(unwound.changeIdsHex.length, 2);
+        assert.equal(unwound.undoDepth, baseDepth);
+        assert.equal(session.visibleText(textId), "Base");
+        if (hashMode === "deferred") {
+          assert.equal(unwound.stateHashHex, null);
+        } else {
+          assert.equal(unwound.stateHashHex, session.stateHashHex());
+        }
+
+        // UndoMarkStale: undo past markMid and push a new branch edit.
+        session.undoSession();
+        assert.equal(session.visibleText(textId), "");
+        session.insertText(textId, 0, "Branched");
+        session.closeUndoGroup();
+        assert.throws(
+          () => session.undoToMark(markMid),
+          (err: unknown) =>
+            isArcaError(err) &&
+            err.code === "UndoMarkStale" &&
+            err.status === 12 &&
+            err.subcode === 4,
+        );
+        const lastMsg = session.lastErrorMessage();
+        assert.ok(
+          lastMsg && lastMsg.includes("reason=undo_mark_stale;"),
+          `expected structured key=value refusal, got ${lastMsg}`,
+        );
+      } finally {
+        session.free();
+      }
+    }
+
+    // 2. UndoMarkEvicted (>1,000 undo stack entries).
+    const evictSession = ArcaDocumentSession.create({
+      documentIdHex: idHex(0x8d),
+      scopeIdHex: idHex(0x8e),
+      actorIdHex: idHex(0x8f),
+    });
+    try {
+      const textId = evictSession.createRootText().created[0]!.idHex;
+      evictSession.closeUndoGroup();
+      const earlyMark = evictSession.undoMark();
+      for (let i = 0; i < 1005; i += 1) {
+        evictSession.insertText(textId, i, "x");
+        evictSession.closeUndoGroup();
+      }
+      assert.throws(
+        () => evictSession.undoToMark(earlyMark),
+        (err: unknown) =>
+          isArcaError(err) &&
+          err.code === "UndoMarkEvicted" &&
+          err.status === 12 &&
+          err.subcode === 3,
+      );
+    } finally {
+      evictSession.free();
+    }
+
+    // 3. Placement diagnostics on concurrent mutual parent-child cycle (CycleDetected).
+    const docDiag = idHex(0x90);
+    const scopeDiag = idHex(0x91);
+    const rtA = ArcaRuntime.create({ documentIdHex: docDiag, scopeIdHex: scopeDiag, actorIdHex: idHex(0x92) });
+    const rtB = ArcaRuntime.create({ documentIdHex: docDiag, scopeIdHex: scopeDiag, actorIdHex: idHex(0x93) });
+    try {
+      const keys = rtA.registryKeys();
+      const calloutDef = resolveDefinition(keys, "core.callout", 1);
+      const createC1 = rtA.transactHostCommand(
+        true,
+        encodeHostStep(createCompStep(calloutDef)),
+      );
+      const c1Id = createC1.created.find((c) => c.kind === "component")!.idHex;
+      const createC2 = rtA.transactHostCommand(
+        true,
+        encodeHostStep(createCompStep(calloutDef)),
+      );
+      const c2Id = createC2.created.find((c) => c.kind === "component")!.idHex;
+      const attachC1 = rtA.transactHostCommand(
+        true,
+        encodeHostStep(attachToScopeRootStep(c1Id, START_REF, END_REF)),
+      );
+      const attachC2 = rtA.transactHostCommand(
+        true,
+        encodeHostStep(attachToScopeRootStep(c2Id, blockRef(c1Id), END_REF)),
+      );
+      for (const ch of [
+        createC1.outboundChange,
+        createC2.outboundChange,
+        attachC1.outboundChange,
+        attachC2.outboundChange,
+      ]) {
+        rtB.applyChange(ch);
+      }
+
+      // Concurrently move c1 into c2.content on rtA and c2 into c1.content on rtB -> CycleDetected!
+      const moveA = rtA.transactHostCommand(
+        true,
+        encodeHostStep({
+          kind: "moveComponent",
+          componentIdHex: c1Id,
+          target: { kind: "slot", parentIdHex: c2Id, slot: "content" },
+          before: START_REF,
+          after: END_REF,
+        }),
+      );
+      const moveB = rtB.transactHostCommand(
+        true,
+        encodeHostStep({
+          kind: "moveComponent",
+          componentIdHex: c2Id,
+          target: { kind: "slot", parentIdHex: c1Id, slot: "content" },
+          before: START_REF,
+          after: END_REF,
+        }),
+      );
+      rtA.applyChange(moveB.outboundChange);
+      rtB.applyChange(moveA.outboundChange);
+
+      const diagsA = rtA.readPlacementDiagnostics();
+      const diagsB = rtB.readPlacementDiagnostics();
+      assert.ok(diagsA.length >= 1, "expected at least one placement diagnostic on rtA");
+      assert.deepEqual(diagsA, diagsB);
+      assert.ok(
+        diagsA.some((d) => d.reason === "CycleDetected"),
+        `expected CycleDetected diagnostic, got ${JSON.stringify(diagsA)}`,
+      );
+    } finally {
+      rtA.free();
+      rtB.free();
+    }
+
+    // 4. Live-relay thin client UndoMark / UndoToMark (frame 42) + UndoMarkStale + readPlacementDiagnostics.
+    const docId = idHex(0x94);
+    const scopeId = idHex(0x95);
+    const relay = await startLiveRelayServer(docId, scopeId);
+    const thin = new ArcaThinClient({ documentIdHex: docId, scopeIdHex: scopeId });
+    try {
+      await thin.connect(relay.url);
+      const root = await thin.executeStep(createRootTextStep());
+      const tid = root.created[0]!.idHex;
+      await thin.closeUndoGroup();
+      await thin.executeStep({ kind: "insertText", textIdHex: tid, scalarIndex: 0, text: "Keep" });
+      await thin.closeUndoGroup();
+
+      const markOutcome = await thin.undoMark();
+      assert.ok(markOutcome.markId > 0n);
+      const thinBaseDepth = markOutcome.undoDepth;
+      assert.equal(thinBaseDepth >= 1, true);
+
+      await thin.executeStep({ kind: "insertText", textIdHex: tid, scalarIndex: 4, text: " One" });
+      await thin.closeUndoGroup();
+      await thin.executeStep({ kind: "insertText", textIdHex: tid, scalarIndex: 8, text: " Two" });
+      await thin.closeUndoGroup();
+      assert.equal((await thin.readText(tid)).visible, "Keep One Two");
+
+      const rewind = await thin.undoToMark(markOutcome.markId);
+      assert.equal(rewind.changeIdsHex.length, 2);
+      assert.equal(rewind.undoDepth, thinBaseDepth);
+      assert.equal((await thin.readText(tid)).visible, "Keep");
+
+      // Undo past mark + branch -> UndoMarkStale without disconnecting.
+      await thin.undo();
+      await thin.executeStep({ kind: "insertText", textIdHex: tid, scalarIndex: 0, text: "NewBranch" });
+      await assert.rejects(
+        () => thin.undoToMark(markOutcome.markId),
+        (err: unknown) =>
+          isArcaError(err) &&
+          (err.code === "UndoMarkStale" || err.message.includes("undo_mark_stale")),
+      );
+      assert.equal(thin.getSnapshot().status, "connected");
+      assert.deepEqual(await thin.readPlacementDiagnostics(), []);
+    } finally {
+      thin.disconnect();
+      await relay.close();
+    }
+  });
+
+  test("Item 8 + Addition A (MANDATORY DONE CRITERION E2E): budget telemetry, tombstoneSubtree, and sealed-scope SuccessorIdMap for both connected and offline reconnecting hosts", async () => {
+    const docOld = idHex(0x96);
+    const scopeOld = idHex(0x97);
+    const docNew = idHex(0x98);
+    const scopeNew = idHex(0x99);
+    const relay = await startLiveRelayServer(docOld, scopeOld, [
+      "--seal-policy",
+      "anytime",
+    ]);
+
+    const connectedThin = new ArcaThinClient({ documentIdHex: docOld, scopeIdHex: scopeOld });
+    const connectedEmb = ArcaDocumentSession.create({
+      documentIdHex: docOld,
+      scopeIdHex: scopeOld,
+      actorIdHex: idHex(0x9a),
+    });
+    const connectedSync = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(0x9b),
+      document: connectedEmb,
+    });
+    const offlineThin = new ArcaThinClient({ documentIdHex: docOld, scopeIdHex: scopeOld });
+    const offlineEmb = ArcaDocumentSession.create({
+      documentIdHex: docOld,
+      scopeIdHex: scopeOld,
+      actorIdHex: idHex(0x9c),
+    });
+    const offlineSync = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(0x9d),
+      document: offlineEmb,
+    });
+
+    try {
+      await connectedThin.connect(relay.url);
+      await connectedSync.connect(relay.url);
+      const keys = await connectedThin.readRegistryKeys();
+      const calloutDef = resolveDefinition(keys, "core.callout", 1);
+      const paraDef = resolveDefinition(keys, "core.paragraph", 1);
+      const imageDef = resolveDefinition(keys, "core.image", 1);
+
+      // 1. Build a section to test tombstoneSubtree + budget telemetry.
+      const throwawaySec = await connectedThin.executeStep(createCompStep(calloutDef));
+      const throwawaySecId = throwawaySec.created.find((c) => c.kind === "component")!.idHex;
+      await connectedThin.executeStep(attachToScopeRootStep(throwawaySecId, START_REF, END_REF));
+      const throwawayChild = await connectedThin.executeStep(createCompStep(paraDef));
+      const throwawayChildId = throwawayChild.created.find((c) => c.kind === "component")!.idHex;
+      await connectedThin.executeStep({
+        kind: "attachComponent",
+        componentIdHex: throwawayChildId,
+        target: { kind: "slot", parentIdHex: throwawaySecId, slot: "content" },
+        before: START_REF,
+        after: END_REF,
+      });
+
+      const budgetBefore = await connectedThin.readBudgetReport();
+      assert.equal(budgetBefore.version, BUDGET_REPORT_VIEW_VERSION);
+      assert.equal(budgetBefore.dimensions.length, 5);
+      await connectedThin.tombstoneSubtree(throwawaySecId);
+      assert.equal((await connectedThin.readComponent(throwawaySecId)).lifecycle.state, "tombstoned");
+      assert.equal((await connectedThin.readComponent(throwawayChildId)).lifecycle.state, "tombstoned");
+
+      // 2. Build live sections, comments, and media (asset_ref) that will carry into the successor!
+      const liveSec = await connectedThin.executeStep(createCompStep(calloutDef));
+      const liveSecId = liveSec.created.find((c) => c.kind === "component")!.idHex;
+      await connectedThin.executeStep(attachToScopeRootStep(liveSecId, START_REF, END_REF));
+
+      const livePara = await connectedThin.executeStep(createCompStep(paraDef));
+      const liveParaId = livePara.created.find((c) => c.kind === "component")!.idHex;
+      const liveParaTextId = livePara.created.find((c) => c.kind === "text")!.idHex;
+      const paraAttachAndComment = await connectedThin.executeTransaction([
+        {
+          kind: "attachComponent",
+          componentIdHex: liveParaId,
+          target: { kind: "slot", parentIdHex: liveSecId, slot: "content" },
+          before: START_REF,
+          after: END_REF,
+        },
+        {
+          kind: "insertText",
+          textIdHex: liveParaTextId,
+          scalarIndex: 0,
+          text: "Launch architecture review notes",
+        },
+        {
+          kind: "createComment",
+          textIdHex: liveParaTextId,
+          startScalar: 0,
+          endScalar: 6,
+          body: "Confirm media asset_ref",
+          createdBy: "reviewer",
+          quotedContext: "Launch",
+        },
+      ]);
+      const liveCommentId = paraAttachAndComment.created.find((c) => c.kind === "comment")!.idHex;
+
+      const liveImg = await connectedThin.executeStep(createCompStep(imageDef));
+      const liveImgId = liveImg.created.find((c) => c.kind === "component")!.idHex;
+      const liveImgCaptionTextId = liveImg.created.find((c) => c.kind === "text")?.idHex ?? null;
+      await connectedThin.executeTransaction([
+        {
+          kind: "attachComponent",
+          componentIdHex: liveImgId,
+          target: { kind: "slot", parentIdHex: liveSecId, slot: "content" },
+          before: blockRef(liveParaId),
+          after: END_REF,
+        },
+        {
+          kind: "setField",
+          componentIdHex: liveImgId,
+          field: "asset_ref",
+          key: null,
+          value: { kind: "set", value: Cbor.text("asset://media/hero-diagram-01.png") },
+        },
+      ]);
+
+      const relayPreSealHash = (
+        await connectedThin.readBytes(encodeReadQuery({ kind: "rootTexts" }))
+      ).stateHashHex;
+      await waitForCondition(
+        () => connectedEmb.stateHashHex() === relayPreSealHash,
+        5000,
+        "connected embedded replica catches up full live document including media asset_ref",
+      );
+
+      // Verify embedded budgetUsage / budgetReport / checkedBudgetReport.
+      const embUsage = connectedEmb.budgetUsage();
+      assert.equal(embUsage.liveComponents >= 3, true);
+      assert.equal(embUsage.tombstonedComponents >= 2, true);
+      const embBudget = connectedEmb.budgetReport();
+      const embChecked = connectedEmb.checkedBudgetReport();
+      assert.equal(embBudget.metrics.length, 5);
+      assert.equal(embChecked.metrics.length, 5);
+
+      // Verify local seedSuccessor also returns deterministic successorIdMap!
+      const localSeeded = connectedEmb.seedSuccessor(docNew, scopeNew, idHex(0x9e));
+      try {
+        assert.equal(localSeeded.successorIdMap.version, SUCCESSOR_ID_MAP_VERSION);
+        assert.ok(localSeeded.successorIdMapCbor.byteLength > 0);
+        const wasmValidated = ArcaRuntime.decodeSuccessorIdMap(localSeeded.successorIdMapCbor);
+        assert.equal(wasmValidated.components.size, localSeeded.successorIdMap.components.size);
+
+        // 3. Seal the live relay room -> connected clients receive ScopeLineage WITH successorIdMap!
+        const sealLineage = await connectedThin.sealDocument(docNew, scopeNew);
+        assert.ok(sealLineage.seal);
+        assert.ok(
+          sealLineage.successorIdMap,
+          "connected thin client must receive successorIdMap on ScopeLineage (frame 23)",
+        );
+        assert.equal(sealLineage.successorIdMap.version, SUCCESSOR_ID_MAP_VERSION);
+        assert.equal(sealLineage.successorIdMap.components.get(liveSecId), localSeeded.successorIdMap.components.get(liveSecId));
+        assert.equal(sealLineage.successorIdMap.components.get(liveParaId), localSeeded.successorIdMap.components.get(liveParaId));
+        assert.equal(sealLineage.successorIdMap.components.get(liveImgId), localSeeded.successorIdMap.components.get(liveImgId));
+        assert.equal(sealLineage.successorIdMap.texts.get(liveParaTextId), localSeeded.successorIdMap.texts.get(liveParaTextId));
+        assert.equal(sealLineage.successorIdMap.comments.get(liveCommentId), localSeeded.successorIdMap.comments.get(liveCommentId));
+        assert.equal(sealLineage.successorIdMap.components.has(throwawaySecId), false, "tombstoned section must not appear in successorIdMap");
+
+        // Connected embedded sync client also receives ScopeLineage with successorIdMap.
+        const syncLineage = await connectedSync.queryLineage();
+        assert.ok(syncLineage.successorIdMap);
+        assert.equal(syncLineage.successorIdMap.components.get(liveImgId), localSeeded.successorIdMap.components.get(liveImgId));
+
+        // 4. Separate OFFLINE host reconnects LATER to the sealed room and calls readSuccessorIdMap()!
+        await offlineThin.connect(relay.url);
+        const thinMapOutcome = await offlineThin.readSuccessorIdMap();
+        assert.equal(thinMapOutcome.successorDocumentIdHex, docNew);
+        assert.equal(thinMapOutcome.successorScopeIdHex, scopeNew);
+        assert.equal(thinMapOutcome.successorIdMap.version, SUCCESSOR_ID_MAP_VERSION);
+
+        await offlineSync.connect(relay.url);
+        const syncMapOutcome = await offlineSync.readSuccessorIdMap();
+        assert.equal(syncMapOutcome.successorDocumentIdHex, docNew);
+        assert.equal(syncMapOutcome.successorScopeIdHex, scopeNew);
+
+        for (const reconstructed of [thinMapOutcome.successorIdMap, syncMapOutcome.successorIdMap]) {
+          // Every live component (section, paragraph, media image), text, comment, and seeded text run is mapped!
+          const newSecId = reconstructed.components.get(liveSecId);
+          const newParaId = reconstructed.components.get(liveParaId);
+          const newImgId = reconstructed.components.get(liveImgId);
+          const newParaTextId = reconstructed.texts.get(liveParaTextId);
+          const newCommentId = reconstructed.comments.get(liveCommentId);
+          assert.ok(newSecId && newParaId && newImgId && newParaTextId && newCommentId);
+          assert.equal(newSecId, localSeeded.successorIdMap.components.get(liveSecId));
+          assert.equal(newParaId, localSeeded.successorIdMap.components.get(liveParaId));
+          assert.equal(newImgId, localSeeded.successorIdMap.components.get(liveImgId));
+          assert.equal(newParaTextId, localSeeded.successorIdMap.texts.get(liveParaTextId));
+          assert.equal(newCommentId, localSeeded.successorIdMap.comments.get(liveCommentId));
+          if (liveImgCaptionTextId) {
+            assert.equal(
+              reconstructed.texts.get(liveImgCaptionTextId),
+              localSeeded.successorIdMap.texts.get(liveImgCaptionTextId),
+            );
+          }
+          const runs = reconstructed.seedTextRuns.get(newParaTextId);
+          assert.ok(runs && runs.length >= 1, "seeded text runs must be present for live text");
+          assert.equal(
+            runs.reduce((sum, run) => sum + run.scalarLen, 0),
+            "Launch architecture review notes".length,
+          );
+          assert.deepEqual(runs, localSeeded.successorIdMap.seedTextRuns.get(newParaTextId));
+          assert.equal(localSeeded.session.readText(newParaTextId).visible, "Launch architecture review notes");
+          const newImgView = localSeeded.session.readComponent(newImgId);
+          const assetField = newImgView.fields.get("asset_ref");
+          assert.equal(assetField?.kind, "value");
+          assert.equal(assetField.isSet, true);
+          assert.equal(assetField.value.kind, "text");
+          assert.equal(assetField.value.value, "asset://media/hero-diagram-01.png");
+        }
+      } finally {
+        localSeeded.session.free();
+      }
+    } finally {
+      connectedThin.disconnect();
+      connectedSync.dispose();
+      connectedEmb.free();
+      offlineThin.disconnect();
+      offlineSync.dispose();
+      offlineEmb.free();
+      await relay.close();
+    }
+  });
+
+  test("Q(a) + Addition C (MANDATORY DONE CRITERION E2E): service-writer 50 writes -> 1 actor, and 1,000 open/close sessions + 2 concurrent tabs on one device -> <= 3 actors and 0 ActorFork", async () => {
+    // Part A: service-writer mode (50 thin sessions -> 1 actor in room).
+    const docSvc = idHex(0xa1);
+    const scopeSvc = idHex(0xa2);
+    const relaySvc = await startLiveRelayServer(docSvc, scopeSvc);
+    const inspectorSvc = ArcaDocumentSession.create({
+      documentIdHex: docSvc,
+      scopeIdHex: scopeSvc,
+      actorIdHex: idHex(0xa3),
+    });
+    const inspectorSvcSync = new ArcaRelaySyncSession({
+      sessionIdHex: idHex(0xa4),
+      document: inspectorSvc,
+    });
+    try {
+      const seedClient = new ArcaThinClient({
+        documentIdHex: docSvc,
+        scopeIdHex: scopeSvc,
+        actorMode: "service-writer",
+      });
+      await seedClient.connect(relaySvc.url);
+      const serviceActorId = seedClient.getSnapshot().actorIdHex!;
+      const rootText = await seedClient.executeStep(createRootTextStep());
+      const tid = rootText.created[0]!.idHex;
+      assert.equal(rootText.canUndo, false, "service-writer forces undoable=false");
+      seedClient.disconnect();
+
+      for (let i = 0; i < 49; i += 1) {
+        const w = new ArcaThinClient({
+          documentIdHex: docSvc,
+          scopeIdHex: scopeSvc,
+          actorMode: "service-writer",
+        });
+        await w.connect(relaySvc.url);
+        const stepOut = await w.executeStep({
+          kind: "insertText",
+          textIdHex: tid,
+          scalarIndex: i,
+          text: "s",
+        });
+        assert.equal(stepOut.canUndo, false);
+        w.disconnect();
+      }
+      assert.ok(serviceActorId);
+
+      await inspectorSvcSync.connect(relaySvc.url);
+      assert.equal(inspectorSvc.visibleText(tid).length, 49);
+      const svcCov = extractSnapshotCoverage(inspectorSvc.snapshot().snapshotBlobBytes);
+      const svcActors = new Set([...svcCov.actorClock.keys()].map((k) => k.split(":")[0]!));
+      assert.equal(svcActors.size, 1, `expected 1 actor across 50 service-writer writes, got ${svcActors.size}`);
+      assert.equal(svcCov.quarantinedHex.size, 0, "expected 0 quarantined / ActorFork entries");
+    } finally {
+      inspectorSvcSync.dispose();
+      inspectorSvc.free();
+      await relaySvc.close();
+    }
+
+    // Part B: 1,000 open/close sessions + 2 concurrent tabs on ONE device (embedded ArcaDeviceActorLeaseManager
+    // against live arca9-relay) -> <= 3 actors from that device and 0 ActorFork!
+    const docDev = idHex(0xa5);
+    const scopeDev = idHex(0xa6);
+    const relayDev = await startLiveRelayServer(docDev, scopeDev);
+    const deviceStorage = createMemoryDeviceActorStorage();
+    const deviceLock = createMemoryDeviceActorLock();
+    const observedDeviceActors = new Set<string>();
+    let cachedDeviceSnapshot: Uint8Array | null = null;
+    let sharedTextId = "";
+
+    try {
+      // Seed one root text via an initial open on Tab 1.
+      const initDoc = ArcaDocumentSession.create({
+        documentIdHex: docDev,
+        scopeIdHex: scopeDev,
+        actorIdHex: randomNonZeroId16Hex(),
+      });
+      const initSync = new ArcaRelaySyncSession({
+        sessionIdHex: randomNonZeroId16Hex(),
+        document: initDoc,
+        deviceActor: { storage: deviceStorage, lock: deviceLock },
+      });
+      await initSync.connect(relayDev.url);
+      observedDeviceActors.add(initDoc.ids.actorIdHex);
+      sharedTextId = initDoc.createRootText().created[0]!.idHex;
+      await waitForCondition(
+        () =>
+          initDoc.pendingOutboundChangeCount() === 0 &&
+          initSync.getSnapshot().inFlightRequestCount === 0,
+        5000,
+        "initial root text acked",
+      );
+      cachedDeviceSnapshot = initDoc.snapshot().snapshotBlobBytes;
+      initSync.dispose();
+      initDoc.free();
+
+      // Run 999 more sequential open/close sessions (1,000 total opens!) with Tab 1 reusing the device actor,
+      // PLUS 2 concurrent tabs (Tab 1 + Tab 2 open simultaneously on the same device!) at cycles 250 and 750.
+      for (let openIdx = 1; openIdx < 1000; openIdx += 1) {
+        const doc1 = ArcaDocumentSession.fromSnapshot(
+          cachedDeviceSnapshot!,
+          randomNonZeroId16Hex(),
+        );
+        const sync1 = new ArcaRelaySyncSession({
+          sessionIdHex: randomNonZeroId16Hex(),
+          document: doc1,
+          deviceActor: { storage: deviceStorage, lock: deviceLock },
+        });
+        await sync1.connect(relayDev.url);
+        const lease1 = sync1.deviceActorLease()!;
+        assert.equal(lease1.reused, true, `Tab 1 open #${openIdx} must reuse persisted device actor`);
+        assert.equal(lease1.holdsExclusiveLock, true);
+        observedDeviceActors.add(doc1.ids.actorIdHex);
+
+        // Make periodic edits (every 20th open + both concurrent-tab points) so the relay records real changes!
+        if (openIdx % 20 === 0 || openIdx === 250 || openIdx === 750) {
+          doc1.insertText(sharedTextId, 0, "a");
+          await waitForCondition(
+            () =>
+              doc1.pendingOutboundChangeCount() === 0 &&
+              sync1.getSnapshot().inFlightRequestCount === 0,
+            5000,
+            `Tab 1 edit at open #${openIdx} acked`,
+          );
+        }
+
+        // At opens #250 and #750, open Tab 2 CONCURRENTLY on the SAME device while Tab 1 holds the lock!
+        if (openIdx === 250 || openIdx === 750) {
+          const doc2 = ArcaDocumentSession.fromSnapshot(
+            doc1.snapshot().snapshotBlobBytes,
+            randomNonZeroId16Hex(),
+          );
+          const sync2 = new ArcaRelaySyncSession({
+            sessionIdHex: randomNonZeroId16Hex(),
+            document: doc2,
+            deviceActor: { storage: deviceStorage, lock: deviceLock },
+          });
+          await sync2.connect(relayDev.url);
+          const lease2 = sync2.deviceActorLease()!;
+          assert.equal(lease2.reused, false, "concurrent Tab 2 must NOT reuse locked Tab 1 actor");
+          assert.equal(lease2.rotatedReason, "lock-busy");
+          assert.notEqual(doc2.ids.actorIdHex, doc1.ids.actorIdHex);
+          observedDeviceActors.add(doc2.ids.actorIdHex);
+
+          doc2.insertText(sharedTextId, 0, "b");
+          await waitForCondition(
+            () =>
+              doc2.pendingOutboundChangeCount() === 0 &&
+              sync2.getSnapshot().inFlightRequestCount === 0,
+            5000,
+            `Tab 2 concurrent edit at open #${openIdx} acked`,
+          );
+          await waitForCondition(
+            () => doc1.visibleText(sharedTextId).length === doc2.visibleText(sharedTextId).length,
+            5000,
+            `Tab 1 receives Tab 2 edit at open #${openIdx}`,
+          );
+          sync2.dispose();
+          doc2.free();
+        }
+
+        cachedDeviceSnapshot = doc1.snapshot().snapshotBlobBytes;
+        sync1.dispose();
+        doc1.free();
+      }
+
+      // Assert <= 3 unique device actors across all 1,000 opens + 2 concurrent tabs AND 0 ActorFork!
+      assert.equal(
+        observedDeviceActors.size <= 3,
+        true,
+        `expected <= 3 actors across 1,000 open/close + 2 concurrent tabs, got ${observedDeviceActors.size}`,
+      );
+      const cov = extractSnapshotCoverage(cachedDeviceSnapshot!);
+      const roomActors = new Set([...cov.actorClock.keys()].map((k) => k.split(":")[0]!));
+      assert.equal(roomActors.size <= 3, true, `expected <= 3 room actors, got ${roomActors.size}`);
+      assert.equal(cov.quarantinedHex.size, 0, "expected 0 ActorFork / quarantined changes");
+
+      // Also test thin client deviceId reuse + concurrent tabs over live relay.
+      const thinDevActors = new Set<string>();
+      for (let i = 0; i < 10; i += 1) {
+        const tc = new ArcaThinClient({
+          documentIdHex: docDev,
+          scopeIdHex: scopeDev,
+          deviceId: "macbook-pro-01",
+        });
+        await tc.connect(relayDev.url);
+        thinDevActors.add(tc.getSnapshot().actorIdHex!);
+        await tc.executeStep({ kind: "insertText", textIdHex: sharedTextId, scalarIndex: 0, text: "t" });
+        tc.disconnect();
+      }
+      assert.equal(thinDevActors.size, 1, "10 sequential thin opens with same deviceId reuse 1 actor");
+
+      const tabA = new ArcaThinClient({
+        documentIdHex: docDev,
+        scopeIdHex: scopeDev,
+        deviceId: "macbook-pro-01",
+      });
+      const tabB = new ArcaThinClient({
+        documentIdHex: docDev,
+        scopeIdHex: scopeDev,
+        deviceId: "macbook-pro-01",
+      });
+      await tabA.connect(relayDev.url);
+      await tabB.connect(relayDev.url);
+      assert.notEqual(
+        tabA.getSnapshot().actorIdHex,
+        tabB.getSnapshot().actorIdHex,
+        "2 concurrent thin tabs with same deviceId get distinct slot actors",
+      );
+      tabA.disconnect();
+      tabB.disconnect();
+    } finally {
+      await relayDev.close();
+    }
+
+    // Part C: Fail-closed unit tests for ArcaDeviceActorLeaseManager (ambiguous drop, pre-catchup edit, WebLocks adapter).
+    const unitStorage = createMemoryDeviceActorStorage();
+    const unitLock = createMemoryDeviceActorLock();
+    const mgr = new ArcaDeviceActorLeaseManager({ storage: unitStorage, lock: unitLock });
+    const l1 = await mgr.acquire(docDev, scopeDev);
+    await l1.markCaughtUp();
+    await l1.markAmbiguous();
+    await l1.release();
+    const l2 = await mgr.acquire(docDev, scopeDev);
+    assert.equal(l2.reused, false);
+    assert.equal(l2.rotatedReason, "ambiguous-prior-session");
+    assert.notEqual(l2.actorIdHex, l1.actorIdHex);
+    const beforePreCatchup = l2.actorIdHex;
+    const rotatedPreCatchup = await l2.onLocalCommitBeforeCatchUp();
+    assert.notEqual(rotatedPreCatchup, beforePreCatchup);
+    assert.equal(rotatedPreCatchup, l2.actorIdHex);
+    assert.equal(l2.rotatedReason, "local-edit-before-catchup");
+    await l2.release();
+
+    // Verify browser localStorage + WebLocks adapters with mocked DOM objects.
+    const backing = new Map<string, string>();
+    const fakeLocalStorage = createBrowserLocalStorageDeviceActorStorage({
+      getItem: (k) => backing.get(k) ?? null,
+      setItem: (k, v) => {
+        backing.set(k, v);
+      },
+      removeItem: (k) => {
+        backing.delete(k);
+      },
+    });
+    assert.ok(fakeLocalStorage);
+    const heldNames = new Set<string>();
+    const fakeWebLocks = createWebLocksDeviceActorLock({
+      request: async (name, _opts, cb) => {
+        if (heldNames.has(name)) {
+          return cb(null);
+        }
+        heldNames.add(name);
+        try {
+          return await cb({ name });
+        } finally {
+          heldNames.delete(name);
+        }
+      },
+    });
+    assert.ok(fakeWebLocks);
+    const browserMgr = new ArcaDeviceActorLeaseManager({
+      storage: fakeLocalStorage,
+      lock: fakeWebLocks,
+    });
+    const b1 = await browserMgr.acquire(docDev, scopeDev);
+    assert.equal(b1.holdsExclusiveLock, true);
+    const b2 = await browserMgr.acquire(docDev, scopeDev);
+    assert.equal(b2.holdsExclusiveLock, false);
+    assert.equal(b2.rotatedReason, "lock-busy");
+    await b1.release();
+    await b2.release();
+  });
+
+  test("Item 7: >256 KiB InsertText, >5,000-op commitTransactionChunked + ChangeGroup (36..38), BulkCommand (33..35), and advisory arcanine.atomic-group.v1 inbound buffering", async () => {
+    const docId = idHex(0xa8);
+    const scopeId = idHex(0xa9);
+    const relay = await startLiveRelayServer(docId, scopeId);
+    const docA = ArcaDocumentSession.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: idHex(0xaa),
+    });
+    const docB = ArcaDocumentSession.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+      actorIdHex: idHex(0xab),
+    });
+    const syncA = new ArcaRelaySyncSession({ sessionIdHex: idHex(0xac), document: docA });
+    const syncB = new ArcaRelaySyncSession({ sessionIdHex: idHex(0xad), document: docB });
+    const thin = new ArcaThinClient({ documentIdHex: docId, scopeIdHex: scopeId });
+
+    try {
+      await syncA.connect(relay.url);
+      await syncB.connect(relay.url);
+      await thin.connect(relay.url);
+
+      const root = docA.createRootText();
+      const textId = root.created[0]!.idHex;
+      await waitForCondition(
+        () => docB.readRootTexts().includes(textId),
+        5000,
+        "replica B receives root text",
+      );
+
+      // 1. >256 KiB InsertText via BulkCommandStart/Chunk/Commit (frames 33..35) on thin client!
+      const bigString = "Z".repeat(300_000);
+      const bulkCmdBytes = encodeHostStep({
+        kind: "insertText",
+        textIdHex: textId,
+        scalarIndex: 0,
+        text: bigString,
+      });
+      const bulkOutcome = await thin.executeBulkCommand(bulkCmdBytes, {
+        undoable: true,
+        chunkBytes: 64 * 1024,
+      });
+      assert.ok(bulkOutcome.changeIdHex);
+      await waitForCondition(
+        () => docA.visibleText(textId).length === 300_000 && docB.visibleText(textId).length === 300_000,
+        10_000,
+        "both embedded replicas receive >256 KiB bulk InsertText",
+      );
+
+      // 2. >5,000-op transaction via commitTransactionChunked + ChangeGroupStart/Chunk/Commit (frames 36..38)!
+      // Build on an isolated snapshot runtime so we can upload explicitly via syncA.sendChangeGroup
+      // AND verify syncB buffers all chunks of arcanine.atomic-group.v1 until index == count - 1!
+      const bulkRt = ArcaRuntime.fromSnapshot(
+        docA.snapshot().snapshotBlobBytes,
+        idHex(0xae),
+      );
+      let chunkedChanges: readonly Uint8Array[] = [];
+      let groupIdHex = "";
+      try {
+        const tx = bulkRt.beginTransaction(true);
+        for (let i = 0; i < 5050; i += 1) {
+          bulkRt.executeHostCommand(
+            tx,
+            encodeHostStep({ kind: "insertText", textIdHex: textId, scalarIndex: i, text: "q" }),
+          );
+        }
+        const chunked = bulkRt.commitTransactionChunked(tx);
+        assert.equal(
+          chunked.outboundChanges.length >= 2,
+          true,
+          `expected >=2 atomic-group chunks for 5,050 ops, got ${chunked.outboundChanges.length}`,
+        );
+        const firstExt = extractAtomicGroupExtension(chunked.outboundChanges[0]!);
+        assert.ok(firstExt, "chunked change must carry arcanine.atomic-group.v1 extension");
+        assert.equal(firstExt.groupIdHex, chunked.groupIdHex);
+        assert.equal(firstExt.index, 0);
+        assert.equal(firstExt.count, chunked.outboundChanges.length);
+        chunkedChanges = chunked.outboundChanges;
+        groupIdHex = chunked.groupIdHex;
+      } finally {
+        bulkRt.free();
+      }
+
+      // Observe patch events on docB during delivery of the multi-chunk ChangeGroup!
+      const docBLengthsObservedDuringGroup: number[] = [];
+      const unsubPatches = docB.subscribePatches(() => {
+        docBLengthsObservedDuringGroup.push(docB.visibleText(textId).length);
+      });
+      try {
+        const groupAck = await syncA.sendChangeGroup(groupIdHex, chunkedChanges);
+        assert.equal(groupAck.durableIdsHex.length, chunkedChanges.length);
+        await waitForCondition(
+          () => docB.visibleText(textId).length === 305_050,
+          10_000,
+          "replica B receives complete 5,050-op ChangeGroup",
+        );
+        // Advisory buffering ensures docB never flashes an intermediate partial length!
+        assert.deepEqual(
+          docBLengthsObservedDuringGroup,
+          [305_050],
+          `expected single atomic patch delivery on replica B without partial flash, got ${JSON.stringify(docBLengthsObservedDuringGroup)}`,
+        );
+      } finally {
+        unsubPatches();
+      }
+      assert.equal(docB.stateHashHex(), (await thin.readBytes(encodeReadQuery({ kind: "rootTexts" }))).stateHashHex);
+
+      // 3. Also test session.commitTransactionChunked directly on an embedded session (deferred mode).
+      const localBulkSession = ArcaDocumentSession.create({
+        documentIdHex: idHex(0xaf),
+        scopeIdHex: idHex(0xb0),
+        actorIdHex: idHex(0xb1),
+      });
+      try {
+        const tId = localBulkSession.createRootText().created[0]!.idHex;
+        const tx = localBulkSession.beginTransaction(true);
+        for (let i = 0; i < 5010; i += 1) {
+          localBulkSession.executeHostCommand(
+            tx,
+            encodeHostStep({ kind: "insertText", textIdHex: tId, scalarIndex: i, text: "m" }),
+          );
+        }
+        const res = localBulkSession.commitTransactionChunked(tx);
+        assert.equal(res.stateHashHex, null);
+        assert.equal(res.outboundChanges.length >= 2, true);
+        assert.equal(localBulkSession.visibleText(tId).length, 5010);
+        assert.equal(localBulkSession.pendingOutboundChangeCount(), 1 + res.outboundChanges.length);
+      } finally {
+        localBulkSession.free();
+      }
+    } finally {
+      thin.disconnect();
+      syncA.dispose();
+      syncB.dispose();
+      docA.free();
+      docB.free();
+      await relay.close();
+    }
+  });
+
+  test("Wave 3 worker client: readSubtree, readDocument, readBatch, budgetReport, undoMark/undoToMark, tombstoneSubtree, and decodeSuccessorIdMap", async () => {
+    const wasmBytes = readFileSync(join(__dirname, "../dist/collab_wasm_bg.wasm"));
+    const worker = new ArcaWorkerRuntimeClient();
+    const rtId = "wave3-worker-rt";
+    try {
+      await worker.initSync(wasmBytes);
+      await worker.create(rtId, {
+        documentIdHex: idHex(0xb2),
+        scopeIdHex: idHex(0xb3),
+        actorIdHex: idHex(0xb4),
+      });
+      const keys = decodeRegistryKeys(await worker.registryKeysBytes(rtId));
+      const paraDef = resolveDefinition(keys, "core.paragraph", 1);
+      const created = await worker.transactHostCommand(
+        rtId,
+        true,
+        encodeHostStep(createCompStep(paraDef)),
+      );
+      const paraId = created.created.find((c) => c.kind === "component")!.idHex;
+      const textId = created.created.find((c) => c.kind === "text")!.idHex;
+      await worker.transactHostCommand(
+        rtId,
+        true,
+        encodeHostStep(attachToScopeRootStep(paraId, START_REF, END_REF)),
+      );
+      await worker.insertText(rtId, textId, 0, "WorkerBase");
+      const markId = await worker.undoMark(rtId);
+      assert.equal(await worker.undoDepth(rtId), 3);
+      await worker.insertText(rtId, textId, 10, " +Extra");
+      const unwound = await worker.undoToMarkDeferredHash(rtId, markId);
+      assert.equal(unwound.changeIdsHex.length, 1);
+      assert.equal(await worker.visibleText(rtId, textId), "WorkerBase");
+
+      const sub = await worker.readSubtree(rtId, paraId, { includeTexts: true });
+      assert.equal(
+        sub.texts.find((t) => t.textIdHex === textId)?.visible,
+        "WorkerBase",
+      );
+      const doc = await worker.readDocument(rtId, { includeTexts: true });
+      assert.deepEqual(doc.rootChildrenIdHex, [paraId]);
+      const batch = await worker.readBatch(rtId, [
+        { kind: "component", componentIdHex: paraId },
+        { kind: "text", textIdHex: textId },
+      ]);
+      assert.equal(batch.length, 2);
+
+      const usage = await worker.budgetUsage(rtId);
+      assert.equal(usage.liveComponents, 1);
+      const report = await worker.checkedBudgetReport(rtId);
+      assert.equal(report.metrics.length, 5);
+      const wireReport = await worker.readBudgetReport(rtId);
+      assert.equal(wireReport.dimensions.length, 5);
+
+      await worker.tombstoneSubtree(rtId, paraId, true);
+      assert.equal((await worker.budgetUsage(rtId)).tombstonedComponents, 1);
+
+      const emptyMapBytes = encodeSuccessorIdMap({
+        version: SUCCESSOR_ID_MAP_VERSION,
+        components: new Map(),
+        texts: new Map(),
+        comments: new Map(),
+        seedTextRuns: new Map(),
+      });
+      const decodedMap = await worker.decodeSuccessorIdMap(emptyMapBytes);
+      assert.equal(decodedMap.version, SUCCESSOR_ID_MAP_VERSION);
+    } finally {
+      await worker.close();
+    }
+  });
+
+  test("Wave A Item 17: core.toc@1 optional color round-trips in Plate bridge and validates ASCII <= 64 bytes via SetField", async () => {
+    const relay = await startMultiRoomLiveRelayServer(["--max-rooms", "8"]);
+    const client = new ArcaThinClient({
+      documentIdHex: idHex(0xc8),
+      scopeIdHex: idHex(0xd8),
+    });
+    try {
+      await client.connect(relay.url);
+
+      // Invalid color values rejected upfront with zero writes.
+      const beforeHash = client.getSnapshot().stateHashHex;
+      for (const badColor of ["a".repeat(65), "café", "red\nblue"]) {
+        await assert.rejects(
+          () =>
+            importPlateDocumentToThinClient(client, [
+              { type: "toc", color: badColor, children: [{ text: "" }] },
+            ]),
+          (err: unknown) => isArcaError(err) && err.code === "InvalidArgument",
+        );
+      }
+      assert.equal(client.getSnapshot().stateHashHex, beforeHash);
+
+      // Round-trip both plain TOC (no color) and colored TOC.
+      const inputDoc: PlateElement[] = [
+        { type: "toc", children: [{ text: "" }] },
+        { type: "toc", color: "#2563eb", children: [{ text: "" }] },
+      ];
+      const imported = await importPlateDocumentToThinClient(client, inputDoc);
+      assert.equal(imported.rootComponentIdsHex.length, 2);
+
+      const exported = await exportThinClientToPlateDocument(client);
+      assert.deepEqual(exported, inputDoc);
+
+      // Mutating color on existing core.toc@1 via SetField works for valid ASCII <= 64 and rejects invalid values.
+      const plainTocId = imported.rootComponentIdsHex[0]!;
+      await client.executeStep({
+        kind: "setField",
+        componentIdHex: plainTocId,
+        field: "color",
+        key: null,
+        value: { kind: "set", value: Cbor.text("rgb(16, 185, 129)") },
+      });
+      const updatedExport = await exportThinClientToPlateDocument(client);
+      assert.deepEqual(updatedExport, [
+        { type: "toc", color: "rgb(16, 185, 129)", children: [{ text: "" }] },
+        { type: "toc", color: "#2563eb", children: [{ text: "" }] },
+      ]);
+
+      await assert.rejects(() =>
+        client.executeStep({
+          kind: "setField",
+          componentIdHex: plainTocId,
+          field: "color",
+          key: null,
+          value: { kind: "set", value: Cbor.text("a".repeat(65)) },
+        }),
+      );
+      await assert.rejects(() =>
+        client.executeStep({
+          kind: "setField",
+          componentIdHex: plainTocId,
+          field: "color",
+          key: null,
+          value: { kind: "set", value: Cbor.text("café") },
+        }),
+      );
+
+      // Clearing color via SetField restores plain TOC export with no color key.
+      await client.executeStep({
+        kind: "setField",
+        componentIdHex: plainTocId,
+        field: "color",
+        key: null,
+        value: { kind: "clear" },
+      });
+      assert.deepEqual(await exportThinClientToPlateDocument(client), inputDoc);
+    } finally {
+      client.disconnect();
+      await relay.close();
     }
   });
 });

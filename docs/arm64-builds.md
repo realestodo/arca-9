@@ -175,10 +175,44 @@ benchmarking campaigns remain governed by the execution safety gate in
   extended-protocol statement `""`, emitting zero `Close` messages.
 - `Transaction::start` / `commit` / `rollback` use simple-query `batch_execute`
   (`START TRANSACTION` / `COMMIT` / `ROLLBACK`), and scope serialization uses
-  transaction-scoped `pg_advisory_xact_lock(hashtextextended($1, 0))` (never
-  session-scoped advisory locks).
+  transaction-scoped `pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))`
+  keyed on `"{schema}:{doc_hex}:{scope_hex}"` (or `"{doc_hex}:{scope_hex}"`
+  when unqualified), never session-scoped advisory locks and never
+  `SET search_path`.
 
-### Deployment Modes & `arca9-relay` Concurrency Flags
+### Explicit Schema Qualification & Supabase `public` Schema Isolation (`ADR-0031`)
+
+- Configure an isolated schema via `--postgres-schema <SCHEMA>` or
+  `ARCA9_POSTGRES_SCHEMA` (validated against `^[a-z_][a-z0-9_]{0,62}$`,
+  rejecting `pg_*` and `information_schema`; recommended production value:
+  `arca9`). Every DDL/DML statement across all nine tables (`arca_changes`,
+  `arca_snapshots`, `arca_latest_snapshots`, `arca_scope_predecessors`,
+  `arca_sealed_scopes`, `arca_purged_scopes`, `arca_scope_compaction`,
+  `arca_room_leases`, `arca_checkpoints`) is statically pre-rendered as
+  `"<schema>"."<table>"`.
+- Generate schema-qualified DDL out-of-band without opening a database
+  connection via:
+  ```bash
+  arca9-relay print-postgres-schema --postgres-schema arca9
+  ```
+  Neither `print-postgres-schema` nor `--postgres-install-schema` emits
+  `CREATE SCHEMA IF NOT EXISTS`, so a privileged migration role creates the
+  schema and runs DDL while the runtime role (`arca9_relay`) holds zero DDL
+  privileges and may enforce `ALTER ROLE arca9_relay SET search_path = '';`.
+- **Supabase & Supavisor guidance:**
+  - Supavisor transaction pooling (port `6543`, `<role>.<project_ref>`
+    usernames) is supported end-to-end across schema qualification, fenced room
+    leases, scope purge, and change-log pruning (zero named `PREPARE`, zero
+    `SET search_path`, zero session advisory locks).
+  - For Supabase's custom project CA (`prod-ca-2021.crt`), configure
+    `--postgres-tls verify-full --postgres-ca-cert <path>`.
+  - With `--postgres-schema arca9`, `REVOKE USAGE ON SCHEMA public FROM PUBLIC`
+    is no longer functionally required for table placement. If revoked for
+    defense-in-depth, explicitly re-grant `USAGE ON SCHEMA public` to `anon`,
+    `authenticated`, `service_role`, `postgres`, and any host application roles
+    so PostgREST and Supabase services continue operating.
+
+### Deployment Modes, Probes, Leases, Shutdown, Purge & Pruning (`ADR-0031`)
 
 Because `PostgresProvider` executes all parameterized SQL via `query_typed*` /
 `execute_typed` with built-in PostgreSQL parameter OIDs (`BYTEA`, `BYTEA_ARRAY`,
@@ -187,16 +221,56 @@ Because `PostgresProvider` executes all parameterized SQL via `query_typed*` /
 - **Direct PostgreSQL** and **Supabase Supavisor session mode (port 5432)** are
   supported with zero prepared-statement leaks and halved per-query round-trips.
 - **PgBouncer and Supabase Supavisor transaction pooling mode (port 6543)** are
-  supported out of the box with zero named prepared statements (`sN`) and zero
-  session-level locks.
+  supported out of the box with zero named prepared statements (`sN`), zero
+  `SET search_path`, and zero session-level locks.
+- **Fenced room ownership leases (`--room-lease-ttl-secs 15`, enabled by
+  default on `--provider postgres`; opt out via `--no-room-leases`):**
+  `arca_room_leases` computes all TTLs using PostgreSQL `now()`, renews all
+  loaded rooms every `ttl/3` in one batched `UPDATE ... FROM UNNEST(...)`
+  round-trip, folds write fencing into existing SQL transactions at zero extra
+  RTTs (`ProviderError::LeaseLost`), and releases leases via
+  `leased_until = '-infinity'` to preserve monotonic `fencing_generation`. Keep
+  sticky routing by `(document_id, scope_id)` on multi-pod deployments.
+- **Health probes, isolated ops/metrics & container `HEALTHCHECK`:** `--bind`
+  demultiplexes WebSocket upgrades and non-WS `/healthz` (`200`, staying `200`
+  during drain) / `/readyz` (`503` during drain else coalesced
+  `provider.health_check()`, `1 s` TTL / `2 s` timeout) without exposing
+  `/metrics`. Pass `--ops-bind <ADDR>` (with optional
+  `--ops-bearer-token-env`) for tenant-free Prometheus `/metrics`.
+  [`deploy/Dockerfile.relay`](../deploy/Dockerfile.relay) runs
+  `arca9-relay healthcheck --url http://127.0.0.1:8080/readyz` with zero `curl`
+  or `wget` packages.
+- **Graceful `SIGTERM`/`SIGINT` drain:** Configure `--shutdown-timeout-secs`
+  (default `15`; optional `--shutdown-flush-snapshots`) strictly below your
+  orchestrator's `terminationGracePeriodSeconds`.
+- **Admin scope purge & opt-in change-log pruning:** Enable online purge on
+  `--ops-bind` via `--admin-token-env <ENV>`
+  (`DELETE /admin/v1/scopes/{doc_hex}/{scope_hex}[?mode=tombstone|hard-delete]`)
+  or run offline `arca9-relay purge-scope`. Opt into snapshot-bounded
+  `arca_changes` pruning with `--prune-changes-policy snapshot-age`
+  (`--prune-changes-min-age-secs`, `--prune-changes-retain-tail`, default
+  `1024`) or `arca9-relay prune-changes` (default policy is `never`).
 - On multi-room deployments, size `--postgres-pool-size` (default `8`) alongside
   `--blocking-permits` (default `64`) and your database connection ceiling so
   concurrent room commits do not serialize on pool checkout:
 
 ```bash
-arca9-relay --multi-room --provider postgres \
+arca9-relay --bind 0.0.0.0:8080 \
+  --ops-bind 127.0.0.1:9090 \
+  --ops-bearer-token-env ARCA9_OPS_TOKEN \
+  --admin-token-env ARCA9_ADMIN_TOKEN \
+  --multi-room --provider postgres \
+  --postgres-schema arca9 \
   --database-url "$ARCANINE_DATABASE_URL" \
-  --postgres-tls require \
+  --postgres-tls verify-full \
+  --postgres-ca-cert /etc/arca9/prod-ca-2021.crt \
   --postgres-pool-size 32 \
-  --blocking-permits 64
+  --blocking-permits 64 \
+  --room-lease-ttl-secs 15 \
+  --shutdown-timeout-secs 15 \
+  --require-auth \
+  --auth-keyring-file /etc/arca9/keyring.json
 ```
+
+See [`adrs/0031-relay-and-provider-production-operations.md`](../adrs/0031-relay-and-provider-production-operations.md)
+for the normative operational contract.

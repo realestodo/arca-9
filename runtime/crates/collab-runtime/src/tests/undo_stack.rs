@@ -955,3 +955,475 @@ fn with_actor_session_restores_actor_and_undo_stack_across_panic() {
         "with_actor_session must restore caller session_stack on unwind"
     );
 }
+
+#[test]
+fn wave3_item10_monotonic_undo_mark_and_structured_refusal_details() {
+    use collab_snapshot::kernel::ComponentDefinition;
+    use collab_types::{
+        AuthoringPrivileges, BlockRef, CanonicalValue, ComponentId, ComponentKernelError,
+        MarkValue, PinnedDefinitionKey, PlacementTarget,
+    };
+    use std::collections::BTreeMap;
+
+    // 1. Monotonic UndoMark: undo_depth, redo_depth, coalescing barrier, noop, multi-step rollback,
+    //    UndoMarkStale, gated persist failure rollback, and UndoMarkEvicted (both mark > 0 and mark == 0).
+    let mut doc = Doc::new();
+    assert_eq!(doc.runtime.undo_depth(), 0);
+    assert_eq!(doc.runtime.redo_depth(), 0);
+    let m0 = doc.runtime.undo_mark();
+    assert_eq!(m0, 0);
+
+    // Noop rollback when already at mark 0.
+    let noop0 = doc.runtime.undo_to_mark(m0).unwrap();
+    assert!(noop0.changes.is_empty());
+    assert_eq!(noop0.undo_depth, 0);
+    assert!(!noop0.can_undo);
+
+    doc.type_at(0, "a");
+    assert_eq!(doc.runtime.undo_depth(), 1);
+    let m1 = doc.runtime.undo_mark();
+    assert_eq!(m1, 1);
+
+    // Typing immediately after undo_mark MUST NOT coalesce into entry 1!
+    doc.type_at(1, "b");
+    assert_eq!(doc.runtime.undo_depth(), 2);
+    let m2 = doc.runtime.undo_mark();
+    assert_eq!(m2, 2);
+    doc.type_at(2, "c");
+    assert_eq!(doc.runtime.undo_depth(), 3);
+    assert_eq!(doc.visible(), "abc");
+
+    // Gated persist failure during undo_to_mark rolls back atomically (undo stack & text untouched!).
+    let hash_before_fail = doc.runtime.state_hash().unwrap();
+    let gated_fail =
+        doc.runtime
+            .undo_to_mark_gated(m1, crate::budget::BudgetLimit::Hard, false, |_| {
+                Err("persist down")
+            });
+    assert!(matches!(
+        gated_fail,
+        Err(crate::StagedCommitError::Persist(_))
+    ));
+    assert_eq!(doc.visible(), "abc");
+    assert_eq!(doc.runtime.undo_depth(), 3);
+    assert_eq!(doc.runtime.redo_depth(), 0);
+    assert_eq!(doc.runtime.state_hash().unwrap(), hash_before_fail);
+
+    // Multi-step undo_to_mark(m1) pops entries 3 and 2, returning to "a" with undo_depth == 1.
+    let rolled = doc.runtime.undo_to_mark(m1).unwrap();
+    assert_eq!(rolled.changes.len(), 2);
+    assert_eq!(rolled.undo_depth, 1);
+    assert_eq!(rolled.redo_depth, 2);
+    assert!(rolled.can_undo);
+    assert!(rolled.can_redo);
+    assert_eq!(doc.visible(), "a");
+
+    // Calling undo_to_mark(m1) again is an idempotent noop.
+    let noop1 = doc.runtime.undo_to_mark(m1).unwrap();
+    assert!(noop1.changes.is_empty());
+    assert_eq!(noop1.undo_depth, 1);
+
+    // Stale mark: m2 was already undone (no longer in undo stack) -> UndoMarkStale.
+    assert_eq!(
+        doc.runtime.undo_to_mark(m2).unwrap_err(),
+        CollabError::UndoMarkStale
+    );
+    // Non-existent future mark -> UndoMarkStale.
+    assert_eq!(
+        doc.runtime.undo_to_mark(999_999).unwrap_err(),
+        CollabError::UndoMarkStale
+    );
+
+    // Push >1,000 non-coalesced entries to trigger eviction of m1 (id=1) AND invalidate m0 (id=0).
+    let mut evict_doc = Doc::new();
+    let base_zero = evict_doc.runtime.undo_mark();
+    assert_eq!(base_zero, 0);
+    evict_doc.type_at(0, "x");
+    let first_mark = evict_doc.runtime.undo_mark();
+    assert_eq!(first_mark, 1);
+    for i in 1..=1_005usize {
+        evict_doc.type_at(i, "y");
+        evict_doc.runtime.close_undo_group();
+    }
+    assert_eq!(evict_doc.runtime.undo_depth(), 1_000);
+    assert_eq!(
+        evict_doc.runtime.undo_to_mark(first_mark).unwrap_err(),
+        CollabError::UndoMarkEvicted
+    );
+    assert_eq!(
+        evict_doc.runtime.undo_to_mark(base_zero).unwrap_err(),
+        CollabError::UndoMarkEvicted
+    );
+    // A fresh mark above the eviction watermark works cleanly.
+    let recent_mark = evict_doc.runtime.undo_mark();
+    assert!(recent_mark > 1_000);
+    evict_doc.type_at(1_006, "z");
+    let undone_recent = evict_doc.runtime.undo_to_mark(recent_mark).unwrap();
+    assert_eq!(undone_recent.changes.len(), 1);
+    assert_eq!(undone_recent.undo_depth, 999);
+
+    // 2. Structured refusal details: placement conflict (DuplicateSiblingKey -> primary_value == 6),
+    //    field schema mismatch, unknown field, and ZERO leakage of sensitive document text!
+    let mut rt = DocumentRuntime::new(
+        DocumentId::from_bytes([0xa1; 16]),
+        ScopeId::from_bytes([0xa2; 16]),
+        actor("00000000000000000000000000000009"),
+    );
+    rt.set_authoring_privileges(AuthoringPrivileges::structural());
+
+    // Add a root text containing sensitive user text to ensure it NEVER leaks into error messages.
+    let secret = "TOP_SECRET_DOCUMENT_CONTENT_987654";
+    let root_tid = match rt
+        .transact(TransactionMetadata::default(), &[Command::CreateRootText])
+        .unwrap()
+        .created
+        .as_slice()
+    {
+        [CreatedIdentity::RootText(t)] => *t,
+        other => panic!("unexpected: {other:?}"),
+    };
+    rt.transact(
+        TransactionMetadata::default(),
+        &[Command::InsertText {
+            text_id: root_tid,
+            scalar_index: 0,
+            text: secret.into(),
+        }],
+    )
+    .unwrap();
+
+    // Register a unique_among_siblings section definition.
+    let cv_map = |entries: Vec<(&str, CanonicalValue)>| -> CanonicalValue {
+        let mut mapped: Vec<(CanonicalValue, CanonicalValue)> = entries
+            .into_iter()
+            .map(|(k, v)| (CanonicalValue::Text(k.into()), v))
+            .collect();
+        mapped.sort_by(|(a, _), (b, _)| {
+            let (CanonicalValue::Text(ak), CanonicalValue::Text(bk)) = (a, b) else {
+                unreachable!()
+            };
+            ak.len().cmp(&bk.len()).then_with(|| ak.cmp(bk))
+        });
+        CanonicalValue::Map(mapped)
+    };
+    let manifest = cv_map(vec![
+        ("manifest_format", CanonicalValue::Int(1)),
+        (
+            "type_id",
+            CanonicalValue::Text("com.example.unique-sec".into()),
+        ),
+        ("schema_version", CanonicalValue::Int(1)),
+        (
+            "state_profile",
+            CanonicalValue::Text("core.generic.v1".into()),
+        ),
+        ("capabilities", CanonicalValue::Array(vec![])),
+        (
+            "fields",
+            cv_map(vec![
+                (
+                    "section_key",
+                    cv_map(vec![
+                        ("kind", CanonicalValue::Text("profile_state".into())),
+                        ("state_class", CanonicalValue::Text("replicated".into())),
+                        (
+                            "value_schema",
+                            cv_map(vec![
+                                ("type", CanonicalValue::Text("text".into())),
+                                ("max_bytes", CanonicalValue::Int(64)),
+                            ]),
+                        ),
+                        ("required", CanonicalValue::Bool(true)),
+                        ("immutable", CanonicalValue::Bool(true)),
+                        ("unique_among_siblings", CanonicalValue::Bool(true)),
+                    ]),
+                ),
+                (
+                    "rank",
+                    cv_map(vec![
+                        ("kind", CanonicalValue::Text("profile_state".into())),
+                        ("state_class", CanonicalValue::Text("replicated".into())),
+                        (
+                            "value_schema",
+                            cv_map(vec![
+                                ("type", CanonicalValue::Text("int".into())),
+                                ("min", CanonicalValue::Int(1)),
+                                ("max", CanonicalValue::Int(10)),
+                            ]),
+                        ),
+                        ("required", CanonicalValue::Bool(false)),
+                        ("immutable", CanonicalValue::Bool(false)),
+                    ]),
+                ),
+            ]),
+        ),
+        ("slots", cv_map(vec![])),
+        ("commands", CanonicalValue::Array(vec![])),
+        ("anchors", CanonicalValue::Array(vec![])),
+        (
+            "migration_policy",
+            CanonicalValue::Text("explicit_only".into()),
+        ),
+    ]);
+    let def = ComponentDefinition::from_manifest(manifest.clone()).unwrap();
+    let pinned = PinnedDefinitionKey {
+        type_id: def.key().type_id.clone(),
+        schema_version: def.key().schema_version,
+        definition_hash: def.hash(),
+    };
+    rt.transact(
+        TransactionMetadata::default(),
+        &[Command::AppendRegistryDefinitions {
+            definitions: vec![manifest],
+        }],
+    )
+    .unwrap();
+
+    // Attach first section with section_key = "intro".
+    let h1 = rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let sec1 = match rt
+        .execute(
+            h1,
+            Command::CreateComponent {
+                definition: pinned.clone(),
+                initial_fields: BTreeMap::from([(
+                    "section_key".into(),
+                    CanonicalValue::Text("intro".into()),
+                )]),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+        .created
+        .as_slice()
+    {
+        [CreatedIdentity::Component(c)] => *c,
+        other => panic!("unexpected: {other:?}"),
+    };
+    rt.execute(
+        h1,
+        Command::AttachComponent {
+            component_id: sec1,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    rt.commit(h1).unwrap();
+    assert!(rt.last_error_detail().is_none());
+
+    // 2a. DuplicateSiblingKey refusal -> primary_value == 6 + structured reason/slot/child_type.
+    let h2 = rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let sec2 = match rt
+        .execute(
+            h2,
+            Command::CreateComponent {
+                definition: pinned.clone(),
+                initial_fields: BTreeMap::from([(
+                    "section_key".into(),
+                    CanonicalValue::Text("intro".into()),
+                )]),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+        .created
+        .as_slice()
+    {
+        [CreatedIdentity::Component(c)] => *c,
+        other => panic!("unexpected: {other:?}"),
+    };
+    let dup_err = rt
+        .execute(
+            h2,
+            Command::AttachComponent {
+                component_id: sec2,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Component(sec1),
+                after: BlockRef::End,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        dup_err,
+        CollabError::ComponentKernel(ComponentKernelError::InvalidPlacement)
+    );
+    assert_eq!(rt.last_error_primary_value(), 6);
+    let msg = rt
+        .last_error_message()
+        .expect("placement refusal must populate last_error_message");
+    assert!(msg.contains("reason=duplicate_sibling_key;"), "msg={msg}");
+    assert!(
+        msg.contains("child_type=com.example.unique-sec@1;"),
+        "msg={msg}"
+    );
+    assert!(!msg.contains(secret));
+    rt.abort(h2).unwrap();
+
+    // 2b. Field schema mismatch & immutable field refusals populate sanitized field diagnostic.
+    let bad_field_err = rt
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::SetField {
+                component_id: sec1,
+                field: "rank".into(),
+                key: None,
+                value: MarkValue::Set(CanonicalValue::Int(999)),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(bad_field_err, CollabError::ComponentKernel(_)));
+    let field_msg = rt.last_error_message().unwrap();
+    assert!(field_msg.contains("field=rank;"), "msg={field_msg}");
+    assert!(!field_msg.contains(secret));
+
+    let immut_err = rt
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::SetField {
+                component_id: sec1,
+                field: "section_key".into(),
+                key: None,
+                value: MarkValue::Set(CanonicalValue::Text("changed".into())),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(immut_err, CollabError::ComponentKernel(_)));
+    let immut_msg = rt.last_error_message().unwrap();
+    assert!(
+        immut_msg.contains("reason=immutable_field;") && immut_msg.contains("field=section_key;"),
+        "msg={immut_msg}"
+    );
+    assert!(!immut_msg.contains(secret));
+
+    // 2c. Successful command clears last_error_detail!
+    rt.transact(
+        TransactionMetadata::default(),
+        &[Command::SetField {
+            component_id: sec1,
+            field: "rank".into(),
+            key: None,
+            value: MarkValue::Set(CanonicalValue::Int(5)),
+        }],
+    )
+    .unwrap();
+    assert!(rt.last_error_detail().is_none());
+    assert_eq!(rt.last_error_primary_value(), 0);
+    let _ = ComponentId::default();
+}
+
+#[test]
+fn wave3_m1_split_insert_400kib_and_chunked_1_2mib_undo_redo_roundtrip() {
+    // Part (a): Insert 400 KiB -> delete 400 KiB -> undo() -> undo() restores empty text with 0 orphans.
+    let mut rt_a = DocumentRuntime::new(
+        DocumentId::default(),
+        ScopeId::default(),
+        actor("000000000000000000000000000000a9"),
+    );
+    let created_a = rt_a
+        .transact(TransactionMetadata::default(), &[Command::CreateRootText])
+        .unwrap();
+    let text_a = match created_a.created.as_slice() {
+        [CreatedIdentity::RootText(id)] => *id,
+        other => panic!("unexpected created: {other:?}"),
+    };
+    let text_400k = "x".repeat(400 * 1024);
+    rt_a.transact(
+        TransactionMetadata::default(),
+        &[Command::InsertText {
+            text_id: text_a,
+            scalar_index: 0,
+            text: text_400k.clone(),
+        }],
+    )
+    .expect("insert 400 KiB");
+    rt_a.close_undo_group();
+    rt_a.transact(
+        TransactionMetadata::default(),
+        &[Command::DeleteText {
+            text_id: text_a,
+            start_scalar: 0,
+            end_scalar: text_400k.len(),
+        }],
+    )
+    .expect("delete 400 KiB");
+    assert_eq!(rt_a.visible_text(text_a), "");
+    rt_a.undo().expect("undo delete 400 KiB").expect("commit");
+    assert_eq!(rt_a.visible_text(text_a), text_400k);
+    rt_a.undo().expect("undo insert 400 KiB").expect("commit");
+    assert_eq!(rt_a.visible_text(text_a), "");
+
+    // Part (b): Insert 1.2 MiB chunked -> undo() -> redo() restores exact 1.2 MiB text;
+    // then delete 1.2 MiB -> undo() -> undo() restores empty text with 0 orphaned scalars.
+    let mut rt_b = DocumentRuntime::new(
+        DocumentId::default(),
+        ScopeId::default(),
+        actor("000000000000000000000000000000aa"),
+    );
+    let created_b = rt_b
+        .transact(TransactionMetadata::default(), &[Command::CreateRootText])
+        .unwrap();
+    let text_b = match created_b.created.as_slice() {
+        [CreatedIdentity::RootText(id)] => *id,
+        other => panic!("unexpected created: {other:?}"),
+    };
+    let payload_1_2m: String = (0..(1_200 * 1024))
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    let chunked_insert = rt_b
+        .transact_chunked(
+            TransactionMetadata::default(),
+            &[Command::InsertText {
+                text_id: text_b,
+                scalar_index: 0,
+                text: payload_1_2m.clone(),
+            }],
+        )
+        .expect("chunked insert 1.2 MiB");
+    assert!(
+        chunked_insert.changes.len() >= 3,
+        "1.2 MiB must span >= 3 chunks"
+    );
+    assert_eq!(rt_b.visible_text(text_b), payload_1_2m);
+
+    // Undo 1.2 MiB insert -> empty text.
+    rt_b.undo()
+        .expect("undo 1.2 MiB insert")
+        .expect("undo commit");
+    assert_eq!(rt_b.visible_text(text_b), "");
+    assert!(rt_b.can_redo());
+
+    // Redo 1.2 MiB insert -> exact 1.2 MiB text (previously failed with LimitExceeded(ChangeBytes)
+    // and permanently dropped the redo entry!).
+    rt_b.redo()
+        .expect("redo 1.2 MiB insert must succeed via chunked commit")
+        .expect("redo commit");
+    assert_eq!(rt_b.visible_text(text_b), payload_1_2m);
+
+    // Delete all 1.2 MiB -> undo() restores 1.2 MiB across chunks -> undo() deletes all 1.2 MiB
+    // (proving chunk-remapped aliases work cleanly with 0 orphaned scalars).
+    rt_b.close_undo_group();
+    rt_b.transact(
+        TransactionMetadata::default(),
+        &[Command::DeleteText {
+            text_id: text_b,
+            start_scalar: 0,
+            end_scalar: payload_1_2m.len(),
+        }],
+    )
+    .expect("delete 1.2 MiB");
+    assert_eq!(rt_b.visible_text(text_b), "");
+    rt_b.undo()
+        .expect("undo delete 1.2 MiB via chunked commit")
+        .expect("undo delete commit");
+    assert_eq!(rt_b.visible_text(text_b), payload_1_2m);
+    rt_b.undo()
+        .expect("second undo after chunked restore")
+        .expect("undo insert commit");
+    assert_eq!(rt_b.visible_text(text_b), "");
+}

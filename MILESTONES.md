@@ -70,7 +70,7 @@ Current proof: `collab-relay` provides the transport-independent durable room
 read, per-session undo/redo, and `ADR-0026` sealed-scope/lineage/reapply
 handling), `collab-ws` wraps it with `sync-protocol-frame` v4 WebSocket frames
 (tags `1..=25`) in both single-room and `--multi-room` (`MultiRoomWebSocketRelay`)
-modes, and `arcanine-relay` exposes `--provider memory|filesystem|postgres`
+modes, and `arca9-relay` exposes `--provider memory|filesystem|postgres`
 (`rustls` TLS, snapshot cadence and retention, and catch-up thresholds). Memory,
 filesystem, and PostgreSQL-compatible providers are implemented and tested;
 PostgreSQL integration tests run against `ARCANINE_TEST_DATABASE_URL`.
@@ -110,7 +110,7 @@ Status: in progress
 Current proof: `collab-debugger` runs a deterministic protocol-debugger replay
 for every SPEC-015 demo action over the real runtime, relay, memory provider and
 filesystem provider, and it can include PostgreSQL parity when
-`ARCANINE_TEST_DATABASE_URL` is set. `collab-ws` and `arcanine-relay` provide
+`ARCANINE_TEST_DATABASE_URL` is set. `collab-ws` and `arca9-relay` provide
 `sync-protocol-frame` v4 WebSocket sync, late-joiner and reconnect catch-up,
 ephemeral presence, durable providers, and the thin-client backend API.
 `collab-ffi` exposes the `58`-export Native C ABI v1.2 (`13` structs, `5`
@@ -119,7 +119,7 @@ projection patch batches, non-exclusive reads, and session undo/redo).
 `arcanine-stress` and `arcanine-contract-bench` provide deterministic
 runtime/snapshot/relay and contract-cost harnesses. `apps/ArcaNineDemo` adds a
 SwiftUI replay cockpit and a two-replica collaborative editor studio over
-`connectors/swiftui` and `arcanine-relay`. Full 24-block rendering in the demo
+`connectors/swiftui` and `arca9-relay`. Full 24-block rendering in the demo
 UI remains open before this milestone is complete.
 
 ## M6 — Post-hackathon hardening
@@ -141,7 +141,7 @@ Plate-parity component catalog and `RMoveList`/`RTree` placement (`ADR-0018`,
 `CArcaNineFFI.xcframework` packaging (`RM7`, `macOS 26.0 / iOS 26.0`, AppKit +
 UIKit editors, Swift 6 off-main actor, `@Observable` per-block projections,
 `UndoManager`, and `ArcaNineTestSupport`) is `tested`; and both client
-topologies ship with live `arcanine-relay` tests: WASM-free
+topologies ship with live `arca9-relay` tests: WASM-free
 `@arcanine/collab/client` + `@arcanine/react/client` and pure-Swift
 `ArcaNineClient` (`macOS 26.0 / iOS 26.0`, zero FFI linkage) alongside embedded
 `@arcanine/collab`, `@arcanine/react`, and `ArcaNineSwiftUI` (all six surfaces

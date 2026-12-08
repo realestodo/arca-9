@@ -26,6 +26,7 @@ import {
   type ArcaMediaBoxAlignment,
   type ArcaTextNodeSnapshot,
 } from "./types";
+import { readBlockOwnedTextId } from "./types";
 
 /** All 14 canonical mark keys defined in ADR-0024 / schemas/wire-protocol.cddl. */
 export const OFFICIAL_MARK_KEYS = Object.freeze([
@@ -126,11 +127,13 @@ export type ArcaBlockCreateSpec =
       readonly kind: "image" | "video" | "audio" | "file" | "media-embed";
       readonly url?: string;
       readonly sourceUrl?: string;
+      readonly alt?: string;
+      readonly assetRef?: string;
       readonly provider?: string;
       readonly sourceKind?: "allowlisted_snippet" | "iframe" | "url";
       readonly name?: string;
       readonly align?: ArcaMediaBoxAlignment;
-      readonly width?: string;
+      readonly width?: string | number;
       readonly caption?: string;
       readonly blob?: CborValue;
     }
@@ -140,6 +143,7 @@ export type ArcaBlockCreateSpec =
     }
   | {
       readonly kind: "toc";
+      readonly color?: string;
     }
   | {
       readonly kind: "footnote-definition";
@@ -197,6 +201,8 @@ export interface ArcaSplitBlockResult {
     | "exit-list"
     | "outdent"
     | "paragraph-after-heading"
+    | "paragraph-before-heading"
+    | "exit-container"
     | "noop";
 }
 
@@ -209,6 +215,7 @@ export interface ArcaMergeBlockResult {
     | "outdent"
     | "clear-list"
     | "convert-heading"
+    | "previous-not-text"
     | "noop";
 }
 
@@ -217,6 +224,22 @@ export interface ArcaConvertBlockResult {
   readonly textId: string | null;
   readonly replaced: boolean;
 }
+
+/** Options for atomic `ArcaBlockDataSource.applyBlockShortcut` (Item 15). */
+export interface ArcaApplyBlockShortcutOptions {
+  readonly prefixLengthUtf16: number;
+  readonly spec: ArcaBlockCreateSpec;
+  readonly createTrailingParagraph?: boolean;
+}
+
+/** UTF-16 range `[start, end)` removed by `ArcaBlockDataSource.replaceTextTriggerWithBlock`. */
+export interface ArcaTextTriggerRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Replacement mode for `ArcaBlockDataSource.replaceTextTriggerWithBlock`. */
+export type ArcaTextTriggerReplaceMode = "convert" | "createAfter";
 
 export interface ArcaDeleteBlockResult {
   readonly deleted: boolean;
@@ -325,6 +348,22 @@ export function normalizeArcaMarkCborValue(
   return value;
 }
 
+/**
+ * Slot maximum of `columns` in the official `core.column-group@1` definition
+ * (`schemas/component-registry-official.json`, slot `columns`, `"max": 5`).
+ */
+export const ARCA_COLUMN_GROUP_MAX_COLUMNS = 5;
+
+/**
+ * Clamps the column count requested by `createBlock({ kind: "column-group" })` to
+ * `1..ARCA_COLUMN_GROUP_MAX_COLUMNS`. A missing or `NaN` request means 2 columns.
+ */
+export function clampArcaColumnGroupCount(requested?: number): number {
+  const base =
+    typeof requested !== "number" || Number.isNaN(requested) ? 2 : Math.trunc(requested);
+  return Math.max(1, Math.min(ARCA_COLUMN_GROUP_MAX_COLUMNS, base));
+}
+
 /** Counts Unicode scalar values in `text`. */
 export function countUnicodeScalars(text: string): number {
   let count = 0;
@@ -396,14 +435,15 @@ export function isArcaMarkActiveAcrossRange(
   return coveredUntil >= endScalar;
 }
 
-const VALID_INLINE_KINDS = new Set<string>([
+export const VALID_INLINE_KINDS = new Set<string>([
   "core.mention",
   "core.date",
   "core.inline-equation",
   "core.footnote-reference",
 ]);
 
-function normalizeCanonicalInlineKind(rawKind: string): InlineKind | null {
+/** Normalizes a canonical or alias inline atom kind to its canonical `InlineKind`, or `null` if unknown. */
+export function normalizeArcaInlineKind(rawKind: string): InlineKind | null {
   if (VALID_INLINE_KINDS.has(rawKind)) {
     return rawKind as InlineKind;
   }
@@ -470,6 +510,25 @@ export function extractPlainTextForCopy(
 }
 
 /**
+ * Returns the canonical keys of every active mark that would extend over text inserted at
+ * `baseScalar`: a mark whose `[start, end]` range touches the insertion point. Inserted text
+ * placed there inherits the mark, so the copy steps must clear these keys over the insertion.
+ */
+export function markKeysCapturingInsertion(
+  marks: readonly MarkRangeView[],
+  baseScalar: number,
+): readonly string[] {
+  const keys = new Set<string>();
+  for (const mark of marks) {
+    if (mark.value.kind === "bool" && !mark.value.value) continue;
+    if (mark.start <= baseScalar && baseScalar <= mark.end) {
+      keys.add(normalizeArcaMarkKey(mark.key));
+    }
+  }
+  return Array.from(keys);
+}
+
+/**
  * Builds canonical host steps copying `[sliceStartScalar, sliceEndScalar)` from `source`
  * into `destTextIdHex` at `destBaseScalar`, preserving plain text runs, inline `U+FFFC`
  * atoms, and overlapping marks re-offset accurately.
@@ -484,6 +543,7 @@ export function buildRichTextCopySteps(
   destTextIdHex: string,
   destBaseScalar: number,
   policy: "rich" | "plain" = "rich",
+  clearInheritedKeys: readonly string[] = [],
 ): HostStepCommand[] {
   const scalars = Array.from(source.visibleText);
   const lo = Math.max(0, Math.min(scalars.length, sliceStartScalar));
@@ -515,7 +575,7 @@ export function buildRichTextCopySteps(
       inline.index >= lo &&
       inline.index < hi &&
       scalars[inline.index] === "\uFFFC" &&
-      normalizeCanonicalInlineKind(inline.kind) !== null
+      normalizeArcaInlineKind(inline.kind) !== null
     ) {
       inlinesByIdx.set(inline.index, inline);
     }
@@ -526,7 +586,7 @@ export function buildRichTextCopySteps(
   while (cursor < hi) {
     const inline = inlinesByIdx.get(cursor);
     if (inline) {
-      const canonicalKind = normalizeCanonicalInlineKind(inline.kind)!;
+      const canonicalKind = normalizeArcaInlineKind(inline.kind)!;
       steps.push({
         kind: "insertInline",
         textIdHex: normalizedDest,
@@ -554,6 +614,24 @@ export function buildRichTextCopySteps(
         textIdHex: normalizedDest,
         scalarIndex: destBaseScalar + (runStart - lo),
         text: runText,
+      });
+    }
+  }
+
+  if (clearInheritedKeys.length > 0) {
+    let insertedScalars = 0;
+    for (const step of steps) {
+      insertedScalars += step.kind === "insertText" ? countUnicodeScalars(step.text) : 1;
+    }
+    for (const key of clearInheritedKeys) {
+      const canonicalKey = normalizeArcaMarkKey(key);
+      steps.push({
+        kind: "clearMark",
+        textIdHex: normalizedDest,
+        startScalar: destBaseScalar,
+        endScalar: destBaseScalar + insertedScalars,
+        key: canonicalKey,
+        boundaryMode: defaultArcaMarkBoundaryMode(canonicalKey),
       });
     }
   }
@@ -729,6 +807,12 @@ export function initialFieldsForBlockSpec(
       if (spec.sourceUrl) {
         fields.push(["source_url", Cbor.text(spec.sourceUrl)]);
       }
+      if (spec.alt !== undefined) {
+        fields.push(["alt", Cbor.text(spec.alt)]);
+      }
+      if (spec.assetRef !== undefined && spec.assetRef.length > 0) {
+        fields.push(["asset_ref", Cbor.text(spec.assetRef)]);
+      }
       if (spec.provider) {
         fields.push(["provider", Cbor.text(spec.provider)]);
       }
@@ -741,11 +825,25 @@ export function initialFieldsForBlockSpec(
       if (spec.align) {
         fields.push(["align", Cbor.text(spec.align)]);
       }
-      if (spec.width && spec.kind !== "audio") {
-        fields.push(["width", Cbor.text(spec.width)]);
+      if (spec.width !== undefined && spec.kind !== "audio") {
+        if (typeof spec.width === "number") {
+          if (Number.isFinite(spec.width) && spec.width > 0) {
+            fields.push(["width", Cbor.text(String(spec.width))]);
+          }
+        } else {
+          const trimmedWidth = spec.width.trim();
+          if (trimmedWidth.length > 0) {
+            fields.push(["width", Cbor.text(trimmedWidth)]);
+          }
+        }
       }
       if (spec.blob && spec.kind !== "media-embed") {
         fields.push(["blob", spec.blob]);
+      }
+      break;
+    case "toc":
+      if (spec.color) {
+        fields.push(["color", Cbor.text(spec.color)]);
       }
       break;
     case "footnote-definition":
@@ -965,4 +1063,256 @@ export function inheritedSplitFields(
     fields.push(["text_align", Cbor.text(textAlign)]);
   }
   return fields;
+}
+
+// MARK: - Numbered list identity and text merge targets (G8 items 5 and 7)
+
+/**
+ * Returns `true` when `block` owns a field named `text`. Only such blocks (paragraph, heading,
+ * list items and custom blocks that follow the same field name) receive text merged from the
+ * block that follows them; code blocks (`code`), equations (`tex`) and media (`caption`) never do.
+ */
+export function isArcaTextMergeTarget(block: ArcaBlockNodeSnapshot): boolean {
+  return readBlockOwnedTextId(block, "text") !== null;
+}
+
+/**
+ * Creates a fresh list identity: 24 lowercase hexadecimal characters drawn from
+ * `crypto.getRandomValues` when the host provides it, from `Math.random` otherwise.
+ * Fits the 64-byte `list_id` limit of the official registry.
+ */
+export function createArcaListId(): string {
+  const cryptoLike = (
+    globalThis as unknown as {
+      readonly crypto?: { getRandomValues?: (array: Uint8Array) => Uint8Array };
+    }
+  ).crypto;
+  const bytes = new Uint8Array(12);
+  if (cryptoLike !== undefined && typeof cryptoLike.getRandomValues === "function") {
+    cryptoLike.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+/** Inputs of `resolveNumberedListIdForNewItem`. */
+export interface ArcaNumberedListIdInput {
+  /** `list_type` of the block before the conversion, `null` when it had none. */
+  readonly currentKind: string | null;
+  /** Indent the block has after the conversion. */
+  readonly indent: number;
+  /** `listId` carried by the creation spec when the caller chose one. */
+  readonly explicitListId: string | undefined;
+  /** The sibling directly before the block in its slot, `null` when the block is first. */
+  readonly previousSibling: ArcaBlockNodeSnapshot | null;
+  /** Mints a fresh identity (`createArcaListId` in production). */
+  readonly createListId: () => string;
+}
+
+/**
+ * Decides the `list_id` of a block that becomes a numbered list item.
+ *
+ * - An explicit non-empty `listId` wins.
+ * - A block that already is a numbered item keeps its identity (`undefined`: write nothing).
+ * - When the previous sibling is a numbered item at the same indent or deeper (a nested item of the list directly above) the new item continues that list: it takes the previous item's `list_id` (`undefined` when that item has none, so the unnamed scope keeps counting).
+ * - Otherwise the item starts a new list and gets a fresh identity, so its ordinal restarts at 1.
+ *
+ * Returns `undefined` when no `list_id` must be written.
+ */
+export function resolveNumberedListIdForNewItem(
+  input: ArcaNumberedListIdInput,
+): string | undefined {
+  if (input.explicitListId !== undefined && input.explicitListId.length > 0) {
+    return input.explicitListId;
+  }
+  if (input.currentKind === "numbered") {
+    return undefined;
+  }
+  const previous = input.previousSibling;
+  if (
+    previous !== null &&
+    readBlockStringField(previous, "list_type") === "numbered" &&
+    (readBlockIntField(previous, "indent") ?? 0) >= input.indent
+  ) {
+    const previousListId = readBlockStringField(previous, "list_id");
+    return previousListId !== null && previousListId.length > 0
+      ? previousListId
+      : undefined;
+  }
+  return input.createListId();
+}
+
+// MARK: - Container exit (G7)
+
+/** Container types whose `content` slot is left when Enter is pressed on its empty last paragraph. */
+export const ARCA_EXIT_CONTAINER_TYPE_IDS: ReadonlySet<string> = new Set([
+  "core.blockquote",
+  "core.callout",
+  "core.details",
+]);
+
+/** The container an empty last paragraph would leave, and what the slot holds. */
+export interface ArcaContainerExitContext {
+  readonly containerId: string;
+  /** Normalized ids of the `content` slot children, in order (the block is the last one). */
+  readonly siblingIds: readonly string[];
+  /** `true` when the block is the only child: it is then kept so the container is never emptied. */
+  readonly isSoleChild: boolean;
+}
+
+/**
+ * Decides whether Enter on `block` exits a container. Applies only to a `core.paragraph`
+ * without `list_type` (list items exit their list first) that is the LAST child of the `content`
+ * slot of a `core.blockquote`, `core.callout` or `core.details`. The caller checks that the block's
+ * text is empty. Custom containers (a section) and every other slot (details `summary`, columns,
+ * table cells) return `null`.
+ */
+export function resolveContainerExitContext(
+  block: ArcaBlockNodeSnapshot,
+  getBlock: (blockId: string) => ArcaBlockNodeSnapshot | null,
+  getSlotChildren: (parentId: string, slot: string) => readonly string[],
+): ArcaContainerExitContext | null {
+  if (block.typeId !== "core.paragraph" || block.lifecycle.state !== "attached") {
+    return null;
+  }
+  if (readBlockStringField(block, "list_type") !== null) {
+    return null;
+  }
+  const target = block.lifecycle.target;
+  if (target.kind !== "slot" || target.slot !== "content") {
+    return null;
+  }
+  const containerId = normalizeArcaHexId(target.parentIdHex);
+  const container = getBlock(containerId);
+  if (container === null || !ARCA_EXIT_CONTAINER_TYPE_IDS.has(container.typeId)) {
+    return null;
+  }
+  const siblingIds = getSlotChildren(containerId, "content").map(normalizeArcaHexId);
+  if (siblingIds[siblingIds.length - 1] !== normalizeArcaHexId(block.id)) {
+    return null;
+  }
+  return Object.freeze({
+    containerId,
+    siblingIds: Object.freeze(siblingIds),
+    isSoleChild: siblingIds.length === 1,
+  });
+}
+
+// MARK: - Column collapse & 1-column column-group unwrap (alpha.7)
+
+export type ArcaColumnCollapsePlan =
+  | {
+      readonly kind: "remove-column";
+      readonly columnId: string;
+      readonly groupId: string;
+    }
+  | {
+      readonly kind: "remove-group";
+      readonly columnId: string;
+      readonly groupId: string;
+    }
+  | {
+      readonly kind: "unwrap-group";
+      readonly removedColumnId: string;
+      readonly survivingColumnId: string;
+      readonly groupId: string;
+      readonly groupTarget: PlacementTarget;
+    };
+
+export function samePlacementTarget(a: PlacementTarget, b: PlacementTarget): boolean {
+  if (a.kind === "scopeRoot") return b.kind === "scopeRoot";
+  return (
+    b.kind === "slot" &&
+    normalizeArcaHexId(a.parentIdHex) === normalizeArcaHexId(b.parentIdHex) &&
+    a.slot === b.slot
+  );
+}
+
+/** Computes the resulting child id array when `insertedId` is placed at `(before, after)`. */
+export function insertIdAtBlockRef(
+  siblings: readonly string[],
+  insertedId: string,
+  before: BlockRef,
+  after: BlockRef,
+): readonly string[] {
+  const id = normalizeArcaHexId(insertedId);
+  const base = siblings.map(normalizeArcaHexId).filter((s) => s !== id);
+  let idx = base.length;
+  if (before.kind === "start") {
+    idx = 0;
+  } else if (before.kind === "component") {
+    const pos = base.indexOf(normalizeArcaHexId(before.componentIdHex));
+    idx = pos >= 0 ? pos + 1 : base.length;
+  } else if (after.kind === "component") {
+    const pos = base.indexOf(normalizeArcaHexId(after.componentIdHex));
+    idx = pos >= 0 ? pos : base.length;
+  }
+  base.splice(idx, 0, id);
+  return base;
+}
+
+/**
+ * Decides how a `core.column-group` should normalize when `columnId` loses its
+ * last content child (`removedChildId !== null`) or is itself deleted (`removedChildId === null`):
+ * - >= 2 columns left: remove only the emptied column.
+ * - 1 column left: unwrap the surviving column's content directly into the group's parent slot.
+ * - 0 columns left: remove the column-group itself.
+ */
+export function planColumnCollapseAfterRemoval(input: {
+  readonly columnId: string;
+  readonly removedChildId: string | null;
+  readonly getBlock: (blockId: string) => ArcaBlockNodeSnapshot | null;
+  readonly getSlotChildren: (parentId: string, slot: string) => readonly string[];
+}): ArcaColumnCollapsePlan | null {
+  const colId = normalizeArcaHexId(input.columnId);
+  const column = input.getBlock(colId);
+  if (!column || column.typeId !== "core.column" || column.lifecycle.state !== "attached") {
+    return null;
+  }
+  const colTarget = column.lifecycle.target;
+  if (colTarget.kind !== "slot" || colTarget.slot !== "columns") {
+    return null;
+  }
+  const groupId = normalizeArcaHexId(colTarget.parentIdHex);
+  const group = input.getBlock(groupId);
+  if (!group || group.typeId !== "core.column-group" || group.lifecycle.state !== "attached") {
+    return null;
+  }
+
+  if (input.removedChildId !== null) {
+    const removed = normalizeArcaHexId(input.removedChildId);
+    const remainingContent = input
+      .getSlotChildren(colId, "content")
+      .map(normalizeArcaHexId)
+      .filter((id) => id !== removed);
+    if (remainingContent.length > 0) {
+      return null;
+    }
+  }
+
+  const remainingColumns = input
+    .getSlotChildren(groupId, "columns")
+    .map(normalizeArcaHexId)
+    .filter((id) => id !== colId);
+
+  if (remainingColumns.length === 0) {
+    return Object.freeze({ kind: "remove-group", columnId: colId, groupId });
+  }
+  if (remainingColumns.length === 1) {
+    return Object.freeze({
+      kind: "unwrap-group",
+      removedColumnId: colId,
+      survivingColumnId: remainingColumns[0]!,
+      groupId,
+      groupTarget: group.lifecycle.target,
+    });
+  }
+  return Object.freeze({ kind: "remove-column", columnId: colId, groupId });
 }

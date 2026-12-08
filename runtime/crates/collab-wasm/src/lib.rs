@@ -1,10 +1,14 @@
 use collab_history::{
-    decode_created_identities, decode_host_command, decode_host_step,
-    decode_successor_reapply_plan, decode_text_anchor, encode_created_identities,
-    encode_predecessor_link, encode_seal_link, encode_successor_reapply_plan,
-    encode_text_anchor_v1, HostCommand, TEXT_ANCHOR_FORMAT_VERSION,
+    decode_bulk_host_command, decode_bulk_host_step, decode_host_command,
+    decode_successor_id_map as decode_successor_id_map_core, decode_successor_reapply_plan,
+    decode_text_anchor, encode_created_identities, encode_placement_diagnostics_view,
+    encode_predecessor_link, encode_seal_link, encode_successor_id_map,
+    encode_successor_reapply_plan, encode_text_anchor_v1, PlacementDiagnosticView,
+    PlacementDiagnosticsView, TEXT_ANCHOR_FORMAT_VERSION,
 };
-use collab_runtime::DocumentRuntime;
+use collab_runtime::{
+    BudgetMetric, BudgetReport, BudgetUsage, BudgetWarningLevel, DocumentRuntime,
+};
 use collab_snapshot::Snapshot;
 use collab_types::{
     ActorId, AnchorAssociation, ArtifactKind, BatchDisposition, CanonicalValue, ChartProjection,
@@ -533,7 +537,7 @@ impl WasmPatch {
 }
 
 impl WasmPatch {
-    fn from_patch(patch: Patch) -> Self {
+    fn from_patch(patch: &Patch) -> Self {
         let kind_tag = u32::try_from(patch.kind()).unwrap_or(u32::MAX);
         let base = |kind: &str| Self {
             kind: kind.into(),
@@ -551,7 +555,7 @@ impl WasmPatch {
                     start: range.start,
                     len: range.len,
                 }),
-                text: Some(text),
+                text: Some(text.clone()),
                 ..base("TextInserted")
             },
             Patch::TextDeleted { text_id, range } => Self {
@@ -588,7 +592,7 @@ impl WasmPatch {
                 index,
             } => Self {
                 component_id_hex: Some(component_id.to_hex()),
-                placement: Some(WasmPatchPlacement::new(&parent, index)),
+                placement: Some(WasmPatchPlacement::new(parent, *index)),
                 ..base("ComponentInserted")
             },
             Patch::ComponentRemoved {
@@ -600,7 +604,7 @@ impl WasmPatch {
                 component_id_hex: Some(component_id.to_hex()),
                 old_placement: old_target
                     .as_ref()
-                    .zip(old_index)
+                    .zip(*old_index)
                     .map(|(target, index)| WasmPatchPlacement::new(target, index)),
                 new_state: Some(
                     match new_state {
@@ -619,8 +623,8 @@ impl WasmPatch {
                 new_index,
             } => Self {
                 component_id_hex: Some(component_id.to_hex()),
-                old_placement: Some(WasmPatchPlacement::new(&old_target, old_index)),
-                placement: Some(WasmPatchPlacement::new(&new_target, new_index)),
+                old_placement: Some(WasmPatchPlacement::new(old_target, *old_index)),
+                placement: Some(WasmPatchPlacement::new(new_target, *new_index)),
                 ..base("ComponentMoved")
             },
             Patch::ComponentChanged {
@@ -628,7 +632,7 @@ impl WasmPatch {
                 field_paths,
             } => Self {
                 component_id_hex: Some(component_id.to_hex()),
-                field_paths,
+                field_paths: field_paths.clone(),
                 ..base("ComponentChanged")
             },
             Patch::DerivedChanged { component_id } => Self {
@@ -643,9 +647,9 @@ impl WasmPatch {
                 ..base("RegistryChanged")
             },
             Patch::Unrecognized { raw, target, .. } => Self {
-                raw_hex: Some(collab_types::encode_hex(&raw)),
+                raw_hex: Some(collab_types::encode_hex(raw)),
                 target_id_hex: match target {
-                    PatchTarget::Identifier(id) => Some(collab_types::encode_hex(&id)),
+                    PatchTarget::Identifier(id) => Some(collab_types::encode_hex(id)),
                     PatchTarget::Document => None,
                 },
                 ..base("Unrecognized")
@@ -654,24 +658,24 @@ impl WasmPatch {
     }
 }
 
+/// Encodes canonical `patches` CBOR bytes and constructs structured [`WasmPatch`] views directly
+/// from the in-memory runtime slice without re-decoding CBOR post-commit.
 fn encode_and_decode_patches(patches: &[Patch]) -> Result<(Vec<u8>, Vec<WasmPatch>), CollabError> {
     let patches_bytes = Patch::encode_list_v1(patches)?;
-    let decoded = Patch::decode_list_v1(&patches_bytes)?;
-    let structured = decoded.into_iter().map(WasmPatch::from_patch).collect();
+    let structured = patches.iter().map(WasmPatch::from_patch).collect();
     Ok((patches_bytes, structured))
 }
 
 /// The canonical created-identities bytes and each identity as its kind and hex identifier.
 type CreatedList = (Vec<u8>, Vec<(u8, String)>);
 
-/// The created identities of a commit or step (ADR-0022 decision 2.1): the canonical
-/// `created-identities` bytes, and each identity as its kind (0 component, 1 owned text, 2
-/// comment, 3 root text) and lowercase hex identifier, decoded back from those bytes like the
-/// patches.
+/// Encodes canonical `created-identities` CBOR bytes (ADR-0022 decision 2.1) and maps each
+/// identity directly from the in-memory slice as its kind (0 component, 1 owned text, 2 comment,
+/// 3 root text) and lowercase hex identifier without re-decoding CBOR post-commit.
 fn encode_and_decode_created(created: &[CreatedIdentity]) -> Result<CreatedList, CollabError> {
     let bytes = encode_created_identities(created)?;
-    let structured = decode_created_identities(&bytes)?
-        .into_iter()
+    let structured = created
+        .iter()
         .map(|identity| match identity {
             CreatedIdentity::Component(id) => (0, id.to_hex()),
             CreatedIdentity::Text(id) => (1, id.to_hex()),
@@ -1428,17 +1432,28 @@ impl WasmRuntime {
         command: &WasmCommand,
     ) -> Result<WasmCommandResult, JsValue> {
         self.try_execute_command(tx_handle, command)
-            .map_err(js_error)
+            .map_err(|err| self.runtime_js_error(err))
     }
 
     #[wasm_bindgen(js_name = commitTransaction)]
     pub fn commit_transaction(&mut self, tx_handle: u64) -> Result<WasmCommitResult, JsValue> {
-        self.try_commit_transaction(tx_handle).map_err(js_error)
+        self.try_commit_transaction(tx_handle)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = commitTransactionDeferredHash)]
+    pub fn commit_transaction_deferred_hash(
+        &mut self,
+        tx_handle: u64,
+    ) -> Result<WasmDeferredCommitResult, JsValue> {
+        self.try_commit_transaction_deferred_hash(tx_handle)
+            .map_err(|err| self.runtime_js_error(err))
     }
 
     #[wasm_bindgen(js_name = abortTransaction)]
     pub fn abort_transaction(&mut self, tx_handle: u64) -> Result<(), JsValue> {
-        self.try_abort_transaction(tx_handle).map_err(js_error)
+        self.try_abort_transaction(tx_handle)
+            .map_err(|err| self.runtime_js_error(err))
     }
 
     pub fn transact(
@@ -1446,12 +1461,23 @@ impl WasmRuntime {
         undoable: bool,
         batch: &WasmCommandBatch,
     ) -> Result<WasmCommitResult, JsValue> {
-        self.try_transact(undoable, batch).map_err(js_error)
+        self.try_transact(undoable, batch)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = transactDeferredHash)]
+    pub fn transact_deferred_hash(
+        &mut self,
+        undoable: bool,
+        batch: &WasmCommandBatch,
+    ) -> Result<WasmDeferredCommitResult, JsValue> {
+        self.try_transact_deferred_hash(undoable, batch)
+            .map_err(|err| self.runtime_js_error(err))
     }
 
     /// Runs one host command as one atomic transaction (RM4.5 R4). `command` is canonical CBOR in
     /// the closed `host-command` grammar of schemas/wire-protocol.cddl: a step command (tags 1 to
-    /// 13 and 15 to 18), committed as a one-command change, or a batch (tag 14), committed as one change. The
+    /// 13 and 15 to 19), committed as a one-command change, or a batch (tag 14), committed as one change. The
     /// result lists the created identities (`createdBytes`, `createdCount`, `createdKindAt`,
     /// `createdIdHexAt`).
     #[wasm_bindgen(js_name = transactHostCommand)]
@@ -1461,10 +1487,22 @@ impl WasmRuntime {
         command: &[u8],
     ) -> Result<WasmCommitResult, JsValue> {
         self.try_transact_host_command(undoable, command)
-            .map_err(js_error)
+            .map_err(|err| self.runtime_js_error(err))
     }
 
-    /// Runs one host step command (tags 1 to 13 and 15 to 18) inside the open transaction `tx_handle`. The
+    /// Deferred-hash variant of `transactHostCommand` (ADR-0020 Amendment 1): commits the host
+    /// command without computing canonical `KernelStateHash`. Call `stateHashHex()` on demand.
+    #[wasm_bindgen(js_name = transactHostCommandDeferredHash)]
+    pub fn transact_host_command_deferred_hash(
+        &mut self,
+        undoable: bool,
+        command: &[u8],
+    ) -> Result<WasmDeferredCommitResult, JsValue> {
+        self.try_transact_host_command_deferred_hash(undoable, command)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    /// Runs one host step command (tags 1 to 13 and 15 to 19) inside the open transaction `tx_handle`. The
     /// result carries the provisional patches and the identities that the step created, which a
     /// later step of the same transaction names (ADR-0022 rule I4). A batch is refused.
     #[wasm_bindgen(js_name = executeHostCommand)]
@@ -1474,7 +1512,66 @@ impl WasmRuntime {
         command: &[u8],
     ) -> Result<WasmCommandResult, JsValue> {
         self.try_execute_host_command(tx_handle, command)
-            .map_err(js_error)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    /// Sets whether this local runtime session holds structural authoring privilege (`ADR-0027`),
+    /// gating host command `19` (`SetScopePolicy`) and `scope_policy.protected_definitions`.
+    #[wasm_bindgen(js_name = setAuthoringPrivileges)]
+    pub fn set_authoring_privileges(&mut self, structural: bool) {
+        self.runtime
+            .set_authoring_privileges(collab_types::AuthoringPrivileges { structural });
+    }
+
+    /// Returns whether this local runtime session currently holds structural authoring privilege
+    /// (`ADR-0027`).
+    #[wasm_bindgen(js_name = hasStructuralPrivilege)]
+    pub fn has_structural_privilege(&self) -> bool {
+        self.runtime.authoring_privileges().structural
+    }
+
+    /// Sets the default `ChangeMetadata.principal_id` stamped onto locally authored changes
+    /// (including transactions, chunked commits, undo, redo, and undo-to-mark) whenever the
+    /// transaction metadata does not specify one explicitly (`SPEC-013`, `ADR-0029` §5.2).
+    /// Passing `null`/`undefined` or an empty string clears the default principal.
+    #[wasm_bindgen(js_name = setPrincipalId)]
+    pub fn set_principal_id(&mut self, principal_id: Option<String>) {
+        self.runtime.set_principal_id(principal_id);
+    }
+
+    /// Returns the default `ChangeMetadata.principal_id` configured on this runtime session, if
+    /// any (`SPEC-013`, `ADR-0029` §5.2).
+    #[wasm_bindgen(js_name = principalId)]
+    pub fn principal_id(&self) -> Option<String> {
+        self.runtime.principal_id().map(str::to_owned)
+    }
+
+    /// Sets the default `ChangeMetadata.origin` stamped onto locally authored changes whenever
+    /// the transaction metadata does not specify one explicitly (`ADR-0031` G6 / Item 9).
+    /// Passing `null`/`undefined` or an empty string clears the default origin.
+    #[wasm_bindgen(js_name = setOrigin)]
+    pub fn set_origin(&mut self, origin: Option<String>) {
+        self.runtime.set_origin(origin);
+    }
+
+    /// Returns the default `ChangeMetadata.origin` configured on this runtime session, if any.
+    #[wasm_bindgen(js_name = origin)]
+    pub fn origin(&self) -> Option<String> {
+        self.runtime.origin().map(str::to_owned)
+    }
+
+    /// Sets the default `arcanine.acting_for` attribution stamped onto locally authored changes
+    /// (`ADR-0031` G6 / Item 9). Passing `null`/`undefined` or an empty string clears it.
+    #[wasm_bindgen(js_name = setActingFor)]
+    pub fn set_acting_for(&mut self, acting_for: Option<String>) {
+        self.runtime.set_acting_for(acting_for);
+    }
+
+    /// Returns the default `arcanine.acting_for` attribution configured on this runtime session, if
+    /// any.
+    #[wasm_bindgen(js_name = actingFor)]
+    pub fn acting_for(&self) -> Option<String> {
+        self.runtime.acting_for().map(str::to_owned)
     }
 
     /// The state profiles that this build executes: the sorted `state-profile-id-set` that the
@@ -1510,6 +1607,15 @@ impl WasmRuntime {
         self.try_undo_change(target_change_id_hex).map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name = undoChangeDeferredHash)]
+    pub fn undo_change_deferred_hash(
+        &mut self,
+        target_change_id_hex: &str,
+    ) -> Result<WasmDeferredCommitResult, JsValue> {
+        self.try_undo_change_deferred_hash(target_change_id_hex)
+            .map_err(js_error)
+    }
+
     /// Whether the session undo stack holds an entry (`arca_runtime_can_undo`, native-abi 1.2).
     #[wasm_bindgen(js_name = canUndo)]
     pub fn can_undo(&self) -> bool {
@@ -1533,14 +1639,28 @@ impl WasmRuntime {
     /// native-abi 1.2), or returns `undefined` when there is nothing to undo.
     #[wasm_bindgen(js_name = undo)]
     pub fn undo(&mut self) -> Result<Option<WasmCommitResult>, JsValue> {
-        self.try_undo().map_err(js_error)
+        self.try_undo().map_err(|err| self.runtime_js_error(err))
+    }
+
+    /// Deferred-hash variant of `undo` (ADR-0020 Amendment 1).
+    #[wasm_bindgen(js_name = undoDeferredHash)]
+    pub fn undo_deferred_hash(&mut self) -> Result<Option<WasmDeferredCommitResult>, JsValue> {
+        self.try_undo_deferred_hash()
+            .map_err(|err| self.runtime_js_error(err))
     }
 
     /// Redoes the newest session redo entry as one local change (`arca_runtime_redo`,
     /// native-abi 1.2), or returns `undefined` when there is nothing to redo.
     #[wasm_bindgen(js_name = redo)]
     pub fn redo(&mut self) -> Result<Option<WasmCommitResult>, JsValue> {
-        self.try_redo().map_err(js_error)
+        self.try_redo().map_err(|err| self.runtime_js_error(err))
+    }
+
+    /// Deferred-hash variant of `redo` (ADR-0020 Amendment 1).
+    #[wasm_bindgen(js_name = redoDeferredHash)]
+    pub fn redo_deferred_hash(&mut self) -> Result<Option<WasmDeferredCommitResult>, JsValue> {
+        self.try_redo_deferred_hash()
+            .map_err(|err| self.runtime_js_error(err))
     }
 
     #[wasm_bindgen(js_name = applyChange)]
@@ -1548,9 +1668,27 @@ impl WasmRuntime {
         self.try_apply_change(change_bytes).map_err(js_error)
     }
 
+    #[wasm_bindgen(js_name = applyChangeDeferredHash)]
+    pub fn apply_change_deferred_hash(
+        &mut self,
+        change_bytes: &[u8],
+    ) -> Result<WasmDeferredApplyResult, JsValue> {
+        self.try_apply_change_deferred_hash(change_bytes)
+            .map_err(js_error)
+    }
+
     #[wasm_bindgen(js_name = applyChanges)]
     pub fn apply_changes(&mut self, changes_cbor: &[u8]) -> Result<WasmApplyResult, JsValue> {
         self.try_apply_changes(changes_cbor).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = applyChangesDeferredHash)]
+    pub fn apply_changes_deferred_hash(
+        &mut self,
+        changes_cbor: &[u8],
+    ) -> Result<WasmDeferredApplyResult, JsValue> {
+        self.try_apply_changes_deferred_hash(changes_cbor)
+            .map_err(js_error)
     }
 
     #[wasm_bindgen(js_name = projectionCursor)]
@@ -1577,7 +1715,24 @@ impl WasmRuntime {
             undoable,
             command_cbor,
         )
-        .map_err(js_error)
+        .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = transactProjectedHostCommandDeferredHash)]
+    pub fn transact_projected_host_command_deferred_hash(
+        &mut self,
+        expected_instance_id_hex: &str,
+        expected_revision: u64,
+        undoable: bool,
+        command_cbor: &[u8],
+    ) -> Result<WasmProjectedDeferredCommitResult, JsValue> {
+        self.try_transact_projected_host_command_deferred_hash(
+            expected_instance_id_hex,
+            expected_revision,
+            undoable,
+            command_cbor,
+        )
+        .map_err(|err| self.runtime_js_error(err))
     }
 
     #[wasm_bindgen(js_name = applyChangesProjected)]
@@ -1586,6 +1741,15 @@ impl WasmRuntime {
         changes_cbor: &[u8],
     ) -> Result<WasmProjectedApplyResult, JsValue> {
         self.try_apply_changes_projected(changes_cbor)
+            .map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = applyChangesProjectedDeferredHash)]
+    pub fn apply_changes_projected_deferred_hash(
+        &mut self,
+        changes_cbor: &[u8],
+    ) -> Result<WasmProjectedDeferredApplyResult, JsValue> {
+        self.try_apply_changes_projected_deferred_hash(changes_cbor)
             .map_err(js_error)
     }
 
@@ -1747,7 +1911,154 @@ impl WasmRuntime {
         undo_group: Option<String>,
     ) -> Result<WasmReapplyPlanResult, JsValue> {
         self.try_apply_reapply_plan(plan_bytes, undoable, undo_group)
-            .map_err(js_error)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    // ---- Wave 3 (ADR-0029) additive bindings ----
+
+    #[wasm_bindgen(js_name = budgetUsage)]
+    pub fn budget_usage(&self) -> WasmBudgetUsage {
+        WasmBudgetUsage::from_core(self.runtime.budget_usage())
+    }
+
+    #[wasm_bindgen(js_name = budgetReport)]
+    pub fn budget_report(&self) -> WasmBudgetReport {
+        WasmBudgetReport::from_core(self.runtime.budget_report())
+    }
+
+    #[wasm_bindgen(js_name = checkedBudgetReport)]
+    pub fn checked_budget_report(&mut self) -> Result<WasmBudgetReport, JsValue> {
+        self.try_checked_budget_report()
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = exactBudgetReport)]
+    pub fn exact_budget_report(&mut self) -> Result<WasmBudgetReport, JsValue> {
+        self.try_exact_budget_report()
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = budgetReportCbor)]
+    pub fn budget_report_cbor(&self) -> Vec<u8> {
+        self.runtime.budget_report_cbor()
+    }
+
+    #[wasm_bindgen(js_name = undoDepth)]
+    pub fn undo_depth(&self) -> usize {
+        self.runtime.undo_depth()
+    }
+
+    #[wasm_bindgen(js_name = redoDepth)]
+    pub fn redo_depth(&self) -> usize {
+        self.runtime.redo_depth()
+    }
+
+    #[wasm_bindgen(js_name = undoMark)]
+    pub fn undo_mark(&mut self) -> u64 {
+        self.runtime.undo_mark()
+    }
+
+    #[wasm_bindgen(js_name = undoToMark)]
+    pub fn undo_to_mark(&mut self, mark_id: u64) -> Result<WasmUndoToMarkResult, JsValue> {
+        self.try_undo_to_mark(mark_id)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = undoToMarkDeferredHash)]
+    pub fn undo_to_mark_deferred_hash(
+        &mut self,
+        mark_id: u64,
+    ) -> Result<WasmDeferredUndoToMarkResult, JsValue> {
+        self.try_undo_to_mark_deferred_hash(mark_id)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = commitTransactionChunked)]
+    pub fn commit_transaction_chunked(
+        &mut self,
+        tx_handle: u64,
+    ) -> Result<WasmChunkedCommitResult, JsValue> {
+        self.try_commit_transaction_chunked(tx_handle)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = commitTransactionChunkedDeferredHash)]
+    pub fn commit_transaction_chunked_deferred_hash(
+        &mut self,
+        tx_handle: u64,
+    ) -> Result<WasmDeferredChunkedCommitResult, JsValue> {
+        self.try_commit_transaction_chunked_deferred_hash(tx_handle)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = transactHostCommandChunked)]
+    pub fn transact_host_command_chunked(
+        &mut self,
+        undoable: bool,
+        command: &[u8],
+    ) -> Result<WasmChunkedCommitResult, JsValue> {
+        self.try_transact_host_command_chunked(undoable, command)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = transactHostCommandChunkedDeferredHash)]
+    pub fn transact_host_command_chunked_deferred_hash(
+        &mut self,
+        undoable: bool,
+        command: &[u8],
+    ) -> Result<WasmDeferredChunkedCommitResult, JsValue> {
+        self.try_transact_host_command_chunked_deferred_hash(undoable, command)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = tombstoneSubtree)]
+    pub fn tombstone_subtree(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmCommitResult, JsValue> {
+        self.try_tombstone_subtree(component_id_hex, undoable)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = tombstoneSubtreeDeferredHash)]
+    pub fn tombstone_subtree_deferred_hash(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmDeferredCommitResult, JsValue> {
+        self.try_tombstone_subtree_deferred_hash(component_id_hex, undoable)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = tombstoneSubtreeChunked)]
+    pub fn tombstone_subtree_chunked(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmChunkedCommitResult, JsValue> {
+        self.try_tombstone_subtree_chunked(component_id_hex, undoable)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = tombstoneSubtreeChunkedDeferredHash)]
+    pub fn tombstone_subtree_chunked_deferred_hash(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmDeferredChunkedCommitResult, JsValue> {
+        self.try_tombstone_subtree_chunked_deferred_hash(component_id_hex, undoable)
+            .map_err(|err| self.runtime_js_error(err))
+    }
+
+    #[wasm_bindgen(js_name = placementDiagnostics)]
+    pub fn placement_diagnostics(&self) -> Result<WasmPlacementDiagnostics, JsValue> {
+        self.try_placement_diagnostics().map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = lastErrorMessage)]
+    pub fn last_error_message(&self) -> Option<String> {
+        self.runtime.last_error_message().map(str::to_owned)
     }
 }
 
@@ -1780,6 +2091,7 @@ impl WasmRuntime {
         &mut self,
         command: Command,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let result = self
             .runtime
             .transact(TransactionMetadata::default(), &[command])?;
@@ -1792,6 +2104,7 @@ impl WasmRuntime {
         scalar_index: usize,
         text: &str,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd = WasmCommand::try_insert_text(text_id_hex, scalar_index, text)?;
         self.try_execute_single(cmd.command)
     }
@@ -1802,6 +2115,7 @@ impl WasmRuntime {
         start_scalar: usize,
         end_scalar: usize,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd = WasmCommand::try_delete_text(text_id_hex, start_scalar, end_scalar)?;
         self.try_execute_single(cmd.command)
     }
@@ -1815,6 +2129,7 @@ impl WasmRuntime {
         value: bool,
         boundary_mode: &str,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd = WasmCommand::try_set_mark_bool(
             text_id_hex,
             start_scalar,
@@ -1835,6 +2150,7 @@ impl WasmRuntime {
         value: i64,
         boundary_mode: &str,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd = WasmCommand::try_set_mark_int(
             text_id_hex,
             start_scalar,
@@ -1855,6 +2171,7 @@ impl WasmRuntime {
         value: &str,
         boundary_mode: &str,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd = WasmCommand::try_set_mark_text(
             text_id_hex,
             start_scalar,
@@ -1875,6 +2192,7 @@ impl WasmRuntime {
         value_cbor: &[u8],
         boundary_mode: &str,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd = WasmCommand::try_set_mark(
             text_id_hex,
             start_scalar,
@@ -1894,6 +2212,7 @@ impl WasmRuntime {
         key: &str,
         boundary_mode: &str,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd =
             WasmCommand::try_clear_mark(text_id_hex, start_scalar, end_scalar, key, boundary_mode)?;
         self.try_execute_single(cmd.command)
@@ -1908,6 +2227,7 @@ impl WasmRuntime {
         created_by: &str,
         quoted_context: Option<String>,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let cmd = WasmCommand::try_create_text_comment(
             text_id_hex,
             start_scalar,
@@ -1920,6 +2240,7 @@ impl WasmRuntime {
     }
 
     pub fn try_begin_transaction(&mut self, undoable: bool) -> Result<u64, CollabError> {
+        self.runtime.clear_last_error();
         let metadata = TransactionMetadata {
             undoable,
             ..TransactionMetadata::default()
@@ -1932,6 +2253,7 @@ impl WasmRuntime {
         tx_handle: u64,
         command: &WasmCommand,
     ) -> Result<WasmCommandResult, CollabError> {
+        self.runtime.clear_last_error();
         let result = self
             .runtime
             .execute(TransactionHandle(tx_handle), command.command.clone())?;
@@ -1942,11 +2264,24 @@ impl WasmRuntime {
         &mut self,
         tx_handle: u64,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let result = self.runtime.commit(TransactionHandle(tx_handle))?;
         WasmCommitResult::from_runtime(result)
     }
 
+    pub fn try_commit_transaction_deferred_hash(
+        &mut self,
+        tx_handle: u64,
+    ) -> Result<WasmDeferredCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let result = self
+            .runtime
+            .commit_deferred_hash(TransactionHandle(tx_handle))?;
+        WasmDeferredCommitResult::from_runtime(result)
+    }
+
     pub fn try_abort_transaction(&mut self, tx_handle: u64) -> Result<(), CollabError> {
+        self.runtime.clear_last_error();
         self.runtime.abort(TransactionHandle(tx_handle))
     }
 
@@ -1955,12 +2290,29 @@ impl WasmRuntime {
         undoable: bool,
         batch: &WasmCommandBatch,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let metadata = TransactionMetadata {
             undoable,
             ..TransactionMetadata::default()
         };
         let result = self.runtime.transact(metadata, &batch.commands)?;
         WasmCommitResult::from_runtime(result)
+    }
+
+    pub fn try_transact_deferred_hash(
+        &mut self,
+        undoable: bool,
+        batch: &WasmCommandBatch,
+    ) -> Result<WasmDeferredCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let metadata = TransactionMetadata {
+            undoable,
+            ..TransactionMetadata::default()
+        };
+        let result = self
+            .runtime
+            .transact_deferred_hash(metadata, &batch.commands)?;
+        WasmDeferredCommitResult::from_runtime(result)
     }
 
     pub fn try_registry_keys(&self) -> Result<Vec<u8>, CollabError> {
@@ -1971,21 +2323,66 @@ impl WasmRuntime {
         self.runtime.read(query)
     }
 
+    pub fn wasm_error_from_runtime(&self, error: CollabError) -> WasmError {
+        let should_enrich = matches!(
+            error,
+            CollabError::ComponentKernel(_)
+                | CollabError::InvalidRange
+                | CollabError::InvalidAnchor
+                | CollabError::UnknownAtom
+                | CollabError::UnknownChange
+        );
+        let mut wasm_err = wasm_error_from_collab(error);
+        if should_enrich {
+            if let Some(detail) = self.runtime.last_error_message().filter(|s| !s.is_empty()) {
+                wasm_err.message = detail.to_owned();
+            }
+            let primary = self.runtime.last_error_primary_value();
+            if wasm_err.primary_value == 0 && primary != 0 {
+                wasm_err.primary_value = u64::from(primary);
+            }
+        }
+        wasm_err
+    }
+
+    fn runtime_js_error(&self, error: CollabError) -> JsValue {
+        self.wasm_error_from_runtime(error).into()
+    }
+
     pub fn try_transact_host_command(
         &mut self,
         undoable: bool,
         command: &[u8],
     ) -> Result<WasmCommitResult, CollabError> {
-        let commands = match decode_host_command(command)? {
-            HostCommand::Step(command) => vec![command],
-            HostCommand::Transaction(commands) => commands,
-        };
+        self.runtime.clear_last_error();
+        let (preconditions, commands) = decode_host_command(command)?.into_parts();
         let metadata = TransactionMetadata {
             undoable,
             ..TransactionMetadata::default()
         };
-        let result = self.runtime.transact(metadata, &commands)?;
+        let result =
+            self.runtime
+                .transact_with_preconditions(metadata, &preconditions, &commands)?;
         WasmCommitResult::from_runtime(result)
+    }
+
+    pub fn try_transact_host_command_deferred_hash(
+        &mut self,
+        undoable: bool,
+        command: &[u8],
+    ) -> Result<WasmDeferredCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let (preconditions, commands) = decode_host_command(command)?.into_parts();
+        let metadata = TransactionMetadata {
+            undoable,
+            ..TransactionMetadata::default()
+        };
+        let result = self.runtime.transact_with_preconditions_deferred_hash(
+            metadata,
+            &preconditions,
+            &commands,
+        )?;
+        WasmDeferredCommitResult::from_runtime(result)
     }
 
     pub fn try_execute_host_command(
@@ -1993,7 +2390,8 @@ impl WasmRuntime {
         tx_handle: u64,
         command: &[u8],
     ) -> Result<WasmCommandResult, CollabError> {
-        let command = decode_host_step(command)?;
+        self.runtime.clear_last_error();
+        let command = decode_bulk_host_step(command)?;
         let result = self
             .runtime
             .execute(TransactionHandle(tx_handle), command)?;
@@ -2004,6 +2402,7 @@ impl WasmRuntime {
         &mut self,
         target_change_id_hex: &str,
     ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let target_change_id = parse_change_id(target_change_id_hex)?;
         let result = self
             .runtime
@@ -2011,17 +2410,51 @@ impl WasmRuntime {
         WasmCommitResult::from_runtime(result)
     }
 
+    pub fn try_undo_change_deferred_hash(
+        &mut self,
+        target_change_id_hex: &str,
+    ) -> Result<WasmDeferredCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let target_change_id = parse_change_id(target_change_id_hex)?;
+        let result = self
+            .runtime
+            .undo_change_deferred_hash(target_change_id, TransactionMetadata::default())?;
+        WasmDeferredCommitResult::from_runtime(result)
+    }
+
     pub fn try_undo(&mut self) -> Result<Option<WasmCommitResult>, CollabError> {
+        self.runtime.clear_last_error();
         self.runtime
             .undo()?
             .map(WasmCommitResult::from_runtime)
             .transpose()
     }
 
+    pub fn try_undo_deferred_hash(
+        &mut self,
+    ) -> Result<Option<WasmDeferredCommitResult>, CollabError> {
+        self.runtime.clear_last_error();
+        self.runtime
+            .undo_deferred_hash()?
+            .map(WasmDeferredCommitResult::from_runtime)
+            .transpose()
+    }
+
     pub fn try_redo(&mut self) -> Result<Option<WasmCommitResult>, CollabError> {
+        self.runtime.clear_last_error();
         self.runtime
             .redo()?
             .map(WasmCommitResult::from_runtime)
+            .transpose()
+    }
+
+    pub fn try_redo_deferred_hash(
+        &mut self,
+    ) -> Result<Option<WasmDeferredCommitResult>, CollabError> {
+        self.runtime.clear_last_error();
+        self.runtime
+            .redo_deferred_hash()?
+            .map(WasmDeferredCommitResult::from_runtime)
             .transpose()
     }
 
@@ -2029,17 +2462,38 @@ impl WasmRuntime {
         &mut self,
         change_bytes: &[u8],
     ) -> Result<WasmApplyResult, CollabError> {
+        self.runtime.clear_last_error();
         let result = self.runtime.apply_change(change_bytes)?;
         WasmApplyResult::from_runtime(result)
+    }
+
+    pub fn try_apply_change_deferred_hash(
+        &mut self,
+        change_bytes: &[u8],
+    ) -> Result<WasmDeferredApplyResult, CollabError> {
+        self.runtime.clear_last_error();
+        let result = self.runtime.apply_change_deferred_hash(change_bytes)?;
+        WasmDeferredApplyResult::from_runtime(result)
     }
 
     pub fn try_apply_changes(
         &mut self,
         changes_cbor: &[u8],
     ) -> Result<WasmApplyResult, CollabError> {
+        self.runtime.clear_last_error();
         let slices = decode_canonical_bstr_slices(changes_cbor)?;
         let result = self.runtime.apply_changes(slices)?;
         WasmApplyResult::from_runtime(result)
+    }
+
+    pub fn try_apply_changes_deferred_hash(
+        &mut self,
+        changes_cbor: &[u8],
+    ) -> Result<WasmDeferredApplyResult, CollabError> {
+        self.runtime.clear_last_error();
+        let slices = decode_canonical_bstr_slices(changes_cbor)?;
+        let result = self.runtime.apply_changes_deferred_hash(slices)?;
+        WasmDeferredApplyResult::from_runtime(result)
     }
 
     pub fn try_projection_snapshot(&self) -> Result<WasmProjectionSnapshot, CollabError> {
@@ -2058,6 +2512,7 @@ impl WasmRuntime {
         undoable: bool,
         command_cbor: &[u8],
     ) -> Result<WasmProjectedCommitResult, CollabError> {
+        self.runtime.clear_last_error();
         let raw_id = parse_component_id(expected_instance_id_hex)?;
         let expected_instance = ProjectionInstance::from_bytes(*raw_id.as_bytes())
             .map_err(|_| CollabError::ProjectionInstanceMismatch)?;
@@ -2071,17 +2526,16 @@ impl WasmRuntime {
                 actual: current_cursor.revision().0,
             });
         }
-        let commands = match decode_host_command(command_cbor)? {
-            HostCommand::Step(command) => vec![command],
-            HostCommand::Transaction(commands) => commands,
-        };
+        let (preconditions, commands) = decode_host_command(command_cbor)?.into_parts();
         let base_revision = current_cursor.revision();
         let previous_quarantined = self.runtime.graph().quarantined().clone();
         let metadata = TransactionMetadata {
             undoable,
             ..TransactionMetadata::default()
         };
-        let commit = self.runtime.transact(metadata, &commands)?;
+        let commit =
+            self.runtime
+                .transact_with_preconditions(metadata, &preconditions, &commands)?;
         let mut diagnostics = Vec::new();
         let pending_count =
             self.runtime.graph().pending().len() + self.runtime.queued_remote_change_count();
@@ -2124,6 +2578,7 @@ impl WasmRuntime {
         &mut self,
         changes_cbor: &[u8],
     ) -> Result<WasmProjectedApplyResult, CollabError> {
+        self.runtime.clear_last_error();
         let slices = decode_canonical_bstr_slices(changes_cbor)?;
         let projected = self.runtime.apply_changes_projected(slices)?;
         let state_hash = self.runtime.state_hash()?;
@@ -2137,6 +2592,129 @@ impl WasmRuntime {
             patches,
         };
         Ok(WasmProjectedApplyResult {
+            apply,
+            patch_batch_bytes,
+        })
+    }
+
+    pub fn try_transact_projected_host_command_deferred_hash(
+        &mut self,
+        expected_instance_id_hex: &str,
+        expected_revision: u64,
+        undoable: bool,
+        command_cbor: &[u8],
+    ) -> Result<WasmProjectedDeferredCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let raw_id = parse_component_id(expected_instance_id_hex)?;
+        let expected_instance = ProjectionInstance::from_bytes(*raw_id.as_bytes())
+            .map_err(|_| CollabError::ProjectionInstanceMismatch)?;
+        let current_cursor = self.runtime.projection_cursor();
+        if &expected_instance != current_cursor.instance() {
+            return Err(CollabError::ProjectionInstanceMismatch);
+        }
+        if expected_revision != current_cursor.revision().0 {
+            return Err(CollabError::StaleProjectionRevision {
+                expected: expected_revision,
+                actual: current_cursor.revision().0,
+            });
+        }
+        let (preconditions, commands) = decode_host_command(command_cbor)?.into_parts();
+        let metadata = TransactionMetadata {
+            undoable,
+            ..TransactionMetadata::default()
+        };
+        if preconditions.is_empty() {
+            let expected_cursor =
+                ProjectionCursor::new(expected_instance, ProjectionRevision(expected_revision));
+            let projected_commands: Vec<collab_runtime::ProjectionCommand> = commands
+                .into_iter()
+                .map(|command| collab_runtime::ProjectionCommand::AtRevision {
+                    cursor: expected_cursor.clone(),
+                    command,
+                })
+                .collect();
+            let projected = self
+                .runtime
+                .transact_projected(metadata, &projected_commands)?;
+            let created =
+                created_identities_from_outbound(&self.runtime, &projected.outbound_change)?;
+            let patch_batch_bytes = projected.batch.encode_cbor_v1()?;
+            let (patches_bytes, patches) = encode_and_decode_patches(&projected.batch.patches)?;
+            let (created_bytes, created_entries) = encode_and_decode_created(&created)?;
+            let commit = WasmDeferredCommitResult {
+                change_id_hex: projected.change_id.to_hex(),
+                outbound_change: projected.outbound_change,
+                patches_bytes,
+                patches,
+                created_bytes,
+                created: created_entries,
+            };
+            return Ok(WasmProjectedDeferredCommitResult {
+                commit,
+                patch_batch_bytes,
+            });
+        }
+        let base_revision = current_cursor.revision();
+        let previous_quarantined = self.runtime.graph().quarantined().clone();
+        let deferred = self.runtime.transact_with_preconditions_deferred_hash(
+            metadata,
+            &preconditions,
+            &commands,
+        )?;
+        let mut diagnostics = Vec::new();
+        let pending_count =
+            self.runtime.graph().pending().len() + self.runtime.queued_remote_change_count();
+        if pending_count != 0 {
+            diagnostics.push(ProjectionDiagnostic::PendingDependencies {
+                count: pending_count,
+            });
+        }
+        let newly_quarantined: Vec<_> = self
+            .runtime
+            .graph()
+            .quarantined()
+            .difference(&previous_quarantined)
+            .copied()
+            .collect();
+        if !newly_quarantined.is_empty() {
+            diagnostics.push(ProjectionDiagnostic::Quarantined {
+                changes: newly_quarantined,
+            });
+        }
+        let after_cursor = self.runtime.projection_cursor();
+        let batch = PatchBatchV1 {
+            batch_version: PROJECTION_PATCH_BATCH_VERSION,
+            patch_format_version: PATCH_FORMAT_VERSION_V1,
+            instance: after_cursor.instance().clone(),
+            base_revision,
+            revision: after_cursor.revision(),
+            patches: deferred.patches.clone(),
+            diagnostics,
+        };
+        let patch_batch_bytes = batch.encode_cbor_v1()?;
+        let commit = WasmDeferredCommitResult::from_runtime(deferred)?;
+        Ok(WasmProjectedDeferredCommitResult {
+            commit,
+            patch_batch_bytes,
+        })
+    }
+
+    pub fn try_apply_changes_projected_deferred_hash(
+        &mut self,
+        changes_cbor: &[u8],
+    ) -> Result<WasmProjectedDeferredApplyResult, CollabError> {
+        self.runtime.clear_last_error();
+        let slices = decode_canonical_bstr_slices(changes_cbor)?;
+        let projected = self.runtime.apply_changes_projected(slices)?;
+        let patch_batch_bytes = projected.batch.encode_cbor_v1()?;
+        let (patches_bytes, patches) = encode_and_decode_patches(&projected.batch.patches)?;
+        let apply = WasmDeferredApplyResult {
+            accepted_changes: projected.accepted_changes,
+            pending_changes: projected.pending_changes,
+            patches_bytes,
+            patches,
+        };
+        Ok(WasmProjectedDeferredApplyResult {
             apply,
             patch_batch_bytes,
         })
@@ -2222,6 +2800,7 @@ impl WasmRuntime {
         successor_document_id_hex: &str,
         successor_scope_id_hex: &str,
     ) -> Result<Vec<u8>, CollabError> {
+        self.runtime.clear_last_error();
         let succ_doc = parse_document_id(successor_document_id_hex)?;
         let succ_scope = parse_scope_id(successor_scope_id_hex)?;
         let seal = self.runtime.seal(succ_doc, succ_scope)?;
@@ -2258,6 +2837,7 @@ impl WasmRuntime {
             .runtime
             .seed_successor(succ_doc, succ_scope, local_actor)?;
         let predecessor_bytes = encode_predecessor_link(&seeded.predecessor)?;
+        let successor_id_map_cbor = encode_successor_id_map(&seeded.id_map)?;
         let seed_changes = seeded
             .seed_changes
             .into_iter()
@@ -2270,6 +2850,7 @@ impl WasmRuntime {
             seed_actor_id_hex: seeded.seed_actor_id.to_hex(),
             seed_changes,
             predecessor_bytes,
+            successor_id_map: WasmSuccessorIdMap::from_core(seeded.id_map, successor_id_map_cbor),
         })
     }
 
@@ -2315,6 +2896,7 @@ impl WasmRuntime {
         undoable: bool,
         undo_group: Option<String>,
     ) -> Result<WasmReapplyPlanResult, CollabError> {
+        self.runtime.clear_last_error();
         let plan = decode_successor_reapply_plan(plan_bytes)?;
         let metadata = TransactionMetadata {
             undoable,
@@ -2332,6 +2914,174 @@ impl WasmRuntime {
             state_hash_hex,
         })
     }
+
+    pub fn try_checked_budget_report(&mut self) -> Result<WasmBudgetReport, CollabError> {
+        self.runtime.clear_last_error();
+        let report = self.runtime.checked_budget_report()?;
+        Ok(WasmBudgetReport::from_core(report))
+    }
+
+    pub fn try_exact_budget_report(&mut self) -> Result<WasmBudgetReport, CollabError> {
+        self.runtime.clear_last_error();
+        let report = self.runtime.exact_budget_report()?;
+        Ok(WasmBudgetReport::from_core(report))
+    }
+
+    pub fn try_undo_to_mark(&mut self, mark_id: u64) -> Result<WasmUndoToMarkResult, CollabError> {
+        self.runtime.clear_last_error();
+        let result = self.runtime.undo_to_mark(mark_id)?;
+        WasmUndoToMarkResult::from_runtime(result)
+    }
+
+    pub fn try_undo_to_mark_deferred_hash(
+        &mut self,
+        mark_id: u64,
+    ) -> Result<WasmDeferredUndoToMarkResult, CollabError> {
+        self.runtime.clear_last_error();
+        let result = self.runtime.undo_to_mark_deferred_hash(mark_id)?;
+        WasmDeferredUndoToMarkResult::from_runtime(result)
+    }
+
+    pub fn try_commit_transaction_chunked(
+        &mut self,
+        tx_handle: u64,
+    ) -> Result<WasmChunkedCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let result = self
+            .runtime
+            .commit_transaction_chunked(TransactionHandle(tx_handle))?;
+        WasmChunkedCommitResult::from_runtime(result)
+    }
+
+    pub fn try_commit_transaction_chunked_deferred_hash(
+        &mut self,
+        tx_handle: u64,
+    ) -> Result<WasmDeferredChunkedCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let result = self
+            .runtime
+            .commit_transaction_chunked_deferred_hash(TransactionHandle(tx_handle))?;
+        WasmDeferredChunkedCommitResult::from_runtime(result)
+    }
+
+    pub fn try_transact_host_command_chunked(
+        &mut self,
+        undoable: bool,
+        command: &[u8],
+    ) -> Result<WasmChunkedCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let deferred = self.try_transact_host_command_chunked_deferred_hash(undoable, command)?;
+        let state_hash_hex = self.runtime.state_hash()?.to_hex();
+        Ok(WasmChunkedCommitResult {
+            group_id_hex: deferred.group_id_hex,
+            change_ids: deferred.change_ids,
+            outbound_changes: deferred.outbound_changes,
+            state_hash_hex,
+            patches_bytes: deferred.patches_bytes,
+            patches: deferred.patches,
+            created_bytes: deferred.created_bytes,
+            created: deferred.created,
+        })
+    }
+
+    pub fn try_transact_host_command_chunked_deferred_hash(
+        &mut self,
+        undoable: bool,
+        command: &[u8],
+    ) -> Result<WasmDeferredChunkedCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let (preconditions, commands) = decode_bulk_host_command(command)?.into_parts();
+        let metadata = TransactionMetadata {
+            undoable,
+            ..TransactionMetadata::default()
+        };
+        let result = self
+            .runtime
+            .transact_chunked_with_preconditions_gated_deferred_hash(
+                metadata,
+                &preconditions,
+                &commands,
+                collab_runtime::BudgetLimit::LocalReserve,
+                false,
+                |_| Ok::<(), std::convert::Infallible>(()),
+            )
+            .map_err(|err| match err {
+                collab_runtime::StagedCommitError::Runtime(error) => error,
+                collab_runtime::StagedCommitError::ConflictingDefinitions => {
+                    unreachable!("refuse_conflicting_definitions is false")
+                }
+                collab_runtime::StagedCommitError::Persist(never) => match never {},
+            })?;
+        WasmDeferredChunkedCommitResult::from_runtime(result)
+    }
+
+    pub fn try_tombstone_subtree(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let component_id = parse_component_id(component_id_hex)?;
+        let result = self.runtime.tombstone_subtree(component_id, undoable)?;
+        WasmCommitResult::from_runtime(result)
+    }
+
+    pub fn try_tombstone_subtree_deferred_hash(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmDeferredCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let component_id = parse_component_id(component_id_hex)?;
+        let result = self
+            .runtime
+            .tombstone_subtree_deferred_hash(component_id, undoable)?;
+        WasmDeferredCommitResult::from_runtime(result)
+    }
+
+    pub fn try_tombstone_subtree_chunked(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmChunkedCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let component_id = parse_component_id(component_id_hex)?;
+        let metadata = TransactionMetadata {
+            undoable,
+            ..TransactionMetadata::default()
+        };
+        let result = self
+            .runtime
+            .tombstone_subtree_chunked(metadata, component_id)?;
+        WasmChunkedCommitResult::from_runtime(result)
+    }
+
+    pub fn try_tombstone_subtree_chunked_deferred_hash(
+        &mut self,
+        component_id_hex: &str,
+        undoable: bool,
+    ) -> Result<WasmDeferredChunkedCommitResult, CollabError> {
+        self.runtime.clear_last_error();
+        let component_id = parse_component_id(component_id_hex)?;
+        let metadata = TransactionMetadata {
+            undoable,
+            ..TransactionMetadata::default()
+        };
+        let result = self
+            .runtime
+            .tombstone_subtree_chunked_deferred_hash(metadata, component_id)?;
+        WasmDeferredChunkedCommitResult::from_runtime(result)
+    }
+
+    pub fn try_placement_diagnostics(&self) -> Result<WasmPlacementDiagnostics, CollabError> {
+        let raw = self.runtime.placement_diagnostics();
+        let cbor_bytes = encode_placement_diagnostics_view(&PlacementDiagnosticsView(raw.clone()))?;
+        let items = raw
+            .into_iter()
+            .map(WasmPlacementDiagnostic::from_core)
+            .collect();
+        Ok(WasmPlacementDiagnostics { items, cbor_bytes })
+    }
 }
 
 #[wasm_bindgen(js_name = SeededSuccessor)]
@@ -2340,6 +3090,7 @@ pub struct WasmSeededSuccessor {
     seed_actor_id_hex: String,
     seed_changes: Vec<Vec<u8>>,
     predecessor_bytes: Vec<u8>,
+    successor_id_map: WasmSuccessorIdMap,
 }
 
 #[wasm_bindgen(js_class = SeededSuccessor)]
@@ -2367,6 +3118,848 @@ impl WasmSeededSuccessor {
     pub fn predecessor_bytes(&self) -> Vec<u8> {
         self.predecessor_bytes.clone()
     }
+
+    #[wasm_bindgen(js_name = successorIdMapCbor)]
+    pub fn successor_id_map_cbor(&self) -> Vec<u8> {
+        self.successor_id_map.cbor_bytes()
+    }
+
+    #[wasm_bindgen(js_name = successorIdMap)]
+    pub fn successor_id_map(&self) -> WasmSuccessorIdMap {
+        self.successor_id_map.clone()
+    }
+}
+
+#[wasm_bindgen(js_name = BudgetUsage)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmBudgetUsage {
+    live_components: usize,
+    tombstoned_components: usize,
+    definitions: usize,
+    values_upper: u64,
+    bytes_upper: u64,
+}
+
+impl WasmBudgetUsage {
+    fn from_core(usage: BudgetUsage) -> Self {
+        Self {
+            live_components: usage.live_components,
+            tombstoned_components: usage.tombstoned_components,
+            definitions: usage.definitions,
+            values_upper: usage.values_upper,
+            bytes_upper: usage.bytes_upper,
+        }
+    }
+}
+
+#[wasm_bindgen(js_class = BudgetUsage)]
+impl WasmBudgetUsage {
+    #[wasm_bindgen(getter, js_name = liveComponents)]
+    pub fn live_components(&self) -> usize {
+        self.live_components
+    }
+
+    #[wasm_bindgen(getter, js_name = tombstonedComponents)]
+    pub fn tombstoned_components(&self) -> usize {
+        self.tombstoned_components
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn definitions(&self) -> usize {
+        self.definitions
+    }
+
+    #[wasm_bindgen(getter, js_name = valuesUpper)]
+    pub fn values_upper(&self) -> u64 {
+        self.values_upper
+    }
+
+    #[wasm_bindgen(getter, js_name = bytesUpper)]
+    pub fn bytes_upper(&self) -> u64 {
+        self.bytes_upper
+    }
+}
+
+#[wasm_bindgen(js_name = BudgetMetric)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmBudgetMetric {
+    kind: String,
+    used: u64,
+    limit: u64,
+    exact: bool,
+    basis_points: u16,
+    warning: Option<String>,
+    tier: u8,
+}
+
+impl WasmBudgetMetric {
+    fn from_core(metric: BudgetMetric) -> Self {
+        let tier = if metric.used >= metric.limit {
+            3
+        } else {
+            match metric.warning {
+                Some(BudgetWarningLevel::Critical90) => 2,
+                Some(BudgetWarningLevel::Approaching80) => 1,
+                None => 0,
+            }
+        };
+        let warning = metric.warning.map(|level| match level {
+            BudgetWarningLevel::Approaching80 => "Approaching80".to_owned(),
+            BudgetWarningLevel::Critical90 => "Critical90".to_owned(),
+        });
+        Self {
+            kind: metric.kind.registry_name().to_owned(),
+            used: metric.used,
+            limit: metric.limit,
+            exact: metric.exact,
+            basis_points: metric.basis_points,
+            warning,
+            tier,
+        }
+    }
+}
+
+#[wasm_bindgen(js_class = BudgetMetric)]
+impl WasmBudgetMetric {
+    #[wasm_bindgen(getter)]
+    pub fn kind(&self) -> String {
+        self.kind.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn used(&self) -> u64 {
+        self.used
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn exact(&self) -> bool {
+        self.exact
+    }
+
+    #[wasm_bindgen(getter, js_name = basisPoints)]
+    pub fn basis_points(&self) -> u16 {
+        self.basis_points
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn warning(&self) -> Option<String> {
+        self.warning.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn tier(&self) -> u8 {
+        self.tier
+    }
+}
+
+#[wasm_bindgen(js_name = BudgetReport)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmBudgetReport {
+    metrics: Vec<WasmBudgetMetric>,
+    warnings: Vec<WasmBudgetMetric>,
+}
+
+impl WasmBudgetReport {
+    fn from_core(report: BudgetReport) -> Self {
+        Self {
+            metrics: report
+                .metrics
+                .into_iter()
+                .map(WasmBudgetMetric::from_core)
+                .collect(),
+            warnings: report
+                .warnings
+                .into_iter()
+                .map(WasmBudgetMetric::from_core)
+                .collect(),
+        }
+    }
+}
+
+#[wasm_bindgen(js_class = BudgetReport)]
+impl WasmBudgetReport {
+    #[wasm_bindgen(getter, js_name = metricCount)]
+    pub fn metric_count(&self) -> usize {
+        self.metrics.len()
+    }
+
+    #[wasm_bindgen(js_name = metricAt)]
+    pub fn metric_at(&self, index: usize) -> Option<WasmBudgetMetric> {
+        self.metrics.get(index).cloned()
+    }
+
+    #[wasm_bindgen(getter, js_name = warningCount)]
+    pub fn warning_count(&self) -> usize {
+        self.warnings.len()
+    }
+
+    #[wasm_bindgen(js_name = warningAt)]
+    pub fn warning_at(&self, index: usize) -> Option<WasmBudgetMetric> {
+        self.warnings.get(index).cloned()
+    }
+
+    #[wasm_bindgen(getter, js_name = hasWarnings)]
+    pub fn has_warnings(&self) -> bool {
+        !self.warnings.is_empty()
+    }
+
+    #[wasm_bindgen(getter, js_name = hasCritical)]
+    pub fn has_critical(&self) -> bool {
+        self.warnings.iter().any(|m| m.tier >= 2)
+    }
+}
+
+#[wasm_bindgen(js_name = UndoToMarkResult)]
+#[derive(Debug, Clone)]
+pub struct WasmUndoToMarkResult {
+    mark_id: u64,
+    change_ids: Vec<String>,
+    outbound_changes: Vec<Vec<u8>>,
+    state_hash_hex: String,
+    patches_bytes: Vec<u8>,
+    patches: Vec<WasmPatch>,
+    can_undo: bool,
+    can_redo: bool,
+    undo_depth: usize,
+    redo_depth: usize,
+}
+
+impl WasmUndoToMarkResult {
+    fn from_runtime(result: collab_runtime::UndoToMarkResult) -> Result<Self, CollabError> {
+        let (patches_bytes, patches) = encode_and_decode_patches(&result.patches)?;
+        Ok(Self {
+            mark_id: result.mark_id,
+            change_ids: result
+                .change_ids
+                .into_iter()
+                .map(|id| id.to_hex())
+                .collect(),
+            outbound_changes: result.changes,
+            state_hash_hex: result.state_hash.to_hex(),
+            patches_bytes,
+            patches,
+            can_undo: result.can_undo,
+            can_redo: result.can_redo,
+            undo_depth: result.undo_depth,
+            redo_depth: result.redo_depth,
+        })
+    }
+}
+
+#[wasm_bindgen(js_class = UndoToMarkResult)]
+impl WasmUndoToMarkResult {
+    #[wasm_bindgen(getter, js_name = markId)]
+    pub fn mark_id(&self) -> u64 {
+        self.mark_id
+    }
+
+    #[wasm_bindgen(getter, js_name = changeCount)]
+    pub fn change_count(&self) -> usize {
+        self.change_ids.len()
+    }
+
+    #[wasm_bindgen(js_name = changeIdHexAt)]
+    pub fn change_id_hex_at(&self, index: usize) -> Option<String> {
+        self.change_ids.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = outboundChangeAt)]
+    pub fn outbound_change_at(&self, index: usize) -> Option<Vec<u8>> {
+        self.outbound_changes.get(index).cloned()
+    }
+
+    #[wasm_bindgen(getter, js_name = stateHashHex)]
+    pub fn state_hash_hex(&self) -> String {
+        self.state_hash_hex.clone()
+    }
+
+    #[wasm_bindgen(js_name = patchesBytes)]
+    pub fn patches_bytes(&self) -> Vec<u8> {
+        self.patches_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchCount)]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    #[wasm_bindgen(js_name = patchAt)]
+    pub fn patch_at(&self, index: usize) -> Option<WasmPatch> {
+        self.patches.get(index).cloned()
+    }
+
+    #[wasm_bindgen(getter, js_name = canUndo)]
+    pub fn can_undo(&self) -> bool {
+        self.can_undo
+    }
+
+    #[wasm_bindgen(getter, js_name = canRedo)]
+    pub fn can_redo(&self) -> bool {
+        self.can_redo
+    }
+
+    #[wasm_bindgen(getter, js_name = undoDepth)]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_depth
+    }
+
+    #[wasm_bindgen(getter, js_name = redoDepth)]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_depth
+    }
+}
+
+#[wasm_bindgen(js_name = DeferredUndoToMarkResult)]
+#[derive(Debug, Clone)]
+pub struct WasmDeferredUndoToMarkResult {
+    mark_id: u64,
+    change_ids: Vec<String>,
+    outbound_changes: Vec<Vec<u8>>,
+    patches_bytes: Vec<u8>,
+    patches: Vec<WasmPatch>,
+    can_undo: bool,
+    can_redo: bool,
+    undo_depth: usize,
+    redo_depth: usize,
+}
+
+impl WasmDeferredUndoToMarkResult {
+    fn from_runtime(result: collab_runtime::DeferredUndoToMarkResult) -> Result<Self, CollabError> {
+        let (patches_bytes, patches) = encode_and_decode_patches(&result.patches)?;
+        Ok(Self {
+            mark_id: result.mark_id,
+            change_ids: result
+                .change_ids
+                .into_iter()
+                .map(|id| id.to_hex())
+                .collect(),
+            outbound_changes: result.changes,
+            patches_bytes,
+            patches,
+            can_undo: result.can_undo,
+            can_redo: result.can_redo,
+            undo_depth: result.undo_depth,
+            redo_depth: result.redo_depth,
+        })
+    }
+}
+
+#[wasm_bindgen(js_class = DeferredUndoToMarkResult)]
+impl WasmDeferredUndoToMarkResult {
+    #[wasm_bindgen(getter, js_name = markId)]
+    pub fn mark_id(&self) -> u64 {
+        self.mark_id
+    }
+
+    #[wasm_bindgen(getter, js_name = changeCount)]
+    pub fn change_count(&self) -> usize {
+        self.change_ids.len()
+    }
+
+    #[wasm_bindgen(js_name = changeIdHexAt)]
+    pub fn change_id_hex_at(&self, index: usize) -> Option<String> {
+        self.change_ids.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = outboundChangeAt)]
+    pub fn outbound_change_at(&self, index: usize) -> Option<Vec<u8>> {
+        self.outbound_changes.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = patchesBytes)]
+    pub fn patches_bytes(&self) -> Vec<u8> {
+        self.patches_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchCount)]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    #[wasm_bindgen(js_name = patchAt)]
+    pub fn patch_at(&self, index: usize) -> Option<WasmPatch> {
+        self.patches.get(index).cloned()
+    }
+
+    #[wasm_bindgen(getter, js_name = canUndo)]
+    pub fn can_undo(&self) -> bool {
+        self.can_undo
+    }
+
+    #[wasm_bindgen(getter, js_name = canRedo)]
+    pub fn can_redo(&self) -> bool {
+        self.can_redo
+    }
+
+    #[wasm_bindgen(getter, js_name = undoDepth)]
+    pub fn undo_depth(&self) -> usize {
+        self.undo_depth
+    }
+
+    #[wasm_bindgen(getter, js_name = redoDepth)]
+    pub fn redo_depth(&self) -> usize {
+        self.redo_depth
+    }
+}
+
+#[wasm_bindgen(js_name = ChunkedCommitResult)]
+#[derive(Debug, Clone)]
+pub struct WasmChunkedCommitResult {
+    group_id_hex: String,
+    change_ids: Vec<String>,
+    outbound_changes: Vec<Vec<u8>>,
+    state_hash_hex: String,
+    patches_bytes: Vec<u8>,
+    patches: Vec<WasmPatch>,
+    created_bytes: Vec<u8>,
+    created: Vec<(u8, String)>,
+}
+
+impl WasmChunkedCommitResult {
+    fn from_runtime(result: collab_runtime::ChunkedCommitResult) -> Result<Self, CollabError> {
+        let (patches_bytes, patches) = encode_and_decode_patches(&result.patches)?;
+        let (created_bytes, created) = encode_and_decode_created(&result.created)?;
+        let change_ids = result.changes.iter().map(|c| c.id().to_hex()).collect();
+        let outbound_changes = result
+            .changes
+            .iter()
+            .map(|c| c.canonical_bytes().to_vec())
+            .collect();
+        Ok(Self {
+            group_id_hex: collab_types::encode_hex(&result.group_id),
+            change_ids,
+            outbound_changes,
+            state_hash_hex: result.state_hash.to_hex(),
+            patches_bytes,
+            patches,
+            created_bytes,
+            created,
+        })
+    }
+}
+
+#[wasm_bindgen(js_class = ChunkedCommitResult)]
+impl WasmChunkedCommitResult {
+    #[wasm_bindgen(getter, js_name = groupIdHex)]
+    pub fn group_id_hex(&self) -> String {
+        self.group_id_hex.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = changeCount)]
+    pub fn change_count(&self) -> usize {
+        self.change_ids.len()
+    }
+
+    #[wasm_bindgen(js_name = changeIdHexAt)]
+    pub fn change_id_hex_at(&self, index: usize) -> Option<String> {
+        self.change_ids.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = outboundChangeAt)]
+    pub fn outbound_change_at(&self, index: usize) -> Option<Vec<u8>> {
+        self.outbound_changes.get(index).cloned()
+    }
+
+    #[wasm_bindgen(getter, js_name = stateHashHex)]
+    pub fn state_hash_hex(&self) -> String {
+        self.state_hash_hex.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchFormatVersion)]
+    pub fn patch_format_version(&self) -> u16 {
+        PATCH_FORMAT_VERSION_V1
+    }
+
+    #[wasm_bindgen(js_name = patchesBytes)]
+    pub fn patches_bytes(&self) -> Vec<u8> {
+        self.patches_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchCount)]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    #[wasm_bindgen(js_name = patchAt)]
+    pub fn patch_at(&self, index: usize) -> Option<WasmPatch> {
+        self.patches.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = createdBytes)]
+    pub fn created_bytes(&self) -> Vec<u8> {
+        self.created_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = createdCount)]
+    pub fn created_count(&self) -> usize {
+        self.created.len()
+    }
+
+    #[wasm_bindgen(js_name = createdKindAt)]
+    pub fn created_kind_at(&self, index: usize) -> Option<u8> {
+        self.created.get(index).map(|(kind, _)| *kind)
+    }
+
+    #[wasm_bindgen(js_name = createdIdHexAt)]
+    pub fn created_id_hex_at(&self, index: usize) -> Option<String> {
+        self.created.get(index).map(|(_, id)| id.clone())
+    }
+}
+
+#[wasm_bindgen(js_name = DeferredChunkedCommitResult)]
+#[derive(Debug, Clone)]
+pub struct WasmDeferredChunkedCommitResult {
+    group_id_hex: String,
+    change_ids: Vec<String>,
+    outbound_changes: Vec<Vec<u8>>,
+    patches_bytes: Vec<u8>,
+    patches: Vec<WasmPatch>,
+    created_bytes: Vec<u8>,
+    created: Vec<(u8, String)>,
+}
+
+impl WasmDeferredChunkedCommitResult {
+    fn from_runtime(
+        result: collab_runtime::DeferredChunkedCommitResult,
+    ) -> Result<Self, CollabError> {
+        let (patches_bytes, patches) = encode_and_decode_patches(&result.patches)?;
+        let (created_bytes, created) = encode_and_decode_created(&result.created)?;
+        let change_ids = result.changes.iter().map(|c| c.id().to_hex()).collect();
+        let outbound_changes = result
+            .changes
+            .iter()
+            .map(|c| c.canonical_bytes().to_vec())
+            .collect();
+        Ok(Self {
+            group_id_hex: collab_types::encode_hex(&result.group_id),
+            change_ids,
+            outbound_changes,
+            patches_bytes,
+            patches,
+            created_bytes,
+            created,
+        })
+    }
+}
+
+#[wasm_bindgen(js_class = DeferredChunkedCommitResult)]
+impl WasmDeferredChunkedCommitResult {
+    #[wasm_bindgen(getter, js_name = groupIdHex)]
+    pub fn group_id_hex(&self) -> String {
+        self.group_id_hex.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = changeCount)]
+    pub fn change_count(&self) -> usize {
+        self.change_ids.len()
+    }
+
+    #[wasm_bindgen(js_name = changeIdHexAt)]
+    pub fn change_id_hex_at(&self, index: usize) -> Option<String> {
+        self.change_ids.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = outboundChangeAt)]
+    pub fn outbound_change_at(&self, index: usize) -> Option<Vec<u8>> {
+        self.outbound_changes.get(index).cloned()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchFormatVersion)]
+    pub fn patch_format_version(&self) -> u16 {
+        PATCH_FORMAT_VERSION_V1
+    }
+
+    #[wasm_bindgen(js_name = patchesBytes)]
+    pub fn patches_bytes(&self) -> Vec<u8> {
+        self.patches_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchCount)]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    #[wasm_bindgen(js_name = patchAt)]
+    pub fn patch_at(&self, index: usize) -> Option<WasmPatch> {
+        self.patches.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = createdBytes)]
+    pub fn created_bytes(&self) -> Vec<u8> {
+        self.created_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = createdCount)]
+    pub fn created_count(&self) -> usize {
+        self.created.len()
+    }
+
+    #[wasm_bindgen(js_name = createdKindAt)]
+    pub fn created_kind_at(&self, index: usize) -> Option<u8> {
+        self.created.get(index).map(|(kind, _)| *kind)
+    }
+
+    #[wasm_bindgen(js_name = createdIdHexAt)]
+    pub fn created_id_hex_at(&self, index: usize) -> Option<String> {
+        self.created.get(index).map(|(_, id)| id.clone())
+    }
+}
+
+#[wasm_bindgen(js_name = PlacementDiagnostic)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmPlacementDiagnostic {
+    actor_id_hex: String,
+    actor_sequence: u64,
+    op_index: u32,
+    component_id_hex: String,
+    reason: String,
+    reason_code: u8,
+    target_kind: Option<String>,
+    target_parent_hex: Option<String>,
+    target_slot: Option<String>,
+}
+
+impl WasmPlacementDiagnostic {
+    fn from_core(diag: PlacementDiagnosticView) -> Self {
+        let (target_kind, target_parent_hex, target_slot) = match diag.target {
+            None => (None, None, None),
+            Some(PlacementTarget::ScopeRoot) => (Some("ScopeRoot".to_owned()), None, None),
+            Some(PlacementTarget::ComponentSlot { parent, slot }) => (
+                Some("ComponentSlot".to_owned()),
+                Some(parent.to_hex()),
+                Some(slot),
+            ),
+        };
+        Self {
+            actor_id_hex: diag.operation_id.actor_id.to_hex(),
+            actor_sequence: diag.operation_id.actor_sequence,
+            op_index: diag.operation_id.operation_index,
+            component_id_hex: diag.component_id.to_hex(),
+            reason: format!("{:?}", diag.reason),
+            reason_code: diag.reason.as_code(),
+            target_kind,
+            target_parent_hex,
+            target_slot,
+        }
+    }
+}
+
+#[wasm_bindgen(js_class = PlacementDiagnostic)]
+impl WasmPlacementDiagnostic {
+    #[wasm_bindgen(getter, js_name = actorIdHex)]
+    pub fn actor_id_hex(&self) -> String {
+        self.actor_id_hex.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = actorSequence)]
+    pub fn actor_sequence(&self) -> u64 {
+        self.actor_sequence
+    }
+
+    #[wasm_bindgen(getter, js_name = opIndex)]
+    pub fn op_index(&self) -> u32 {
+        self.op_index
+    }
+
+    #[wasm_bindgen(getter, js_name = componentIdHex)]
+    pub fn component_id_hex(&self) -> String {
+        self.component_id_hex.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn reason(&self) -> String {
+        self.reason.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = reasonCode)]
+    pub fn reason_code(&self) -> u8 {
+        self.reason_code
+    }
+
+    #[wasm_bindgen(getter, js_name = targetKind)]
+    pub fn target_kind(&self) -> Option<String> {
+        self.target_kind.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = targetParentHex)]
+    pub fn target_parent_hex(&self) -> Option<String> {
+        self.target_parent_hex.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = targetSlot)]
+    pub fn target_slot(&self) -> Option<String> {
+        self.target_slot.clone()
+    }
+}
+
+#[wasm_bindgen(js_name = PlacementDiagnostics)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmPlacementDiagnostics {
+    items: Vec<WasmPlacementDiagnostic>,
+    cbor_bytes: Vec<u8>,
+}
+
+#[wasm_bindgen(js_class = PlacementDiagnostics)]
+impl WasmPlacementDiagnostics {
+    #[wasm_bindgen(getter)]
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn at(&self, index: usize) -> Option<WasmPlacementDiagnostic> {
+        self.items.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = cborBytes)]
+    pub fn cbor_bytes(&self) -> Vec<u8> {
+        self.cbor_bytes.clone()
+    }
+}
+
+#[wasm_bindgen(js_name = SuccessorIdMap)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmSuccessorIdMap {
+    map: collab_types::SuccessorIdMap,
+    components: Vec<(String, String)>,
+    texts: Vec<(String, String)>,
+    comments: Vec<(String, String)>,
+    seed_text_run_keys: Vec<String>,
+    cbor_bytes: Vec<u8>,
+}
+
+impl WasmSuccessorIdMap {
+    fn from_core(map: collab_types::SuccessorIdMap, cbor_bytes: Vec<u8>) -> Self {
+        let components = map
+            .components
+            .iter()
+            .map(|(old, new)| (old.to_hex(), new.to_hex()))
+            .collect();
+        let texts = map
+            .texts
+            .iter()
+            .map(|(old, new)| (old.to_hex(), new.to_hex()))
+            .collect();
+        let comments = map
+            .comments
+            .iter()
+            .map(|(old, new)| (old.to_hex(), new.to_hex()))
+            .collect();
+        let seed_text_run_keys = map.seed_text_runs.keys().map(|id| id.to_hex()).collect();
+        Self {
+            map,
+            components,
+            texts,
+            comments,
+            seed_text_run_keys,
+            cbor_bytes,
+        }
+    }
+}
+
+#[wasm_bindgen(js_class = SuccessorIdMap)]
+impl WasmSuccessorIdMap {
+    #[wasm_bindgen(js_name = cborBytes)]
+    pub fn cbor_bytes(&self) -> Vec<u8> {
+        self.cbor_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = componentCount)]
+    pub fn component_count(&self) -> usize {
+        self.components.len()
+    }
+
+    #[wasm_bindgen(js_name = componentOldIdHexAt)]
+    pub fn component_old_id_hex_at(&self, index: usize) -> Option<String> {
+        self.components.get(index).map(|(old, _)| old.clone())
+    }
+
+    #[wasm_bindgen(js_name = componentNewIdHexAt)]
+    pub fn component_new_id_hex_at(&self, index: usize) -> Option<String> {
+        self.components.get(index).map(|(_, new)| new.clone())
+    }
+
+    #[wasm_bindgen(js_name = mapComponentId)]
+    pub fn map_component_id(&self, old_id_hex: &str) -> Result<Option<String>, JsValue> {
+        let old_id = parse_component_id(old_id_hex).map_err(js_error)?;
+        Ok(self.map.components.get(&old_id).map(|id| id.to_hex()))
+    }
+
+    #[wasm_bindgen(getter, js_name = textCount)]
+    pub fn text_count(&self) -> usize {
+        self.texts.len()
+    }
+
+    #[wasm_bindgen(js_name = textOldIdHexAt)]
+    pub fn text_old_id_hex_at(&self, index: usize) -> Option<String> {
+        self.texts.get(index).map(|(old, _)| old.clone())
+    }
+
+    #[wasm_bindgen(js_name = textNewIdHexAt)]
+    pub fn text_new_id_hex_at(&self, index: usize) -> Option<String> {
+        self.texts.get(index).map(|(_, new)| new.clone())
+    }
+
+    #[wasm_bindgen(js_name = mapTextId)]
+    pub fn map_text_id(&self, old_id_hex: &str) -> Result<Option<String>, JsValue> {
+        let old_id = parse_text_id(old_id_hex).map_err(js_error)?;
+        Ok(self.map.texts.get(&old_id).map(|id| id.to_hex()))
+    }
+
+    #[wasm_bindgen(getter, js_name = commentCount)]
+    pub fn comment_count(&self) -> usize {
+        self.comments.len()
+    }
+
+    #[wasm_bindgen(js_name = commentOldIdHexAt)]
+    pub fn comment_old_id_hex_at(&self, index: usize) -> Option<String> {
+        self.comments.get(index).map(|(old, _)| old.clone())
+    }
+
+    #[wasm_bindgen(js_name = commentNewIdHexAt)]
+    pub fn comment_new_id_hex_at(&self, index: usize) -> Option<String> {
+        self.comments.get(index).map(|(_, new)| new.clone())
+    }
+
+    #[wasm_bindgen(js_name = mapCommentId)]
+    pub fn map_comment_id(&self, old_id_hex: &str) -> Result<Option<String>, JsValue> {
+        let old_id = parse_comment_id(old_id_hex).map_err(js_error)?;
+        Ok(self.map.comments.get(&old_id).map(|id| id.to_hex()))
+    }
+
+    #[wasm_bindgen(getter, js_name = seedTextRunTextCount)]
+    pub fn seed_text_run_text_count(&self) -> usize {
+        self.seed_text_run_keys.len()
+    }
+
+    #[wasm_bindgen(js_name = seedTextRunTextIdHexAt)]
+    pub fn seed_text_run_text_id_hex_at(&self, index: usize) -> Option<String> {
+        self.seed_text_run_keys.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = seedTextRunSpanCountForText)]
+    pub fn seed_text_run_span_count_for_text(
+        &self,
+        old_text_id_hex: &str,
+    ) -> Result<usize, JsValue> {
+        let old_id = parse_text_id(old_text_id_hex).map_err(js_error)?;
+        Ok(self.map.seed_text_runs.get(&old_id).map_or(0, Vec::len))
+    }
+}
+
+pub fn try_decode_successor_id_map(cbor_bytes: &[u8]) -> Result<WasmSuccessorIdMap, CollabError> {
+    let decoded = decode_successor_id_map_core(cbor_bytes)?;
+    let canonical = encode_successor_id_map(&decoded)?;
+    Ok(WasmSuccessorIdMap::from_core(decoded, canonical))
+}
+
+#[wasm_bindgen(js_name = decodeSuccessorIdMap)]
+pub fn decode_successor_id_map(cbor_bytes: &[u8]) -> Result<WasmSuccessorIdMap, JsValue> {
+    try_decode_successor_id_map(cbor_bytes).map_err(js_error)
 }
 
 impl WasmSeededSuccessor {
@@ -2841,6 +4434,44 @@ impl WasmProjectedApplyResult {
     }
 }
 
+#[wasm_bindgen(js_name = ProjectedDeferredCommitResult)]
+#[derive(Debug, Clone)]
+pub struct WasmProjectedDeferredCommitResult {
+    commit: WasmDeferredCommitResult,
+    patch_batch_bytes: Vec<u8>,
+}
+
+#[wasm_bindgen(js_class = ProjectedDeferredCommitResult)]
+impl WasmProjectedDeferredCommitResult {
+    pub fn commit(&self) -> WasmDeferredCommitResult {
+        self.commit.clone()
+    }
+
+    #[wasm_bindgen(js_name = patchBatchBytes)]
+    pub fn patch_batch_bytes(&self) -> Vec<u8> {
+        self.patch_batch_bytes.clone()
+    }
+}
+
+#[wasm_bindgen(js_name = ProjectedDeferredApplyResult)]
+#[derive(Debug, Clone)]
+pub struct WasmProjectedDeferredApplyResult {
+    apply: WasmDeferredApplyResult,
+    patch_batch_bytes: Vec<u8>,
+}
+
+#[wasm_bindgen(js_class = ProjectedDeferredApplyResult)]
+impl WasmProjectedDeferredApplyResult {
+    pub fn apply(&self) -> WasmDeferredApplyResult {
+        self.apply.clone()
+    }
+
+    #[wasm_bindgen(js_name = patchBatchBytes)]
+    pub fn patch_batch_bytes(&self) -> Vec<u8> {
+        self.patch_batch_bytes.clone()
+    }
+}
+
 #[wasm_bindgen(js_name = PatchBatchValidation)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmPatchBatchValidation {
@@ -3107,6 +4738,174 @@ impl WasmApplyResult {
     }
 }
 
+#[wasm_bindgen(js_name = DeferredCommitResult)]
+#[derive(Debug, Clone)]
+pub struct WasmDeferredCommitResult {
+    change_id_hex: String,
+    outbound_change: Vec<u8>,
+    patches_bytes: Vec<u8>,
+    patches: Vec<WasmPatch>,
+    created_bytes: Vec<u8>,
+    created: Vec<(u8, String)>,
+}
+
+#[wasm_bindgen(js_class = DeferredCommitResult)]
+impl WasmDeferredCommitResult {
+    #[wasm_bindgen(getter, js_name = changeIdHex)]
+    pub fn change_id_hex(&self) -> String {
+        self.change_id_hex.clone()
+    }
+
+    #[wasm_bindgen(js_name = outboundChange)]
+    pub fn outbound_change(&self) -> Vec<u8> {
+        self.outbound_change.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchFormatVersion)]
+    pub fn patch_format_version(&self) -> u16 {
+        PATCH_FORMAT_VERSION_V1
+    }
+
+    #[wasm_bindgen(js_name = patchesBytes)]
+    pub fn patches_bytes(&self) -> Vec<u8> {
+        self.patches_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchCount)]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    #[wasm_bindgen(js_name = patchAt)]
+    pub fn patch_at(&self, index: usize) -> Option<WasmPatch> {
+        self.patches.get(index).cloned()
+    }
+
+    #[wasm_bindgen(js_name = createdBytes)]
+    pub fn created_bytes(&self) -> Vec<u8> {
+        self.created_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = createdCount)]
+    pub fn created_count(&self) -> usize {
+        self.created.len()
+    }
+
+    #[wasm_bindgen(js_name = createdKindAt)]
+    pub fn created_kind_at(&self, index: usize) -> Option<u8> {
+        self.created.get(index).map(|(kind, _)| *kind)
+    }
+
+    #[wasm_bindgen(js_name = createdIdHexAt)]
+    pub fn created_id_hex_at(&self, index: usize) -> Option<String> {
+        self.created.get(index).map(|(_, id)| id.clone())
+    }
+}
+
+impl WasmDeferredCommitResult {
+    fn from_runtime(result: collab_runtime::DeferredCommitResult) -> Result<Self, CollabError> {
+        let (patches_bytes, patches) = encode_and_decode_patches(&result.patches)?;
+        let (created_bytes, created) = encode_and_decode_created(&result.created)?;
+        Ok(Self {
+            change_id_hex: result.change_id.to_hex(),
+            outbound_change: result.outbound_change,
+            patches_bytes,
+            patches,
+            created_bytes,
+            created,
+        })
+    }
+}
+
+#[wasm_bindgen(js_name = DeferredApplyResult)]
+#[derive(Debug, Clone)]
+pub struct WasmDeferredApplyResult {
+    accepted_changes: usize,
+    pending_changes: usize,
+    patches_bytes: Vec<u8>,
+    patches: Vec<WasmPatch>,
+}
+
+#[wasm_bindgen(js_class = DeferredApplyResult)]
+impl WasmDeferredApplyResult {
+    #[wasm_bindgen(getter, js_name = acceptedChanges)]
+    pub fn accepted_changes(&self) -> usize {
+        self.accepted_changes
+    }
+
+    #[wasm_bindgen(getter, js_name = pendingChanges)]
+    pub fn pending_changes(&self) -> usize {
+        self.pending_changes
+    }
+
+    #[wasm_bindgen(getter, js_name = patchFormatVersion)]
+    pub fn patch_format_version(&self) -> u16 {
+        PATCH_FORMAT_VERSION_V1
+    }
+
+    #[wasm_bindgen(js_name = patchesBytes)]
+    pub fn patches_bytes(&self) -> Vec<u8> {
+        self.patches_bytes.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = patchCount)]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    #[wasm_bindgen(js_name = patchAt)]
+    pub fn patch_at(&self, index: usize) -> Option<WasmPatch> {
+        self.patches.get(index).cloned()
+    }
+}
+
+impl WasmDeferredApplyResult {
+    fn from_runtime(result: collab_runtime::DeferredApplyResult) -> Result<Self, CollabError> {
+        let (patches_bytes, patches) = encode_and_decode_patches(&result.patches)?;
+        Ok(Self {
+            accepted_changes: result.accepted_changes,
+            pending_changes: result.pending_changes,
+            patches_bytes,
+            patches,
+        })
+    }
+}
+
+fn created_identities_from_outbound(
+    runtime: &DocumentRuntime,
+    outbound_change: &[u8],
+) -> Result<Vec<CreatedIdentity>, CollabError> {
+    let body = collab_history::ChangeBody::decode_canonical(outbound_change)?;
+    let mut created = Vec::new();
+    for (index, operation) in body.operations().iter().enumerate() {
+        let op_id = body.operation_id(index)?;
+        match operation {
+            collab_types::Operation::ComponentCreate(_) => {
+                let component_id = collab_history::component_id_for_create(op_id)?;
+                created.push(CreatedIdentity::Component(component_id));
+                if let Some(component) = runtime.generic_component(component_id) {
+                    created.extend(
+                        component
+                            .owned_resources()
+                            .values()
+                            .map(|text_id| CreatedIdentity::Text(*text_id)),
+                    );
+                }
+            }
+            collab_types::Operation::CommentCreate(_) => {
+                let comment_id = collab_history::comment_id_for_create(op_id)?;
+                created.push(CreatedIdentity::Comment(comment_id));
+            }
+            collab_types::Operation::RootTextCreate => {
+                let text_id = collab_history::root_text_id_for_create(op_id)?;
+                created.push(CreatedIdentity::RootText(text_id));
+            }
+            _ => {}
+        }
+    }
+    Ok(created)
+}
+
 fn parse_document_id(hex: &str) -> Result<DocumentId, CollabError> {
     DocumentId::from_hex(hex)
 }
@@ -3314,9 +5113,11 @@ fn error_detail_from_collab(error: &CollabError) -> (u32, u32, u64, u64) {
         CollabError::PendingDependencies => (10, 0, 0, 0),
         CollabError::UnsupportedUndo(_) => (11, 0, 0, 0),
         CollabError::UndoUnavailable { reason } => (11, undo_reason_subcode(*reason), 0, 0),
-        CollabError::StaleTransaction
-        | CollabError::PreconditionFailed { .. }
-        | CollabError::DocumentSealed { .. } => (12, 0, 0, 0),
+        CollabError::StaleTransaction => (12, 0, 0, 0),
+        CollabError::PreconditionFailed { .. } => (12, 1, 0, 0),
+        CollabError::DocumentSealed { .. } => (12, 2, 0, 0),
+        CollabError::UndoMarkEvicted => (12, 3, 0, 0),
+        CollabError::UndoMarkStale => (12, 4, 0, 0),
         CollabError::UnknownTransaction => (13, 0, 0, 0),
         CollabError::EmptyOperations => (14, 0, 0, 0),
         CollabError::EmptyInsertRun => (14, 1, 0, 0),
@@ -3350,6 +5151,9 @@ fn error_detail_from_collab(error: &CollabError) -> (u32, u32, u64, u64) {
         CollabError::ActorSequenceExhausted => (22, 1, 0, 0),
         CollabError::RevisionExhausted => (22, 2, 0, 0),
         CollabError::ComponentKernel(kernel_err) => component_kernel_error_detail(kernel_err),
+        // Matches `collab-ffi` (`ARCA_STATUS_RUNTIME_ERROR = 4`, `ARCA_SUBCODE_NONE = 0`)
+        // while `WasmError.code` reports `"PermissionDenied"` via `CollabError::code()`.
+        CollabError::PermissionDenied { .. } => (4, 0, 0, 0),
     }
 }
 
@@ -3830,7 +5634,7 @@ mod tests {
             for (idx, expected) in expected_patches.into_iter().enumerate() {
                 assert_eq!(
                     commit.patch_at(idx).unwrap(),
-                    WasmPatch::from_patch(expected),
+                    WasmPatch::from_patch(&expected),
                     "structured patch mismatch at index {idx} for {}",
                     case.id
                 );
@@ -5700,7 +7504,7 @@ mod tests {
     fn step2_wasm_answers_the_recorded_reads_with_the_recorded_bytes() {
         assert_eq!(
             collab_conformance::host_surface::replay_host_scenario_reads(&mut WasmSurface),
-            34
+            35
         );
     }
 
@@ -6243,7 +8047,7 @@ mod tests {
 
         let file = collab_conformance::catalog_parity_v1_goldens();
         assert_eq!(file.format_version, 1, "format_version must be 1");
-        assert_eq!(file.families.len(), 49, "expected exactly 49 families");
+        assert_eq!(file.families.len(), 51, "expected exactly 51 families");
         assert!(
             file.families.windows(2).all(|w| w[0].id < w[1].id),
             "families must be strictly sorted by id"
@@ -6454,8 +8258,1386 @@ mod tests {
         }
 
         assert_eq!(
-            total_permutations, 618,
-            "expected exactly 618 permutations across all 49 families"
+            total_permutations, 648,
+            "expected exactly 648 permutations across all 51 families"
+        );
+    }
+
+    #[test]
+    fn scope_policy_authoring_privileges_command_19_and_read_query_9() {
+        use collab_history::{
+            decode_scope_policy_view, encode_host_step, encode_read_query, ReadQuery,
+        };
+        use collab_snapshot::kernel::ComponentDefinition;
+        use collab_types::{
+            CanonicalValue, DefinitionKey, PinnedDefinitionKey, ProtectedAction,
+            ProtectedDefinitionRule, ScopePolicyV1, ScopeRootLeading, ScopeRootLeadingEntry,
+            ScopeRootPolicy, TextPolicyOverride,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut rt = WasmRuntime::try_new(&id_hex(0x51), &id_hex(0x52), &id_hex(0x53)).unwrap();
+        assert!(
+            !rt.has_structural_privilege(),
+            "new WasmRuntime must default to standard (non-structural) privileges"
+        );
+
+        let query_bytes = encode_read_query(&ReadQuery::ScopePolicy).unwrap();
+        let before_view = rt.try_read(&query_bytes).unwrap();
+        assert_eq!(decode_scope_policy_view(&before_view).unwrap(), None);
+
+        let section_key = DefinitionKey::new("com.irrumpe.section", 1);
+        let policy = ScopePolicyV1 {
+            scope_root: Some(ScopeRootPolicy {
+                allowed_definitions: vec![section_key.clone()],
+                allowed_capabilities: Vec::new(),
+                max: Some(64),
+                leading: Some(ScopeRootLeading {
+                    entries: vec![
+                        ScopeRootLeadingEntry {
+                            definition: DefinitionKey::new("core.heading", 1),
+                            field_equals: BTreeMap::from([(
+                                "level".into(),
+                                CanonicalValue::Int(1),
+                            )]),
+                            empty_texts: BTreeSet::new(),
+                        },
+                        ScopeRootLeadingEntry {
+                            definition: DefinitionKey::new("core.paragraph", 1),
+                            field_equals: BTreeMap::new(),
+                            empty_texts: BTreeSet::from(["text".into()]),
+                        },
+                    ],
+                    max: 4,
+                }),
+            }),
+            protected_definitions: vec![ProtectedDefinitionRule {
+                definition: section_key.clone(),
+                protected_actions: BTreeSet::from([
+                    ProtectedAction::Create,
+                    ProtectedAction::Attach,
+                    ProtectedAction::Move,
+                    ProtectedAction::Detach,
+                    ProtectedAction::Tombstone,
+                    ProtectedAction::Restore,
+                ]),
+                protected_fields: BTreeSet::from(["title".into()]),
+            }],
+            text_policy_overrides: vec![TextPolicyOverride {
+                definition: DefinitionKey::new("core.heading", 1),
+                field: "text".into(),
+                allowed_marks: Some(BTreeSet::from(["core.bold".into()])),
+                allowed_inlines: Some(BTreeSet::new()),
+            }],
+        };
+
+        let set_policy_cmd = encode_host_step(&Command::SetScopePolicy(policy.clone())).unwrap();
+        let denied = rt
+            .try_transact_host_command(false, &set_policy_cmd)
+            .unwrap_err();
+        assert!(matches!(denied, CollabError::PermissionDenied { .. }));
+        let wasm_err = wasm_error_from_collab(denied);
+        assert_eq!(wasm_err.code(), "PermissionDenied");
+        assert_eq!(wasm_err.status(), 4);
+        assert_eq!(wasm_err.subcode(), 0);
+        assert_eq!(wasm_err.primary_value(), 0);
+        assert_eq!(wasm_err.secondary_value(), 0);
+
+        // Grant structural privilege and verify host command 19 + read query 9.
+        rt.set_authoring_privileges(true);
+        assert!(rt.has_structural_privilege());
+        rt.try_transact_host_command(false, &set_policy_cmd)
+            .unwrap();
+
+        let after_view = rt.try_read(&query_bytes).unwrap();
+        let state = decode_scope_policy_view(&after_view)
+            .unwrap()
+            .expect("scope_policy must be populated after tag 19");
+        assert_eq!(state.effective(), Some(&policy));
+
+        // Append protected section manifest and verify creation requires structural privilege.
+        let mut manifest_entries = vec![
+            (
+                CanonicalValue::Text("manifest_format".into()),
+                CanonicalValue::Int(1),
+            ),
+            (
+                CanonicalValue::Text("type_id".into()),
+                CanonicalValue::Text("com.irrumpe.section".into()),
+            ),
+            (
+                CanonicalValue::Text("schema_version".into()),
+                CanonicalValue::Int(1),
+            ),
+            (
+                CanonicalValue::Text("state_profile".into()),
+                CanonicalValue::Text("core.generic.v1".into()),
+            ),
+            (
+                CanonicalValue::Text("capabilities".into()),
+                CanonicalValue::Array(Vec::new()),
+            ),
+            (
+                CanonicalValue::Text("fields".into()),
+                CanonicalValue::Map(vec![(
+                    CanonicalValue::Text("section_key".into()),
+                    CanonicalValue::Map(vec![
+                        (
+                            CanonicalValue::Text("kind".into()),
+                            CanonicalValue::Text("profile_state".into()),
+                        ),
+                        (
+                            CanonicalValue::Text("required".into()),
+                            CanonicalValue::Bool(true),
+                        ),
+                        (
+                            CanonicalValue::Text("immutable".into()),
+                            CanonicalValue::Bool(true),
+                        ),
+                        (
+                            CanonicalValue::Text("state_class".into()),
+                            CanonicalValue::Text("replicated".into()),
+                        ),
+                        (
+                            CanonicalValue::Text("value_schema".into()),
+                            CanonicalValue::Map(vec![
+                                (
+                                    CanonicalValue::Text("type".into()),
+                                    CanonicalValue::Text("text".into()),
+                                ),
+                                (
+                                    CanonicalValue::Text("max_bytes".into()),
+                                    CanonicalValue::Int(64),
+                                ),
+                            ]),
+                        ),
+                        (
+                            CanonicalValue::Text("unique_among_siblings".into()),
+                            CanonicalValue::Bool(true),
+                        ),
+                    ]),
+                )]),
+            ),
+            (
+                CanonicalValue::Text("slots".into()),
+                CanonicalValue::Map(vec![(
+                    CanonicalValue::Text("content".into()),
+                    CanonicalValue::Map(vec![
+                        (CanonicalValue::Text("max".into()), CanonicalValue::Null),
+                        (CanonicalValue::Text("min".into()), CanonicalValue::Int(0)),
+                        (
+                            CanonicalValue::Text("allowed_definitions".into()),
+                            CanonicalValue::Array(Vec::new()),
+                        ),
+                        (
+                            CanonicalValue::Text("allowed_capabilities".into()),
+                            CanonicalValue::Array(vec![CanonicalValue::Text(
+                                "core.flow-block".into(),
+                            )]),
+                        ),
+                    ]),
+                )]),
+            ),
+            (
+                CanonicalValue::Text("commands".into()),
+                CanonicalValue::Array(Vec::new()),
+            ),
+            (
+                CanonicalValue::Text("anchors".into()),
+                CanonicalValue::Array(Vec::new()),
+            ),
+            (
+                CanonicalValue::Text("migration_policy".into()),
+                CanonicalValue::Text("explicit_only".into()),
+            ),
+        ];
+        manifest_entries.sort_by(|(a, _), (b, _)| {
+            let (CanonicalValue::Text(ak), CanonicalValue::Text(bk)) = (a, b) else {
+                unreachable!()
+            };
+            ak.len().cmp(&bk.len()).then_with(|| ak.cmp(bk))
+        });
+        let manifest = CanonicalValue::Map(manifest_entries);
+        let def = ComponentDefinition::from_manifest(manifest.clone()).unwrap();
+        let section_pin = PinnedDefinitionKey {
+            type_id: def.key().type_id.clone(),
+            schema_version: def.key().schema_version,
+            definition_hash: def.hash(),
+        };
+
+        let append_cmd = encode_host_step(&Command::AppendRegistryDefinitions {
+            definitions: vec![manifest],
+        })
+        .unwrap();
+        rt.try_transact_host_command(false, &append_cmd).unwrap();
+
+        let create_section_cmd = encode_host_step(&Command::CreateComponent {
+            definition: section_pin,
+            initial_fields: BTreeMap::from([(
+                "section_key".into(),
+                CanonicalValue::Text("intro".into()),
+            )]),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+        rt.try_transact_host_command(false, &create_section_cmd)
+            .unwrap();
+
+        // Dropping structural privilege immediately blocks protected section creation.
+        rt.set_authoring_privileges(false);
+        assert!(!rt.has_structural_privilege());
+        let create_denied = rt
+            .try_transact_host_command(false, &create_section_cmd)
+            .unwrap_err();
+        assert!(matches!(
+            create_denied,
+            CollabError::PermissionDenied { .. }
+        ));
+        let create_wasm_err = wasm_error_from_collab(create_denied);
+        assert_eq!(create_wasm_err.code(), "PermissionDenied");
+        assert_eq!(create_wasm_err.status(), 4);
+        assert_eq!(create_wasm_err.subcode(), 0);
+    }
+
+    #[test]
+    fn item11_deferred_hash_methods_avoid_snapshot_hashing_and_match_eager_parity() {
+        fn cbor_head(out: &mut Vec<u8>, major: u8, len: usize) {
+            let prefix = major << 5;
+            if len < 24 {
+                out.push(prefix | (len as u8));
+            } else if len <= 0xff {
+                out.push(prefix | 24);
+                out.push(len as u8);
+            } else if len <= 0xffff {
+                out.push(prefix | 25);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                out.push(prefix | 26);
+                out.extend_from_slice(&(len as u32).to_be_bytes());
+            }
+        }
+        fn encode_bstr_list(items: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = Vec::new();
+            cbor_head(&mut out, 4, items.len());
+            for item in items {
+                cbor_head(&mut out, 2, item.len());
+                out.extend_from_slice(item);
+            }
+            out
+        }
+
+        let document_id = id_hex(0x41);
+        let scope_id = id_hex(0x42);
+        let author_id = id_hex(0x43);
+        let peer_id = id_hex(0x44);
+
+        let mut eager = WasmRuntime::try_new(&document_id, &scope_id, &author_id).unwrap();
+        let mut deferred = WasmRuntime::try_new(&document_id, &scope_id, &author_id).unwrap();
+        let mut peer_eager = WasmRuntime::try_new(&document_id, &scope_id, &peer_id).unwrap();
+        let mut peer_deferred = WasmRuntime::try_new(&document_id, &scope_id, &peer_id).unwrap();
+
+        // 1. transactHostCommandDeferredHash
+        let create_cmd = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+        let eager_create = eager.try_transact_host_command(true, &create_cmd).unwrap();
+        let deferred_create = deferred
+            .try_transact_host_command_deferred_hash(true, &create_cmd)
+            .unwrap();
+        assert!(!deferred.runtime.has_cached_snapshot());
+        assert_eq!(
+            deferred_create.change_id_hex(),
+            eager_create.change_id_hex()
+        );
+        assert_eq!(
+            deferred_create.outbound_change(),
+            eager_create.outbound_change()
+        );
+        assert_eq!(
+            deferred_create.patches_bytes(),
+            eager_create.patches_bytes()
+        );
+        assert_eq!(
+            deferred_create.created_bytes(),
+            eager_create.created_bytes()
+        );
+        assert_eq!(deferred_create.created_count(), 1);
+        assert_eq!(deferred_create.created_kind_at(0), Some(3));
+        let text_id = deferred_create.created_id_hex_at(0).unwrap();
+        assert_eq!(
+            deferred.try_state_hash_hex().unwrap(),
+            eager_create.state_hash_hex()
+        );
+
+        // 2. commitTransactionDeferredHash
+        eager.close_undo_group();
+        deferred.close_undo_group();
+        let tx_eager = eager.try_begin_transaction(true).unwrap();
+        let tx_deferred = deferred.try_begin_transaction(true).unwrap();
+        let ins_cmd = WasmCommand::try_insert_text(&text_id, 0, "hello").unwrap();
+        eager.try_execute_command(tx_eager, &ins_cmd).unwrap();
+        deferred.try_execute_command(tx_deferred, &ins_cmd).unwrap();
+        let eager_tx = eager.try_commit_transaction(tx_eager).unwrap();
+        let deferred_tx = deferred
+            .try_commit_transaction_deferred_hash(tx_deferred)
+            .unwrap();
+        assert!(!deferred.runtime.has_cached_snapshot());
+        assert_eq!(deferred_tx.change_id_hex(), eager_tx.change_id_hex());
+        assert_eq!(deferred_tx.outbound_change(), eager_tx.outbound_change());
+        assert_eq!(deferred_tx.patches_bytes(), eager_tx.patches_bytes());
+        assert_eq!(
+            deferred.try_state_hash_hex().unwrap(),
+            eager_tx.state_hash_hex()
+        );
+
+        // 3. transactDeferredHash
+        eager.close_undo_group();
+        deferred.close_undo_group();
+        let mut batch = WasmCommandBatch::new();
+        batch.push(&WasmCommand::try_insert_text(&text_id, 5, " world").unwrap());
+        let eager_batch = eager.try_transact(true, &batch).unwrap();
+        let deferred_batch = deferred.try_transact_deferred_hash(true, &batch).unwrap();
+        assert!(!deferred.runtime.has_cached_snapshot());
+        assert_eq!(deferred_batch.change_id_hex(), eager_batch.change_id_hex());
+        assert_eq!(
+            deferred_batch.outbound_change(),
+            eager_batch.outbound_change()
+        );
+        assert_eq!(deferred_batch.patches_bytes(), eager_batch.patches_bytes());
+        assert_eq!(
+            deferred.try_state_hash_hex().unwrap(),
+            eager_batch.state_hash_hex()
+        );
+
+        // 4. undoDeferredHash and redoDeferredHash
+        let eager_undo = eager.try_undo().unwrap().unwrap();
+        let deferred_undo = deferred.try_undo_deferred_hash().unwrap().unwrap();
+        assert!(!deferred.runtime.has_cached_snapshot());
+        assert_eq!(deferred_undo.change_id_hex(), eager_undo.change_id_hex());
+        assert_eq!(
+            deferred_undo.outbound_change(),
+            eager_undo.outbound_change()
+        );
+        assert_eq!(deferred_undo.patches_bytes(), eager_undo.patches_bytes());
+        assert_eq!(
+            deferred.try_state_hash_hex().unwrap(),
+            eager_undo.state_hash_hex()
+        );
+
+        let eager_redo = eager.try_redo().unwrap().unwrap();
+        let deferred_redo = deferred.try_redo_deferred_hash().unwrap().unwrap();
+        assert!(!deferred.runtime.has_cached_snapshot());
+        assert_eq!(deferred_redo.change_id_hex(), eager_redo.change_id_hex());
+        assert_eq!(
+            deferred_redo.outbound_change(),
+            eager_redo.outbound_change()
+        );
+        assert_eq!(deferred_redo.patches_bytes(), eager_redo.patches_bytes());
+        assert_eq!(
+            deferred.try_state_hash_hex().unwrap(),
+            eager_redo.state_hash_hex()
+        );
+
+        // 5. undoChangeDeferredHash
+        let target_change_id = deferred_redo.change_id_hex();
+        let eager_uc = eager.try_undo_change(&target_change_id).unwrap();
+        let deferred_uc = deferred
+            .try_undo_change_deferred_hash(&target_change_id)
+            .unwrap();
+        assert!(!deferred.runtime.has_cached_snapshot());
+        assert_eq!(deferred_uc.change_id_hex(), eager_uc.change_id_hex());
+        assert_eq!(deferred_uc.outbound_change(), eager_uc.outbound_change());
+        assert_eq!(deferred_uc.patches_bytes(), eager_uc.patches_bytes());
+        assert_eq!(
+            deferred.try_state_hash_hex().unwrap(),
+            eager_uc.state_hash_hex()
+        );
+
+        // 6. transactProjectedHostCommandDeferredHash
+        let text_id_typed = parse_text_id(&text_id).unwrap();
+        let proj_cmd = collab_history::encode_host_step(&Command::InsertText {
+            text_id: text_id_typed,
+            scalar_index: 5,
+            text: "!".into(),
+        })
+        .unwrap();
+        let eager_cursor = eager.projection_cursor();
+        let deferred_cursor = deferred.projection_cursor();
+        assert_eq!(eager_cursor.revision(), deferred_cursor.revision());
+        let eager_proj = eager
+            .try_transact_projected_host_command(
+                &eager_cursor.instance_id_hex(),
+                eager_cursor.revision(),
+                true,
+                &proj_cmd,
+            )
+            .unwrap();
+        let deferred_proj = deferred
+            .try_transact_projected_host_command_deferred_hash(
+                &deferred_cursor.instance_id_hex(),
+                deferred_cursor.revision(),
+                true,
+                &proj_cmd,
+            )
+            .unwrap();
+        assert!(!deferred.runtime.has_cached_snapshot());
+        assert_eq!(
+            deferred_proj.commit().change_id_hex(),
+            eager_proj.commit().change_id_hex()
+        );
+        assert_eq!(
+            deferred_proj.commit().outbound_change(),
+            eager_proj.commit().outbound_change()
+        );
+        assert_eq!(
+            deferred_proj.commit().patches_bytes(),
+            eager_proj.commit().patches_bytes()
+        );
+        assert_eq!(
+            deferred_proj.commit().created_bytes(),
+            eager_proj.commit().created_bytes()
+        );
+        let validated = try_validate_patch_batch(
+            &deferred_cursor.instance_id_hex(),
+            deferred_cursor.revision(),
+            &deferred_proj.patch_batch_bytes(),
+        )
+        .unwrap();
+        assert_eq!(validated.disposition(), "apply");
+        assert_eq!(
+            validated.next_revision(),
+            deferred.projection_cursor().revision()
+        );
+        assert_eq!(
+            deferred.try_state_hash_hex().unwrap(),
+            eager_proj.commit().state_hash_hex()
+        );
+
+        // 7. applyChangeDeferredHash, applyChangesDeferredHash, and applyChangesProjectedDeferredHash
+        let eager_apply1 = peer_eager
+            .try_apply_change(&deferred_create.outbound_change())
+            .unwrap();
+        let deferred_apply1 = peer_deferred
+            .try_apply_change_deferred_hash(&deferred_create.outbound_change())
+            .unwrap();
+        assert!(!peer_deferred.runtime.has_cached_snapshot());
+        assert_eq!(
+            deferred_apply1.accepted_changes(),
+            eager_apply1.accepted_changes()
+        );
+        assert_eq!(
+            deferred_apply1.pending_changes(),
+            eager_apply1.pending_changes()
+        );
+        assert_eq!(
+            deferred_apply1.patches_bytes(),
+            eager_apply1.patches_bytes()
+        );
+        assert_eq!(
+            peer_deferred.try_state_hash_hex().unwrap(),
+            eager_apply1.state_hash_hex()
+        );
+
+        let mid_batch = encode_bstr_list(&[
+            deferred_tx.outbound_change(),
+            deferred_batch.outbound_change(),
+            deferred_undo.outbound_change(),
+        ]);
+        let eager_apply_batch = peer_eager.try_apply_changes(&mid_batch).unwrap();
+        let deferred_apply_batch = peer_deferred
+            .try_apply_changes_deferred_hash(&mid_batch)
+            .unwrap();
+        assert!(!peer_deferred.runtime.has_cached_snapshot());
+        assert_eq!(
+            deferred_apply_batch.accepted_changes(),
+            eager_apply_batch.accepted_changes()
+        );
+        assert_eq!(
+            deferred_apply_batch.pending_changes(),
+            eager_apply_batch.pending_changes()
+        );
+        assert_eq!(
+            deferred_apply_batch.patches_bytes(),
+            eager_apply_batch.patches_bytes()
+        );
+        assert_eq!(
+            peer_deferred.try_state_hash_hex().unwrap(),
+            eager_apply_batch.state_hash_hex()
+        );
+
+        let tail_batch = encode_bstr_list(&[
+            deferred_redo.outbound_change(),
+            deferred_uc.outbound_change(),
+            deferred_proj.commit().outbound_change(),
+        ]);
+        let peer_cursor_before = peer_deferred.projection_cursor();
+        let eager_apply_proj = peer_eager.try_apply_changes_projected(&tail_batch).unwrap();
+        let deferred_apply_proj = peer_deferred
+            .try_apply_changes_projected_deferred_hash(&tail_batch)
+            .unwrap();
+        assert!(!peer_deferred.runtime.has_cached_snapshot());
+        assert_eq!(
+            deferred_apply_proj.apply().accepted_changes(),
+            eager_apply_proj.apply().accepted_changes()
+        );
+        assert_eq!(
+            deferred_apply_proj.apply().pending_changes(),
+            eager_apply_proj.apply().pending_changes()
+        );
+        assert_eq!(
+            deferred_apply_proj.apply().patches_bytes(),
+            eager_apply_proj.apply().patches_bytes()
+        );
+        let peer_validated = try_validate_patch_batch(
+            &peer_cursor_before.instance_id_hex(),
+            peer_cursor_before.revision(),
+            &deferred_apply_proj.patch_batch_bytes(),
+        )
+        .unwrap();
+        assert_eq!(peer_validated.disposition(), "apply");
+        assert_eq!(
+            peer_validated.next_revision(),
+            peer_deferred.projection_cursor().revision()
+        );
+        assert_eq!(
+            peer_deferred.try_state_hash_hex().unwrap(),
+            deferred.try_state_hash_hex().unwrap()
+        );
+        assert_eq!(
+            peer_deferred.try_state_hash_hex().unwrap(),
+            eager_apply_proj.apply().state_hash_hex()
+        );
+        assert_eq!(peer_deferred.try_visible_text(&text_id).unwrap(), "hello!");
+    }
+
+    #[test]
+    fn adr0029_subcode_parity_conditional_commands_undo_marks_chunked_budget_and_id_map() {
+        use collab_types::BlockRef;
+        use std::collections::BTreeMap;
+
+        // 1. Subcode parity for PreconditionFailed / DocumentSealed / UndoMarkEvicted / UndoMarkStale.
+        let e_pre = wasm_error_from_collab(CollabError::PreconditionFailed {
+            reason: "mismatch".into(),
+        });
+        assert_eq!((e_pre.status(), e_pre.subcode()), (12, 1));
+        let e_seal = wasm_error_from_collab(CollabError::DocumentSealed {
+            successor_document_id: DocumentId::from_bytes([1; 16]),
+            successor_scope_id: ScopeId::from_bytes([2; 16]),
+        });
+        assert_eq!((e_seal.status(), e_seal.subcode()), (12, 2));
+        let e_evicted = wasm_error_from_collab(CollabError::UndoMarkEvicted);
+        assert_eq!((e_evicted.status(), e_evicted.subcode()), (12, 3));
+        let e_stale = wasm_error_from_collab(CollabError::UndoMarkStale);
+        assert_eq!((e_stale.status(), e_stale.subcode()), (12, 4));
+
+        // 2. Tag-20 conditional host commands (eager + deferred + projected) + SubtreeRead/DocumentRead/ReadBatch.
+        let doc = "01010101010101010101010101010101";
+        let scope = "02020202020202020202020202020202";
+        let actor = "03030303030303030303030303030303";
+        let mut rt = WasmRuntime::try_new(doc, scope, actor).unwrap();
+
+        // Create a quote containing a paragraph so tombstoneSubtree + SubtreeRead are exercised!
+        let official = collab_snapshot::kernel::ComponentRegistry::official();
+        let quote_def = official
+            .definition(&collab_snapshot::kernel::ComponentDefinitionKey {
+                type_id: "core.blockquote".into(),
+                schema_version: 1,
+            })
+            .unwrap();
+        let para_def = official
+            .definition(&collab_snapshot::kernel::ComponentDefinitionKey {
+                type_id: "core.paragraph".into(),
+                schema_version: 1,
+            })
+            .unwrap();
+        let quote_pin = collab_types::PinnedDefinitionKey {
+            type_id: "core.blockquote".into(),
+            schema_version: 1,
+            definition_hash: quote_def.hash(),
+        };
+        let para_pin = collab_types::PinnedDefinitionKey {
+            type_id: "core.paragraph".into(),
+            schema_version: 1,
+            definition_hash: para_def.hash(),
+        };
+
+        let create_quote = collab_history::encode_host_step(&Command::CreateComponent {
+            definition: quote_pin,
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+        let cq = rt.try_transact_host_command(true, &create_quote).unwrap();
+        let quote_id =
+            match collab_history::decode_created_identities(&cq.created_bytes()).unwrap()[0] {
+                CreatedIdentity::Component(id) => id,
+                _ => panic!(),
+            };
+
+        let create_para = collab_history::encode_host_step(&Command::CreateComponent {
+            definition: para_pin,
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+        let cp = rt.try_transact_host_command(true, &create_para).unwrap();
+        let created_para = collab_history::decode_created_identities(&cp.created_bytes()).unwrap();
+        let para_id = match created_para[0] {
+            CreatedIdentity::Component(id) => id,
+            _ => panic!(),
+        };
+        let text_id = match created_para[1] {
+            CreatedIdentity::Text(id) => id,
+            _ => panic!(),
+        };
+
+        // Attach quote at ScopeRoot and para inside quote's "content" slot.
+        let attach_both = collab_history::encode_host_transaction(&[
+            Command::AttachComponent {
+                component_id: quote_id,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            },
+            Command::AttachComponent {
+                component_id: para_id,
+                target: PlacementTarget::ComponentSlot {
+                    parent: quote_id,
+                    slot: "content".into(),
+                },
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            },
+        ])
+        .unwrap();
+        rt.try_transact_host_command(true, &attach_both).unwrap();
+
+        // Tag-20 conditional transaction guarded by StateHashEquals succeeds, then fails when stale!
+        let cur_hash = rt.runtime.state_hash().unwrap();
+        let cond_cmd = collab_history::encode_host_conditional_transaction(
+            &[collab_types::TransactionPrecondition::StateHashEquals(
+                cur_hash,
+            )],
+            &[Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "hello".into(),
+            }],
+        )
+        .unwrap();
+        rt.try_transact_host_command(true, &cond_cmd).unwrap();
+        assert_eq!(rt.try_visible_text(&text_id.to_hex()).unwrap(), "hello");
+        assert!(matches!(
+            rt.try_transact_host_command_deferred_hash(true, &cond_cmd),
+            Err(CollabError::PreconditionFailed { .. })
+        ));
+
+        // Projected conditional transaction also enforces tag-20 preconditions!
+        let cursor = rt.projection_cursor();
+        let next_hash = rt.runtime.state_hash().unwrap();
+        let cond_proj = collab_history::encode_host_conditional_transaction(
+            &[collab_types::TransactionPrecondition::StateHashEquals(
+                next_hash,
+            )],
+            &[Command::InsertText {
+                text_id,
+                scalar_index: 5,
+                text: " world".into(),
+            }],
+        )
+        .unwrap();
+        let proj_res = rt
+            .try_transact_projected_host_command(
+                &cursor.instance_id_hex(),
+                cursor.revision(),
+                true,
+                &cond_proj,
+            )
+            .unwrap();
+        assert_eq!(
+            proj_res.commit().state_hash_hex(),
+            rt.try_state_hash_hex().unwrap()
+        );
+        assert_eq!(
+            rt.try_visible_text(&text_id.to_hex()).unwrap(),
+            "hello world"
+        );
+
+        // 3. Undo marks (depth, undoToMark, undoToMarkDeferredHash, UndoMarkStale).
+        rt.close_undo_group();
+        let mark = rt.undo_mark();
+        let depth_at_mark = rt.undo_depth();
+        for s in ["!", "?"] {
+            let cmd = collab_history::encode_host_step(&Command::InsertText {
+                text_id,
+                scalar_index: rt.runtime.visible_text(text_id).chars().count(),
+                text: s.into(),
+            })
+            .unwrap();
+            rt.try_transact_host_command(true, &cmd).unwrap();
+            rt.close_undo_group();
+        }
+        assert_eq!(rt.undo_depth(), depth_at_mark + 2);
+        let rolled = rt.try_undo_to_mark(mark).unwrap();
+        assert_eq!(rolled.change_count(), 2);
+        assert_eq!(rt.undo_depth(), depth_at_mark);
+        assert_eq!(rt.redo_depth(), 2);
+        assert_eq!(
+            rt.try_visible_text(&text_id.to_hex()).unwrap(),
+            "hello world"
+        );
+        assert_eq!(
+            rt.try_undo_to_mark(mark + 42).unwrap_err(),
+            CollabError::UndoMarkStale
+        );
+
+        // Deferred undoToMark variant works cleanly without hashing eagerly!
+        let mark2 = rt.undo_mark();
+        let add_dot = collab_history::encode_host_step(&Command::InsertText {
+            text_id,
+            scalar_index: 11,
+            text: ".".into(),
+        })
+        .unwrap();
+        rt.try_transact_host_command_deferred_hash(true, &add_dot)
+            .unwrap();
+        let rolled2 = rt.try_undo_to_mark_deferred_hash(mark2).unwrap();
+        assert_eq!(rolled2.change_count(), 1);
+        assert!(!rt.runtime.has_cached_snapshot());
+        assert_eq!(
+            rt.try_visible_text(&text_id.to_hex()).unwrap(),
+            "hello world"
+        );
+
+        // 4. Budget telemetry (budgetUsage, budgetReport, checkedBudgetReport, budgetReportCbor).
+        let usage = rt.budget_usage();
+        assert_eq!(usage.live_components(), 2);
+        let report = rt.budget_report();
+        assert!(report.metric_count() >= 1);
+        let checked = rt.try_checked_budget_report().unwrap();
+        assert_eq!(checked.metric_count(), report.metric_count());
+        let report_cbor = rt.budget_report_cbor();
+        let decoded_budget = collab_history::decode_budget_report_view(&report_cbor).unwrap();
+        assert_eq!(
+            decoded_budget.version,
+            collab_history::BUDGET_REPORT_VIEW_VERSION
+        );
+
+        // 5. Placement diagnostics + lastErrorMessage + enriched WasmError on refusal!
+        let diags = rt.try_placement_diagnostics().unwrap();
+        assert_eq!(diags.count(), 0);
+        let bad_place = collab_history::encode_host_step(&Command::AttachComponent {
+            component_id: para_id,
+            target: PlacementTarget::ComponentSlot {
+                parent: para_id,
+                slot: "invalid_slot".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        })
+        .unwrap();
+        let place_err = rt.try_transact_host_command(true, &bad_place).unwrap_err();
+        let enriched = rt.wasm_error_from_runtime(place_err);
+        assert!(rt.last_error_message().is_some());
+        assert!(
+            enriched.message().contains('='),
+            "WasmError.message must include runtime last_error_message, got {:?}",
+            enriched.message()
+        );
+
+        // 6. SeededSuccessor exposes successorIdMapCbor + successorIdMap, and standalone decodeSuccessorIdMap round-trips!
+        let seeded = rt
+            .try_seed_successor(
+                "04040404040404040404040404040404",
+                "05050505050505050505050505050505",
+                "06060606060606060606060606060606",
+            )
+            .unwrap();
+        let id_map_cbor = seeded.successor_id_map_cbor();
+        assert!(!id_map_cbor.is_empty());
+        let id_map = seeded.successor_id_map();
+        assert_eq!(id_map.component_count(), 2);
+        assert_eq!(id_map.text_count(), 1);
+        let standalone = try_decode_successor_id_map(&id_map_cbor).unwrap();
+        assert_eq!(standalone, id_map);
+        assert!(standalone.map.components.contains_key(&quote_id));
+        assert!(standalone.map.components.contains_key(&para_id));
+        assert!(standalone.map.texts.contains_key(&text_id));
+
+        // 7. Chunked transaction commit (>4,096 ops -> multiple chunks <= 2,048 ops each with group_id_hex)!
+        let big_ops: Vec<Command> = (0..4_500)
+            .map(|_| Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "k".into(),
+            })
+            .collect();
+        let big_cbor = collab_history::encode_host_transaction(&big_ops).unwrap();
+        let chunked = rt
+            .try_transact_host_command_chunked(false, &big_cbor)
+            .unwrap();
+        assert!(chunked.change_count() >= 3);
+        assert_eq!(chunked.group_id_hex().len(), 32);
+        assert_eq!(
+            rt.try_visible_text(&text_id.to_hex()).unwrap().len(),
+            4_500 + "hello world".len()
+        );
+
+        // 8. tombstoneSubtree tombstones both child paragraph and parent quote atomically!
+        let tomb = rt.try_tombstone_subtree(&quote_id.to_hex(), true).unwrap();
+        assert_eq!(tomb.state_hash_hex(), rt.try_state_hash_hex().unwrap());
+        assert_eq!(rt.budget_usage().live_components(), 0);
+        assert_eq!(rt.budget_usage().tombstoned_components(), 2);
+    }
+
+    #[test]
+    fn wave3_m2_wasm_runtime_clears_stale_last_error_across_fallible_calls() {
+        use collab_types::{BlockRef, Command, PlacementTarget};
+        use std::collections::BTreeMap;
+
+        let mut rt = WasmRuntime::try_new(
+            "01010101010101010101010101010101",
+            "02020202020202020202020202020202",
+            "03030303030303030303030303030303",
+        )
+        .unwrap();
+        let official = collab_snapshot::kernel::ComponentRegistry::official();
+        let para_def = official
+            .definition(&collab_snapshot::kernel::ComponentDefinitionKey {
+                type_id: "core.paragraph".into(),
+                schema_version: 1,
+            })
+            .unwrap();
+        let para_pin = collab_types::PinnedDefinitionKey {
+            type_id: "core.paragraph".into(),
+            schema_version: 1,
+            definition_hash: para_def.hash(),
+        };
+        let create_para = collab_history::encode_host_step(&Command::CreateComponent {
+            definition: para_pin,
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+        let created = rt.try_transact_host_command(true, &create_para).unwrap();
+        let para_hex = created.created_id_hex_at(0).unwrap();
+        let para_id = ComponentId::from_hex(&para_hex).unwrap();
+
+        let bad_place = collab_history::encode_host_step(&Command::AttachComponent {
+            component_id: para_id,
+            target: PlacementTarget::ComponentSlot {
+                parent: para_id,
+                slot: "stale_secret_slot".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        })
+        .unwrap();
+
+        // 1. Trigger placement refusal -> populates last_error_message with slot & component.
+        let place_err = rt.try_transact_host_command(true, &bad_place).unwrap_err();
+        let place_wasm = rt.wasm_error_from_runtime(place_err);
+        assert!(place_wasm.message().contains("stale_secret_slot"));
+        assert!(place_wasm.message().contains(&para_hex));
+
+        // 2. Subsequent malformed CBOR in try_transact_host_command must NOT inherit stale detail.
+        let cbor_err = rt
+            .try_transact_host_command(true, &[0xff, 0xff])
+            .unwrap_err();
+        assert!(
+            rt.last_error_message().is_none(),
+            "stale last_error_message must be cleared before CBOR decode"
+        );
+        let cbor_wasm = rt.wasm_error_from_runtime(cbor_err);
+        assert!(
+            !cbor_wasm.message().contains("stale_secret_slot")
+                && !cbor_wasm.message().contains(&para_hex),
+            "CBOR decode WasmError leaked stale placement detail: {:?}",
+            cbor_wasm.message()
+        );
+
+        // 3. Subsequent try_abort_transaction(bad_handle) must NOT inherit stale detail or primary_value.
+        let _ = rt.try_transact_host_command(true, &bad_place).unwrap_err();
+        let abort_err = rt.try_abort_transaction(999_999).unwrap_err();
+        assert!(rt.last_error_message().is_none());
+        let abort_wasm = rt.wasm_error_from_runtime(abort_err);
+        assert!(
+            !abort_wasm.message().contains("stale_secret_slot")
+                && !abort_wasm.message().contains(&para_hex),
+            "abortTransaction WasmError leaked stale placement detail: {:?}",
+            abort_wasm.message()
+        );
+        assert_eq!(abort_wasm.primary_value(), 0);
+
+        // 4. Subsequent try_undo_to_mark(stale) must NOT inherit stale placement detail.
+        let _ = rt.try_transact_host_command(true, &bad_place).unwrap_err();
+        let mark_err = rt.try_undo_to_mark(999_999).unwrap_err();
+        let mark_wasm = rt.wasm_error_from_runtime(mark_err);
+        assert!(
+            !mark_wasm.message().contains("stale_secret_slot")
+                && !mark_wasm.message().contains(&para_hex),
+            "undoToMark WasmError leaked stale placement detail: {:?}",
+            mark_wasm.message()
+        );
+    }
+
+    #[test]
+    fn wave_b_item1_chunked_commit_above_16384_created_identities_succeeds_and_converges() {
+        use collab_types::{BlockRef, Command, PlacementTarget};
+        use std::collections::BTreeMap;
+
+        let doc = "11111111111111111111111111111111";
+        let scope = "22222222222222222222222222222222";
+        let mut rt = WasmRuntime::try_new(doc, scope, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let mut replica =
+            WasmRuntime::try_new(doc, scope, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+
+        let official = collab_snapshot::kernel::ComponentRegistry::official();
+        let para_def = official
+            .definition(&collab_snapshot::kernel::ComponentDefinitionKey {
+                type_id: "core.paragraph".into(),
+                schema_version: 1,
+            })
+            .unwrap();
+        let para_pin = collab_types::PinnedDefinitionKey {
+            type_id: "core.paragraph".into(),
+            schema_version: 1,
+            definition_hash: para_def.hash(),
+        };
+        let create_para = collab_history::encode_host_step(&Command::CreateComponent {
+            definition: para_pin.clone(),
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+
+        // Mirrors Irrumpe p1b / p14: 8,200 paragraphs = 16,400 created identities (> 16,384).
+        let tx = rt.try_begin_transaction(true).unwrap();
+        let mut last: Option<ComponentId> = None;
+        for _ in 0..8_200 {
+            let step = rt.try_execute_host_command(tx, &create_para).unwrap();
+            let comp_hex = step.created_id_hex_at(0).unwrap();
+            let comp_id = ComponentId::from_hex(&comp_hex).unwrap();
+            let attach = collab_history::encode_host_step(&Command::AttachComponent {
+                component_id: comp_id,
+                target: PlacementTarget::ScopeRoot,
+                before: match last {
+                    None => BlockRef::Start,
+                    Some(prev) => BlockRef::Component(prev),
+                },
+                after: BlockRef::End,
+            })
+            .unwrap();
+            rt.try_execute_host_command(tx, &attach).unwrap();
+            last = Some(comp_id);
+        }
+
+        let committed = rt.try_commit_transaction_chunked(tx).unwrap();
+        assert_eq!(committed.created_count(), 16_400);
+        assert!(committed.change_count() > 1);
+        assert!(rt.can_undo(), "undoable chunked commit must retain canUndo");
+
+        let decoded_created =
+            collab_history::decode_created_identities(&committed.created_bytes()).unwrap();
+        assert_eq!(decoded_created.len(), 16_400);
+        assert_eq!(
+            committed.created_kind_at(0),
+            Some(0),
+            "first created identity is component"
+        );
+        assert_eq!(
+            committed.created_kind_at(1),
+            Some(1),
+            "second created identity is owned text"
+        );
+
+        // Apply all chunked outbound changes to a peer replica and assert bit-for-bit convergence.
+        for idx in 0..committed.change_count() {
+            let bytes = committed.outbound_change_at(idx).unwrap();
+            replica.try_apply_change(&bytes).unwrap();
+        }
+        assert_eq!(
+            rt.try_state_hash_hex().unwrap(),
+            replica.try_state_hash_hex().unwrap()
+        );
+
+        // A subsequent ordinary write must ship cleanly and converge with zero divergence.
+        let followup = rt.try_transact_host_command(true, &create_para).unwrap();
+        replica
+            .try_apply_change(&followup.outbound_change())
+            .unwrap();
+        assert_eq!(
+            rt.try_state_hash_hex().unwrap(),
+            replica.try_state_hash_hex().unwrap()
+        );
+    }
+
+    #[test]
+    fn wave_b_item2_wasm_principal_id_stamped_on_commits_chunked_and_undo_redo() {
+        let mut rt = WasmRuntime::try_new(
+            "33333333333333333333333333333333",
+            "44444444444444444444444444444444",
+            "55555555555555555555555555555555",
+        )
+        .unwrap();
+        assert_eq!(rt.principal_id(), None);
+        rt.set_principal_id(Some(String::new()));
+        assert_eq!(rt.principal_id(), None);
+        rt.set_principal_id(Some("user:wasm-alice".into()));
+        assert_eq!(rt.principal_id().as_deref(), Some("user:wasm-alice"));
+
+        let create_root =
+            collab_history::encode_host_step(&collab_types::Command::CreateRootText).unwrap();
+        let c1 = rt.try_transact_host_command(true, &create_root).unwrap();
+        let rec1 = collab_history::ChangeRecord::decode(&c1.outbound_change()).unwrap();
+        assert_eq!(
+            rec1.body().metadata().principal_id,
+            Some(MetadataValue::Text("user:wasm-alice".into()))
+        );
+        let text_id = TextId::from_hex(&c1.created_id_hex_at(0).unwrap()).unwrap();
+
+        let mark_id = rt.undo_mark();
+        let tx = rt.try_begin_transaction(true).unwrap();
+        let insert_cmd = collab_history::encode_host_step(&collab_types::Command::InsertText {
+            text_id,
+            scalar_index: 0,
+            text: "hello".into(),
+        })
+        .unwrap();
+        rt.try_execute_host_command(tx, &insert_cmd).unwrap();
+        let c2 = rt.try_commit_transaction_chunked(tx).unwrap();
+        for idx in 0..c2.change_count() {
+            let rec =
+                collab_history::ChangeRecord::decode(&c2.outbound_change_at(idx).unwrap()).unwrap();
+            assert_eq!(
+                rec.body().metadata().principal_id,
+                Some(MetadataValue::Text("user:wasm-alice".into()))
+            );
+        }
+
+        let undone = rt.try_undo().unwrap().expect("undo commit");
+        let rec_undo = collab_history::ChangeRecord::decode(&undone.outbound_change()).unwrap();
+        assert_eq!(
+            rec_undo.body().metadata().principal_id,
+            Some(MetadataValue::Text("user:wasm-alice".into()))
+        );
+
+        let redone = rt.try_redo().unwrap().expect("redo commit");
+        let rec_redo = collab_history::ChangeRecord::decode(&redone.outbound_change()).unwrap();
+        assert_eq!(
+            rec_redo.body().metadata().principal_id,
+            Some(MetadataValue::Text("user:wasm-alice".into()))
+        );
+
+        let to_mark = rt.try_undo_to_mark(mark_id).unwrap();
+        assert!(to_mark.change_count() >= 1);
+        for idx in 0..to_mark.change_count() {
+            let rec =
+                collab_history::ChangeRecord::decode(&to_mark.outbound_change_at(idx).unwrap())
+                    .unwrap();
+            assert_eq!(
+                rec.body().metadata().principal_id,
+                Some(MetadataValue::Text("user:wasm-alice".into()))
+            );
+        }
+
+        rt.set_principal_id(None);
+        assert_eq!(rt.principal_id(), None);
+    }
+
+    #[test]
+    fn wave_c_wasm_tombstone_subtree_chunked_and_exact_budget_report() {
+        use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+        use collab_types::{BlockRef, Command, PinnedDefinitionKey, PlacementTarget};
+        use std::collections::BTreeMap;
+
+        let mut rt = WasmRuntime::try_new(
+            "01010101010101010101010101010101",
+            "02020202020202020202020202020202",
+            "04040404040404040404040404040404",
+        )
+        .unwrap();
+        // Initialize exact baseline on fresh runtime before authoring edits.
+        let init_checked = rt.try_checked_budget_report().unwrap();
+        assert!(init_checked.metrics.iter().all(|m| m.exact));
+        let official = ComponentRegistry::official();
+        let pin = |type_id: &str| {
+            let def = official
+                .definition(&ComponentDefinitionKey {
+                    type_id: type_id.into(),
+                    schema_version: 1,
+                })
+                .unwrap();
+            PinnedDefinitionKey {
+                type_id: type_id.into(),
+                schema_version: 1,
+                definition_hash: def.hash(),
+            }
+        };
+        let quote_pin = pin("core.blockquote");
+        let para_pin = pin("core.paragraph");
+
+        let q_cmd = collab_history::encode_host_step(&Command::CreateComponent {
+            definition: quote_pin,
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+        let q_res = rt.try_transact_host_command(false, &q_cmd).unwrap();
+        let quote_hex = q_res.created_id_hex_at(0).unwrap();
+        let quote_id = ComponentId::from_hex(&quote_hex).unwrap();
+
+        let attach_q = collab_history::encode_host_step(&Command::AttachComponent {
+            component_id: quote_id,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        })
+        .unwrap();
+        rt.try_transact_host_command(false, &attach_q).unwrap();
+
+        // Create and attach 10 child paragraphs, then check exact_budget_report and tombstone_subtree_chunked!
+        let mut prev: Option<ComponentId> = None;
+        for _ in 0..10 {
+            let c_cmd = collab_history::encode_host_step(&Command::CreateComponent {
+                definition: para_pin.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            })
+            .unwrap();
+            let c_res = rt
+                .try_transact_host_command_deferred_hash(false, &c_cmd)
+                .unwrap();
+            let cid = ComponentId::from_hex(&c_res.created_id_hex_at(0).unwrap()).unwrap();
+            let a_cmd = collab_history::encode_host_step(&Command::AttachComponent {
+                component_id: cid,
+                target: PlacementTarget::ComponentSlot {
+                    parent: quote_id,
+                    slot: "content".into(),
+                },
+                before: prev.map_or(BlockRef::Start, BlockRef::Component),
+                after: BlockRef::End,
+            })
+            .unwrap();
+            rt.try_transact_host_command_deferred_hash(false, &a_cmd)
+                .unwrap();
+            prev = Some(cid);
+        }
+
+        // Default checkedBudgetReport stays O(1) (`exact == false` on size metrics below 80%),
+        // whereas exactBudgetReport() forces exact measurement (`exact == true` on all 5 metrics).
+        let checked = rt.try_checked_budget_report().unwrap();
+        assert!(!checked.metrics[3].exact && !checked.metrics[4].exact);
+
+        let exact = rt.try_exact_budget_report().unwrap();
+        assert!(exact.metrics.iter().all(|m| m.exact));
+        let snap_bytes = rt.try_snapshot().unwrap().snapshot_blob_bytes.len() as u64;
+        assert_eq!(exact.metrics[4].used, snap_bytes);
+
+        let tomb = rt.try_tombstone_subtree_chunked(&quote_hex, true).unwrap();
+        assert!(tomb.change_count() >= 1);
+        assert_eq!(tomb.state_hash_hex(), rt.try_state_hash_hex().unwrap());
+        assert_eq!(rt.budget_usage().live_components(), 0);
+        assert_eq!(rt.budget_usage().tombstoned_components(), 11);
+
+        // Undo brings all 11 components back, then verify deferred_hash variant too!
+        rt.try_undo().unwrap().expect("undo chunked tombstone");
+        assert_eq!(rt.budget_usage().live_components(), 11);
+        let tomb_def = rt
+            .try_tombstone_subtree_chunked_deferred_hash(&quote_hex, false)
+            .unwrap();
+        assert!(tomb_def.change_count() >= 1);
+        assert_eq!(rt.budget_usage().live_components(), 0);
+        assert_eq!(rt.budget_usage().tombstoned_components(), 11);
+    }
+
+    #[test]
+    fn item_15a_15b_15d_wasm_diagnostics_and_1_5mib_execute_host_command() {
+        use std::collections::BTreeMap;
+        let doc = "15".repeat(16);
+        let scp = "16".repeat(16);
+        let act = "17".repeat(16);
+        let mut rt = WasmRuntime::try_new(&doc, &scp, &act).unwrap();
+        rt.set_authoring_privileges(true);
+
+        let cv_map = |entries: Vec<(&str, CanonicalValue)>| {
+            CanonicalValue::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (CanonicalValue::Text(k.into()), v))
+                    .collect(),
+            )
+        };
+        let manifest_with = |type_id: &str, fields: CanonicalValue, caps: Vec<&str>| {
+            cv_map(vec![
+                ("manifest_format", CanonicalValue::Int(1)),
+                ("type_id", CanonicalValue::Text(type_id.into())),
+                ("schema_version", CanonicalValue::Int(1)),
+                (
+                    "state_profile",
+                    CanonicalValue::Text("core.generic.v1".into()),
+                ),
+                ("fields", fields),
+                ("slots", CanonicalValue::Map(vec![])),
+                ("commands", CanonicalValue::Array(vec![])),
+                ("anchors", CanonicalValue::Array(vec![])),
+                (
+                    "capabilities",
+                    CanonicalValue::Array(
+                        caps.into_iter()
+                            .map(|c| CanonicalValue::Text(c.into()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "migration_policy",
+                    CanonicalValue::Text("explicit_only".into()),
+                ),
+            ])
+        };
+
+        // 15(a): Invalid manifest surfaces exact rule name in WasmError.message with ABI (23, 4).
+        let bad_manifest = manifest_with(
+            "com.example.wasm-bad",
+            cv_map(vec![(
+                "title",
+                cv_map(vec![
+                    ("kind", CanonicalValue::Text("owned_resource".into())),
+                    ("state_class", CanonicalValue::Text("replicated".into())),
+                    ("required", CanonicalValue::Bool(true)),
+                    ("primitive", CanonicalValue::Text("RText".into())),
+                    ("text_policy", CanonicalValue::Text("plain".into())),
+                    (
+                        "allowed_marks",
+                        CanonicalValue::Array(vec![CanonicalValue::Text("core.bold".into())]),
+                    ),
+                ]),
+            )]),
+            vec!["core.flow-block"],
+        );
+        let bad_cmd = collab_history::encode_host_step(&Command::AppendRegistryDefinitions {
+            definitions: vec![bad_manifest],
+        })
+        .unwrap();
+        let err = rt.try_transact_host_command(false, &bad_cmd).unwrap_err();
+        let wasm_err = rt.wasm_error_from_runtime(err);
+        assert_eq!(wasm_err.status, 23);
+        assert_eq!(wasm_err.subcode, 4);
+        assert_eq!(
+            wasm_err.message,
+            "reason=plain_text_forbids_allowed_marks_or_inlines; type_id=com.example.wasm-bad; field=title;"
+        );
+
+        // 15(b): Disallowed mark & inline surface component=, field=, mark=/inline= with ABI (20, 0).
+        let restricted = manifest_with(
+            "com.example.wasm-restricted",
+            cv_map(vec![(
+                "caption",
+                cv_map(vec![
+                    ("kind", CanonicalValue::Text("owned_resource".into())),
+                    ("state_class", CanonicalValue::Text("replicated".into())),
+                    ("required", CanonicalValue::Bool(true)),
+                    ("primitive", CanonicalValue::Text("RText".into())),
+                    ("text_policy", CanonicalValue::Text("rich".into())),
+                    (
+                        "allowed_marks",
+                        CanonicalValue::Array(vec![CanonicalValue::Text("core.bold".into())]),
+                    ),
+                    (
+                        "allowed_inlines",
+                        CanonicalValue::Array(vec![CanonicalValue::Text("core.mention".into())]),
+                    ),
+                ]),
+            )]),
+            vec!["core.flow-block"],
+        );
+        let def_hash =
+            collab_snapshot::kernel::ComponentDefinition::from_manifest(restricted.clone())
+                .unwrap()
+                .hash();
+        let reg_cmd = collab_history::encode_host_step(&Command::AppendRegistryDefinitions {
+            definitions: vec![restricted],
+        })
+        .unwrap();
+        rt.try_transact_host_command(false, &reg_cmd).unwrap();
+        let create_cmd = collab_history::encode_host_step(&Command::CreateComponent {
+            definition: collab_types::PinnedDefinitionKey {
+                type_id: "com.example.wasm-restricted".into(),
+                schema_version: 1,
+                definition_hash: def_hash,
+            },
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+        let created = rt.try_transact_host_command(false, &create_cmd).unwrap();
+        let comp_hex = created.created_id_hex_at(0).unwrap();
+        let text_id = TextId::from_hex(&created.created_id_hex_at(1).unwrap()).unwrap();
+        let ins_cmd = collab_history::encode_host_step(&Command::InsertText {
+            text_id,
+            scalar_index: 0,
+            text: "hello".into(),
+        })
+        .unwrap();
+        rt.try_transact_host_command(false, &ins_cmd).unwrap();
+
+        let bad_mark = collab_history::encode_host_step(&Command::SetMark {
+            text_id,
+            start_scalar: 0,
+            end_scalar: 5,
+            key: "core.italic".into(),
+            value: CanonicalValue::Bool(true),
+            boundary_mode: collab_types::MarkBoundaryMode::Expanding,
+        })
+        .unwrap();
+        let mark_err = rt.try_transact_host_command(false, &bad_mark).unwrap_err();
+        let mark_wasm = rt.wasm_error_from_runtime(mark_err);
+        assert_eq!(mark_wasm.status, 20);
+        assert_eq!(mark_wasm.subcode, 0);
+        assert!(
+            mark_wasm.message.contains(&format!(
+                "reason=text_policy_violation; component={comp_hex}; field=caption; mark=core.italic;"
+            )),
+            "unexpected WASM mark error: {}",
+            mark_wasm.message
+        );
+
+        let bad_inline = collab_history::encode_host_step(&Command::InsertInline {
+            text_id,
+            scalar_index: 1,
+            kind: collab_types::inline_catalog::InlineKind::Date,
+            value: cv_map(vec![("value", CanonicalValue::Text("2026-12-06".into()))]),
+        })
+        .unwrap();
+        let inline_err = rt
+            .try_transact_host_command(false, &bad_inline)
+            .unwrap_err();
+        let inline_wasm = rt.wasm_error_from_runtime(inline_err);
+        assert_eq!(inline_wasm.status, 20);
+        assert_eq!(inline_wasm.subcode, 0);
+        assert!(
+            inline_wasm.message.contains(&format!(
+                "reason=text_policy_violation; component={comp_hex}; field=caption; inline=core.date;"
+            )),
+            "unexpected WASM inline error: {}",
+            inline_wasm.message
+        );
+
+        // 15(d): 1.5 MiB InsertText host step via try_execute_host_command + try_commit_transaction_chunked!
+        let big_text = "x".repeat(1_572_864);
+        let big_step = collab_history::encode_host_step(&Command::InsertText {
+            text_id,
+            scalar_index: 5,
+            text: big_text.clone(),
+        })
+        .unwrap();
+        assert!(big_step.len() > collab_types::MAX_CHANGE_BYTES_V1);
+        let tx = rt.try_begin_transaction(false).unwrap();
+        rt.try_execute_host_command(tx, &big_step)
+            .expect("WASM try_execute_host_command must accept 1.5 MiB step");
+        let committed = rt.try_commit_transaction_chunked(tx).unwrap();
+        assert!(committed.change_count() >= 2);
+        assert_eq!(
+            rt.runtime.text_view(text_id).unwrap().visible.len(),
+            5 + big_text.len()
         );
     }
 }

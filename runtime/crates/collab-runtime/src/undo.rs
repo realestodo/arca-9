@@ -3,7 +3,7 @@
 use super::*;
 use crate::affected::{AffectedBefore, AffectedKeys};
 use crate::causal::GraphCausalContext;
-use crate::materialize::{change_metadata_from_transaction, transaction_id_for};
+use crate::materialize::transaction_id_for;
 use crate::patches::{diff_affected_before_to_patches, diff_materialized_to_patches};
 use crate::replay::materialized_state_refs;
 use collab_types::TextInsertInline;
@@ -79,6 +79,11 @@ pub(crate) fn undo_operations_for_change(
                     "registry append undo is not available: the registry only grows",
                 ));
             }
+            Operation::ScopePolicySet(_) => {
+                return Err(CollabError::UnsupportedUndo(
+                    "scope policy undo is not available: scope policy is immutable once set",
+                ));
+            }
             Operation::ComponentCreate(_) | Operation::ComponentSetField(_) => {
                 return Err(CollabError::UnsupportedUndo(
                     "generic component undo (blocks, datasets, and views) is not frozen",
@@ -138,7 +143,7 @@ impl DocumentRuntime {
             actor_sequence,
             dependencies: self.graph.canonical_dependencies_for_actor(self.actor_id),
             transaction_id,
-            metadata: change_metadata_from_transaction(metadata),
+            metadata: self.resolve_change_metadata(metadata),
             operations: operations.clone(),
         })?;
         let record = ChangeRecord::from_body(body)?;

@@ -717,6 +717,7 @@ _OPERATION_NAMES = {
     129: "component-create",
     130: "component-set-field",
     131: "registry-append",
+    132: "scope-policy-set",
 }
 
 
@@ -911,7 +912,7 @@ def verify_host_command_goldens(data: Dict[str, Any], ctx: Context) -> List[Fami
             raw = hex_bytes(entry["canonical_cbor_hex"], "canonical_cbor_hex")
             value = cbor.decode(raw, cbor.change_limits(1 << 20))
             tag = g.check_host_command(value)
-            if tag == g.HOST_TRANSACTION_TAG:
+            if tag in (g.HOST_TRANSACTION_TAG, g.HOST_CONDITIONAL_TRANSACTION_TAG):
                 raise ValueError("a transaction is not a step command")
             expect_equal(tag, entry["tag"], "host command tag")
             expect_equal(g.HOST_COMMAND_NAMES[tag], entry["command"], "host command name for tag")
@@ -942,6 +943,37 @@ def verify_host_command_goldens(data: Dict[str, Any], ctx: Context) -> List[Fami
             expect_equal(cbor.encode(value), raw, "host transaction re-encode")
             return None
         _run_item(transactions, entry["id"], check)
+
+    conditional_transactions = FamilyResult("host-command-goldens.json#conditional_transactions", CATEGORY_GOLDEN)
+    seen_precondition_tags: Set[int] = set()
+    for entry in data["conditional_transactions"]:
+        def check(entry: Dict[str, Any] = entry) -> None:
+            raw = hex_bytes(entry["canonical_cbor_hex"], "canonical_cbor_hex")
+            value = cbor.decode(raw, cbor.change_limits(1 << 20))
+            tag = g.check_host_command(value)
+            expect_equal(tag, g.HOST_CONDITIONAL_TRANSACTION_TAG, "host conditional transaction tag")
+            expect_equal(entry["tag"], g.HOST_CONDITIONAL_TRANSACTION_TAG, "recorded conditional transaction tag")
+            preconditions, members = value[1]
+            actual_ptags = [p[0] for p in preconditions]
+            expect_equal(actual_ptags, entry["precondition_tags"], "conditional transaction precondition tags")
+            expect_equal(len(members), len(entry["members"]), "conditional transaction member count")
+            for member, command_id in zip(members, entry["members"]):
+                source = hex_bytes(
+                    next(c["canonical_cbor_hex"] for c in data["commands"] if c["id"] == command_id),
+                    "canonical_cbor_hex",
+                )
+                expect_equal(cbor.encode(member), source, f"conditional transaction member {command_id}")
+            expect_equal(cbor.encode(value), raw, "host conditional transaction re-encode")
+            return None
+        _run_item(conditional_transactions, entry["id"], check)
+        seen_precondition_tags.update(entry["precondition_tags"])
+    if ITEM_FILTER is None and seen_precondition_tags != set(range(8)):
+        conditional_transactions.add(
+            "precondition-tag-coverage",
+            FAILED,
+            "",
+            f"precondition tags covered {sorted(seen_precondition_tags)}, required [0..7]",
+        )
 
     created = FamilyResult("host-command-goldens.json#created_identities", CATEGORY_GOLDEN)
     for entry in data["created_identities"]:
@@ -1146,7 +1178,12 @@ def verify_host_command_goldens(data: Dict[str, Any], ctx: Context) -> List[Fami
         unknown = b"\xee" * 16
         some_comp = next(iter(state.components))
         for query in (
-            [9],
+            [10],
+            [14],
+            [12, []],
+            [12, [[12, [[6]]]]],
+            [13, 0],
+            [9, 0],
             [7],
             [8, 0],
             [7, unknown, ""],
@@ -1262,7 +1299,17 @@ def verify_host_command_goldens(data: Dict[str, Any], ctx: Context) -> List[Fami
         return None
 
     _run_item(scenario_reads, "effective-registry-probes", effective_registry_probes)
-    return [commands, transactions, created, registry_keys, rejections, scenarios, read_scenarios, scenario_reads]
+    return [
+        commands,
+        transactions,
+        conditional_transactions,
+        created,
+        registry_keys,
+        rejections,
+        scenarios,
+        read_scenarios,
+        scenario_reads,
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -3373,6 +3420,10 @@ def verify_frame_and_change_probes(files: Dict[str, Any], ctx: Context) -> List[
         value.get("payload")[index] = item
         return value
 
+    def append_payload(value: Any, *extras: Any) -> Any:
+        value.get("payload").extend(extras)
+        return value
+
     profiles = ["core.chart-view.v1", "core.dataset.v2", "core.table-view.v1", "core.text-block.v1"]
     frame_probe("client-hello-golden-accepted", frame_value("client-hello"), ("accept", ""))
     frame_probe("client-hello-duplicate-versions-is-schema", set_payload(frame_value("client-hello"), 2, [4, 4]), ("schema", ""))
@@ -3388,7 +3439,16 @@ def verify_frame_and_change_probes(files: Dict[str, Any], ctx: Context) -> List[
     frame_probe("frame-state-profile-grammar-closed-one-segment", set_payload(frame_value("client-hello"), 6, ["core"]), ("schema", ""))
     frame_probe("frame-state-profile-grammar-closed-129-bytes", set_payload(frame_value("client-hello"), 6, ["core." + "a" * 124]), ("schema", ""))
     frame_probe("client-hello-empty-profiles-is-schema", set_payload(frame_value("client-hello"), 6, []), ("schema", ""))
+    frame_probe("client-hello-with-device-id-accepted", append_payload(frame_value("client-hello"), CborMap([(0, "srv-pod-1")])), ("accept", ""))
+    frame_probe("client-hello-empty-options-accepted", append_payload(frame_value("client-hello"), CborMap([])), ("accept", ""))
+    frame_probe("client-hello-empty-device-id-is-schema", append_payload(frame_value("client-hello"), CborMap([(0, "")])), ("schema", ""))
+    frame_probe("client-hello-oversized-device-id-is-schema", append_payload(frame_value("client-hello"), CborMap([(0, "d" * 129)])), ("schema", ""))
+    frame_probe("client-hello-unknown-option-key-is-schema", append_payload(frame_value("client-hello"), CborMap([(1, 0)])), ("schema", ""))
+    frame_probe("client-hello-extra-field-is-schema", append_payload(frame_value("client-hello"), CborMap([(0, "srv-1")]), None), ("schema", ""))
     frame_probe("server-hello-golden-accepted", frame_value("server-hello"), ("accept", ""))
+    frame_probe("server-hello-with-assigned-actor-accepted", append_payload(frame_value("server-hello"), b"\x42" * 16), ("accept", ""))
+    frame_probe("server-hello-bad-assigned-actor-is-schema", append_payload(frame_value("server-hello"), b"\x42" * 15), ("schema", ""))
+    frame_probe("server-hello-extra-field-is-schema", append_payload(frame_value("server-hello"), b"\x42" * 16, None), ("schema", ""))
     frame_probe("server-hello-old-registry-shape-is-schema", set_payload(frame_value("server-hello"), 6, [1, bytes(32)]), ("schema", ""))
     frame_probe("server-hello-empty-profiles-is-schema", set_payload(frame_value("server-hello"), 7, []), ("schema", ""))
     frame_probe("server-hello-unexecuted-grammatical-profile-is-accept", set_payload(frame_value("server-hello"), 7, ["core.generic.v1"]), ("accept", ""))
@@ -3486,7 +3546,7 @@ def verify_frame_and_change_probes(files: Dict[str, Any], ctx: Context) -> List[
     frame_probe("command-request-reapply-text-plan-is-schema", with_payload("command-request", [4, "not-bytes", True, None]), ("schema", ""))
     frame_probe("command-request-reapply-non-bool-undoable-is-schema", with_payload("command-request", [4, b"plan", 1, None]), ("schema", ""))
     frame_probe("command-request-reapply-int-group-is-schema", with_payload("command-request", [4, b"plan", True, 9]), ("schema", ""))
-    frame_probe("command-request-unknown-kind-is-schema", with_payload("command-request", [5]), ("schema", ""))
+    frame_probe("command-request-unknown-kind-is-schema", with_payload("command-request", [7]), ("schema", ""))
     frame_probe("command-request-bool-kind-is-schema", with_payload("command-request", [True]), ("schema", ""))
     frame_probe("command-request-undo-extra-arg-is-schema", with_payload("command-request", [1, 0]), ("schema", ""))
     frame_probe("command-request-int-group-is-schema", set_payload(frame_value("command-request"), 3, 7), ("schema", ""))
@@ -3495,7 +3555,7 @@ def verify_frame_and_change_probes(files: Dict[str, Any], ctx: Context) -> List[
     frame_probe("command-response-short-change-id-is-schema", set_payload(frame_value("command-response"), 0, bytes(16)), ("schema", ""))
     frame_probe("read-request-golden-accepted", frame_value("read-request"), ("accept", ""))
     frame_probe("read-request-registry-keys-accepted", with_payload("read-request", [1]), ("accept", ""))
-    frame_probe("read-request-unknown-kind-is-schema", with_payload("read-request", [2]), ("schema", ""))
+    frame_probe("read-request-unknown-kind-is-schema", with_payload("read-request", [3]), ("schema", ""))
     frame_probe("read-request-registry-keys-extra-arg-is-schema", with_payload("read-request", [1, bytes(1)]), ("schema", ""))
     frame_probe("read-response-golden-accepted", frame_value("read-response"), ("accept", ""))
     frame_probe("read-response-short-hash-is-schema", set_payload(frame_value("read-response"), 0, bytes(16)), ("schema", ""))
@@ -3622,6 +3682,29 @@ def verify_frame_and_change_probes(files: Dict[str, Any], ctx: Context) -> List[
         ("accept", ""),
     )
     frame_probe("plan-reapply-response-extra-field-is-schema", make_frame(25, [b"plan", None]), ("schema", ""))
+    frame_probe("client-open-with-options-accepted", with_payload("client-open", [1024, True, CborMap([(0, "dev-1"), (1, 1)])]), ("accept", ""))
+    frame_probe("client-open-invalid-actor-mode-is-schema", with_payload("client-open", [1024, True, CborMap([(1, 2)])]), ("schema", ""))
+    frame_probe("command-request-create-undo-mark-accepted", with_payload("command-request", [5]), ("accept", ""))
+    frame_probe("command-request-undo-to-mark-accepted", with_payload("command-request", [6, 4]), ("accept", ""))
+    frame_probe("read-request-budget-report-accepted", with_payload("read-request", [2]), ("accept", ""))
+    frame_probe("scope-lineage-with-id-map-accepted", make_frame(23, [None, None, b"map"]), ("accept", ""))
+    frame_probe("conditional-change-batch-accepted", make_frame(26, [[operations[0]], [[1, b"\x0a" * 32]]]), ("accept", ""))
+    frame_probe("conditional-change-batch-empty-preconditions-is-schema", make_frame(26, [[operations[0]], []]), ("schema", ""))
+    frame_probe("read-stream-start-accepted", make_frame(31, [b"\x0a" * 32, 64, b"\x44" * 32]), ("accept", ""))
+    frame_probe("read-stream-chunk-accepted", make_frame(32, [0, b"chunk", True]), ("accept", ""))
+    frame_probe("bulk-command-start-accepted", make_frame(33, [1, 64, b"\x55" * 32, True, "bulk"]), ("accept", ""))
+    frame_probe("bulk-command-chunk-accepted", make_frame(34, [1, 0, b"part", True]), ("accept", ""))
+    frame_probe("bulk-command-commit-accepted", make_frame(35, [1]), ("accept", ""))
+    frame_probe("change-group-start-accepted", make_frame(36, [b"\x66" * 16, 1, 64]), ("accept", ""))
+    frame_probe("change-group-start-with-preconditions-accepted", make_frame(36, [b"\x66" * 16, 1, 64, [[1, b"\x0a" * 32]]]), ("accept", ""))
+    frame_probe("change-group-start-empty-preconditions-is-schema", make_frame(36, [b"\x66" * 16, 1, 64, []]), ("schema", ""))
+    frame_probe("change-group-start-too-many-preconditions-is-schema", make_frame(36, [b"\x66" * 16, 1, 64, [[1, b"\x0a" * 32]] * 65]), ("schema", ""))
+    frame_probe("change-group-start-extra-field-is-schema", make_frame(36, [b"\x66" * 16, 1, 64, [[1, b"\x0a" * 32]], None]), ("schema", ""))
+    frame_probe("change-group-chunk-accepted", make_frame(37, [b"\x66" * 16, 0, [operations[0]], True]), ("accept", ""))
+    frame_probe("change-group-commit-accepted", make_frame(38, [b"\x66" * 16]), ("accept", ""))
+    frame_probe("undo-mark-response-accepted", make_frame(42, [4, 2, 0, [b"\x0b" * 32], b"\x0a" * 32, b"\x80", True, False]), ("accept", ""))
+    frame_probe("successor-id-map-request-accepted", make_frame(43, None), ("accept", ""))
+    frame_probe("successor-id-map-response-accepted", make_frame(44, [b"\x0a" * 32, b"\x0d" * 16, b"\x0e" * 16, b"map"]), ("accept", ""))
 
     def reapply_plan_outcome(value: Any) -> Tuple[str, str]:
         try:
@@ -6705,10 +6788,10 @@ def verify_text_projections(files: Dict[str, Any], ctx: Context) -> List[FamilyR
 
 
 def verify_catalog_parity(data: Dict[str, Any], ctx: Context) -> List[FamilyResult]:
-    """Independently replay all 49 catalog-parity-v1-goldens.json families across every N!
+    """Independently replay all 51 catalog-parity-v1-goldens.json families across every N!
     permutation from their change bytes alone (never reading snapshot_blob_hex or
     canonical_state_hex to build state), then verify canonical state bytes, hashes, snapshot
-    admission, reads (tags 1..=8), table/chart projections, V2 errors, and domain probes."""
+    admission, reads (tags 1..=9), table/chart projections, V2 errors, and domain probes."""
 
     result = FamilyResult("catalog-parity-v1-goldens.json#families", CATEGORY_GOLDEN)
     expect_equal(data.get("format_version"), 1, "catalog-parity format_version")
@@ -6908,4 +6991,908 @@ def verify_flat_list_ordinal_probes(ctx: Context) -> List[FamilyResult]:
     _run_item(result, "list-levels-per-level-start", _check_level_start)
     _run_item(result, "list-levels-restart-after-resets-deeper", _check_restart_after_resets_deeper_level)
     _run_item(result, "list-levels-restart-after-threshold", _check_restart_after_threshold_preserves_when_above)
+    return [result]
+
+
+def verify_wave1_probes(ctx: Context) -> List[FamilyResult]:
+    """Independent pure-Python self-probes for Wave 1 (ADR-0027, ADR-0028, ADR-0023 Amd. 1).
+
+    Exercises manifest admission, placement reduction (allowed_capabilities, unique_among_siblings /
+    DuplicateSiblingKey=5, scope_root + Layer 1 leading prefix), owned-text allowed_marks /
+    allowed_inlines + unified Plain policy, op 132 / host-command 19 / read-query 9 / reapply-step
+    exclusion, and full multi-permutation catalog_replay + snapshot admission round-trip without
+    reading any pre-regenerated JSON vector file.
+    """
+
+    result = FamilyResult("wave1-policy-and-capability-probes", CATEGORY_PROBE)
+
+    def _cmap(entries: Dict[Any, Any]) -> CborMap:
+        return CborMap(sorted(entries.items(), key=lambda pair: cbor.encode(pair[0])))
+
+    def _def_key(type_id: str, ver: int = 1) -> CborMap:
+        return _cmap({"type_id": type_id, "schema_version": ver})
+
+    def _custom_def(
+        type_id: str,
+        *,
+        fields: Optional[Dict[str, Any]] = None,
+        slots: Optional[Dict[str, Any]] = None,
+        capabilities: Optional[List[str]] = None,
+        root_placeable: bool = True,
+    ) -> CborMap:
+        return _cmap(
+            {
+                "manifest_format": 1,
+                "type_id": type_id,
+                "schema_version": 1,
+                "state_profile": "core.generic.v1",
+                "fields": _cmap(fields or {}),
+                "slots": _cmap(slots or {}),
+                "commands": [],
+                "anchors": [],
+                "capabilities": list(capabilities or []),
+                "root_placeable": root_placeable,
+                "migration_policy": "explicit_only",
+            }
+        )
+
+    def _expect_reject(fn: Callable[[], Any], expected_error: Optional[str], what: str) -> None:
+        try:
+            fn()
+        except g.Reject as reject:
+            if expected_error is not None:
+                actual = reject.error or reject.layer
+                expect_equal(actual, expected_error, what)
+            return
+        raise ValueError(f"{what}: expected rejection ({expected_error}), but accepted")
+
+    # --- 1. ADR-0028: allowed_capabilities manifest & reducer probes ---
+
+    def probe_cap_only_slot_admitted() -> None:
+        slot = _cmap({"allowed_definitions": [], "allowed_capabilities": ["core.flow-block"], "min": 0, "max": None})
+        defn = _custom_def("com.example.section", slots={"content": slot})
+        admitted = g.admit_definition(defn, "cap-only-slot")
+        expect_equal(admitted["slots"]["content"]["allowed"], [], "empty allowed_definitions")
+        expect_equal(admitted["slots"]["content"]["allowed_capabilities"], ["core.flow-block"], "allowed_capabilities retained")
+
+    def probe_slot_empty_defs_and_no_caps_refused() -> None:
+        slot = _cmap({"allowed_definitions": [], "min": 0, "max": None})
+        defn = _custom_def("com.example.bad-slot", slots={"content": slot})
+        _expect_reject(lambda: g.admit_definition(defn, "empty-slot"), "InvalidComponentDefinition", "empty slot")
+
+    def probe_slot_empty_caps_list_refused() -> None:
+        slot = _cmap({"allowed_definitions": [], "allowed_capabilities": [], "min": 0, "max": None})
+        defn = _custom_def("com.example.bad-caps", slots={"content": slot})
+        _expect_reject(lambda: g.admit_definition(defn, "empty-caps"), "InvalidComponentDefinition", "empty allowed_capabilities")
+
+    def probe_slot_duplicate_and_invalid_caps_refused() -> None:
+        dup_slot = _cmap({"allowed_definitions": [], "allowed_capabilities": ["core.flow-block", "core.flow-block"], "min": 0, "max": None})
+        _expect_reject(
+            lambda: g.admit_definition(_custom_def("com.example.dup-caps", slots={"content": dup_slot}), "dup-caps"),
+            "InvalidComponentDefinition",
+            "duplicate allowed_capabilities",
+        )
+        bad_slot = _cmap({"allowed_definitions": [], "allowed_capabilities": ["NotValid"], "min": 0, "max": None})
+        _expect_reject(
+            lambda: g.admit_definition(_custom_def("com.example.bad-cap-id", slots={"content": bad_slot}), "bad-cap-id"),
+            "InvalidComponentDefinition",
+            "invalid capability-id",
+        )
+
+    def probe_undeclared_core_capabilities_refused() -> None:
+        _expect_reject(
+            lambda: g.admit_definition(
+                _custom_def("com.example.evil-cap", capabilities=["core.evil-cap"]),
+                "evil-def-cap",
+            ),
+            "InvalidComponentDefinition",
+            "undeclared core.* capability in capabilities",
+        )
+        evil_slot = _cmap({"allowed_definitions": [], "allowed_capabilities": ["core.evil-cap"], "min": 0, "max": None})
+        _expect_reject(
+            lambda: g.admit_definition(
+                _custom_def("com.example.evil-slot-cap", slots={"content": evil_slot}),
+                "evil-slot-cap",
+            ),
+            "InvalidComponentDefinition",
+            "undeclared core.* capability in slot allowed_capabilities",
+        )
+        ok_slot = _cmap({
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.flow-block", "core.container", "com.vendor.cap"],
+            "min": 0,
+            "max": None,
+        })
+        admitted = g.admit_definition(
+            _custom_def(
+                "com.vendor.custom-block",
+                capabilities=["core.flow-block", "core.container", "com.vendor.cap"],
+                slots={"content": ok_slot},
+            ),
+            "official-and-vendor-caps",
+        )
+        expect_equal(admitted["capabilities"], ["core.flow-block", "core.container", "com.vendor.cap"], "capabilities")
+        expect_equal(
+            admitted["slots"]["content"]["allowed_capabilities"],
+            ["core.flow-block", "core.container", "com.vendor.cap"],
+            "slot allowed_capabilities",
+        )
+
+    def probe_reducer_capability_admission_and_cascade() -> None:
+        a = b"\x01" * 16
+        g_act = b"\xa0" * 16
+        c_box, c_flow, c_sec, c_struct = b"\x11" * 16, b"\x12" * 16, b"\x13" * 16, b"\x14" * 16
+        world = {
+            c_box: {
+                "created_by": (g_act, 1, 0),
+                "key": ("com.example.section", 1),
+                "slots": {
+                    "content": {"allowed": [], "allowed_capabilities": ["core.flow-block"], "min": 0, "max": None, "family": None},
+                    "header": {"allowed": [("core.heading", 1)], "allowed_capabilities": [], "min": 0, "max": 1, "family": None},
+                },
+                "capabilities": set(),
+                "root_placeable": True,
+            },
+            c_flow: {
+                "created_by": (g_act, 1, 1),
+                "key": ("com.example.gallery", 1),
+                "slots": {},
+                "capabilities": {"core.flow-block"},
+                "root_placeable": True,
+            },
+            c_sec: {
+                "created_by": (g_act, 1, 2),
+                "key": ("com.example.section", 1),
+                "slots": {},
+                "capabilities": set(),
+                "root_placeable": True,
+            },
+            c_struct: {
+                "created_by": (g_act, 1, 3),
+                "key": ("com.example.gallery", 1),
+                "slots": {},
+                "capabilities": {"core.flow-block"},
+                "root_placeable": True,
+            },
+        }
+
+        def hb(x: Any, y: Any) -> bool:
+            if x[0] == g_act:
+                return True
+            return x[0] == y[0] and (x[1], x[2]) < (y[1], y[2])
+
+        entries = [
+            ((a, 1, 0), c_box, ("attach", ("root",), ("start",), ("end",))),
+            ((a, 2, 0), c_flow, ("attach", ("slot", c_box, "content"), ("start",), ("end",))),
+            ((a, 3, 0), c_sec, ("attach", ("slot", c_box, "content"), ("start",), ("end",))),
+            ((a, 4, 0), c_struct, ("attach", ("slot", c_box, "header"), ("start",), ("end",))),
+            ((a, 5, 0), c_box, ("tombstone",)),
+            ((a, 6, 0), c_box, ("restore", ("root",), ("start",), ("end",))),
+        ]
+        states, diags = _reducer.reduce_log(entries, world, hb)
+        expect_equal(states[c_flow], ("attached", ("slot", c_box, "content"), 0), "capability child restored via cascade")
+        expect_equal(states[c_sec], ("detached",), "non-flow section rejected from flow slot")
+        expect_equal(states[c_struct], ("detached",), "flow child rejected from closed structural slot")
+        expect_equal([(d[1], d[2]) for d in diags], [(c_sec, _reducer.SLOT), (c_struct, _reducer.SLOT)], "slot diagnostics")
+
+    # --- 2. ADR-0027: unique_among_siblings & DuplicateSiblingKey (5) ---
+
+    def probe_unique_among_siblings_manifest_rules() -> None:
+        good_field = _cmap({
+            "kind": "profile_state", "state_class": "replicated", "required": True,
+            "immutable": True, "unique_among_siblings": True, "value_schema": _cmap({"type": "text", "max_bytes": 64}),
+        })
+        g.admit_definition(_custom_def("com.example.sec-ok", fields={"section_key": good_field}), "unique-ok")
+        mut_field = _cmap({
+            "kind": "profile_state", "state_class": "replicated", "required": True,
+            "immutable": False, "unique_among_siblings": True, "value_schema": _cmap({"type": "text"}),
+        })
+        _expect_reject(
+            lambda: g.admit_definition(_custom_def("com.example.sec-mut", fields={"section_key": mut_field}), "unique-mut"),
+            "InvalidComponentDefinition",
+            "mutable unique_among_siblings",
+        )
+        opt_field = _cmap({
+            "kind": "profile_state", "state_class": "replicated", "required": False,
+            "immutable": True, "unique_among_siblings": True, "value_schema": _cmap({"type": "text"}),
+        })
+        _expect_reject(
+            lambda: g.admit_definition(_custom_def("com.example.sec-opt", fields={"section_key": opt_field}), "unique-opt"),
+            "InvalidComponentDefinition",
+            "optional unique_among_siblings",
+        )
+
+    def probe_reducer_duplicate_sibling_key_and_move_and_concurrent() -> None:
+        low, high, g_act = b"\x02" * 16, b"\x09" * 16, b"\xa0" * 16
+        s1, s2, s3 = b"\x21" * 16, b"\x22" * 16, b"\x23" * 16
+        k_intro = cbor.encode("intro")
+        k_body = cbor.encode("body")
+        world = {
+            s1: {"created_by": (g_act, 1, 0), "key": ("com.example.section", 1), "slots": {}, "unique_fields": {"section_key": k_intro}, "root_placeable": True},
+            s2: {"created_by": (g_act, 1, 1), "key": ("com.example.section", 1), "slots": {}, "unique_fields": {"section_key": k_intro}, "root_placeable": True},
+            s3: {"created_by": (g_act, 1, 2), "key": ("com.example.section", 1), "slots": {}, "unique_fields": {"section_key": k_body}, "root_placeable": True},
+        }
+
+        def hb(x: Any, y: Any) -> bool:
+            if x[0] == g_act:
+                return True
+            return x[0] == y[0] and (x[1], x[2]) < (y[1], y[2])
+
+        # Concurrent attach of s2 (high actor) and s1 (low actor) with identical key -> s1 wins, s2 gets DuplicateSiblingKey (5);
+        # then s3 attaches and s1 moves after s3 (in-root move excludes self -> succeeds!).
+        entries = [
+            ((high, 1, 0), s2, ("attach", ("root",), ("start",), ("end",))),
+            ((low, 1, 0), s1, ("attach", ("root",), ("start",), ("end",))),
+            ((low, 2, 0), s3, ("attach", ("root",), ("component", s1), ("end",))),
+            ((low, 3, 0), s1, ("move", ("root",), ("component", s3), ("end",))),
+        ]
+        states, diags = _reducer.reduce_log(entries, world, hb)
+        expect_equal(states[s1], ("attached", ("root",), 1), "s1 moved after s3 without self-collision")
+        expect_equal(states[s3], ("attached", ("root",), 0), "s3 at root 0")
+        expect_equal(states[s2], ("detached",), "duplicate s2 detached")
+        expect_equal(diags, [((high, 1, 0), s2, _reducer.DUPLICATE_SIBLING_KEY)], "DuplicateSiblingKey (5) diagnostic")
+
+    def probe_reducer_duplicate_sibling_key_in_slot_and_restore_cascade() -> None:
+        a, g_act = b"\x01" * 16, b"\xa0" * 16
+        parent, c1, c2 = b"\x31" * 16, b"\x32" * 16, b"\x33" * 16
+        k_dup = cbor.encode("k1")
+        world = {
+            parent: {
+                "created_by": (g_act, 1, 0),
+                "key": ("com.example.container", 1),
+                "slots": {"items": {"allowed": [("com.example.item", 1)], "allowed_capabilities": [], "min": 0, "max": None, "family": None}},
+                "root_placeable": True,
+            },
+            c1: {"created_by": (g_act, 1, 1), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_dup}, "root_placeable": False},
+            c2: {"created_by": (g_act, 1, 2), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_dup}, "root_placeable": False},
+        }
+
+        def hb(x: Any, y: Any) -> bool:
+            if x[0] == g_act:
+                return True
+            return x[0] == y[0] and (x[1], x[2]) < (y[1], y[2])
+
+        entries = [
+            ((a, 1, 0), parent, ("attach", ("root",), ("start",), ("end",))),
+            ((a, 2, 0), c1, ("attach", ("slot", parent, "items"), ("start",), ("end",))),
+            ((a, 3, 0), c2, ("attach", ("slot", parent, "items"), ("start",), ("end",))),
+        ]
+        states, diags = _reducer.reduce_log(entries, world, hb)
+        expect_equal(states[c1], ("attached", ("slot", parent, "items"), 0), "c1 attached")
+        expect_equal(states[c2], ("detached",), "c2 rejected in slot")
+        expect_equal(diags, [((a, 3, 0), c2, _reducer.DUPLICATE_SIBLING_KEY)], "slot DuplicateSiblingKey (5)")
+
+    def probe_reducer_duplicate_sibling_key_precedence() -> None:
+        a, g_act = b"\x01" * 16, b"\xa0" * 16
+        # ScopeRoot + leading policy: leading h1(max 1) + body section (unique section_key).
+        policy = g.admit_scope_policy(
+            _cmap(
+                {
+                    "scope_root": _cmap(
+                        {
+                            "allowed_definitions": [_def_key("com.example.box", 1), _def_key("com.example.section", 1)],
+                            "leading": _cmap(
+                                {
+                                    "entries": [_cmap({"definition": _def_key("core.heading", 1)})],
+                                    "max": 1,
+                                }
+                            ),
+                        }
+                    )
+                }
+            )
+        )
+        h1, s1, s_dup_anchor, s_dup_lead = (bytes([0x80 + i]) * 16 for i in range(4))
+        box_min, box_full, box_target, c_in_min, c_in_full, c_dup_full, c_in_target, c_casc = (
+            bytes([0x84 + i]) * 16 for i in range(8)
+        )
+        k_intro = cbor.encode("intro")
+        k_item = cbor.encode("k1")
+        world = {
+            h1: {"created_by": (g_act, 1, 0), "key": ("core.heading", 1), "slots": {}, "root_placeable": True},
+            s1: {"created_by": (g_act, 1, 1), "key": ("com.example.section", 1), "slots": {}, "unique_fields": {"section_key": k_intro}, "root_placeable": True},
+            s_dup_anchor: {"created_by": (g_act, 1, 2), "key": ("com.example.section", 1), "slots": {}, "unique_fields": {"section_key": k_intro}, "root_placeable": True},
+            s_dup_lead: {"created_by": (g_act, 1, 3), "key": ("com.example.section", 1), "slots": {}, "unique_fields": {"section_key": k_intro}, "root_placeable": True},
+            box_min: {
+                "created_by": (g_act, 1, 4),
+                "key": ("com.example.box", 1),
+                "slots": {"items": {"allowed": [("com.example.item", 1)], "allowed_capabilities": [], "min": 1, "max": None, "family": None}},
+                "root_placeable": True,
+            },
+            box_full: {
+                "created_by": (g_act, 1, 5),
+                "key": ("com.example.box", 1),
+                "slots": {"items": {"allowed": [("com.example.item", 1)], "allowed_capabilities": [], "min": 0, "max": 1, "family": None}},
+                "root_placeable": True,
+            },
+            box_target: {
+                "created_by": (g_act, 1, 6),
+                "key": ("com.example.box", 1),
+                "slots": {"items": {"allowed": [("com.example.item", 1)], "allowed_capabilities": [], "min": 0, "max": None, "family": None}},
+                "root_placeable": True,
+            },
+            c_in_min: {"created_by": (g_act, 1, 7), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_item}, "root_placeable": False},
+            c_in_full: {"created_by": (g_act, 1, 8), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_item}, "root_placeable": False},
+            c_dup_full: {"created_by": (g_act, 1, 9), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_item}, "root_placeable": False},
+            c_in_target: {"created_by": (g_act, 1, 10), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_item}, "root_placeable": False},
+            c_casc: {"created_by": (g_act, 1, 11), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_item}, "root_placeable": False},
+        }
+
+        def hb(x: Any, y: Any) -> bool:
+            if x[0] == g_act:
+                return True
+            return x[0] == y[0] and (x[1], x[2]) < (y[1], y[2])
+
+        entries = [
+            ((a, 1, 0), h1, ("attach", ("root",), ("start",), ("end",))),
+            ((a, 2, 0), s1, ("attach", ("root",), ("component", h1), ("end",))),
+            # A. ScopeRoot: InvalidAnchorOrder (End, Start) + DuplicateSiblingKey -> ANCHOR (3)
+            ((a, 3, 0), s_dup_anchor, ("attach", ("root",), ("end",), ("start",))),
+            # B. ScopeRoot: leading prefix violation (body before h1) + DuplicateSiblingKey -> SLOT (2)
+            ((a, 4, 0), s_dup_lead, ("attach", ("root",), ("start",), ("component", h1))),
+            # Setup containers
+            ((a, 5, 0), box_min, ("attach", ("root",), ("component", s1), ("end",))),
+            ((a, 6, 0), box_full, ("attach", ("root",), ("component", box_min), ("end",))),
+            ((a, 7, 0), box_target, ("attach", ("root",), ("component", box_full), ("end",))),
+            ((a, 8, 0), c_in_min, ("attach", ("slot", box_min, "items"), ("start",), ("end",))),
+            ((a, 9, 0), c_in_target, ("attach", ("slot", box_target, "items"), ("start",), ("end",))),
+            # C. Slot leaving_breaks_minimum + DuplicateSiblingKey -> SLOT (2)
+            ((a, 10, 0), c_in_min, ("move", ("slot", box_target, "items"), ("start",), ("end",))),
+            # D. Slot rules.max (max=1 full) + DuplicateSiblingKey -> SLOT (2)
+            ((a, 11, 0), c_in_full, ("attach", ("slot", box_full, "items"), ("start",), ("end",))),
+            ((a, 12, 0), c_dup_full, ("attach", ("slot", box_full, "items"), ("start",), ("end",))),
+        ]
+        states, diags = _reducer.reduce_log(entries, world, hb, effective_scope_policy=policy)
+        expect_equal(
+            [(d[0][1], d[1], d[2]) for d in diags],
+            [
+                (3, s_dup_anchor, _reducer.ANCHOR),
+                (4, s_dup_lead, _reducer.SLOT),
+                (10, c_in_min, _reducer.SLOT),
+                (12, c_dup_full, _reducer.SLOT),
+            ],
+            "DuplicateSiblingKey precedence matches Rust placement.rs",
+        )
+        expect_equal(states[s_dup_anchor], ("detached",), "s_dup_anchor stays detached")
+        expect_equal(states[c_dup_full], ("detached",), "c_dup_full stays detached")
+
+        # E. restore_cascade: outer -> mid -> c_casc (in mid.items with max=1).
+        #    Tombstone outer (cascades mid and c_casc); re-attach mid at root and attach c_dup_full
+        #    into mid.items (filling max=1 with same unique key); restore outer -> cascade skips mid
+        #    (already attached), then tries c_casc into mid.items which hits BOTH full (max=1) AND
+        #    DuplicateSiblingKey -> MUST report SLOT (2), matching Rust restore_cascade!
+        outer, mid = b"\x91" * 16, b"\x92" * 16
+        casc_world = {
+            outer: {
+                "created_by": (g_act, 1, 0),
+                "key": ("com.example.outer", 1),
+                "slots": {"body": {"allowed": [("com.example.mid", 1)], "allowed_capabilities": [], "min": 0, "max": None, "family": None}},
+                "root_placeable": True,
+            },
+            mid: {
+                "created_by": (g_act, 1, 1),
+                "key": ("com.example.mid", 1),
+                "slots": {"items": {"allowed": [("com.example.item", 1)], "allowed_capabilities": [], "min": 0, "max": 1, "family": None}},
+                "root_placeable": True,
+            },
+            c_casc: {"created_by": (g_act, 1, 2), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_item}, "root_placeable": False},
+            c_dup_full: {"created_by": (g_act, 1, 3), "key": ("com.example.item", 1), "slots": {}, "unique_fields": {"k": k_item}, "root_placeable": False},
+        }
+        casc_entries = [
+            ((a, 1, 0), outer, ("attach", ("root",), ("start",), ("end",))),
+            ((a, 2, 0), mid, ("attach", ("slot", outer, "body"), ("start",), ("end",))),
+            ((a, 3, 0), c_casc, ("attach", ("slot", mid, "items"), ("start",), ("end",))),
+            ((a, 4, 0), outer, ("tombstone",)),
+            ((a, 5, 0), mid, ("attach", ("root",), ("start",), ("end",))),
+            ((a, 6, 0), c_dup_full, ("attach", ("slot", mid, "items"), ("start",), ("end",))),
+            ((a, 7, 0), outer, ("restore", ("root",), ("component", mid), ("end",))),
+        ]
+        casc_states, casc_diags = _reducer.reduce_log(casc_entries, casc_world, hb)
+        expect_equal(casc_states[c_casc], ("detached",), "c_casc refused in restore_cascade")
+        expect_equal(
+            [(d[0][1], d[1], d[2]) for d in casc_diags],
+            [(7, c_casc, _reducer.SLOT)],
+            "restore_cascade full (max=1) takes precedence over DuplicateSiblingKey",
+        )
+
+    # --- 3. ADR-0027: allowed_marks / allowed_inlines & unified Plain ---
+
+    def probe_owned_text_subsets_manifest_rules() -> None:
+        rich_sub = _cmap({
+            "kind": "owned_resource", "state_class": "replicated", "required": True, "primitive": "RText",
+            "text_policy": "rich", "allowed_marks": ["core.bold", "core.link"], "allowed_inlines": [],
+        })
+        g.admit_definition(_custom_def("com.example.rich-sub", fields={"title": rich_sub}), "rich-sub")
+        plain_marks = _cmap({
+            "kind": "owned_resource", "state_class": "replicated", "required": True, "primitive": "RText",
+            "text_policy": "plain", "allowed_marks": [],
+        })
+        _expect_reject(
+            lambda: g.admit_definition(_custom_def("com.example.plain-m", fields={"code": plain_marks}), "plain-marks"),
+            "InvalidComponentDefinition",
+            "plain with allowed_marks",
+        )
+        plain_inlines = _cmap({
+            "kind": "owned_resource", "state_class": "replicated", "required": True, "primitive": "RText",
+            "text_policy": "plain", "allowed_inlines": [],
+        })
+        _expect_reject(
+            lambda: g.admit_definition(_custom_def("com.example.plain-i", fields={"code": plain_inlines}), "plain-inlines"),
+            "InvalidComponentDefinition",
+            "plain with allowed_inlines",
+        )
+        sugg_mark = _cmap({
+            "kind": "owned_resource", "state_class": "replicated", "required": True, "primitive": "RText",
+            "text_policy": "rich", "allowed_marks": ["core.suggestion:0123456789abcdef0123456789abcdef"],
+        })
+        _expect_reject(
+            lambda: g.admit_definition(_custom_def("com.example.sugg-m", fields={"body": sugg_mark}), "sugg-mark"),
+            "InvalidComponentDefinition",
+            "suggestion mark in allowed_marks",
+        )
+
+    def probe_admit_text_policies_subsets_and_unified_plain() -> None:
+        t_rich, t_plain = b"\x41" * 16, b"\x42" * 16
+        env = {
+            "owned": {"title": t_rich, "code": t_plain},
+            "fields": _cmap({
+                "title": _cmap({
+                    "kind": "owned_resource", "text_policy": "rich",
+                    "allowed_marks": ["core.bold"], "allowed_inlines": ["core.date"],
+                }),
+                "code": _cmap({"kind": "owned_resource", "text_policy": "plain"}),
+            }),
+        }
+        g.admit_text_policies(
+            [env],
+            {
+                t_rich: {"formatting": True, "inlines": True, "mark_keys": {"core.bold"}, "inline_kinds": {"core.date"}},
+                t_plain: {"formatting": False, "inlines": False, "mark_keys": set(), "inline_kinds": set()},
+            },
+        )
+        _expect_reject(
+            lambda: g.admit_text_policies(
+                [env],
+                {
+                    t_rich: {"formatting": True, "inlines": False, "mark_keys": {"core.italic"}, "inline_kinds": set()},
+                    t_plain: {"formatting": False, "inlines": False, "mark_keys": set(), "inline_kinds": set()},
+                },
+            ),
+            "InvalidSnapshot",
+            "disallowed mark on rich subset",
+        )
+        _expect_reject(
+            lambda: g.admit_text_policies(
+                [env],
+                {
+                    t_rich: {"formatting": False, "inlines": True, "mark_keys": set(), "inline_kinds": {"core.mention"}},
+                    t_plain: {"formatting": False, "inlines": False, "mark_keys": set(), "inline_kinds": set()},
+                },
+            ),
+            "InvalidSnapshot",
+            "disallowed inline on rich subset",
+        )
+        _expect_reject(
+            lambda: g.admit_text_policies(
+                [env],
+                {
+                    t_rich: {"formatting": False, "inlines": False, "mark_keys": set(), "inline_kinds": set()},
+                    t_plain: {"formatting": True, "inlines": False, "mark_keys": {"core.suggestion:0123456789abcdef0123456789abcdef"}, "inline_kinds": set()},
+                },
+            ),
+            "InvalidSnapshot",
+            "unified plain rejects suggestion mark",
+        )
+
+    def probe_change_apply_owned_text_subsets() -> None:
+        act = b"\x51" * 16
+        defn = _custom_def(
+            "com.example.title-block",
+            fields={
+                "title": _cmap({
+                    "kind": "owned_resource", "state_class": "replicated", "required": True, "primitive": "RText",
+                    "text_policy": "rich", "allowed_marks": ["core.bold"], "allowed_inlines": ["core.date"],
+                })
+            },
+        )
+        dhash = ctx.domains.sha256("component-definition-hash", cbor.encode(defn))
+        tid = g.derive_owned_text_id([act, 1, 1], "title")
+        anchor = [tid, [0], [1], 1]
+        base_ops = [
+            [131, [[defn]]],
+            [129, [["com.example.title-block", 1, dhash], CborMap([]), CborMap([])]],
+        ]
+
+        def make_ch(extra_op: Any) -> Any:
+            raw = cbor.encode([2, b"\x01" * 16, b"\x02" * 16, act, 1, [], b"\x03" * 16, CborMap([]), base_ops + [extra_op]])
+            val = cbor.decode(raw, cbor.change_limits(1 << 20))
+            g.check_change_body(val, (2,))
+            return val
+
+        g.check_change_apply(make_ch([34, [tid, anchor, anchor, "core.bold", [1, True], 0, None, None]]))
+        g.check_change_apply(make_ch([35, [tid, [0], [1], "core.date", _cmap({"value": "2026-12-05"})]]))
+        _expect_reject(
+            lambda: g.check_change_apply(make_ch([34, [tid, anchor, anchor, "core.italic", [1, True], 0, None, None]])),
+            "Structural",
+            "op 34 disallowed mark in check_change_apply",
+        )
+        _expect_reject(
+            lambda: g.check_change_apply(make_ch([35, [tid, [0], [1], "core.mention", _cmap({"ref": "u1"})]])),
+            "Structural",
+            "op 35 disallowed inline in check_change_apply",
+        )
+
+    # --- 4. ADR-0027: op 132, host-command 19, read-query 9, reapply-step, SP1-SP4 ---
+
+    def _sample_policy() -> CborMap:
+        return _cmap(
+            {
+                "scope_root": _cmap(
+                    {
+                        "allowed_definitions": [_def_key("com.example.section", 1)],
+                        "allowed_capabilities": ["com.example.root-section"],
+                        "max": 32,
+                        "leading": _cmap(
+                            {
+                                "entries": [
+                                    _cmap({"definition": _def_key("core.heading", 1), "field_equals": _cmap({"level": 1})}),
+                                    _cmap({"definition": _def_key("core.paragraph", 1), "empty_texts": ["text"]}),
+                                ],
+                                "max": 2,
+                            }
+                        ),
+                    }
+                ),
+                "protected_definitions": [
+                    _cmap(
+                        {
+                            "definition": _def_key("com.example.section", 1),
+                            "protected_actions": ["attach", "create", "detach", "move", "restore", "tombstone"],
+                            "protected_fields": ["section_key"],
+                        }
+                    )
+                ],
+                "text_policy_overrides": [
+                    _cmap(
+                        {
+                            "definition": _def_key("core.heading", 1),
+                            "field": "text",
+                            "allowed_inlines": [],
+                            "allowed_marks": ["core.bold", "core.code"],
+                        }
+                    )
+                ],
+            }
+        )
+
+    def probe_scope_policy_op132_host19_and_reapply_exclusion() -> None:
+        pol = _sample_policy()
+        # Op 132 in change-body round-trip
+        ch = [2, b"\x01" * 16, b"\x02" * 16, b"\x0a" * 16, 1, [], b"\x03" * 16, CborMap([]), [[132, pol]]]
+        raw = cbor.encode(ch)
+        dec = cbor.decode(raw, cbor.change_limits(1 << 20))
+        g.check_change_body(dec, (2,))
+        g.check_change_apply(dec)
+        expect_equal(cbor.encode(dec), raw, "op 132 canonical round-trip")
+
+        # Host command 19 round-trip
+        hc_raw = cbor.encode([19, [pol]])
+        hc_dec = cbor.decode(hc_raw, cbor.change_limits(1 << 20))
+        expect_equal(g.check_host_command(hc_dec), 19, "host command tag 19")
+        expect_equal(cbor.encode(hc_dec), hc_raw, "host command 19 canonical round-trip")
+
+        # Reapply plan MUST reject tag 19 (ADR-0027 §5)
+        bad_plan = [1, b"\x01" * 16, b"\x02" * 16, b"\x03" * 32, b"\x04" * 16, b"\x05" * 16, [], [[19, [pol]]], []]
+        _expect_reject(lambda: g.check_successor_reapply_plan(bad_plan), "schema", "reapply-step rejects tag 19")
+
+        # scope-policy-view and scope-policy-state checks
+        g.check_scope_policy_view(None)
+        sp_state = [[[[b"\x0a" * 16, 1, 0], pol]]]
+        g.check_scope_policy_view(sp_state)
+        _expect_reject(lambda: g.check_scope_policy_state([[]]), "schema", "empty scope-policy-state rejected")
+
+    def probe_scope_policy_sp1_rejections() -> None:
+        def check_bad(pol: CborMap, expected: Optional[str], label: str) -> None:
+            def run() -> None:
+                g.check_scope_policy(pol, label)
+                g.admit_scope_policy(pol, label)
+            _expect_reject(run, expected, label)
+
+        check_bad(CborMap([]), "Structural", "empty scope-policy-v1")
+        check_bad(
+            _cmap({"protected_definitions": [_cmap({"definition": _def_key("com.example.a"), "protected_actions": ["create", "attach"]})]}),
+            "Structural",
+            "unsorted protected_actions (variant order vs ASCII)",
+        )
+        check_bad(
+            _cmap({"protected_definitions": [_cmap({"definition": _def_key("com.example.a"), "protected_actions": []})]}),
+            "Structural",
+            "protected rule with no actions and no fields",
+        )
+        check_bad(
+            _cmap({"text_policy_overrides": [_cmap({"definition": _def_key("core.heading"), "field": "text"})]}),
+            "Structural",
+            "text_policy_override without marks or inlines",
+        )
+        check_bad(
+            _cmap({"scope_root": _cmap({"allowed_definitions": [], "max": 65537})}),
+            "Structural",
+            "scope_root.max above 65536",
+        )
+        check_bad(
+            _cmap({"scope_root": _cmap({"allowed_definitions": [], "leading": _cmap({"entries": [_cmap({"definition": _def_key("core.heading")})], "max": 0})})}),
+            "schema",
+            "leading.max == 0",
+        )
+        check_bad(
+            _cmap({"scope_root": _cmap({"allowed_definitions": [], "leading": _cmap({"entries": [_cmap({"definition": _def_key("core.heading"), "field_equals": CborMap([])})], "max": 1})})}),
+            "Structural",
+            "empty field_equals map",
+        )
+        check_bad(
+            _cmap({"scope_root": _cmap({"allowed_definitions": [], "leading": _cmap({"entries": [_cmap({"definition": _def_key("core.heading"), "field_equals": _cmap({"text": "x"}), "empty_texts": ["text"]})], "max": 1})})}),
+            "Structural",
+            "overlapping field_equals and empty_texts",
+        )
+
+    def probe_change_apply_sp2_genesis_checks() -> None:
+        act = b"\x0b" * 16
+        pol = _sample_policy()
+        p_hash = next(h for h, e in g.official_state()["by_hash"].items() if e["type_id"] == "core.paragraph")
+        p_id = g.derive_component_id([act, 1, 0])
+
+        def run_ops(ops: List[Any]) -> None:
+            raw = cbor.encode([2, b"\x01" * 16, b"\x02" * 16, act, 1, [], b"\x04" * 16, CborMap([]), ops])
+            val = cbor.decode(raw, cbor.change_limits(1 << 20))
+            g.check_change_body(val, (2,))
+            g.check_change_apply(val)
+
+        # Op 132 then ScopeRoot placement -> valid
+        p_id_1 = g.derive_component_id([act, 1, 1])
+        run_ops([[132, pol], [129, [["core.paragraph", 1, p_hash], CborMap([]), CborMap([])]], [128, [p_id_1, [0, [0], [0], [1]]]]])
+        # Second op 132 -> refused
+        _expect_reject(lambda: run_ops([[132, pol], [132, pol]]), "Structural", "duplicate op 132 in same change")
+        # ScopeRoot placement before op 132 -> refused
+        _expect_reject(
+            lambda: run_ops([[129, [["core.paragraph", 1, p_hash], CborMap([]), CborMap([])]], [128, [p_id, [0, [0], [0], [1]]]], [132, pol]]),
+            "Structural",
+            "op 132 after ScopeRoot placement in same change",
+        )
+
+    def probe_reducer_scope_root_and_leading_layer1() -> None:
+        a, g_act = b"\x01" * 16, b"\xa0" * 16
+        h_ok, h_bad_imm, p_lead, s_body1, s_body2, ban = (bytes([0x60 + i]) * 16 for i in range(6))
+        policy = g.admit_scope_policy(
+            _cmap(
+                {
+                    "scope_root": _cmap(
+                        {
+                            "allowed_definitions": [_def_key("com.example.section", 1)],
+                            "max": 3,
+                            "leading": _cmap(
+                                {
+                                    "entries": [
+                                        _cmap({"definition": _def_key("com.example.title", 1), "field_equals": _cmap({"kind_tag": "hero", "mutable_note": "ignored_in_l1"})}),
+                                        _cmap({"definition": _def_key("core.paragraph", 1), "empty_texts": ["text"]}),
+                                    ],
+                                    "max": 2,
+                                }
+                            ),
+                        }
+                    )
+                }
+            )
+        )
+        world = {
+            h_ok: {
+                "created_by": (g_act, 1, 0), "key": ("com.example.title", 1), "slots": {}, "root_placeable": True,
+                "immutable_field_names": {"kind_tag"}, "immutable_fields": {"kind_tag": cbor.encode("hero")},
+            },
+            h_bad_imm: {
+                "created_by": (g_act, 1, 1), "key": ("com.example.title", 1), "slots": {}, "root_placeable": True,
+                "immutable_field_names": {"kind_tag"}, "immutable_fields": {"kind_tag": cbor.encode("sub")},
+            },
+            p_lead: {"created_by": (g_act, 1, 2), "key": ("core.paragraph", 1), "slots": {}, "root_placeable": True},
+            s_body1: {"created_by": (g_act, 1, 3), "key": ("com.example.section", 1), "slots": {}, "root_placeable": True},
+            s_body2: {"created_by": (g_act, 1, 4), "key": ("com.example.section", 1), "slots": {}, "root_placeable": True},
+            ban: {"created_by": (g_act, 1, 5), "key": ("core.callout", 1), "slots": {}, "root_placeable": True},
+        }
+
+        def hb(x: Any, y: Any) -> bool:
+            if x[0] == g_act:
+                return True
+            return x[0] == y[0] and (x[1], x[2]) < (y[1], y[2])
+
+        entries = [
+            ((a, 1, 0), h_ok, ("attach", ("root",), ("start",), ("start",))),                     # [h_ok] (k=1)
+            ((a, 2, 0), h_bad_imm, ("attach", ("root",), ("component", h_ok), ("end",))),         # immutable mismatch -> SLOT
+            ((a, 3, 0), ban, ("attach", ("root",), ("component", h_ok), ("end",))),               # banned def -> SLOT
+            ((a, 4, 0), s_body1, ("attach", ("root",), ("start",), ("component", h_ok))),         # body before leading -> SLOT
+            ((a, 5, 0), s_body1, ("attach", ("root",), ("component", h_ok), ("end",))),           # [h_ok, s_body1]
+            ((a, 6, 0), p_lead, ("attach", ("root",), ("component", s_body1), ("end",))),         # leading after body -> SLOT
+            ((a, 7, 0), p_lead, ("attach", ("root",), ("component", h_ok), ("component", s_body1))),  # [h_ok, p_lead, s_body1] (len=3==max)
+            ((a, 8, 0), s_body2, ("attach", ("root",), ("component", s_body1), ("end",))),        # exceeds scope_root.max=3 -> SLOT
+            ((a, 9, 0), p_lead, ("move", ("root",), ("start",), ("component", h_ok))),            # in-root move within leading -> [p_lead, h_ok, s_body1]
+        ]
+        states, diags = _reducer.reduce_log(entries, world, hb, effective_scope_policy=policy)
+        expect_equal(states[p_lead], ("attached", ("root",), 0), "p_lead moved to 0")
+        expect_equal(states[h_ok], ("attached", ("root",), 1), "h_ok at 1")
+        expect_equal(states[s_body1], ("attached", ("root",), 2), "s_body1 at 2")
+        expect_equal(states[h_bad_imm], ("detached",), "immutable mismatch detached")
+        expect_equal(states[ban], ("detached",), "banned detached")
+        expect_equal(states[s_body2], ("detached",), "max overflow detached")
+        expect_equal([(d[0][1], d[1], d[2]) for d in diags], [
+            (2, h_bad_imm, _reducer.SLOT),
+            (3, ban, _reducer.SLOT),
+            (4, s_body1, _reducer.SLOT),
+            (6, p_lead, _reducer.SLOT),
+            (8, s_body2, _reducer.SLOT),
+        ], "Layer 1 scope_root diagnostics")
+
+    def probe_full_permutation_replay_with_concurrent_op132_and_snapshot_roundtrip() -> None:
+        doc_id, scope_id = b"\x71" * 16, b"\x72" * 16
+        a_low, a_high = b"\x01" * 16, b"\x02" * 16
+        sec_def = _custom_def(
+            "com.example.section",
+            fields={
+                "section_key": _cmap({
+                    "kind": "profile_state", "state_class": "replicated", "required": True,
+                    "immutable": True, "unique_among_siblings": True, "value_schema": _cmap({"type": "text", "max_bytes": 64}),
+                }),
+                "title": _cmap({
+                    "kind": "owned_resource", "state_class": "replicated", "required": True, "primitive": "RText",
+                    "text_policy": "rich", "allowed_marks": ["core.bold"], "allowed_inlines": [],
+                }),
+            },
+            slots={"content": _cmap({"allowed_definitions": [], "allowed_capabilities": ["core.flow-block"], "min": 0, "max": None})},
+        )
+        sec_hash = ctx.domains.sha256("component-definition-hash", cbor.encode(sec_def))
+        h_hash = next(h for h, e in g.official_state()["by_hash"].items() if e["type_id"] == "core.heading")
+
+        # Concurrent genesis policies: a_low allows section + leading h1; a_high only allows core.callout.
+        # Deterministic min OperationId selects a_low's policy!
+        pol_low = _cmap({
+            "scope_root": _cmap({
+                "allowed_definitions": [_def_key("com.example.section", 1)],
+                "leading": _cmap({"entries": [_cmap({"definition": _def_key("core.heading", 1), "field_equals": _cmap({"level": 1})})], "max": 1}),
+            })
+        })
+        pol_high = _cmap({"scope_root": _cmap({"allowed_definitions": [_def_key("core.callout", 1)]})})
+
+        def mk_change(actor: bytes, seq: int, deps: List[bytes], ops: List[Any]) -> Tuple[bytes, bytes]:
+            tx = ctx.domains.truncated_sha256("transaction-id", actor + seq.to_bytes(8, "big"), 16)
+            raw = cbor.encode([2, doc_id, scope_id, actor, seq, sorted(deps), tx, CborMap([]), ops])
+            return raw, ctx.domains.sha256("change-id", raw)
+
+        # c1 (a_low, 1): op 131 (section) + op 132 (pol_low) + create heading + attach heading at root
+        h_id = g.derive_component_id([a_low, 1, 2])
+        c1_raw, c1_id = mk_change(a_low, 1, [], [
+            [131, [[sec_def]]],
+            [132, pol_low],
+            [129, [["core.heading", 1, h_hash], _cmap({"level": 1}), CborMap([])]],
+            [128, [h_id, [0, [0], [0], [1]]]],
+        ])
+        # c2 (a_high, 1): concurrent genesis op 132 (pol_high)
+        c2_raw, c2_id = mk_change(a_high, 1, [], [[132, pol_high]])
+        # c3 (a_low, 2, deps=[c1]): create section "intro" + attach after heading + bold mark on title
+        s1_id = g.derive_component_id([a_low, 2, 0])
+        s1_title = g.derive_owned_text_id([a_low, 2, 0], "title")
+        c3_raw, c3_id = mk_change(a_low, 2, [c1_id], [
+            [129, [["com.example.section", 1, sec_hash], _cmap({"section_key": "intro"}), CborMap([])]],
+            [128, [s1_id, [0, [0], [2, h_id], [1]]]],
+            [32, [s1_title, [0], [1], b"Intro"]],
+            [34, [s1_title, [s1_title, [0], [1], 1], [s1_title, [0], [1], 1], "core.bold", [1, True], 0, None, None]],
+        ])
+        # c4 (a_high, 2, deps=[c1, c2]): create duplicate section "intro" + attach at root -> DuplicateSiblingKey (5)
+        s2_id = g.derive_component_id([a_high, 2, 0])
+        c4_raw, c4_id = mk_change(a_high, 2, [c1_id, c2_id], [
+            [129, [["com.example.section", 1, sec_hash], _cmap({"section_key": "intro"}), CborMap([])]],
+            [128, [s2_id, [0, [0], [2, h_id], [1]]]],
+        ])
+
+        state_bytes, summary, perm_count = _catalog_replay.replay_all_permutations(
+            doc_id, scope_id, [c1_raw, c2_raw, c3_raw, c4_raw], ctx.domains
+        )
+        expect_equal(perm_count, 24, "all 4! permutations replayed")
+        expect_equal(summary["states_map"][h_id], ("attached", ("root",), 0), "leading h1 at 0")
+        expect_equal(summary["states_map"][s1_id], ("attached", ("root",), 1), "s1 wins at 1")
+        expect_equal(summary["states_map"][s2_id], ("detached",), "duplicate s2 detached")
+        expect_equal(summary["diagnostics"], [((a_high, 2, 1), s2_id, _reducer.DUPLICATE_SIBLING_KEY)], "DuplicateSiblingKey (5) packed")
+
+        # Wrap into snapshot blob and verify full snapshot admission + read-query [9]
+        flat_clock = sorted(
+            [(key, cid, summary["deps_of"][cid]) for key, cid in summary["clock_change_of"].items()],
+            key=lambda item: item[0],
+        )
+        snap = _cmap({
+            "snapshot_format_version": 4,
+            "canonical_state_epoch": 4,
+            "canonical_state": state_bytes,
+            "actor_clock": g.pack_actor_clock_flat(flat_clock),
+        })
+        blob = cbor.encode(snap)
+        parsed = g.admit_snapshot_bytes(blob, (4,))
+        read_state = _reads.State(parsed, _models_of(blob, ctx))
+        sp_view = _reads.answer(read_state, [9])
+        g.check_scope_policy_view(sp_view)
+        expect_equal(len(sp_view[0]), 2, "both concurrent genesis entries retained in scope_policy")
+        expect_equal(bytes(sp_view[0][0][0][0]), a_low, "effective policy is min OperationId (a_low)")
+
+        # Negative SP4 snapshot checks: empty scope_policy [[]], unsorted entries, causally ordered
+        # scope_policy entries, and ScopeRoot placement causally preceding a scope_policy entry.
+        _expect_reject(
+            lambda: g.admit_snapshot_bytes(_edit_nested(blob, lambda n: n.set("scope_policy", [[]])), (4,)),
+            "schema",
+            "snapshot rejects empty scope_policy [[]]",
+        )
+        _expect_reject(
+            lambda: g.admit_snapshot_bytes(_edit_nested(blob, lambda n: n.get("scope_policy")[0].reverse()), (4,)),
+            "Structural",
+            "snapshot rejects unsorted scope_policy entries",
+        )
+        # Replace second entry's op_id with (a_low, 2, 10) which causally follows (a_low, 1, 1) and
+        # follows ScopeRoot placement (a_low, 1, 3) -> refused by SP4!
+        _expect_reject(
+            lambda: g.admit_snapshot_bytes(
+                _edit_nested(blob, lambda n: n.get("scope_policy")[0][1].__setitem__(0, [a_low, 2, 10])),
+                (4,),
+            ),
+            "Structural",
+            "snapshot rejects causally ordered scope_policy entries",
+        )
+        # Single scope_policy entry at (a_low, 2, 10) after ScopeRoot placement (a_low, 1, 3) -> refused by SP4!
+        _expect_reject(
+            lambda: g.admit_snapshot_bytes(
+                _edit_nested(blob, lambda n: n.set("scope_policy", [[[[a_low, 2, 10], pol_low]]])),
+                (4,),
+            ),
+            "Structural",
+            "snapshot rejects ScopeRoot placement causally preceding scope_policy",
+        )
+
+    def probe_scope_without_op132_omits_scope_policy_and_reads_null() -> None:
+        doc_id, scope_id, actor = b"\x81" * 16, b"\x82" * 16, b"\x05" * 16
+        tx1 = ctx.domains.truncated_sha256("transaction-id", actor + (1).to_bytes(8, "big"), 16)
+        c1 = cbor.encode([2, doc_id, scope_id, actor, 1, [], tx1, CborMap([]), [[36, []]]])
+        state_bytes, summary, _ = _catalog_replay.replay_all_permutations(
+            doc_id, scope_id, [c1], ctx.domains, require_pending=False
+        )
+        nested = cbor.decode(state_bytes, cbor.snapshot_limits())
+        expect_equal(nested.find("scope_policy"), None, "scope_policy omitted when empty")
+        flat_clock = sorted(
+            [(key, cid, summary["deps_of"][cid]) for key, cid in summary["clock_change_of"].items()],
+            key=lambda item: item[0],
+        )
+        blob = cbor.encode(_cmap({
+            "snapshot_format_version": 4,
+            "canonical_state_epoch": 4,
+            "canonical_state": state_bytes,
+            "actor_clock": g.pack_actor_clock_flat(flat_clock),
+        }))
+        parsed = g.admit_snapshot_bytes(blob, (4,))
+        read_state = _reads.State(parsed, _models_of(blob, ctx))
+        expect_equal(_reads.answer(read_state, [9]), None, "read query [9] returns null when scope_policy absent")
+
+    for name, fn in (
+        ("adr0028-cap-only-slot-admitted", probe_cap_only_slot_admitted),
+        ("adr0028-slot-empty-defs-no-caps-refused", probe_slot_empty_defs_and_no_caps_refused),
+        ("adr0028-slot-empty-caps-list-refused", probe_slot_empty_caps_list_refused),
+        ("adr0028-slot-duplicate-and-invalid-caps-refused", probe_slot_duplicate_and_invalid_caps_refused),
+        ("adr0028-undeclared-core-capabilities-refused", probe_undeclared_core_capabilities_refused),
+        ("adr0028-reducer-capability-admission-and-cascade", probe_reducer_capability_admission_and_cascade),
+        ("adr0027-unique-among-siblings-manifest-rules", probe_unique_among_siblings_manifest_rules),
+        ("adr0027-reducer-duplicate-sibling-key-move-and-concurrent", probe_reducer_duplicate_sibling_key_and_move_and_concurrent),
+        ("adr0027-reducer-duplicate-sibling-key-in-slot", probe_reducer_duplicate_sibling_key_in_slot_and_restore_cascade),
+        ("adr0027-reducer-duplicate-sibling-key-precedence", probe_reducer_duplicate_sibling_key_precedence),
+        ("adr0027-owned-text-subsets-manifest-rules", probe_owned_text_subsets_manifest_rules),
+        ("adr0027-admit-text-policies-subsets-and-unified-plain", probe_admit_text_policies_subsets_and_unified_plain),
+        ("adr0027-change-apply-owned-text-subsets", probe_change_apply_owned_text_subsets),
+        ("adr0027-op132-host19-reapply-exclusion", probe_scope_policy_op132_host19_and_reapply_exclusion),
+        ("adr0027-scope-policy-sp1-rejections", probe_scope_policy_sp1_rejections),
+        ("adr0027-change-apply-sp2-genesis-checks", probe_change_apply_sp2_genesis_checks),
+        ("adr0027-reducer-scope-root-and-leading-layer1", probe_reducer_scope_root_and_leading_layer1),
+        ("adr0027-full-permutation-replay-op132-and-snapshot-roundtrip", probe_full_permutation_replay_with_concurrent_op132_and_snapshot_roundtrip),
+        ("adr0027-absent-scope-policy-omitted-and-reads-null", probe_scope_without_op132_omits_scope_policy_and_reads_null),
+    ):
+        _run_item(result, name, fn)
     return [result]

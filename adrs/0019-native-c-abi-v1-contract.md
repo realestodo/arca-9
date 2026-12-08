@@ -8,8 +8,8 @@ multi-version defaults and masks; the section 3 snapshot replay status codes
 `5` and `6`; the section 7 retention of ABI `0.0` as a superseded registry
 entry; component-kernel subcode `11` keeps its value and is renamed
 `ARCA_SUBCODE_KERNEL_REGISTRY_MISMATCH`; Native C ABI v1 remains the single native
-ABI line, evolving backward-compatibly through `1.0 -> 1.1 -> 1.2` (`58` symbols,
-`13` structs) as recorded below)
+ABI line, evolving backward-compatibly through `1.0 -> 1.1 -> 1.2 -> 1.3` (`83` symbols,
+`17` structs) as recorded below)
 
 Amended in place by: ADR-0022 and the RM4.5 R4 slice of the pre-SwiftUI remediation
 (ADR-0021 decision 5): the generic write surface of decision 8 and the
@@ -24,7 +24,14 @@ removing unexposed `ARCA_CAP_DURABLE_AUTHORING_SESSIONS`), `ArcaByteSlice` and
 generation via `tools/generate_native_abi.py`. RM7a promotes the contract to `native-abi` `1.2`
 (decision 10): 5 additive session undo/redo entry points (`58` symbols, `13` structs,
 `ArcaAbiLayout` unchanged at `{ 112, 144 }`), and the SwiftUI connector links the static
-`CArcaNineFFI.xcframework` instead of a generated `dlopen` loader.
+`CArcaNineFFI.xcframework` instead of a generated `dlopen` loader. Amendment 1 (`2026-12-06`)
+promotes the contract to `native-abi` `1.3` (decision 11): strictly additive over `1.2`
+(`write: 1.3`, `read: [1.0, 1.1, 1.2, 1.3]`), adding capability bit `8`
+(`ARCA_CAP_NATIVE_ABI_V1_3`, `ARCA_CAP_ALL == 0x000001E5u`), 2 stale-transaction subcodes
+(`ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED = 3`, `ARCA_SUBCODE_STALE_UNDO_MARK_STALE = 4`),
+4 move-only result structs (`17` structs total), and 25 additive entry points (`83` symbols
+total, preserving all `58` v1.0–1.2 symbols, all `28` status codes, and `ArcaAbiLayout`
+`{ 112, 144 }` byte-for-byte).
 
 Date: 2026-10-15
 
@@ -686,6 +693,129 @@ unchanged (`ARCA_CAP_ALL == 0x000000E5u`, `ArcaAbiLayout` `{ 112, 144 }`, `13` s
   `.binaryTarget`. The generated `dlopen` loader (`loader.c`, `arca_loader_generated.inc`) and
   the `ARCANINE_FFI_LIB_PATH` lookup are removed; the connector verifies
   `arca_abi_check_version(1, 2)` and `arca_abi_layout` on first use.
+
+### 11. Amendment 1 — Native C ABI v1.3: deferred hashing, chunked commits, undo marks, budget telemetry, `SuccessorIdMap`, sanitized diagnostics, and structural privileges (`2026-12-06`)
+
+Amendment 1 promotes `native-abi` to `1.3` (`ARCA_ABI_VERSION_MAJOR == 1`,
+`ARCA_ABI_VERSION_MINOR == 3`) as a strictly additive minor extension over `1.2`
+(`write: { major: 1, minor: 3 }`, `read: [1.0, 1.1, 1.2, 1.3]` in
+`schemas/contract-versions.json`). Every v1.0–1.2 symbol (`58` functions), every status code
+(`28` codes), and every existing struct layout (`13` structs, `ArcaAbiLayout { 112, 144 }`)
+remains 100% binary-compatible and unchanged byte-for-byte.
+
+- **Minor-version negotiation:** `arca_abi_version()` returns `{ 1, 3 }`.
+  `arca_abi_check_version(1, m, out_actual)` writes `{ 1, 3 }` to `*out_actual` and returns
+  `ARCA_STATUS_OK` for `m` in `0..=3` (accepting `1.0`, `1.1`, `1.2`, and `1.3` hosts) and fails
+  closed with `ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION` (`subcode = ARCA_SUBCODE_ARTIFACT_NATIVE_ABI`,
+  `primary_value = (expected_major << 16) | minimum_minor`,
+  `secondary_value = (1 << 16) | 3`) for `m >= 4` or any other major.
+- **Capability flag (`6` flags total, `ARCA_CAP_ALL == 0x000001E5u`):**
+  - `ARCA_CAP_NATIVE_ABI_V1_3 = (1u << 8)` (`mask = 256`, `0x00000100`): signals the presence of
+    all 25 v1.3 additive entry points below (deferred-hash commit/apply/undo/redo, chunked
+    commits, atomic single and chunked subtree tombstoning, budget telemetry and exact budget
+    measurement, session `principal_id` attribution, `SuccessorIdMap` seeding, monotonic
+    `UndoMark`/stack depths, sanitized `last_error_message`, and structural authoring privileges).
+- **Structured error subcodes & refusal diagnostics (`ADR-0029` Item 10):**
+  - Two additive subcodes under `ARCA_STATUS_STALE_TRANSACTION (12)`:
+    - `ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED = 3` (`CollabError::UndoMarkEvicted`: target mark was
+      evicted by the 1,000-entry undo ring buffer cap);
+    - `ARCA_SUBCODE_STALE_UNDO_MARK_STALE = 4` (`CollabError::UndoMarkStale`: target `mark_id > 0`
+      is no longer present on the undo stack).
+  - Every exclusive `ArcaRuntime *` entry point clears `DocumentRuntime::last_error_detail` on
+    entry (before argument validation or CBOR decoding) so a subsequent failure never leaks a
+    stale refusal message or `primary_value` from an earlier failure.
+  - On `CollabError::ComponentKernel(ComponentKernelError::InvalidPlacement)` (and other
+    runtime-enriched refusals), `ArcaErrorDetail.primary_value` is populated with the 1-based
+    `PlacementConflictReason` (`1..=6`, where `6 = DuplicateSiblingKey`) when otherwise zero,
+    matching `collab-wasm`.
+- **4 new move-only exact-width structs (`13 + 4 = 17` structs total, 64-bit reference layout):**
+  1. `ArcaDeferredCommitResult` (`size = 112`, `align = 8`, `copyable = false`): identical to
+     `ArcaCommitResult` except it omits `ArcaHash32 state_hash` (zero canonical hashing):
+     `change_id` (`0`, 32 B), `patch_format_version` (`32`, 2 B), `reserved_u16[3]` (`34`, 6 B),
+     `outbound_change` (`40`, 24 B), `patch_list_cbor` (`64`, 24 B), `created_cbor` (`88`, 24 B).
+  2. `ArcaDeferredApplyResult` (`size = 48`, `align = 8`, `copyable = false`): identical to
+     `ArcaApplyResult` except it omits `ArcaHash32 state_hash` (zero canonical hashing):
+     `accepted_changes` (`0`, 8 B), `pending_changes` (`8`, 8 B), `patch_format_version`
+     (`16`, 2 B), `reserved_u16[3]` (`18`, 6 B), `patch_list_cbor` (`24`, 24 B).
+  3. `ArcaChunkedCommitResult` (`size = 152`, `align = 8`, `copyable = false`):
+     `group_id` (`ArcaId16`, `0`, 16 B), `change_ids_cbor` (`ArcaByteBuffer`, `16`, 24 B,
+     canonical CBOR `[* bstr .size 32]`), `changes_cbor` (`ArcaByteBuffer`, `40`, 24 B,
+     canonical CBOR `[* bstr]`), `created_cbor` (`ArcaByteBuffer`, `64`, 24 B, canonical
+     `created-identities`), `patches_cbor` (`ArcaByteBuffer`, `88`, 24 B, canonical
+     `patch-list` v1), `patch_format_version` (`uint16_t`, `112`, 2 B), `has_state_hash`
+     (`uint8_t`, `114`, 1 B; `0` on deferred-hash paths), `_reserved[5]` (`uint8_t[5]`, `115`,
+     5 B; zeroed), `state_hash` (`ArcaHash32`, `120`, 32 B; zeroed when `has_state_hash == 0`).
+  4. `ArcaUndoToMarkResult` (`size = 136`, `align = 8`, `copyable = false`):
+     `mark_id` (`uint64_t`, `0`, 8 B), `undo_depth` (`uint64_t`, `8`, 8 B), `redo_depth`
+     (`uint64_t`, `16`, 8 B), `change_ids_cbor` (`ArcaByteBuffer`, `24`, 24 B, canonical CBOR
+     `[* bstr .size 32]`), `changes_cbor` (`ArcaByteBuffer`, `48`, 24 B, canonical CBOR
+     `[* bstr]`), `patches_cbor` (`ArcaByteBuffer`, `72`, 24 B, canonical `patch-list` v1),
+     `patch_format_version` (`uint16_t`, `96`, 2 B), `can_undo` (`uint8_t`, `98`, 1 B),
+     `can_redo` (`uint8_t`, `99`, 1 B), `has_state_hash` (`uint8_t`, `100`, 1 B; `0` on
+     deferred-hash paths), `_reserved[3]` (`uint8_t[3]`, `101`, 3 B; zeroed), `state_hash`
+     (`ArcaHash32`, `104`, 32 B; zeroed when `has_state_hash == 0`).
+- **25 new exported symbols (`58 + 25 = 83` symbols total):**
+  1. `arca_runtime_set_authoring_privileges(ArcaRuntime *runtime, uint8_t structural)` (exclusive
+     lock; validates boolean `0`/`1`, sets session structural privilege per ADR-0027).
+  2. `arca_runtime_has_structural_privilege(const ArcaRuntime *runtime, uint8_t *out_structural)`
+     (shared lock; writes `0` or `1`).
+  3. `arca_runtime_last_error_message(const ArcaRuntime *runtime, ArcaByteBuffer *out_utf8)`
+     (shared lock; copies the sanitized `key=value;` UTF-8 refusal message of the most recent
+     failed local mutation, or writes an empty zeroed buffer when none is set).
+  4. `arca_runtime_budget_report(const ArcaRuntime *runtime, ArcaByteBuffer *out_report_cbor)`
+     (shared lock; exports canonical `budget-report-view` CBOR per ADR-0029 Item 8).
+  5. `arca_runtime_tombstone_subtree_deferred_hash(ArcaRuntime *runtime, ArcaId16 component_id, uint8_t undoable, ArcaDeferredCommitResult *out_result)`
+     (exclusive lock; atomically tombstones `component_id` and all attached descendants without
+     computing `KernelStateHash`).
+  6. `arca_runtime_undo_depth(const ArcaRuntime *runtime, uint64_t *out_depth)` (shared lock).
+  7. `arca_runtime_redo_depth(const ArcaRuntime *runtime, uint64_t *out_depth)` (shared lock).
+  8. `arca_runtime_undo_mark(ArcaRuntime *runtime, uint64_t *out_mark_id)` (exclusive lock;
+     closes the current undo group boundary and returns the monotonic mark ID, `0` when empty).
+  9. `arca_runtime_undo_to_mark_deferred_hash(ArcaRuntime *runtime, uint64_t mark_id, ArcaUndoToMarkResult *out_result)`
+     (exclusive lock; replays all undo entries strictly above `mark_id` without hashing,
+     returning `(12, 3)` on eviction or `(12, 4)` on a stale mark).
+  10. `arca_runtime_commit_transaction_deferred_hash(ArcaRuntime *runtime, uint64_t tx_handle, ArcaDeferredCommitResult *out_result)`
+      (exclusive lock; commits `tx_handle` without computing `KernelStateHash`).
+  11. `arca_runtime_transact_host_command_deferred_hash(ArcaRuntime *runtime, uint8_t undoable, const uint8_t *command_ptr, uint64_t command_len, ArcaDeferredCommitResult *out_result)`
+      (exclusive lock; executes one canonical `host-command` step, tag-14 batch, or tag-20
+      conditional transaction without computing `KernelStateHash`).
+  12. `arca_runtime_apply_changes_deferred_hash(ArcaRuntime *runtime, const ArcaByteSlice *changes_ptr, uint64_t changes_len, ArcaDeferredApplyResult *out_result)`
+      (exclusive lock; atomically applies remote `ChangeBody` wire slices without hashing).
+  13. `arca_runtime_undo_deferred_hash(ArcaRuntime *runtime, uint8_t *out_performed, ArcaDeferredCommitResult *out_result)`
+      (exclusive lock; mirrors `arca_runtime_undo` without computing `KernelStateHash`, writing
+      `*out_performed = 0` and leaving `*out_result` zeroed on an empty stack).
+  14. `arca_runtime_redo_deferred_hash(ArcaRuntime *runtime, uint8_t *out_performed, ArcaDeferredCommitResult *out_result)`
+      (exclusive lock; mirrors `arca_runtime_redo` without computing `KernelStateHash`).
+  15. `arca_runtime_commit_transaction_chunked_deferred_hash(ArcaRuntime *runtime, uint64_t tx_handle, ArcaChunkedCommitResult *out_result)`
+      (exclusive lock; commits `tx_handle`, automatically splitting large transactions exceeding
+      single-change limits into chained `arcanine.atomic-group.v1` changes without hashing).
+  16. `arca_runtime_transact_host_command_chunked_deferred_hash(ArcaRuntime *runtime, uint8_t undoable, const uint8_t *command_ptr, uint64_t command_len, ArcaChunkedCommitResult *out_result)`
+      (exclusive lock; decodes a bulk `host-command` up to `16 MiB` / `65,536` steps — including
+      `InsertText > 256 KiB` auto-splitting — and commits atomically into one or more chunks
+      without hashing).
+  17. `arca_runtime_seed_successor_with_id_map(const ArcaRuntime *runtime, ArcaId16 successor_document_id, ArcaId16 successor_scope_id, ArcaId16 seed_actor_id, ArcaByteBuffer *out_seed_changes_cbor, ArcaByteBuffer *out_successor_id_map_cbor)`
+      (shared lock; deterministically seeds a clean-genesis successor scope per ADR-0026 and
+      writes `seed_changes` as canonical CBOR `[* bstr]` and `successor_id_map` as canonical
+      `successor-id-map` CBOR per ADR-0029 Addition A).
+  18. `arca_deferred_commit_result_free(ArcaDeferredCommitResult *result)` (null-safe,
+      idempotent teardown freeing all owned buffers and zeroing the struct).
+  19. `arca_deferred_apply_result_free(ArcaDeferredApplyResult *result)` (null-safe, idempotent).
+  20. `arca_chunked_commit_result_free(ArcaChunkedCommitResult *result)` (null-safe, idempotent).
+  21. `arca_undo_to_mark_result_free(ArcaUndoToMarkResult *result)` (null-safe, idempotent).
+  22. `arca_runtime_set_principal_id(ArcaRuntime *runtime, const uint8_t *principal_utf8_ptr, uint64_t principal_utf8_len)`
+      (exclusive lock; sets the session-scoped default `ChangeMetadata.principal_id` inherited by
+      locally authored changes, clearing to `None` when `(NULL, 0)` or empty UTF-8 is passed).
+  23. `arca_runtime_principal_id(const ArcaRuntime *runtime, ArcaByteBuffer *out_principal_utf8)`
+      (shared lock; copies the configured default `principal_id` UTF-8 bytes into
+      `*out_principal_utf8`, or writes an empty zeroed buffer when `None`).
+  24. `arca_runtime_tombstone_subtree_chunked_deferred_hash(ArcaRuntime *runtime, ArcaId16 component_id, uint8_t undoable, ArcaChunkedCommitResult *out_result)`
+      (exclusive lock; atomically tombstones `component_id` and every attached descendant,
+      splitting subtrees exceeding single-change limits into chained `arcanine.atomic-group.v1`
+      changes without computing `KernelStateHash`).
+  25. `arca_runtime_exact_budget_report(ArcaRuntime *runtime, ArcaByteBuffer *out_report_cbor)`
+      (exclusive lock; unconditionally measures exact canonical `SnapshotValues` and
+      `SnapshotBytes` and writes the exact canonical `budget-report-view` CBOR into
+      `*out_report_cbor`).
 
 ## Consequences
 

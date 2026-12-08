@@ -3,7 +3,7 @@
 use super::*;
 use crate::overlay::{CowRead, MaterializedRefsMut};
 use crate::validate::validate_comment_thread_against_texts;
-use collab_snapshot::kernel::{placement_named_components, TextPolicy};
+use collab_snapshot::kernel::placement_named_components;
 use collab_text::CausalContext;
 
 pub(crate) fn apply_operation_to_materialized(
@@ -56,6 +56,12 @@ pub(crate) fn apply_operation_to_materialized(
             operation_id,
             causal,
         )?;
+        return Ok(());
+    }
+    if let Operation::ScopePolicySet(policy) = operation {
+        materialized
+            .component_kernel
+            .set_scope_policy(operation_id, policy.clone(), causal)?;
         return Ok(());
     }
     if let Operation::ComponentPlacement(placement) = operation {
@@ -153,6 +159,7 @@ pub(crate) fn apply_operation_to_materialized(
         | Operation::ComponentCreate(_)
         | Operation::ComponentSetField(_)
         | Operation::RegistryAppend(_)
+        | Operation::ScopePolicySet(_)
         | Operation::RootTextCreate
         | Operation::MergeBarrier => None,
     };
@@ -164,18 +171,32 @@ pub(crate) fn apply_operation_to_materialized(
     // change. A text that no creator made is refused: no text operation creates its text.
     let kernel = &*materialized.component_kernel;
     kernel.require_text_creation_before(text_id, operation_id, causal)?;
-    // The text policy of an owned text governs a mark and an inline atom (decision 4, text_policy
-    // plain; ADR-0024 decision 1, rule I4); a root text is rich.
-    if matches!(
-        operation,
-        Operation::TextMarkSpan(_) | Operation::TextInsertInline(_)
-    ) && kernel.owned_text_policy(text_id) == Some(TextPolicy::Plain)
-    {
-        return Err(CollabError::Structural(
-            "a plain text rejects formatting marks and inline atoms (ADR-0022 decision 4, \
-             ADR-0024 rule I4)"
-                .into(),
-        ));
+    // The text policy of an owned text governs marks and inline atoms (ADR-0022 decision 4,
+    // ADR-0024 rule I4, ADR-0027 Tier 1); a root text is unrestricted rich.
+    if let Some(policy) = kernel.owned_text_policy(text_id) {
+        match operation {
+            Operation::TextMarkSpan(mark) if !policy.allows_mark(&mark.key) => {
+                let detail = crate::policy::text_policy_refusal_detail(
+                    kernel,
+                    "text_policy_violation",
+                    text_id,
+                    Some(mark.key.as_str()),
+                    None,
+                );
+                return Err(CollabError::Structural(detail.message));
+            }
+            Operation::TextInsertInline(inline) if !policy.allows_inline(inline.kind) => {
+                let detail = crate::policy::text_policy_refusal_detail(
+                    kernel,
+                    "text_policy_violation",
+                    text_id,
+                    None,
+                    Some(inline.kind.id()),
+                );
+                return Err(CollabError::Structural(detail.message));
+            }
+            _ => {}
+        }
     }
     let state = materialized.texts.get_mut(&text_id).ok_or_else(|| {
         CollabError::Structural("the text of a created identity has no state".into())
@@ -183,7 +204,26 @@ pub(crate) fn apply_operation_to_materialized(
     state.apply_operation(operation_id, operation, causal)
 }
 
-pub(crate) fn change_metadata_from_transaction(metadata: TransactionMetadata) -> ChangeMetadata {
+pub(crate) fn change_metadata_from_transaction_with_acting_for(
+    metadata: TransactionMetadata,
+    acting_for: Option<String>,
+) -> ChangeMetadata {
+    // Deterministic CBOR length-first key order: "arcanine.undo" (13 bytes) sorts strictly before
+    // "arcanine.acting_for" (19 bytes). When `acting_for` is None, the extension map is byte-for-byte
+    // identical to prior releases.
+    let mut ext_entries = vec![(
+        collab_types::CanonicalValue::Text("arcanine.undo".into()),
+        collab_types::CanonicalValue::Array(vec![
+            collab_types::CanonicalValue::Int(1),
+            collab_types::CanonicalValue::Bool(metadata.undoable),
+        ]),
+    )];
+    if let Some(af) = acting_for.filter(|s| !s.is_empty()) {
+        ext_entries.push((
+            collab_types::CanonicalValue::Text(collab_types::ACTING_FOR_EXTENSION_KEY.into()),
+            collab_types::CanonicalValue::Text(af),
+        ));
+    }
     ChangeMetadata {
         principal_id: metadata.principal_id.map(MetadataValue::Text),
         origin: Some(metadata.origin),
@@ -191,13 +231,7 @@ pub(crate) fn change_metadata_from_transaction(metadata: TransactionMetadata) ->
         undo_group: metadata.undo_group.map(MetadataValue::Text),
         intent_label: metadata.intent_label,
         timestamp_hint_ms: None,
-        extension: Some(collab_types::CanonicalValue::Map(vec![(
-            collab_types::CanonicalValue::Text("arcanine.undo".into()),
-            collab_types::CanonicalValue::Array(vec![
-                collab_types::CanonicalValue::Int(1),
-                collab_types::CanonicalValue::Bool(metadata.undoable),
-            ]),
-        )])),
+        extension: Some(collab_types::CanonicalValue::Map(ext_entries)),
     }
 }
 

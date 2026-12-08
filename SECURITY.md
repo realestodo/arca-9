@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Arca-9 is currently in alpha (`v0.1.0-alpha.3`). Security fixes are applied to the latest commit on the default branch and included in subsequent release exports.
+Arca-9 is currently in alpha (`v0.1.0-alpha.8`). Security fixes are applied to the latest commit on the default branch and included in subsequent release exports.
 
 | Version | Supported |
 | --- | --- |
-| `0.1.0-alpha.3` (latest) | Yes |
-| `0.1.0-alpha.2` / earlier alpha snapshots | No |
+| `0.1.0-alpha.8` (latest) | Yes |
+| `0.1.0-alpha.7` / earlier alpha snapshots | No |
 
 ## Deployment Security Posture
 
@@ -15,12 +15,12 @@ Before running `arca9-relay` or any Arca-9 component in production or against un
 
 1. **Room authentication & authorization (`SPEC-013`):**
    - `collab-ws` / `arca9-relay` authentication is opt-in so local development works out of the box.
-   - **Production deployments MUST enable `SPEC-013` room-ticket JWT authentication** (`--auth-secret-env` / `--auth-jwks-file` or `RoomTicketVerifier`) and short-lived room tickets minted by your application backend. See [`docs/auth-room-tickets.md`](docs/auth-room-tickets.md).
+   - **Production deployments MUST enable `SPEC-013` room-ticket JWT authentication** on `arca9-relay` (`--require-auth` with one or more key sources: `--auth-keyring-file`, `--auth-ed25519-pubkey`, `--auth-ed25519-pubkey-env`, or `--auth-hs256-secret-env`, plus optional `--auth-issuer`, `--auth-audience`, and `--auth-clock-skew-secs`; or via `RoomTicketVerifier` in Rust embedders) and short-lived room tickets minted by your application backend. See [`docs/auth-room-tickets.md`](docs/auth-room-tickets.md).
 2. **Transport security:**
    - Terminate TLS (`wss://`) in front of `arca9-relay` (or at your edge proxy / reverse proxy) so room tickets and document payloads are never transmitted in cleartext.
    - Use `PostgresTlsMode::Require` or `PostgresTlsMode::VerifyFull` when connecting `PostgresProvider` to non-loopback PostgreSQL servers or managed poolers (e.g., Supabase/Supavisor, Neon, RDS).
 3. **Resource bounds:**
-   - Configure `max_loaded_rooms`, `max_concurrent_sessions`, `max_frame_bytes`, `outbound_queue_frames`, `outbound_queue_bytes`, and `handshake_timeout` appropriately for your host capacity.
+   - On the `arca9-relay` CLI, configure `--max-rooms` (with `--multi-room`, mapping to `max_loaded_rooms`) and `--blocking-permits` for your host capacity; `max_concurrent_sessions`, `max_frame_bytes`, `outbound_queue_frames`, `outbound_queue_bytes`, and `handshake_timeout` are configured programmatically via `WebSocketRelay` builders or `MultiRoomRelayConfig` in Rust embedders.
 4. **Filesystem provider ownership:**
    - `FileSystemProvider` is a single-owner local store enforced by an exclusive root lockfile. Never point multiple relay processes or network-mounted filesystems at the same `FileSystemProvider` root directory; use `PostgresProvider` for multi-process or hosted deployments.
 

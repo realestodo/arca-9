@@ -67,6 +67,71 @@ class PositiveTests(unittest.TestCase):
     def test_repository_official_registry_validates(self) -> None:
         self.assertEqual(v.validate_registry(ROOT), 24)
 
+    def test_official_flow_capabilities_and_media_amendment(self) -> None:
+        registry = json.loads((ROOT / v.REGISTRY_PATH).read_text())
+        by_id = {d["type_id"]: d for d in registry["definitions"]}
+        flow_slots = {
+            ("core.blockquote", "content"),
+            ("core.callout", "content"),
+            ("core.column", "content"),
+            ("core.details", "content"),
+            ("core.footnote-definition", "content"),
+            ("core.table-row", "cell"),
+        }
+        non_flow_defs = {"core.column", "core.dataset", "core.table-column", "core.table-row"}
+        for tid, definition in by_id.items():
+            if tid in non_flow_defs:
+                self.assertNotIn("core.flow-block", definition["capabilities"], tid)
+            else:
+                self.assertIn("core.flow-block", definition["capabilities"], tid)
+                self.assertEqual(definition["capabilities"], sorted(definition["capabilities"]), tid)
+            for sname, slot in definition["slots"].items():
+                if (tid, sname) in flow_slots:
+                    self.assertEqual(slot.get("allowed_capabilities"), ["core.flow-block"], f"{tid}.{sname}")
+                else:
+                    self.assertNotIn("allowed_capabilities", slot, f"{tid}.{sname}")
+        for tid in ("core.image", "core.video", "core.audio", "core.file", "core.media-embed"):
+            fields = by_id[tid]["fields"]
+            self.assertEqual(fields["alt"]["value_schema"], {"type": "text", "max_bytes": 2048}, tid)
+            self.assertEqual(fields["asset_ref"]["value_schema"], {"type": "text", "max_bytes": 512}, tid)
+        expected_width = {
+            "type": "one_of",
+            "options": [
+                {"type": "text", "max_bytes": 32, "format": "positive_decimal"},
+                {"type": "text", "max_bytes": 32, "format": "decimal_percent"},
+            ],
+        }
+        for tid in ("core.image", "core.video", "core.file", "core.media-embed"):
+            self.assertEqual(by_id[tid]["fields"]["width"]["value_schema"], expected_width, tid)
+        self.assertNotIn("width", by_id["core.audio"]["fields"])
+        excal_files = by_id["core.excalidraw"]["fields"]["files"]["value_schema"]["fields"]
+        self.assertEqual(excal_files["asset_ref"], {"schema": {"type": "text", "max_bytes": 512}, "optional": True})
+
+    def test_official_toc_color_amendment(self) -> None:
+        registry = json.loads((ROOT / v.REGISTRY_PATH).read_text())
+        by_id = {d["type_id"]: d for d in registry["definitions"]}
+        toc = by_id["core.toc"]
+        self.assertEqual(
+            toc["fields"],
+            {
+                "color": {
+                    "kind": "profile_state",
+                    "state_class": "replicated",
+                    "required": False,
+                    "immutable": False,
+                    "value_schema": {
+                        "type": "text",
+                        "max_bytes": 64,
+                        "format": "ascii",
+                    },
+                }
+            },
+        )
+        command_names = [cmd["name"] for cmd in toc["commands"]]
+        self.assertIn("set_field", command_names)
+        set_field_cmd = next(cmd for cmd in toc["commands"] if cmd["name"] == "set_field")
+        self.assertEqual(set_field_cmd, {"name": "set_field", "runtime_command": "SetField", "atomic": True})
+
     def test_cli_runs_with_the_ci_arguments(self) -> None:
         # The CI arguments are the root alone: the retained-definition check (--baseline-ref) is
         # suspended by ADR-0021 decision 7, so the CLI reports that it does not check history.
@@ -299,7 +364,7 @@ class NegativeTests(FixtureTests):
 
     def test_schema_refuses_more_capabilities_than_the_limit(self) -> None:
         # The 64-capability limit of ADR-0022 decision 10 is a schema bound; no hand-written check counts it.
-        self.definition("core.paragraph", 1)["capabilities"] = [f"core.cap-{index}" for index in range(65)]
+        self.definition("core.paragraph", 1)["capabilities"] = [f"example.cap-{index}" for index in range(65)]
         self.write_registry(self.registry)
         self.expect_error("violates schemas/component-manifest.schema.json")
 
@@ -355,6 +420,32 @@ class NegativeTests(FixtureTests):
         with self.assertRaises(v.ValidationError) as context:
             v.validate_definition(candidate, profiles, set(v.OFFICIAL_KEYS))
         self.assertIn("core. type identifiers", str(context.exception))
+
+    def test_slot_with_empty_allowed_definitions_and_allowed_capabilities_is_accepted(self) -> None:
+        self.definition("core.blockquote", 1)["slots"]["content"]["allowed_definitions"] = []
+        self.definition("core.blockquote", 1)["slots"]["content"]["allowed_capabilities"] = ["core.flow-block"]
+        self.write_registry(self.registry)
+        self.assertEqual(v.validate_registry(self.tmp), 24)
+
+    def test_slot_with_both_allowed_definitions_and_capabilities_empty_is_refused(self) -> None:
+        slot = self.definition("core.blockquote", 1)["slots"]["content"]
+        slot["allowed_definitions"] = []
+        slot.pop("allowed_capabilities", None)
+        self.write_registry(self.registry)
+        self.expect_error("at least one allowed definition or allowed capability")
+
+    def test_slot_with_empty_allowed_capabilities_array_is_refused(self) -> None:
+        self.definition("core.blockquote", 1)["slots"]["content"]["allowed_capabilities"] = []
+        self.write_registry(self.registry)
+        self.expect_error("allowed_capabilities")
+
+    def test_slot_with_duplicate_or_malformed_allowed_capabilities_is_refused(self) -> None:
+        for caps in (["core.flow-block", "core.flow-block"], ["BadCap"], ["core." + "a" * 124]):
+            with self.subTest(caps=caps):
+                self.registry = json.loads((ROOT / v.REGISTRY_PATH).read_text())
+                self.definition("core.blockquote", 1)["slots"]["content"]["allowed_capabilities"] = caps
+                self.write_registry(self.registry)
+                self.expect_error("allowed_capabilities")
 
 
 # The value-schema boundary cases of ADR-0022 decision 4 and schemas/wire-protocol.cddl (RM4.4 run 8,
@@ -548,6 +639,152 @@ class AppendedDefinitionTests(unittest.TestCase):
         definition["fields"]["tags"]["key_schema"]["max_bytes"] = 513
         self.expect_refused(definition, "key schema")
 
+    def test_appended_slot_allowed_capabilities_rules(self) -> None:
+        # Empty allowed_definitions with non-empty allowed_capabilities is admitted (ADR-0028).
+        definition = appended_generic()
+        definition["slots"]["content"] = {
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.flow-block"],
+            "min": 0,
+            "max": None,
+        }
+        self.assertEqual(v.validate_appended_definition(definition), ("com.example.card", 1))
+
+        # Both empty is refused.
+        both_empty = appended_generic()
+        both_empty["slots"]["content"] = {"allowed_definitions": [], "min": 0, "max": None}
+        self.expect_refused(both_empty, "at least one allowed definition or allowed capability")
+
+        # Empty allowed_capabilities list is refused.
+        empty_caps = appended_generic()
+        empty_caps["slots"]["content"] = {
+            "allowed_definitions": [{"type_id": "core.paragraph", "schema_version": 1}],
+            "allowed_capabilities": [],
+            "min": 0,
+            "max": None,
+        }
+        self.expect_refused(empty_caps, "allowed_capabilities")
+
+        # Duplicate or malformed capability ID is refused.
+        dup_caps = appended_generic()
+        dup_caps["slots"]["content"] = {
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.flow-block", "core.flow-block"],
+            "min": 0,
+            "max": None,
+        }
+        self.expect_refused(dup_caps, "allowed_capabilities")
+
+    def test_appended_reserves_undeclared_core_capabilities_and_allows_official_and_vendor(self) -> None:
+        # Undeclared core.* capability on definition is refused.
+        bad_def = appended_generic()
+        bad_def["capabilities"] = ["core.evil-cap"]
+        self.expect_refused(bad_def, "undeclared core.* capability")
+
+        # Undeclared core.* capability on slot allowed_capabilities is refused.
+        bad_slot = appended_generic()
+        bad_slot["slots"]["content"] = {
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.evil-cap"],
+            "min": 0,
+            "max": None,
+        }
+        self.expect_refused(bad_slot, "undeclared core.* capability")
+
+        # Official core.* capabilities + vendor capabilities are accepted.
+        valid = appended_generic()
+        valid["capabilities"] = [
+            "core.chart-projection",
+            "core.comments",
+            "core.container",
+            "core.dataset-view",
+            "core.flow-block",
+            "core.shared-views",
+            "core.structured-data",
+            "core.table-projection",
+            "core.text-input",
+            "core.text-marks",
+            "com.vendor.cap",
+        ]
+        valid["slots"]["content"] = {
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.flow-block", "core.container", "com.vendor.cap"],
+            "min": 0,
+            "max": None,
+        }
+        self.assertEqual(v.validate_appended_definition(valid), ("com.example.card", 1))
+
+    def test_unique_among_siblings_requires_required_and_immutable(self) -> None:
+        # Valid: required=true, immutable=true, unique_among_siblings=true.
+        valid = appended_generic()
+        valid["fields"]["section_key"] = {
+            "kind": "profile_state", "state_class": "replicated",
+            "required": True, "immutable": True, "unique_among_siblings": True,
+            "value_schema": {"type": "text", "max_bytes": 64},
+        }
+        self.assertEqual(v.validate_appended_definition(valid), ("com.example.card", 1))
+
+        # Valid: unique_among_siblings=false does not require required/immutable.
+        explicit_false = appended_generic()
+        explicit_false["fields"]["title"]["unique_among_siblings"] = False
+        self.assertEqual(v.validate_appended_definition(explicit_false), ("com.example.card", 1))
+
+        # Refused: mutable.
+        mutable = copy.deepcopy(valid)
+        mutable["fields"]["section_key"]["immutable"] = False
+        self.expect_refused(mutable, "unique_among_siblings")
+
+        # Refused: optional.
+        optional = copy.deepcopy(valid)
+        optional["fields"]["section_key"]["required"] = False
+        self.expect_refused(optional, "unique_among_siblings")
+
+        # Refused: non-boolean.
+        non_bool = copy.deepcopy(valid)
+        non_bool["fields"]["section_key"]["unique_among_siblings"] = "yes"
+        self.expect_refused(non_bool, "unique_among_siblings")
+
+    def test_owned_text_allowed_marks_and_inlines_rules(self) -> None:
+        # Valid rich subsets (including explicit empty subsets).
+        subset = appended_generic()
+        subset["fields"]["body"]["allowed_marks"] = ["core.bold", "core.italic", "core.link"]
+        subset["fields"]["body"]["allowed_inlines"] = ["core.mention"]
+        self.assertEqual(v.validate_appended_definition(subset), ("com.example.card", 1))
+
+        empty_subsets = appended_generic()
+        empty_subsets["fields"]["body"]["allowed_marks"] = []
+        empty_subsets["fields"]["body"]["allowed_inlines"] = []
+        self.assertEqual(v.validate_appended_definition(empty_subsets), ("com.example.card", 1))
+
+        # Forbidden on plain (even empty lists).
+        for key in ("allowed_marks", "allowed_inlines"):
+            with self.subTest(plain_key=key):
+                plain = appended_generic()
+                plain["fields"]["body"]["text_policy"] = "plain"
+                plain["fields"]["body"][key] = []
+                self.expect_refused(plain, "plain")
+
+        # Unknown, suggestion, or duplicate mark keys refused.
+        for bad_marks in (
+            ["core.unknown"],
+            ["core.suggestion:" + "0" * 32],
+            ["core.bold", "core.bold"],
+        ):
+            with self.subTest(bad_marks=bad_marks):
+                bad = appended_generic()
+                bad["fields"]["body"]["allowed_marks"] = bad_marks
+                self.expect_refused(bad, "allowed_marks")
+
+        # Unknown or duplicate inline kinds refused.
+        for bad_inlines in (
+            ["core.embed"],
+            ["core.mention", "core.mention"],
+        ):
+            with self.subTest(bad_inlines=bad_inlines):
+                bad = appended_generic()
+                bad["fields"]["body"]["allowed_inlines"] = bad_inlines
+                self.expect_refused(bad, "allowed_inlines")
+
 
 
 class AppendedSchemaTests(unittest.TestCase):
@@ -577,6 +814,88 @@ class AppendedSchemaTests(unittest.TestCase):
         legacy = appended_generic()
         legacy["state_profile"] = "core.text-block.v1"
         self.assertTrue(list(self.validator().iter_errors(legacy)))
+
+    def test_schema_agrees_on_slots_unique_siblings_and_text_subsets(self) -> None:
+        validator = self.validator()
+
+        # Accepted: capability-only slot, unique required immutable field, rich text subsets.
+        valid = appended_generic()
+        valid["slots"]["content"] = {
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.flow-block"],
+            "min": 0,
+            "max": None,
+        }
+        valid["fields"]["section_key"] = {
+            "kind": "profile_state", "state_class": "replicated",
+            "required": True, "immutable": True, "unique_among_siblings": True,
+            "value_schema": {"type": "text", "max_bytes": 64},
+        }
+        valid["fields"]["body"]["allowed_marks"] = ["core.bold", "core.link"]
+        valid["fields"]["body"]["allowed_inlines"] = []
+        self.assertEqual(list(validator.iter_errors(valid)), [])
+
+        # Refused: slot with both empty.
+        both_empty = copy.deepcopy(valid)
+        both_empty["slots"]["content"] = {"allowed_definitions": [], "min": 0, "max": None}
+        self.assertTrue(list(validator.iter_errors(both_empty)))
+
+        # Refused: slot with empty allowed_capabilities.
+        empty_caps = copy.deepcopy(valid)
+        empty_caps["slots"]["content"]["allowed_capabilities"] = []
+        self.assertTrue(list(validator.iter_errors(empty_caps)))
+
+        # Refused: unique_among_siblings=true with mutable or optional field.
+        bad_unique_mut = copy.deepcopy(valid)
+        bad_unique_mut["fields"]["section_key"]["immutable"] = False
+        self.assertTrue(list(validator.iter_errors(bad_unique_mut)))
+        bad_unique_opt = copy.deepcopy(valid)
+        bad_unique_opt["fields"]["section_key"]["required"] = False
+        self.assertTrue(list(validator.iter_errors(bad_unique_opt)))
+
+        # Refused: allowed_marks / allowed_inlines on plain, or unknown/duplicate values.
+        plain_marks = appended_generic()
+        plain_marks["fields"]["body"]["text_policy"] = "plain"
+        plain_marks["fields"]["body"]["allowed_marks"] = []
+        self.assertTrue(list(validator.iter_errors(plain_marks)))
+
+        plain_inlines = appended_generic()
+        plain_inlines["fields"]["body"]["text_policy"] = "plain"
+        plain_inlines["fields"]["body"]["allowed_inlines"] = []
+        self.assertTrue(list(validator.iter_errors(plain_inlines)))
+
+        dup_marks = appended_generic()
+        dup_marks["fields"]["body"]["allowed_marks"] = ["core.bold", "core.bold"]
+        self.assertTrue(list(validator.iter_errors(dup_marks)))
+
+        unknown_inline = appended_generic()
+        unknown_inline["fields"]["body"]["allowed_inlines"] = ["core.embed"]
+        self.assertTrue(list(validator.iter_errors(unknown_inline)))
+
+        # Refused: undeclared core.* capability in capabilities or slot allowed_capabilities.
+        evil_cap = appended_generic()
+        evil_cap["capabilities"] = ["core.evil-cap"]
+        self.assertTrue(list(validator.iter_errors(evil_cap)))
+
+        evil_slot_cap = appended_generic()
+        evil_slot_cap["slots"]["content"] = {
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.evil-cap"],
+            "min": 0,
+            "max": None,
+        }
+        self.assertTrue(list(validator.iter_errors(evil_slot_cap)))
+
+        # Accepted: official core.* capabilities and vendor capabilities.
+        good_caps = appended_generic()
+        good_caps["capabilities"] = ["core.flow-block", "core.container", "com.vendor.cap"]
+        good_caps["slots"]["content"] = {
+            "allowed_definitions": [],
+            "allowed_capabilities": ["core.flow-block", "core.container", "com.vendor.cap"],
+            "min": 0,
+            "max": None,
+        }
+        self.assertEqual(list(validator.iter_errors(good_caps)), [])
 
 
 if __name__ == "__main__":

@@ -21,6 +21,26 @@
             ]
           }
         },
+        "alt": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "asset_ref": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 512
+          }
+        },
         "blob": {
           "kind": "profile_state",
           "state_class": "replicated",
@@ -216,9 +236,10 @@
         "text_range"
       ],
       "capabilities": [
+        "core.comments",
+        "core.flow-block",
         "core.text-input",
-        "core.text-marks",
-        "core.comments"
+        "core.text-marks"
       ],
       "migration_policy": "explicit_only"
     },
@@ -459,6 +480,9 @@
               "schema_version": 1
             }
           ],
+          "allowed_capabilities": [
+            "core.flow-block"
+          ],
           "min": 0,
           "max": null
         }
@@ -502,7 +526,8 @@
       ],
       "anchors": [],
       "capabilities": [
-        "core.container"
+        "core.container",
+        "core.flow-block"
       ],
       "migration_policy": "explicit_only"
     },
@@ -628,6 +653,9 @@
               "schema_version": 1
             }
           ],
+          "allowed_capabilities": [
+            "core.flow-block"
+          ],
           "min": 0,
           "max": null
         }
@@ -671,7 +699,8 @@
       ],
       "anchors": [],
       "capabilities": [
-        "core.container"
+        "core.container",
+        "core.flow-block"
       ],
       "migration_policy": "explicit_only"
     },
@@ -756,8 +785,9 @@
       ],
       "anchors": [],
       "capabilities": [
+        "core.chart-projection",
         "core.dataset-view",
-        "core.chart-projection"
+        "core.flow-block"
       ],
       "migration_policy": "explicit_only"
     },
@@ -888,8 +918,9 @@
         "text_range"
       ],
       "capabilities": [
-        "core.text-input",
-        "core.comments"
+        "core.comments",
+        "core.flow-block",
+        "core.text-input"
       ],
       "migration_policy": "explicit_only"
     },
@@ -994,6 +1025,9 @@
               "schema_version": 1
             }
           ],
+          "allowed_capabilities": [
+            "core.flow-block"
+          ],
           "min": 0,
           "max": null
         }
@@ -1094,7 +1128,8 @@
       ],
       "anchors": [],
       "capabilities": [
-        "core.container"
+        "core.container",
+        "core.flow-block"
       ],
       "migration_policy": "explicit_only"
     },
@@ -1351,6 +1386,9 @@
               "schema_version": 1
             }
           ],
+          "allowed_capabilities": [
+            "core.flow-block"
+          ],
           "min": 0,
           "max": null
         },
@@ -1408,7 +1446,8 @@
       ],
       "anchors": [],
       "capabilities": [
-        "core.container"
+        "core.container",
+        "core.flow-block"
       ],
       "migration_policy": "explicit_only"
     },
@@ -1474,8 +1513,9 @@
         "text_range"
       ],
       "capabilities": [
-        "core.text-input",
-        "core.comments"
+        "core.comments",
+        "core.flow-block",
+        "core.text-input"
       ],
       "migration_policy": "explicit_only"
     },
@@ -1567,6 +1607,13 @@
                   "max_bytes": 2048
                 },
                 "optional": true
+              },
+              "asset_ref": {
+                "schema": {
+                  "type": "text",
+                  "max_bytes": 512
+                },
+                "optional": true
               }
             }
           }
@@ -1611,7 +1658,9 @@
         }
       ],
       "anchors": [],
-      "capabilities": [],
+      "capabilities": [
+        "core.flow-block"
+      ],
       "migration_policy": "explicit_only"
     },
     {
@@ -1632,6 +1681,26 @@
               "center",
               "right"
             ]
+          }
+        },
+        "alt": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "asset_ref": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 512
           }
         },
         "blob": {
@@ -1776,8 +1845,19 @@
           "required": false,
           "immutable": false,
           "value_schema": {
-            "type": "text",
-            "format": "decimal"
+            "type": "one_of",
+            "options": [
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "positive_decimal"
+              },
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "decimal_percent"
+              }
+            ]
           }
         }
       },
@@ -1849,9 +1929,10 @@
         "text_range"
       ],
       "capabilities": [
+        "core.comments",
+        "core.flow-block",
         "core.text-input",
-        "core.text-marks",
-        "core.comments"
+        "core.text-marks"
       ],
       "migration_policy": "explicit_only"
     },
@@ -1957,6 +2038,9 @@
               "schema_version": 1
             }
           ],
+          "allowed_capabilities": [
+            "core.flow-block"
+          ],
           "min": 0,
           "max": null
         }
@@ -1995,7 +2079,8 @@
       ],
       "anchors": [],
       "capabilities": [
-        "core.container"
+        "core.container",
+        "core.flow-block"
       ],
       "migration_policy": "explicit_only"
     },
@@ -2238,9 +2323,10 @@
         "text_range"
       ],
       "capabilities": [
+        "core.comments",
+        "core.flow-block",
         "core.text-input",
-        "core.text-marks",
-        "core.comments"
+        "core.text-marks"
       ],
       "migration_policy": "explicit_only"
     },
@@ -2284,7 +2370,9 @@
         }
       ],
       "anchors": [],
-      "capabilities": [],
+      "capabilities": [
+        "core.flow-block"
+      ],
       "migration_policy": "explicit_only"
     },
     {
@@ -2305,6 +2393,26 @@
               "center",
               "right"
             ]
+          }
+        },
+        "alt": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "asset_ref": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 512
           }
         },
         "blob": {
@@ -2439,8 +2547,19 @@
           "required": false,
           "immutable": false,
           "value_schema": {
-            "type": "text",
-            "format": "decimal"
+            "type": "one_of",
+            "options": [
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "positive_decimal"
+              },
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "decimal_percent"
+              }
+            ]
           }
         }
       },
@@ -2512,9 +2631,10 @@
         "text_range"
       ],
       "capabilities": [
+        "core.comments",
+        "core.flow-block",
         "core.text-input",
-        "core.text-marks",
-        "core.comments"
+        "core.text-marks"
       ],
       "migration_policy": "explicit_only"
     },
@@ -2536,6 +2656,26 @@
               "center",
               "right"
             ]
+          }
+        },
+        "alt": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "asset_ref": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 512
           }
         },
         "caption": {
@@ -2645,8 +2785,19 @@
           "required": false,
           "immutable": false,
           "value_schema": {
-            "type": "text",
-            "format": "decimal"
+            "type": "one_of",
+            "options": [
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "positive_decimal"
+              },
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "decimal_percent"
+              }
+            ]
           }
         }
       },
@@ -2718,9 +2869,10 @@
         "text_range"
       ],
       "capabilities": [
+        "core.comments",
+        "core.flow-block",
         "core.text-input",
-        "core.text-marks",
-        "core.comments"
+        "core.text-marks"
       ],
       "migration_policy": "explicit_only"
     },
@@ -2952,9 +3104,10 @@
         "text_range"
       ],
       "capabilities": [
+        "core.comments",
+        "core.flow-block",
         "core.text-input",
-        "core.text-marks",
-        "core.comments"
+        "core.text-marks"
       ],
       "migration_policy": "explicit_only"
     },
@@ -3036,7 +3189,8 @@
       ],
       "anchors": [],
       "capabilities": [
-        "core.container"
+        "core.container",
+        "core.flow-block"
       ],
       "migration_policy": "explicit_only"
     },
@@ -3277,6 +3431,9 @@
               "schema_version": 1
             }
           ],
+          "allowed_capabilities": [
+            "core.flow-block"
+          ],
           "min": 0,
           "max": null,
           "slot_family": {
@@ -3395,6 +3552,7 @@
       "anchors": [],
       "capabilities": [
         "core.dataset-view",
+        "core.flow-block",
         "core.table-projection"
       ],
       "migration_policy": "explicit_only"
@@ -3404,7 +3562,19 @@
       "type_id": "core.toc",
       "schema_version": 1,
       "state_profile": "core.generic.v1",
-      "fields": {},
+      "fields": {
+        "color": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 64,
+            "format": "ascii"
+          }
+        }
+      },
       "slots": {},
       "commands": [
         {
@@ -3436,10 +3606,17 @@
           "name": "restore",
           "runtime_command": "RestoreComponent",
           "atomic": true
+        },
+        {
+          "name": "set_field",
+          "runtime_command": "SetField",
+          "atomic": true
         }
       ],
       "anchors": [],
-      "capabilities": [],
+      "capabilities": [
+        "core.flow-block"
+      ],
       "migration_policy": "explicit_only"
     },
     {
@@ -3460,6 +3637,26 @@
               "center",
               "right"
             ]
+          }
+        },
+        "alt": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 2048
+          }
+        },
+        "asset_ref": {
+          "kind": "profile_state",
+          "state_class": "replicated",
+          "required": false,
+          "immutable": false,
+          "value_schema": {
+            "type": "text",
+            "max_bytes": 512
           }
         },
         "blob": {
@@ -3594,8 +3791,19 @@
           "required": false,
           "immutable": false,
           "value_schema": {
-            "type": "text",
-            "format": "decimal"
+            "type": "one_of",
+            "options": [
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "positive_decimal"
+              },
+              {
+                "type": "text",
+                "max_bytes": 32,
+                "format": "decimal_percent"
+              }
+            ]
           }
         }
       },
@@ -3667,9 +3875,10 @@
         "text_range"
       ],
       "capabilities": [
+        "core.comments",
+        "core.flow-block",
         "core.text-input",
-        "core.text-marks",
-        "core.comments"
+        "core.text-marks"
       ],
       "migration_policy": "explicit_only"
     }

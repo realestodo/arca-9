@@ -23,21 +23,296 @@ import {
   readBlockStringField,
   type ArcaBlockActions,
   type ArcaBlockNodeSnapshot,
+  type ArcaEditorShortcutOptions,
+  type ArcaEmbedProviderId,
   type ArcaMediaBoxAlignment,
+  type ArcaMediaUrlMode,
+  type ArcaMediaUrlPolicy,
 } from "./types";
 
 // MARK: - Shared Media Resolution & Isolated Caption
 
+export const DEFAULT_ARCA_EMBED_PROVIDERS: readonly ArcaEmbedProviderId[] =
+  Object.freeze(["youtube", "vimeo", "loom", "figma"]);
+
+export interface ArcaResolvedEmbedPlayer {
+  readonly provider: ArcaEmbedProviderId;
+  readonly embedUrl: string;
+  readonly title: string;
+}
+
+const YOUTUBE_VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
+const VIMEO_VIDEO_ID_PATTERN = /^\d{1,15}$/;
+const VIMEO_HASH_PATTERN = /^[A-Za-z0-9]{6,32}$/;
+const LOOM_VIDEO_ID_PATTERN = /^[A-Fa-f0-9]{16,64}$/;
+const FIGMA_ALLOWED_PATH_PREFIXES = [
+  "/file/",
+  "/design/",
+  "/proto/",
+  "/board/",
+  "/slides/",
+  "/deck/",
+  "/make/",
+] as const;
+const DIRECT_VIDEO_EXT_PATTERN = /\.(?:mp4|webm|mov|m4v|ogv|ogg|m3u8)$/i;
+
+function parseYouTubeStartSeconds(raw: string | null): number | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isSafeInteger(secs) && secs > 0 && secs <= 604_800 ? secs : null;
+  }
+  const hms = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/.exec(trimmed);
+  if (!hms || (!hms[1] && !hms[2] && !hms[3])) {
+    return null;
+  }
+  const total =
+    Number(hms[1] ?? "0") * 3600 +
+    Number(hms[2] ?? "0") * 60 +
+    Number(hms[3] ?? "0");
+  return Number.isSafeInteger(total) && total > 0 && total <= 604_800 ? total : null;
+}
+
+function isAllowedFigmaContentPath(pathname: string): boolean {
+  return FIGMA_ALLOWED_PATH_PREFIXES.some(
+    (prefix) => pathname.startsWith(prefix) && pathname.length > prefix.length,
+  );
+}
+
+/**
+ * Resolves an allowlisted external video/embed URL (`youtube`, `vimeo`, `loom`, `figma`) to a
+ * canonical HTTPS sandboxed `<iframe>` embed URL (`ADR-0031` Item 1). Fails closed (`null`) for
+ * non-allowlisted hosts, malformed paths, credentials in URLs, or non-HTTP(S) schemes.
+ */
+export function resolveArcaEmbedPlayer(
+  rawUrl: string | null | undefined,
+  allowedProviders: readonly ArcaEmbedProviderId[] = DEFAULT_ARCA_EMBED_PROVIDERS,
+): ArcaResolvedEmbedPlayer | null {
+  if (typeof rawUrl !== "string" || allowedProviders.length === 0) {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0
+  ) {
+    return null;
+  }
+  const allowed = new Set(allowedProviders);
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split("/").filter((seg) => seg.length > 0);
+
+  if (
+    allowed.has("youtube") &&
+    (host === "youtu.be" ||
+      host === "youtube.com" ||
+      host === "www.youtube.com" ||
+      host === "m.youtube.com" ||
+      host === "music.youtube.com" ||
+      host === "youtube-nocookie.com" ||
+      host === "www.youtube-nocookie.com")
+  ) {
+    let videoId: string | null = null;
+    if (host === "youtu.be") {
+      videoId = segments[0] ?? null;
+    } else if (parsed.pathname === "/watch") {
+      videoId = parsed.searchParams.get("v");
+    } else if (
+      segments.length >= 2 &&
+      (segments[0] === "embed" || segments[0] === "shorts" || segments[0] === "live")
+    ) {
+      videoId = segments[1] ?? null;
+    }
+    if (videoId && YOUTUBE_VIDEO_ID_PATTERN.test(videoId)) {
+      const start =
+        parseYouTubeStartSeconds(parsed.searchParams.get("start")) ??
+        parseYouTubeStartSeconds(parsed.searchParams.get("t"));
+      const embedUrl =
+        start !== null
+          ? `https://www.youtube-nocookie.com/embed/${videoId}?start=${start}`
+          : `https://www.youtube-nocookie.com/embed/${videoId}`;
+      return Object.freeze({
+        provider: "youtube",
+        embedUrl,
+        title: "YouTube",
+      });
+    }
+    return null;
+  }
+
+  if (
+    allowed.has("vimeo") &&
+    (host === "vimeo.com" || host === "www.vimeo.com" || host === "player.vimeo.com")
+  ) {
+    let videoId: string | null = null;
+    let hashParam = parsed.searchParams.get("h");
+    if (host === "player.vimeo.com") {
+      if (segments.length >= 2 && segments[0] === "video") {
+        videoId = segments[1] ?? null;
+      }
+    } else if (segments.length >= 1 && VIMEO_VIDEO_ID_PATTERN.test(segments[0]!)) {
+      videoId = segments[0]!;
+      if (!hashParam && segments.length >= 2 && VIMEO_HASH_PATTERN.test(segments[1]!)) {
+        hashParam = segments[1]!;
+      }
+    } else if (segments.length >= 2 && segments[0] === "video") {
+      videoId = segments[1] ?? null;
+    } else if (segments.length >= 3 && segments[0] === "channels") {
+      videoId = segments[2] ?? null;
+    } else if (segments.length >= 3 && segments[0] === "manage" && segments[1] === "videos") {
+      videoId = segments[2] ?? null;
+    } else if (segments.length >= 4 && segments[0] === "groups" && segments[2] === "videos") {
+      videoId = segments[3] ?? null;
+    }
+    if (videoId && VIMEO_VIDEO_ID_PATTERN.test(videoId)) {
+      const safeHash =
+        hashParam && VIMEO_HASH_PATTERN.test(hashParam) ? hashParam : null;
+      const embedUrl = safeHash
+        ? `https://player.vimeo.com/video/${videoId}?h=${encodeURIComponent(safeHash)}`
+        : `https://player.vimeo.com/video/${videoId}`;
+      return Object.freeze({
+        provider: "vimeo",
+        embedUrl,
+        title: "Vimeo",
+      });
+    }
+    return null;
+  }
+
+  if (allowed.has("loom") && (host === "loom.com" || host === "www.loom.com")) {
+    if (
+      segments.length >= 2 &&
+      (segments[0] === "share" || segments[0] === "embed") &&
+      LOOM_VIDEO_ID_PATTERN.test(segments[1]!)
+    ) {
+      return Object.freeze({
+        provider: "loom",
+        embedUrl: `https://www.loom.com/embed/${segments[1]!}`,
+        title: "Loom",
+      });
+    }
+    return null;
+  }
+
+  if (allowed.has("figma") && (host === "figma.com" || host === "www.figma.com")) {
+    let targetParsed = parsed;
+    if (parsed.pathname === "/embed") {
+      const innerRaw = parsed.searchParams.get("url");
+      if (!innerRaw) {
+        return null;
+      }
+      try {
+        const inner = new URL(innerRaw);
+        const innerHost = inner.hostname.toLowerCase();
+        if (
+          (inner.protocol !== "https:" && inner.protocol !== "http:") ||
+          inner.username.length > 0 ||
+          inner.password.length > 0 ||
+          (innerHost !== "figma.com" && innerHost !== "www.figma.com")
+        ) {
+          return null;
+        }
+        targetParsed = inner;
+      } catch {
+        return null;
+      }
+    }
+    if (!isAllowedFigmaContentPath(targetParsed.pathname)) {
+      return null;
+    }
+    const canonicalTarget = `https://www.figma.com${targetParsed.pathname}${targetParsed.search}`;
+    return Object.freeze({
+      provider: "figma",
+      embedUrl: `https://www.figma.com/embed?embed_host=arca9&url=${encodeURIComponent(canonicalTarget)}`,
+      title: "Figma",
+    });
+  }
+
+  return null;
+}
+
+function isDirectVideoUrl(url: string, mediaType: string | null): boolean {
+  if (mediaType && mediaType.toLowerCase().startsWith("video/")) {
+    return true;
+  }
+  if (/^blob:https?:\/\//i.test(url)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(url);
+    return DIRECT_VIDEO_EXT_PATTERN.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 export interface ArcaResolvedMediaInfo {
   readonly url: string | null;
+  readonly resolvedViaAssetRef: boolean;
   readonly displayUrl: string | null;
+  readonly alt: string | null;
+  readonly assetRef: string | null;
   readonly provider: string | null;
   readonly sourceKind: string | null;
   readonly fileName: string | null;
   readonly mediaType: string | null;
   readonly byteLength: bigint | null;
   readonly widthPx: number | null;
+  readonly widthPercent: number | null;
+  readonly widthCss: string | null;
   readonly align: ArcaMediaBoxAlignment;
+}
+
+const MEDIA_PERCENT_WIDTH_PATTERN = /^(\d+(?:\.\d+)?)%$/;
+
+function parseMediaWidth(block: ArcaBlockNodeSnapshot): {
+  readonly widthPx: number | null;
+  readonly widthPercent: number | null;
+  readonly widthCss: string | null;
+} {
+  if (block.typeId === "core.audio") {
+    return { widthPx: null, widthPercent: null, widthCss: null };
+  }
+  const rawWidthStr = readBlockStringField(block, "width");
+  if (rawWidthStr !== null) {
+    const trimmed = rawWidthStr.trim();
+    const pctMatch = MEDIA_PERCENT_WIDTH_PATTERN.exec(trimmed);
+    if (pctMatch) {
+      const parsedPct = Number(pctMatch[1]);
+      if (Number.isFinite(parsedPct) && parsedPct > 0) {
+        const clampedPct = Math.min(100, Math.max(10, parsedPct));
+        return {
+          widthPx: null,
+          widthPercent: clampedPct,
+          widthCss: `${clampedPct}%`,
+        };
+      }
+      return { widthPx: null, widthPercent: null, widthCss: null };
+    }
+  }
+  const rawWidth = readBlockFloatField(block, "width");
+  if (rawWidth !== null && Number.isFinite(rawWidth) && rawWidth > 0) {
+    const clampedPx = Math.min(960, Math.max(80, rawWidth));
+    return {
+      widthPx: clampedPx,
+      widthPercent: null,
+      widthCss: `${clampedPx}px`,
+    };
+  }
+  return { widthPx: null, widthPercent: null, widthCss: null };
 }
 
 function validateHostBlobUrl(raw: string | null | undefined): string | null {
@@ -91,11 +366,64 @@ function shortBlobHex(bytes: Uint8Array): string {
   return out;
 }
 
+function normalizeArcaMediaUrlMode(value: unknown): ArcaMediaUrlMode {
+  if (
+    value === "allow-external" ||
+    value === "resolved-only" ||
+    value === "asset-ref-only"
+  ) {
+    return value;
+  }
+  // Fail-closed on malformed runtime values.
+  return "asset-ref-only";
+}
+
+/**
+ * Resolves the effective `ArcaMediaUrlMode` for a block definition (`typeId`, optional
+ * `schemaVersion`). Precedence:
+ * 1. `policy === undefined` -> `"allow-external"`.
+ * 2. String `policy` -> validated mode (fail-closed `"asset-ref-only"` if malformed).
+ * 3. Object `policy` -> own-property `${typeId}@${schemaVersion}` (when `schemaVersion !== undefined`),
+ *    then own-property `typeId`, then `policy.default` (all validated fail-closed to `"asset-ref-only"`).
+ */
+export function resolveArcaMediaUrlMode(
+  policy: ArcaMediaUrlPolicy | undefined,
+  typeId: string,
+  schemaVersion?: number,
+): ArcaMediaUrlMode {
+  if (policy === undefined) {
+    return "allow-external";
+  }
+  if (typeof policy === "string") {
+    return normalizeArcaMediaUrlMode(policy);
+  }
+  if (typeof policy !== "object" || policy === null) {
+    return "asset-ref-only";
+  }
+  const byDef = policy.byDefinition;
+  if (byDef !== undefined && byDef !== null && typeof byDef === "object") {
+    if (schemaVersion !== undefined) {
+      const versionedKey = `${typeId}@${schemaVersion}`;
+      if (Object.prototype.hasOwnProperty.call(byDef, versionedKey)) {
+        return normalizeArcaMediaUrlMode(byDef[versionedKey]);
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(byDef, typeId)) {
+      return normalizeArcaMediaUrlMode(byDef[typeId]);
+    }
+  }
+  return normalizeArcaMediaUrlMode(policy.default);
+}
+
 export function resolveArcaMediaInfo(
   context: ArcaBlockRenderContext,
 ): ArcaResolvedMediaInfo {
   const { block, actions } = context;
   const style = parseArcaBlockStyle(block);
+  // Preserve explicit empty string `""` for decorative WCAG images (`alt !== null`).
+  const alt = readBlockStringField(block, "alt");
+  const rawAssetRef = readBlockStringField(block, "asset_ref")?.trim() ?? null;
+  const assetRef = rawAssetRef && rawAssetRef.length > 0 ? rawAssetRef : null;
   const directUrl = readBlockStringField(block, "url")?.trim() ?? null;
   const sourceUrl = readBlockStringField(block, "source_url")?.trim() ?? null;
   const provider = readBlockStringField(block, "provider")?.trim() ?? null;
@@ -128,47 +456,82 @@ export function resolveArcaMediaInfo(
     }
   }
 
-  // Strict http:/https: allowlist checked BEFORE blob fallback!
-  const remoteCandidates = [directUrl, sourceUrl, blobExternalUrl];
+  const normalizedMediaType =
+    blobMediaType && blobMediaType.length > 0 ? blobMediaType : null;
+
+  const mode: ArcaMediaUrlMode = resolveArcaMediaUrlMode(
+    actions.mediaUrlPolicy,
+    block.typeId,
+    block.schemaVersion,
+  );
+
+  // Precedence (ADR-0023 Amd. 1 + mediaUrlPolicy):
+  // 1. asset_ref via host resolveAssetURL (strict http:/https: ONLY — never javascript:/data:/blob:)
+  // 2. ("allow-external" only) validated direct url -> source_url -> blob.external_url (strict http:/https:)
+  // 3. ("allow-external" and "resolved-only" only) host resolveBlobURL(blob.sha256, blob.media_type)
+  let resolvedAssetUrl: string | null = null;
+  if (assetRef !== null && actions.resolveAssetURL) {
+    const candidate = actions.resolveAssetURL(assetRef, {
+      blockId: context.blockId,
+      typeId: block.typeId,
+      mediaType: normalizedMediaType,
+    });
+    if (typeof candidate === "string") {
+      resolvedAssetUrl = validateRemoteMediaUrl(candidate);
+    }
+  }
+
   let validatedRemoteUrl: string | null = null;
-  for (const candidate of remoteCandidates) {
-    if (candidate) {
-      const safe = validateRemoteMediaUrl(candidate);
-      if (safe !== null) {
-        validatedRemoteUrl = safe;
-        break;
+  if (mode === "allow-external" && resolvedAssetUrl === null) {
+    const remoteCandidates = [directUrl, sourceUrl, blobExternalUrl];
+    for (const candidate of remoteCandidates) {
+      if (candidate) {
+        const safe = validateRemoteMediaUrl(candidate);
+        if (safe !== null) {
+          validatedRemoteUrl = safe;
+          break;
+        }
       }
     }
   }
 
   let resolvedBlobUrl: string | null = null;
-  if (validatedRemoteUrl === null && blobSha256 && blobMediaType) {
+  if (
+    mode !== "asset-ref-only" &&
+    resolvedAssetUrl === null &&
+    validatedRemoteUrl === null &&
+    blobSha256 &&
+    blobMediaType
+  ) {
     resolvedBlobUrl = validateHostBlobUrl(
       actions.resolveBlobURL?.(blobSha256, blobMediaType) ?? null,
     );
   }
 
-  const resolvedUrl = validatedRemoteUrl ?? resolvedBlobUrl;
+  const resolvedUrl = resolvedAssetUrl ?? validatedRemoteUrl ?? resolvedBlobUrl;
   let displayUrl: string | null = resolvedUrl;
-  if (displayUrl === null && blobSha256) {
+  if (displayUrl === null && assetRef !== null) {
+    displayUrl = assetRef;
+  } else if (displayUrl === null && mode !== "asset-ref-only" && blobSha256) {
     displayUrl = `blob:${shortBlobHex(blobSha256)}…`;
   }
 
-  const rawWidth = readBlockFloatField(block, "width");
-  const widthPx =
-    rawWidth !== null && Number.isFinite(rawWidth) && rawWidth > 0
-      ? Math.min(960, Math.max(80, rawWidth))
-      : null;
+  const { widthPx, widthPercent, widthCss } = parseMediaWidth(block);
 
   return Object.freeze({
     url: resolvedUrl,
+    resolvedViaAssetRef: resolvedAssetUrl !== null,
     displayUrl,
+    alt,
+    assetRef,
     provider: provider && provider.length > 0 ? provider : null,
     sourceKind: sourceKind && sourceKind.length > 0 ? sourceKind : null,
     fileName: fileName && fileName.length > 0 ? fileName : null,
-    mediaType: blobMediaType && blobMediaType.length > 0 ? blobMediaType : null,
+    mediaType: normalizedMediaType,
     byteLength: blobByteLength,
     widthPx,
+    widthPercent,
+    widthCss,
     align: style.mediaAlign ?? "left",
   });
 }
@@ -185,6 +548,8 @@ export interface ArcaMediaCaptionViewProps {
   readonly focusedTextId: string | null;
   readonly onFocusText: (textId: string | null) => void;
   readonly onBlurText?: (textId: string) => void;
+  readonly linkSchemes?: readonly string[];
+  readonly shortcuts?: ArcaEditorShortcutOptions;
 }
 
 /**
@@ -203,6 +568,8 @@ export const ArcaMediaCaptionView = memo(function ArcaMediaCaptionView({
   focusedTextId,
   onFocusText,
   onBlurText,
+  linkSchemes,
+  shortcuts,
 }: ArcaMediaCaptionViewProps): React.ReactElement | null {
   const normalizedId = normalizeArcaHexId(captionTextId);
   const subscribeText = useCallback(
@@ -241,6 +608,8 @@ export const ArcaMediaCaptionView = memo(function ArcaMediaCaptionView({
       unstyled,
       placeholder: canEditInline ? "Add a caption…" : undefined,
       ariaLabel: "Media caption",
+      linkSchemes,
+      shortcuts,
       focusedTextId,
       onFocusText,
       onBlurText,
@@ -282,7 +651,7 @@ function ArcaMediaFrame({
         "data-arca-media-figure": "true",
         style: arcaStyled(context.unstyled, {
           margin: 0,
-          width: info.widthPx !== null ? `${info.widthPx}px` : "100%",
+          width: info.widthCss ?? "100%",
           maxWidth: "100%",
         }),
       },
@@ -300,6 +669,8 @@ function ArcaMediaFrame({
             focusedTextId: context.focusedTextId,
             onFocusText: context.setFocusedTextId,
             onBlurText: context.onBlurText,
+            linkSchemes: context.linkSchemes,
+            shortcuts: context.shortcuts,
           })
         : null,
     ),
@@ -314,7 +685,7 @@ function ArcaImageBlock({
   readonly context: ArcaBlockRenderContext;
 }): React.ReactElement {
   const info = resolveArcaMediaInfo(context);
-  const altText = info.fileName ?? info.provider ?? "Image";
+  const altText = info.alt !== null ? info.alt : (info.fileName ?? info.provider ?? "Image");
 
   return createElement(
     ArcaMediaFrame,
@@ -381,24 +752,120 @@ function ArcaMediaCardBlock({
   const title = info.fileName ?? info.provider ?? defaultTitle;
   const formattedBytes = formatByteLength(info.byteLength);
 
+  const mediaAriaLabel = info.alt && info.alt.length > 0 ? info.alt : undefined;
   let mediaEl: ReactNode = null;
   if (info.url !== null) {
     if (kind === "video") {
-      mediaEl = createElement("video", {
-        src: info.url,
-        controls: true,
-        "data-arca-video": "true",
-        style: arcaStyled(context.unstyled, {
-          display: "block",
-          width: "100%",
-          borderRadius: "var(--arca-radius, 8px)",
-          marginBottom: "8px",
-        }),
-      });
+      if (info.resolvedViaAssetRef) {
+        mediaEl = createElement("video", {
+          src: info.url,
+          controls: true,
+          "aria-label": mediaAriaLabel,
+          "data-arca-video": "true",
+          style: arcaStyled(context.unstyled, {
+            display: "block",
+            width: "100%",
+            borderRadius: "var(--arca-radius, 8px)",
+            marginBottom: "8px",
+          }),
+        });
+      } else {
+        const embedPlayer = resolveArcaEmbedPlayer(
+          info.url,
+          context.actions.allowedEmbedProviders,
+        );
+        if (embedPlayer !== null) {
+          mediaEl = createElement(
+            "div",
+            {
+              "data-arca-embed-player": embedPlayer.provider,
+              style: arcaStyled(context.unstyled, {
+                position: "relative",
+                width: "100%",
+                aspectRatio: "16 / 9",
+                borderRadius: "var(--arca-radius, 8px)",
+                overflow: "hidden",
+                marginBottom: "8px",
+                border: "1px solid var(--arca-border, rgba(128, 128, 128, 0.24))",
+              }),
+            },
+            createElement("iframe", {
+              src: embedPlayer.embedUrl,
+              title: mediaAriaLabel ?? info.fileName ?? embedPlayer.title,
+              sandbox:
+                "allow-scripts allow-same-origin allow-presentation allow-popups",
+              allow: "fullscreen; picture-in-picture",
+              referrerPolicy: "strict-origin-when-cross-origin",
+              loading: "lazy",
+              "data-arca-embed-iframe": "true",
+              "data-arca-embed-provider": embedPlayer.provider,
+              style: arcaStyled(context.unstyled, {
+                display: "block",
+                width: "100%",
+                height: "100%",
+                border: 0,
+              }),
+            }),
+          );
+        } else if (isDirectVideoUrl(info.url, info.mediaType)) {
+          mediaEl = createElement("video", {
+            src: info.url,
+            controls: true,
+            "aria-label": mediaAriaLabel,
+            "data-arca-video": "true",
+            style: arcaStyled(context.unstyled, {
+              display: "block",
+              width: "100%",
+              borderRadius: "var(--arca-radius, 8px)",
+              marginBottom: "8px",
+            }),
+          });
+        }
+      }
+    } else if (kind === "embed") {
+      const embedPlayer = resolveArcaEmbedPlayer(
+        info.url,
+        context.actions.allowedEmbedProviders,
+      );
+      if (embedPlayer !== null) {
+        mediaEl = createElement(
+          "div",
+          {
+            "data-arca-embed-player": embedPlayer.provider,
+            style: arcaStyled(context.unstyled, {
+              position: "relative",
+              width: "100%",
+              aspectRatio: "16 / 9",
+              borderRadius: "var(--arca-radius, 8px)",
+              overflow: "hidden",
+              marginBottom: "8px",
+              border: "1px solid var(--arca-border, rgba(128, 128, 128, 0.24))",
+            }),
+          },
+          createElement("iframe", {
+            src: embedPlayer.embedUrl,
+            title: mediaAriaLabel ?? info.fileName ?? embedPlayer.title,
+            sandbox:
+              "allow-scripts allow-same-origin allow-presentation allow-popups",
+            allow: "fullscreen; picture-in-picture",
+            referrerPolicy: "strict-origin-when-cross-origin",
+            loading: "lazy",
+            "data-arca-embed-iframe": "true",
+            "data-arca-embed-provider": embedPlayer.provider,
+            style: arcaStyled(context.unstyled, {
+              display: "block",
+              width: "100%",
+              height: "100%",
+              border: 0,
+            }),
+          }),
+        );
+      }
     } else if (kind === "audio") {
       mediaEl = createElement("audio", {
         src: info.url,
         controls: true,
+        "aria-label": mediaAriaLabel,
         "data-arca-audio": "true",
         style: arcaStyled(context.unstyled, {
           display: "block",

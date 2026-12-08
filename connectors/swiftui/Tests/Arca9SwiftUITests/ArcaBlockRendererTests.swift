@@ -213,6 +213,65 @@ final class ArcaBlockRendererTests: XCTestCase {
     // MARK: - (b) ArcaRichTextView Inline & Mark Segmentation
 
     @MainActor
+    func testStoredRichTextLinksUsePasteSchemePolicy() {
+        let text = "Reference"
+        let linkRange = ArcaScalarRange(start: 0, end: UInt64(text.unicodeScalars.count))
+        let underline = ArcaMarkRangeView(key: "core.underline", range: ArcaScalarRange(start: 0, end: 1), value: .bool(true))
+        let cases: [(raw: String, allowed: Bool)] = [
+            ("http://example.com", true),
+            ("https://example.com/reference", true),
+            ("mailto:reader@example.com", true),
+            ("https:/reference", false),
+            ("mailto:", false),
+            ("/reference", false),
+            ("arca-fixture:reference", false),
+        ]
+        for (raw, allowed) in cases {
+            let expectedURL = allowed ? raw : nil
+            let link = ArcaMarkRangeView(key: "core.link", range: linkRange, value: .map([("url", .text(raw))]))
+            let marks = [underline, link]
+            let segments = ArcaRichTextSegments.segment(visibleText: text, marks: marks, inlines: [])
+            guard segments.count == 1, case .text(let attributed) = segments[0] else {
+                XCTFail("Expected a single attributed text segment for \(raw)")
+                continue
+            }
+            XCTAssertEqual(String(attributed.characters), text)
+            XCTAssertEqual(attributed.runs.compactMap { $0.link }.first?.absoluteString, expectedURL, raw)
+            XCTAssertEqual(attributed.runs.first?.underlineStyle, .single, raw)
+
+            let native = ArcaRichTextAttributes.nsAttributedString(visibleText: text, marks: marks, inlines: [])
+            XCTAssertEqual(native.string, text)
+            let nativeLink = native.attribute(.link, at: 1, effectiveRange: nil) as? URL
+            XCTAssertEqual(nativeLink?.absoluteString, expectedURL, raw)
+            XCTAssertEqual(native.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int, NSUnderlineStyle.single.rawValue, raw)
+        }
+    }
+
+    @MainActor
+    func testRichTextActivationValidatesBeforeSelectingAnOpener() throws {
+        let allowed = try XCTUnwrap(URL(string: "https://example.com/reference"))
+        let blocked = try XCTUnwrap(URL(string: "arca-fixture:reference"))
+        let defaultView = ArcaRichTextView(visibleText: "Reference")
+        let callbacks = CounterBox()
+        let hostView = ArcaRichTextView(
+            visibleText: "Reference",
+            actions: ArcaBlockActions(onActivateLink: { url in
+                XCTAssertEqual(url, allowed)
+                callbacks.increment()
+            })
+        )
+        var sentToSystem: [URL] = []
+        for (view, url) in [(defaultView, blocked), (hostView, blocked), (hostView, allowed), (defaultView, allowed)] {
+            _ = view.activateLink(url) { destination in
+                sentToSystem.append(destination)
+                return .handled
+            }
+        }
+        XCTAssertEqual(sentToSystem, [allowed])
+        XCTAssertEqual(callbacks.value, 1)
+    }
+
+    @MainActor
     func testRichTextSegmentationCoversAll14MarksAll4InlinesAndSurrogateEmojiOffsets() throws {
         // 1. Plain text segment
         let plainSegments = ArcaRichTextSegments.segment(
@@ -1093,7 +1152,7 @@ final class ArcaBlockRendererTests: XCTestCase {
             return
         }
 
-        XCTAssertEqual(families.count, 49, "Expected exactly 49 golden families in catalog-parity-v1-goldens.json")
+        XCTAssertEqual(families.count, 51, "Expected exactly 51 golden families in catalog-parity-v1-goldens.json")
 
         var renderedCount = 0
         for (index, family) in families.enumerated() {
@@ -1138,7 +1197,7 @@ final class ArcaBlockRendererTests: XCTestCase {
             renderedCount += 1
         }
 
-        XCTAssertEqual(renderedCount, 49, "All 49 catalog-parity-v1 golden families must be replayed and rendered")
+        XCTAssertEqual(renderedCount, 51, "All 51 catalog-parity-v1 golden families must be replayed and rendered")
     }
     #endif
 }

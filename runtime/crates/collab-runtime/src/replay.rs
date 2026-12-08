@@ -1,9 +1,7 @@
 //! Replay, silent record batches, and in-place promotion (RM4.2 item 1 split).
 
 use super::*;
-use crate::budget::{
-    change_size, pre_apply_dictionary_shifts, BudgetUpper, Growth, PlacementTouch,
-};
+use crate::budget::{change_size, pre_apply_dictionary_shifts, BudgetUpper, Growth};
 use crate::causal::GraphCausalContext;
 use crate::document::DocumentRuntime;
 use crate::materialize::apply_operation_to_materialized;
@@ -400,11 +398,12 @@ impl SilentRecordBatch<'_> {
             let Some(record) = self.runtime.graph.record(id) else {
                 continue;
             };
-            let places = record
-                .body()
-                .operations()
-                .iter()
-                .any(|operation| matches!(operation, Operation::ComponentPlacement(_)));
+            let places = record.body().operations().iter().any(|operation| {
+                matches!(
+                    operation,
+                    Operation::ComponentPlacement(_) | Operation::ScopePolicySet(_)
+                )
+            });
             touched.add_record(record);
             if places && !self.layers.has_placement_fork() {
                 self.runtime.snapshot_cache = std::sync::OnceLock::new();
@@ -452,12 +451,13 @@ impl SilentRecordBatch<'_> {
                         .extend(delta.before.keys().chain(delta.after.keys()).copied());
                     self.touched_slots.extend(
                         delta
-                            .slots_before
+                            .slot_max_lens
                             .keys()
+                            .chain(delta.slots_before.keys())
                             .chain(delta.slots_after.keys())
                             .cloned(),
                     );
-                    self.growth.placement(PlacementTouch::of(delta));
+                    self.growth.placement_delta(delta);
                 }
             }
             self.runtime
@@ -680,6 +680,31 @@ impl SilentRecordBatch<'_> {
         diagnostics
     }
 
+    /// The placement diagnostics of the state that the batch staged (ADR-0027 durability gate).
+    pub fn staged_placement_diagnostics(&mut self) -> Vec<collab_types::PlacementDiagnostic> {
+        let mounted = self.runtime.component_kernel.mount(&mut self.layers);
+        let diagnostics = self
+            .runtime
+            .component_kernel
+            .placement_diagnostics()
+            .map(<[collab_types::PlacementDiagnostic]>::to_vec)
+            .unwrap_or_default();
+        self.runtime
+            .component_kernel
+            .unmount(&mut self.layers, mounted);
+        diagnostics
+    }
+
+    /// The scope-policy state staged by this batch (ADR-0027).
+    pub fn staged_scope_policy(&mut self) -> collab_types::ScopePolicyState {
+        let mounted = self.runtime.component_kernel.mount(&mut self.layers);
+        let state = self.runtime.component_kernel.scope_policy().clone();
+        self.runtime
+            .component_kernel
+            .unmount(&mut self.layers, mounted);
+        state
+    }
+
     /// Whether the staged graph holds `id` as proven history (live accepted
     /// or compacted snapshot coverage); the relay's unresolved-dependency
     /// test. Compacted coverage matters once rooms recover from snapshots:
@@ -846,6 +871,8 @@ impl SilentRecordBatch<'_> {
         }
         let mut placement_before = BTreeMap::new();
         let mut slots_before = BTreeMap::new();
+        let mut slot_before_lens = BTreeMap::new();
+        let mut any_attached_before = false;
         if affected.placement {
             for component_id in &self.touched_components {
                 if let Some(lifecycle) = self
@@ -853,17 +880,29 @@ impl SilentRecordBatch<'_> {
                     .component_kernel
                     .placement_lifecycle(*component_id)
                 {
+                    if matches!(lifecycle, ComponentLifecycleState::Attached { .. }) {
+                        any_attached_before = true;
+                    }
                     placement_before.insert(*component_id, lifecycle);
                 }
             }
             for target in &self.touched_slots {
-                let children = self
-                    .runtime
-                    .component_kernel
-                    .placement_children(target)
-                    .map(<[ComponentId]>::to_vec)
-                    .unwrap_or_default();
-                slots_before.insert(target.clone(), children);
+                if any_attached_before {
+                    let children = self
+                        .runtime
+                        .component_kernel
+                        .placement_children_vec(target)
+                        .unwrap_or_default();
+                    slot_before_lens.insert(target.clone(), children.len());
+                    slots_before.insert(target.clone(), children);
+                } else {
+                    let len = self
+                        .runtime
+                        .component_kernel
+                        .placement_children_len(target)
+                        .unwrap_or(0);
+                    slot_before_lens.insert(target.clone(), len);
+                }
             }
         }
 
@@ -899,20 +938,33 @@ impl SilentRecordBatch<'_> {
                 }
             }
             let mut slots_after = BTreeMap::new();
+            let mut slot_max_lens = BTreeMap::new();
             for target in &self.touched_slots {
-                let children = self
-                    .runtime
-                    .component_kernel
-                    .placement_children(target)
-                    .map(<[ComponentId]>::to_vec)
-                    .unwrap_or_default();
-                slots_after.insert(target.clone(), children);
+                let before_len = slot_before_lens.get(target).copied().unwrap_or(0);
+                if any_attached_before {
+                    let children = self
+                        .runtime
+                        .component_kernel
+                        .placement_children_vec(target)
+                        .unwrap_or_default();
+                    slot_max_lens.insert(target.clone(), before_len.max(children.len()));
+                    slots_after.insert(target.clone(), children);
+                } else {
+                    let after_len = self
+                        .runtime
+                        .component_kernel
+                        .placement_children_len(target)
+                        .unwrap_or(0);
+                    slot_max_lens.insert(target.clone(), before_len.max(after_len));
+                }
             }
             Some(collab_snapshot::kernel::PlacementDelta {
                 before: placement_before,
                 after: placement_after,
                 slots_before,
                 slots_after,
+                slot_max_lens,
+                reordered: BTreeSet::new(),
             })
         } else {
             None

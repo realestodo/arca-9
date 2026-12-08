@@ -1264,17 +1264,15 @@ impl HostSurface for RustHostSurface {
         undoable: bool,
         host_command: &[u8],
     ) -> Result<SurfaceCommit, SurfaceError> {
-        let commands =
-            match collab_history::decode_host_command(host_command).map_err(Self::error)? {
-                collab_history::HostCommand::Step(command) => vec![command],
-                collab_history::HostCommand::Transaction(commands) => commands,
-            };
+        let (preconditions, commands) = collab_history::decode_host_command(host_command)
+            .map_err(Self::error)?
+            .into_parts();
         let metadata = collab_types::TransactionMetadata {
             undoable,
             ..collab_types::TransactionMetadata::default()
         };
         runtime
-            .transact(metadata, &commands)
+            .transact_with_preconditions(metadata, &preconditions, &commands)
             .map(Self::commit)
             .map_err(Self::error)
     }

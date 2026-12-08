@@ -21,6 +21,31 @@ internal struct ArcaDocumentTableGridLayout: Layout {
     let columnWidths: [CGFloat]
     let rowMinHeights: [CGFloat]
 
+    /// Expands column widths proportionally to fill `availableWidth` when fewer columns would
+    /// otherwise leave dead void inside a wider card (`D7`), while preserving minimum widths
+    /// when horizontal scrolling is required.
+    internal static func resolvedColumnWidths(
+        baseWidths: [CGFloat],
+        availableWidth: CGFloat?
+    ) -> [CGFloat] {
+        guard !baseWidths.isEmpty else { return [] }
+        let safeBases = baseWidths.map { ($0.isFinite && $0 > 0) ? $0 : 120 }
+        let baseSum = safeBases.reduce(0, +)
+        guard let availableWidth,
+              availableWidth.isFinite,
+              availableWidth > baseSum + 1,
+              baseSum > 0 else {
+            return safeBases
+        }
+        let scale = availableWidth / baseSum
+        var scaled = safeBases.map { floor($0 * scale) }
+        let remainder = availableWidth - scaled.reduce(0, +)
+        if !scaled.isEmpty, remainder > 0 {
+            scaled[scaled.count - 1] += remainder
+        }
+        return scaled
+    }
+
     func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
@@ -142,6 +167,7 @@ internal struct ArcaDocumentTableGridLayout: Layout {
 @MainActor
 internal struct ArcaDocumentTableBlockView: View {
     let context: ArcaBlockRenderContext
+    @State private var containerWidth: CGFloat = 0
 
     var body: some View {
         let layout = ArcaDocumentTableLayout.build(tableId: context.blockId, from: context.dataSource)
@@ -167,12 +193,17 @@ internal struct ArcaDocumentTableBlockView: View {
                         .strokeBorder(context.theme.tableBorderColor, lineWidth: 1)
                 )
             } else {
-                let colWidths: [CGFloat] = layout.columns.map { col in
+                let baseColWidths: [CGFloat] = layout.columns.map { col in
                     if let w = col.width, w > 0 {
                         return CGFloat(min(max(w, 60), 640))
                     }
                     return 148
                 }
+                let usableWidth = containerWidth > 0 ? max(0, containerWidth - leadingMargin) : nil
+                let colWidths = ArcaDocumentTableGridLayout.resolvedColumnWidths(
+                    baseWidths: baseColWidths,
+                    availableWidth: usableWidth
+                )
                 let rowMinHeights: [CGFloat] = layout.rows.map { row in
                     if let h = row.height, h > 0 {
                         return CGFloat(min(max(h, 28), 480))
@@ -208,12 +239,20 @@ internal struct ArcaDocumentTableBlockView: View {
             }
         }
         .padding(.leading, leadingMargin)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(containerWidth - newWidth) >= 1 {
+                containerWidth = newWidth
+            }
+        }
     }
 
     @ViewBuilder
     private func tableCellView(_ cell: ArcaTableCellLayout) -> some View {
         let cellChildren = context.dataSource.slotChildren(parent: cell.rowId, slot: cell.slotName)
-        let explicitBg = cell.background.flatMap { ArcaRichTextAttributes.parseSwiftUIColor($0) }
+        let explicitBg = cell.background.flatMap { ArcaRichTextAttributes.adaptiveSurfaceColor(css: $0) }
         let bgFill = explicitBg ?? (cell.isHeader ? context.theme.tableHeaderBackground : context.theme.elevatedSurfaceFill)
         let borderColor = resolvedCellBorderColor(cell.borders) ?? context.theme.tableBorderColor
 
@@ -304,9 +343,16 @@ internal struct ArcaTableRowStandaloneView: View {
 @MainActor
 internal struct ArcaDatasetBlockView: View {
     let context: ArcaBlockRenderContext
+    @State private var containerWidth: CGFloat = 0
 
     var body: some View {
         let parsed = Self.parseDataset(from: context.block)
+        let baseWidths: [CGFloat] = [84] + Array(repeating: CGFloat(132), count: parsed.columns.count)
+        let resolvedWidths = ArcaDocumentTableGridLayout.resolvedColumnWidths(
+            baseWidths: baseWidths,
+            availableWidth: containerWidth > 0 ? containerWidth : nil
+        )
+        let rowColWidth = resolvedWidths.first ?? 84
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -336,25 +382,27 @@ internal struct ArcaDatasetBlockView: View {
                 ScrollView(.horizontal, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 0) {
-                            datasetCell("Row", isHeader: true, width: 84, badge: nil)
-                            ForEach(parsed.columns, id: \.fieldId) { col in
+                            datasetCell("Row", isHeader: true, width: rowColWidth, badge: nil)
+                            ForEach(Array(parsed.columns.enumerated()), id: \.element.fieldId) { colIdx, col in
+                                let colWidth = (colIdx + 1) < resolvedWidths.count ? resolvedWidths[colIdx + 1] : 132
                                 datasetCell(
                                     col.fieldId,
                                     isHeader: true,
-                                    width: 132,
+                                    width: colWidth,
                                     badge: col.fieldType == .int ? "Int" : "Text"
                                 )
                             }
                         }
                         ForEach(parsed.rows, id: \.rowId) { row in
                             HStack(spacing: 0) {
-                                datasetCell(row.rowId, isHeader: false, width: 84, badge: nil, isMonospaced: true)
-                                ForEach(parsed.columns, id: \.fieldId) { col in
+                                datasetCell(row.rowId, isHeader: false, width: rowColWidth, badge: nil, isMonospaced: true)
+                                ForEach(Array(parsed.columns.enumerated()), id: \.element.fieldId) { colIdx, col in
+                                    let colWidth = (colIdx + 1) < resolvedWidths.count ? resolvedWidths[colIdx + 1] : 132
                                     let valText = Self.formatCellValue(row.cells[col.fieldId])
                                     datasetCell(
                                         valText,
                                         isHeader: false,
-                                        width: 132,
+                                        width: colWidth,
                                         badge: nil,
                                         isMonospaced: col.fieldType == .int
                                     )
@@ -363,6 +411,14 @@ internal struct ArcaDatasetBlockView: View {
                         }
                     }
                 }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(containerWidth - newWidth) >= 1 {
+                containerWidth = newWidth
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: context.theme.cornerRadius, style: .continuous))
@@ -469,9 +525,15 @@ internal struct ArcaDatasetBlockView: View {
 @MainActor
 internal struct ArcaTableViewBlockView: View {
     let context: ArcaBlockRenderContext
+    @State private var containerWidth: CGFloat = 0
 
     var body: some View {
         let projection = context.dataSource.tableProjection(viewId: context.blockId)
+        let fieldCount = projection?.fields.count ?? 0
+        let resolvedWidths = ArcaDocumentTableGridLayout.resolvedColumnWidths(
+            baseWidths: Array(repeating: CGFloat(140), count: fieldCount),
+            availableWidth: containerWidth > 0 ? containerWidth : nil
+        )
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -498,7 +560,8 @@ internal struct ArcaTableViewBlockView: View {
                 ScrollView(.horizontal, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 0) {
-                            ForEach(projection.fields, id: \.fieldId) { field in
+                            ForEach(Array(projection.fields.enumerated()), id: \.element.fieldId) { colIdx, field in
+                                let colWidth = colIdx < resolvedWidths.count ? resolvedWidths[colIdx] : 140
                                 HStack(spacing: 5) {
                                     Text(field.fieldId)
                                         .font(context.theme.captionFont.weight(.semibold))
@@ -513,7 +576,7 @@ internal struct ArcaTableViewBlockView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
-                                .frame(width: 140, alignment: .leading)
+                                .frame(width: colWidth, alignment: .leading)
                                 .background(context.theme.tableHeaderBackground)
                                 .overlay(Rectangle().strokeBorder(context.theme.tableBorderColor, lineWidth: 0.5))
                             }
@@ -527,7 +590,8 @@ internal struct ArcaTableViewBlockView: View {
                         } else {
                             ForEach(projection.rows, id: \.rowId) { row in
                                 HStack(spacing: 0) {
-                                    ForEach(projection.fields, id: \.fieldId) { field in
+                                    ForEach(Array(projection.fields.enumerated()), id: \.element.fieldId) { colIdx, field in
+                                        let colWidth = colIdx < resolvedWidths.count ? resolvedWidths[colIdx] : 140
                                         let label = Self.formatDatasetCell(row.cellValue(forField: field.fieldId))
                                         Text(label)
                                             .font(field.fieldType == .int
@@ -537,7 +601,7 @@ internal struct ArcaTableViewBlockView: View {
                                             .lineLimit(1)
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 7)
-                                            .frame(width: 140, alignment: field.fieldType == .int ? .trailing : .leading)
+                                            .frame(width: colWidth, alignment: field.fieldType == .int ? .trailing : .leading)
                                             .background(context.theme.elevatedSurfaceFill)
                                             .overlay(Rectangle().strokeBorder(context.theme.tableBorderColor, lineWidth: 0.5))
                                     }
@@ -555,6 +619,14 @@ internal struct ArcaTableViewBlockView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(12)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(containerWidth - newWidth) >= 1 {
+                containerWidth = newWidth
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: context.theme.cornerRadius, style: .continuous))
@@ -617,22 +689,26 @@ internal struct ArcaChartViewBlockView: View {
                                 .frame(width: 86, alignment: .trailing)
                                 .lineLimit(1)
 
-                            ZStack(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.secondary.opacity(0.10))
-                                    .frame(height: 18)
-
-                                if metric.isZero {
-                                    Rectangle()
-                                        .fill(Color.secondary.opacity(0.55))
-                                        .frame(width: 2, height: 18)
-                                } else {
+                            GeometryReader { trackGeo in
+                                let trackWidth = max(40, trackGeo.size.width)
+                                ZStack(alignment: .leading) {
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(barColor.gradient)
-                                        .frame(width: max(4, 220 * metric.fraction), height: 18)
+                                        .fill(Color.secondary.opacity(0.10))
+                                        .frame(width: trackWidth, height: 18)
+
+                                    if metric.isZero {
+                                        Rectangle()
+                                            .fill(Color.secondary.opacity(0.55))
+                                            .frame(width: 2, height: 18)
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(barColor.gradient)
+                                            .frame(width: max(4, trackWidth * metric.fraction), height: 18)
+                                    }
                                 }
                             }
-                            .frame(maxWidth: 220, alignment: .leading)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 18)
 
                             HStack(spacing: 4) {
                                 if metric.isNegative {

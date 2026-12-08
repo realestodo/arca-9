@@ -13,7 +13,7 @@ reader and its goldens, and required an independently proven transition. By
 21-10-2026 that policy had produced three runtime profiles living side by side:
 
 - `legacy-default` `(1, 2, 2)`, the default for the WebAssembly binding, the
-  TypeScript, React and SwiftUI connectors and `arcanine-relay`;
+  TypeScript, React and SwiftUI connectors and `arca9-relay`;
 - `block-kernel-v1` `(1, 3, 3)`, with the transitional `text_block_placement`
   bridge;
 - `block-kernel-v2` `(2, 4, 4)`.
@@ -74,10 +74,19 @@ must not carry legacy layers.
      the other profiles changed no surviving byte.
    - Renumbering every artifact to 1 is a separate, byte-changing owner
      decision.
-7. **Restoring a compatibility policy.** ADR-0012's independent version axes,
-   explicit hash domains and bump rules remain the model for post-release
-   compatibility. Its retention, transition and lifecycle obligations are
-   suspended until an ADR accepted before the first release reinstates them.
+7. **Restoring a compatibility policy (Reinstated `2026-12-06`).** ADR-0012's independent
+   version axes, explicit hash domains, and bump rules remain the model for post-release
+   compatibility. With the Wave 1–5 pre-1.0 contract cut and the single final pre-`0.1.0-alpha.4`
+   amendment ([ADR-0023](./0023-predefined-catalog-plate-parity.md) Amendment 2, adding optional
+   `color` and `set_field` to `core.toc@1`, superseding Wave 1's pre-production pin
+   `82569df09f976812c0fd9eeaa2404ff84743083f95c22c6aed85103c91100014`) complete — pinning official
+   registry `O` (`3f3afde04d930dfa24129a179327bced049ae96c8d6fc28372b5a03e9d1a9282`), the durable
+   tuple `(change-body@2, canonical-state@4, snapshot-blob@4)`, contiguous `sync-protocol-frame@4`
+   tags `1..=44`, and `native-abi` `1.3` (`79` exports, `17` structs) — the temporary pre-release
+   suspension of decision 5 is re-closed and **`ADR-0012` post-release compatibility policy is
+   reinstated** for all future contract changes. Every subsequent byte-changing or semantic
+   contract evolution MUST increment the affected independent artifact version axis, preserve
+   declared read compatibility and transition proofs, and record an accepted ADR under ADR-0012.
 
 ## Alternatives considered
 
@@ -113,5 +122,6 @@ must not carry legacy layers.
 
 ## Revisit when
 
-The first release is prepared. Before it, an ADR must decide the post-release
-compatibility policy, including whether to renumber the artifacts to 1.
+Closed on `2026-12-06`: the pre-1.0 single-contract cut is complete and ADR-0012 post-release
+compatibility rules are reinstated (decision 7). Renumbering artifacts to `1` is declined for
+the `v1` production cutover to preserve every pinned hash domain and golden vector unchanged.

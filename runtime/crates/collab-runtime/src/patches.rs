@@ -124,7 +124,8 @@ pub(crate) fn patches_for_command(
         | Command::MoveComponent { .. }
         | Command::DetachComponent { .. }
         | Command::TombstoneComponent { .. }
-        | Command::RestoreComponent { .. } => Ok(Vec::new()),
+        | Command::RestoreComponent { .. }
+        | Command::SetScopePolicy(_) => Ok(Vec::new()),
     }
 }
 
@@ -469,8 +470,13 @@ pub(crate) fn placement_patches(
                     target: &PlacementTarget|
      -> Vec<ComponentId> { slots.get(target).cloned().unwrap_or_default() };
     // Components that kept their slot but changed their order against the siblings that also kept
-    // it.
-    let mut reordered: BTreeSet<ComponentId> = BTreeSet::new();
+    // it. On the O(k log n) fast path, `delta.reordered` already holds any proven single-mover
+    // reorder and `before_slots`/`after_slots` remain empty so the `moved_in_sequence` loop below
+    // runs zero iterations.
+    let mut reordered: BTreeSet<ComponentId> = match change {
+        PlacementChange::States(_, _) => BTreeSet::new(),
+        PlacementChange::Delta(delta) => delta.reordered.clone(),
+    };
     let targets: BTreeSet<&PlacementTarget> =
         before_slots.keys().chain(after_slots.keys()).collect();
     for target in targets {
@@ -1253,4 +1259,457 @@ pub(crate) fn diff_visible_text_to_patches(
         });
     }
     patches
+}
+
+#[cfg(test)]
+mod placement_delta_differential_tests {
+    use super::*;
+    use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+    use collab_types::{ActorId, PinnedDefinitionKey};
+
+    fn actor(byte: u8) -> ActorId {
+        ActorId::from_bytes([byte; 16])
+    }
+
+    fn pinned(type_id: &str) -> PinnedDefinitionKey {
+        let key = ComponentDefinitionKey {
+            type_id: type_id.into(),
+            schema_version: 1,
+        };
+        PinnedDefinitionKey {
+            type_id: type_id.into(),
+            schema_version: 1,
+            definition_hash: ComponentRegistry::official()
+                .definition(&key)
+                .expect("official definition exists")
+                .hash(),
+        }
+    }
+
+    fn create_cmd(type_id: &str) -> Command {
+        Command::CreateComponent {
+            definition: pinned(type_id),
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        }
+    }
+
+    fn created_components(created: &[CreatedIdentity]) -> Vec<ComponentId> {
+        created
+            .iter()
+            .filter_map(|id| match id {
+                CreatedIdentity::Component(cid) => Some(*cid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Applies `change_bytes` to `rt` via the incremental `PlacementDelta` path and asserts that
+    /// the emitted patches are byte-for-byte identical to a full `PlacementChange::States`
+    /// (`moved_in_sequence`) diff between pre-apply and post-apply materialized states.
+    fn apply_and_assert_matches_full_diff(
+        rt: &mut DocumentRuntime,
+        change_bytes: &[u8],
+        label: &str,
+    ) -> Vec<Patch> {
+        let graph_before = rt.graph.clone();
+        let mat_before = rt.shared_materialized();
+        let applied = rt.apply_change_deferred_hash(change_bytes).unwrap();
+        let placement = crate::apply::rebuild_placement(
+            rt.scope_id,
+            (
+                &graph_before,
+                crate::replay::materialized_state_refs(&mat_before),
+            ),
+            (&rt.graph, rt.materialized_refs()),
+        )
+        .unwrap();
+        let full_patches = diff_materialized_to_patches(
+            crate::replay::materialized_state_refs(&mat_before),
+            rt.materialized_refs(),
+            placement.as_ref().map(|(left, right)| (left, right)),
+            (&graph_before, &rt.graph),
+        )
+        .unwrap();
+        assert_eq!(
+            applied.patches, full_patches,
+            "{label}: fast-path PlacementDelta patches diverged from full States diff"
+        );
+        applied.patches
+    }
+
+    #[test]
+    fn fast_path_placement_patches_match_full_moved_in_sequence_diff() {
+        let mut author = DocumentRuntime::new(DocumentId::default(), ScopeId::default(), actor(1));
+        let mut peer = DocumentRuntime::new(DocumentId::default(), ScopeId::default(), actor(2));
+
+        // 1. Batch insert 80 paragraphs into ScopeRoot (multi-leaf SlotChildren, pure inserts).
+        let create_cmds: Vec<Command> = (0..80).map(|_| create_cmd("core.paragraph")).collect();
+        let created = author
+            .transact_deferred_hash(TransactionMetadata::default(), &create_cmds)
+            .unwrap();
+        let ids = created_components(&created.created);
+        apply_and_assert_matches_full_diff(&mut peer, &created.outbound_change, "create 80");
+
+        let mut attach_cmds = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let before = if i == 0 {
+                BlockRef::Start
+            } else {
+                BlockRef::Component(ids[i - 1])
+            };
+            attach_cmds.push(Command::AttachComponent {
+                component_id: id,
+                target: PlacementTarget::ScopeRoot,
+                before,
+                after: BlockRef::End,
+            });
+        }
+        let attached = author
+            .transact_deferred_hash(TransactionMetadata::default(), &attach_cmds)
+            .unwrap();
+        // Verify direct delta tracker stays on the zero-clone fast path for pure batch inserts.
+        {
+            let record = ChangeRecord::decode(&attached.outbound_change).unwrap();
+            let mut fast_peer = peer.clone();
+            let causal = crate::causal::AuthoringCausalContext::new(
+                &fast_peer.graph,
+                record.body().actor_id(),
+                record.body().actor_sequence(),
+            );
+            fast_peer.component_kernel.begin_placement_delta();
+            for (idx, op) in record.body().operations().iter().enumerate() {
+                if let Operation::ComponentPlacement(pl) = op {
+                    let op_id = OperationId::new(
+                        record.body().actor_id(),
+                        record.body().actor_sequence(),
+                        idx as u32,
+                    )
+                    .unwrap();
+                    fast_peer
+                        .component_kernel
+                        .insert_placement(
+                            collab_snapshot::kernel::PlacementLogEntry {
+                                operation_id: op_id,
+                                component_id: pl.component_id,
+                                action: pl.action.clone(),
+                            },
+                            &causal,
+                        )
+                        .unwrap();
+                }
+            }
+            let delta = fast_peer.component_kernel.take_placement_delta();
+            assert!(
+                delta.slots_before.is_empty() && delta.slots_after.is_empty(),
+                "pure batch insert must stay on zero-clone fast path"
+            );
+            assert_eq!(
+                delta.slot_max_lens.get(&PlacementTarget::ScopeRoot),
+                Some(&80)
+            );
+            assert!(delta.reordered.is_empty());
+        }
+        apply_and_assert_matches_full_diff(&mut peer, &attached.outbound_change, "batch attach 80");
+
+        // 2. Single intra-slot moves: forward, backward, to index 0, to end, and no-op move.
+        let moves = [
+            (
+                "move backward to start",
+                ids[75],
+                BlockRef::Start,
+                BlockRef::Component(ids[0]),
+                true,
+            ),
+            (
+                "move forward to end",
+                ids[10],
+                BlockRef::Component(ids[79]),
+                BlockRef::End,
+                true,
+            ),
+            (
+                "move middle forward",
+                ids[20],
+                BlockRef::Component(ids[50]),
+                BlockRef::Component(ids[51]),
+                true,
+            ),
+            (
+                "no-op move in place",
+                ids[30],
+                BlockRef::Component(ids[29]),
+                BlockRef::Component(ids[31]),
+                false,
+            ),
+        ];
+        for (label, id, before, after, expect_reordered) in moves {
+            let committed = author
+                .transact_deferred_hash(
+                    TransactionMetadata::default(),
+                    &[Command::MoveComponent {
+                        component_id: id,
+                        target: PlacementTarget::ScopeRoot,
+                        before,
+                        after,
+                    }],
+                )
+                .unwrap();
+            {
+                let record = ChangeRecord::decode(&committed.outbound_change).unwrap();
+                let mut fast_peer = peer.clone();
+                let causal = crate::causal::AuthoringCausalContext::new(
+                    &fast_peer.graph,
+                    record.body().actor_id(),
+                    record.body().actor_sequence(),
+                );
+                fast_peer.component_kernel.begin_placement_delta();
+                if let Operation::ComponentPlacement(pl) = &record.body().operations()[0] {
+                    let op_id = OperationId::new(
+                        record.body().actor_id(),
+                        record.body().actor_sequence(),
+                        0,
+                    )
+                    .unwrap();
+                    fast_peer
+                        .component_kernel
+                        .insert_placement(
+                            collab_snapshot::kernel::PlacementLogEntry {
+                                operation_id: op_id,
+                                component_id: pl.component_id,
+                                action: pl.action.clone(),
+                            },
+                            &causal,
+                        )
+                        .unwrap();
+                }
+                let delta = fast_peer.component_kernel.take_placement_delta();
+                assert!(
+                    delta.slots_before.is_empty() && delta.slots_after.is_empty(),
+                    "{label}: single intra-slot move must stay on zero-clone fast path"
+                );
+                assert_eq!(delta.reordered.contains(&id), expect_reordered);
+            }
+            apply_and_assert_matches_full_diff(&mut peer, &committed.outbound_change, label);
+        }
+
+        // 3. Cross-slot move into a blockquote container + 2-sibling swap inside the container.
+        let bq_create = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[create_cmd("core.blockquote")],
+            )
+            .unwrap();
+        let bq = created_components(&bq_create.created)[0];
+        apply_and_assert_matches_full_diff(&mut peer, &bq_create.outbound_change, "create bq");
+
+        let bq_attach = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::AttachComponent {
+                    component_id: bq,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(&mut peer, &bq_attach.outbound_change, "attach bq");
+
+        let bq_slot = PlacementTarget::ComponentSlot {
+            parent: bq,
+            slot: "content".into(),
+        };
+        let move_in_1 = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::MoveComponent {
+                    component_id: ids[1],
+                    target: bq_slot.clone(),
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(&mut peer, &move_in_1.outbound_change, "move into bq 1");
+
+        let move_in_2 = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::MoveComponent {
+                    component_id: ids[2],
+                    target: bq_slot.clone(),
+                    before: BlockRef::Component(ids[1]),
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(&mut peer, &move_in_2.outbound_change, "move into bq 2");
+
+        // 2-sibling swap (n=2 tie-break check: move second before first, then first after second).
+        let swap_a = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::MoveComponent {
+                    component_id: ids[2],
+                    target: bq_slot.clone(),
+                    before: BlockRef::Start,
+                    after: BlockRef::Component(ids[1]),
+                }],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(&mut peer, &swap_a.outbound_change, "2-sibling swap a");
+
+        let swap_b = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::MoveComponent {
+                    component_id: ids[2],
+                    target: bq_slot.clone(),
+                    before: BlockRef::Component(ids[1]),
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(&mut peer, &swap_b.outbound_change, "2-sibling swap b");
+
+        // 4. Tombstone + Restore cascade on container holding attached children.
+        let tomb = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::TombstoneComponent { component_id: bq }],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(&mut peer, &tomb.outbound_change, "tombstone cascade");
+
+        let restore = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::RestoreComponent {
+                    component_id: bq,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(&mut peer, &restore.outbound_change, "restore cascade");
+
+        // 5. Block replacement in one transaction (`[Detach(old), Attach(new)]` on same slot).
+        let repl_create = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[create_cmd("core.paragraph")],
+            )
+            .unwrap();
+        let repl_id = created_components(&repl_create.created)[0];
+        apply_and_assert_matches_full_diff(
+            &mut peer,
+            &repl_create.outbound_change,
+            "create replacement",
+        );
+
+        let replace = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[
+                    Command::DetachComponent {
+                        component_id: ids[40],
+                    },
+                    Command::AttachComponent {
+                        component_id: repl_id,
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(ids[39]),
+                        after: BlockRef::Component(ids[41]),
+                    },
+                ],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(
+            &mut peer,
+            &replace.outbound_change,
+            "detach+attach replacement",
+        );
+
+        // 6. Multi-move inside same slot in ONE transaction (exercises slow-path fallback).
+        let multi_move = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[
+                    Command::MoveComponent {
+                        component_id: ids[5],
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(ids[60]),
+                        after: BlockRef::End,
+                    },
+                    Command::MoveComponent {
+                        component_id: ids[6],
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::Component(ids[0]),
+                    },
+                    Command::MoveComponent {
+                        component_id: ids[70],
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(ids[3]),
+                        after: BlockRef::Component(ids[4]),
+                    },
+                ],
+            )
+            .unwrap();
+        apply_and_assert_matches_full_diff(
+            &mut peer,
+            &multi_move.outbound_change,
+            "multi-move same slot",
+        );
+
+        // 7. Concurrent two-replica merge forcing `pop_suffix` + redo on both replicas.
+        let author_concurrent = author
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[
+                    Command::MoveComponent {
+                        component_id: ids[12],
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::End,
+                    },
+                    Command::MoveComponent {
+                        component_id: ids[15],
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(ids[25]),
+                        after: BlockRef::End,
+                    },
+                ],
+            )
+            .unwrap();
+        let peer_concurrent = peer
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[
+                    Command::MoveComponent {
+                        component_id: ids[15],
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::End,
+                    },
+                    Command::DetachComponent {
+                        component_id: ids[18],
+                    },
+                ],
+            )
+            .unwrap();
+
+        apply_and_assert_matches_full_diff(
+            &mut author,
+            &peer_concurrent.outbound_change,
+            "concurrent merge on author",
+        );
+        apply_and_assert_matches_full_diff(
+            &mut peer,
+            &author_concurrent.outbound_change,
+            "concurrent merge on peer",
+        );
+        assert_eq!(author.state_hash().unwrap(), peer.state_hash().unwrap());
+    }
 }

@@ -113,6 +113,7 @@ mod ordering;
 mod overlay;
 mod patches;
 mod placement;
+mod policy;
 mod queries;
 mod read;
 mod replay;
@@ -136,13 +137,19 @@ pub use budget::{
     BudgetLimit, BudgetMetric, BudgetReport, BudgetUpper, BudgetUsage, BudgetWarningLevel,
 };
 pub use collab_snapshot::{Snapshot, ValidatedSnapshot};
-pub use command::StagedCommitError;
+pub use command::{
+    ChunkedCommitResult, DeferredChunkedCommitResult, StagedCommitError,
+    ATOMIC_GROUP_EXTENSION_KIND, CHUNK_MAX_BYTES, CHUNK_MAX_OPS,
+};
 pub use document::DocumentRuntime;
 pub use ordering::TextBlockView;
+pub use policy::{ScopePolicyBatchReport, ScopePolicyRefusal};
 pub use replay::SilentRecordBatch;
 pub use successor::{
     derive_successor_seed_actor, plan_refused_changes_reapplication,
-    plan_refused_commands_reapplication, seed_successor_from_snapshot, CommitOutcome,
-    SeedTextRunSpan, SeededSuccessor, SuccessorIdMap,
+    plan_refused_commands_reapplication, seed_successor_from_snapshot,
+    seed_successor_from_snapshot_with_options, seed_successor_from_snapshot_with_restore_metadata,
+    CheckpointRestoreExtension, CommitOutcome, SeedSuccessorOptions, SeedTextRunSpan,
+    SeededSuccessor, SuccessorIdMap, CHECKPOINT_RESTORE_EXTENSION_KIND,
 };
-pub use undo_stack::UndoStack;
+pub use undo_stack::{DeferredUndoToMarkResult, UndoStack, UndoToMarkResult};

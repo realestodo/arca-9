@@ -1,6 +1,7 @@
 import Arca9Client
 import Foundation
 import Observation
+import SwiftUI
 import XCTest
 #if canImport(AppKit)
 import AppKit
@@ -517,6 +518,103 @@ final class ArcaBlockEditorParityTests: XCTestCase {
         XCTAssertEqual(docB.slotChildren(parent: groupRes.blockId, slot: "columns").count, 2)
     }
 
+    func testTableRowHeaderUsesCanonicalKeyRegardlessOfEntryOrder() {
+        let rowId = ArcaId(repeating: 0x01)
+        let columnId = ArcaId(repeating: 0xab)
+        let canonical = ArcaMapEntryView(key: columnId.hex, value: .map([("header", .bool(true))]))
+        let alias = ArcaMapEntryView(key: columnId.hex.uppercased(), value: .map([("header", .bool(false))]))
+        for entries in [[canonical, alias], [alias, canonical]] {
+            let row = ArcaBlockNodeSnapshot(
+                id: rowId,
+                typeId: "core.table-row",
+                fields: ["cell_attributes": .map(entries)]
+            )
+            XCTAssertTrue(ArcaEditorCommands.isTableRowHeader(rowBlock: row, columnIds: [columnId]))
+        }
+
+        let row = ArcaBlockNodeSnapshot(
+            id: rowId,
+            typeId: "core.table-row",
+            fields: ["cell_attributes": .map([
+                ArcaMapEntryView(key: alias.key, value: .map([("header", .bool(true))]))
+            ])]
+        )
+        XCTAssertFalse(ArcaEditorCommands.isTableRowHeader(rowBlock: row, columnIds: [columnId]))
+    }
+
+    @MainActor
+    func testEmbeddedTableEditsPreserveReplicatedCellAttributes() async throws {
+        let (writer, editor) = try await makeReplicaPair()
+        defer {
+            Task {
+                try? await writer.close()
+                try? await editor.close()
+            }
+        }
+        let table = try await writer.createBlock(.table(rows: 1, columns: 2, hasHeaderRow: true), placement: .endOfRoot)
+        try await seedTableCellAttributes(on: writer, tableId: table.blockId)
+        try await syncAtoB(writer, editor)
+
+        try await assertTableEditsPreserveCellAttributes(on: editor, tableId: table.blockId)
+
+        try await syncAtoB(editor, writer)
+        XCTAssertEqual(writer.stateHash, editor.stateHash)
+    }
+
+    @MainActor
+    private func seedTableCellAttributes(on source: any ArcaBlockDataSource, tableId: ArcaId) async throws {
+        let rowId = try XCTUnwrap(source.slotChildren(parent: tableId, slot: "rows").first)
+        let columnId = try XCTUnwrap(source.slotChildren(parent: tableId, slot: "columns").first)
+        let columnKey = columnId.hex
+        var values: [(String, ArcaMarkValue)] = [
+            (columnKey, .map([("background", .text("#ddeeff")), ("header", .bool(true))])),
+            ("legacy-cell", .map([("header", .bool(true))])),
+            ("LEGACY-CELL", .map([("header", .bool(false))])),
+        ]
+        if columnKey.uppercased() != columnKey {
+            values.append((columnKey.uppercased(), .map([("header", .bool(false))])))
+        }
+        for (key, value) in values {
+            try await source.setBlockField(componentId: rowId, field: "cell_attributes", key: key, value: value)
+        }
+    }
+
+    @MainActor
+    private func assertTableEditsPreserveCellAttributes(on source: any ArcaBlockDataSource, tableId: ArcaId) async throws {
+        let columns = source.slotChildren(parent: tableId, slot: "columns")
+        let columnId = try XCTUnwrap(columns.first)
+        let rowId = try XCTUnwrap(source.slotChildren(parent: tableId, slot: "rows").first)
+        let initialRow = try XCTUnwrap(source.blockSnapshot(id: rowId))
+        let initialAttributes = initialRow.mapField("cell_attributes")
+
+        let addedColumn = try await source.addTableColumn(tableId: tableId)
+        let expandedLayout = ArcaDocumentTableLayout.build(tableId: tableId, from: source)
+        let addedCell = try XCTUnwrap(expandedLayout.rows.first?.cells.first { $0.columnId == addedColumn.columnId })
+        XCTAssertTrue(addedCell.isHeader)
+
+        let isHeader = try await source.toggleTableHeaderRow(tableId: tableId, rowId: rowId)
+        XCTAssertFalse(isHeader)
+        let updatedRow = try XCTUnwrap(source.blockSnapshot(id: rowId))
+        let updatedAttributes = updatedRow.mapField("cell_attributes")
+        XCTAssertEqual(
+            updatedAttributes.first { $0.key == columnId.hex }?.value,
+            .map([("background", .text("#ddeeff")), ("header", .bool(false))])
+        )
+        let untouchedAttributes = initialAttributes.filter { entry in !columns.contains { $0.hex == entry.key } }
+        for entry in untouchedAttributes {
+            XCTAssertTrue(updatedAttributes.contains(entry))
+        }
+        let updatedLayout = ArcaDocumentTableLayout.build(tableId: tableId, from: source)
+        XCTAssertEqual(updatedLayout.rows.first?.cells.map(\.isHeader), [false, false, false])
+
+        try await source.undo()
+        let restoredHeaders = ArcaDocumentTableLayout.build(tableId: tableId, from: source)
+        XCTAssertEqual(restoredHeaders.rows.first?.cells.map(\.isHeader), [true, true, true])
+        try await source.undo()
+        XCTAssertEqual(source.slotChildren(parent: tableId, slot: "columns"), columns)
+        XCTAssertEqual(source.blockSnapshot(id: rowId)?.mapField("cell_attributes"), initialAttributes)
+    }
+
     // MARK: - FS7: Marks Toggle, All 4 Inlines & Collapsed Pending Marks
 
     @MainActor
@@ -611,6 +709,36 @@ final class ArcaBlockEditorParityTests: XCTestCase {
         XCTAssertEqual(ArcaRichPasteParser.autoLinkURL(from: "https://arca9.dev")?.absoluteString, "https://arca9.dev")
         XCTAssertNil(ArcaRichPasteParser.autoLinkURL(from: "javascript:alert(1)"))
         XCTAssertNil(ArcaRichPasteParser.autoLinkURL(from: "not a url"))
+    }
+
+    @MainActor
+    func testReplicatedRichTextLinkRemainsStoredButRendersInert() async throws {
+        let (writer, reader) = try await makeReplicaPair()
+        defer {
+            Task {
+                try? await writer.close()
+                try? await reader.close()
+            }
+        }
+        let label = "Reference"
+        let block = try await writer.createBlock(.paragraph(text: label), placement: .endOfRoot)
+        let textId = try XCTUnwrap(block.textId)
+        let mark: ArcaMarkValue = .map([("url", .text("arca-fixture:reference"))])
+        try await writer.setTextMark(
+            textId: textId,
+            startScalar: 0,
+            endScalar: UInt64(label.unicodeScalars.count),
+            key: "core.link",
+            value: mark
+        )
+        try await syncAtoB(writer, reader)
+
+        let snapshot = try XCTUnwrap(reader.textSnapshot(id: textId))
+        XCTAssertEqual(snapshot.visibleText, label)
+        XCTAssertEqual(snapshot.marks.first?.value, mark)
+        let native = ArcaRichTextAttributes.nsAttributedString(visibleText: snapshot.visibleText, marks: snapshot.marks, inlines: snapshot.inlines)
+        XCTAssertEqual(native.string, label)
+        XCTAssertNil(native.attribute(.link, at: 0, effectiveRange: nil))
     }
 
     // MARK: - Platform Editor Ergonomics Tests (macOS AppKit & iOS UIKit — FS5, FS6, FS7, FS8, FS9, FS10, FS12)
@@ -1460,6 +1588,176 @@ final class ArcaBlockEditorParityTests: XCTestCase {
         XCTAssertEqual(thinStore.slotChildren(parent: table.blockId, slot: "rows").count, 2)
         try await thinStore.deleteTableRow(tableId: table.blockId, rowId: addedRow.rowId)
         XCTAssertEqual(thinStore.slotChildren(parent: table.blockId, slot: "rows").count, 1)
+        try await seedTableCellAttributes(on: thinStore, tableId: table.blockId)
+        try await assertTableEditsPreserveCellAttributes(on: thinStore, tableId: table.blockId)
     }
     #endif
+
+    // MARK: - Visual Contrast, Embedded Alignment, Footnote Parity & Responsive Table Widths (D1-D10)
+
+    private func srgbRelativeLuminance(r: CGFloat, g: CGFloat, b: CGFloat) -> Double {
+        func linearize(_ c: CGFloat) -> Double {
+            let s = Double(min(max(c, 0), 1))
+            return s <= 0.03928 ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+    }
+
+    private func wcagContrast(_ l1: Double, _ l2: Double) -> Double {
+        let hi = max(l1, l2)
+        let lo = min(l1, l2)
+        return (hi + 0.05) / (lo + 0.05)
+    }
+
+    #if os(macOS)
+    private func resolvedRGB(_ color: NSColor, dark: Bool) -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+        var result: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 1)
+        appearance.performAsCurrentDrawingAppearance {
+            let rgb = color.usingColorSpace(.sRGB) ?? color
+            result = (rgb.redComponent, rgb.greenComponent, rgb.blueComponent, rgb.alphaComponent)
+        }
+        return result
+    }
+    #elseif canImport(UIKit)
+    private func resolvedRGB(_ color: UIColor, dark: Bool) -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+        let trait = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        let resolved = color.resolvedColor(with: trait)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (r, g, b, a)
+    }
+    #endif
+
+    @MainActor
+    func testAdaptiveDarkModeContrastForCalloutTableAndRichTextMarks() throws {
+        // D1/D2: Explicit light pastel surface fills (#ecfdf5, #eff6ff, #eef2ff) must remain
+        // faithful in Light Mode while adapting in Dark Mode so white text achieves >= 4.5:1 WCAG AA.
+        let whiteLum = srgbRelativeLuminance(r: 1, g: 1, b: 1)
+        let darkCanvasLum = srgbRelativeLuminance(r: 0.11, g: 0.11, b: 0.11)
+
+        for hex in ["#ecfdf5", "#eff6ff", "#eef2ff", "#dbeafe"] {
+            let platformBg = try XCTUnwrap(ArcaRichTextAttributes.adaptiveSurfacePlatformColor(css: hex))
+            let light = resolvedRGB(platformBg, dark: false)
+            let dark = resolvedRGB(platformBg, dark: true)
+
+            let lightLum = srgbRelativeLuminance(r: light.r, g: light.g, b: light.b)
+            let darkLum = srgbRelativeLuminance(r: dark.r, g: dark.g, b: dark.b)
+
+            // Light mode preserves pastel luminance (> 0.80)
+            XCTAssertGreaterThan(lightLum, 0.80, "Light mode should preserve pastel fill for \(hex)")
+            // Dark mode adapts to dark tinted surface with >= 6.0:1 contrast against white label text
+            let darkContrast = wcagContrast(whiteLum, darkLum)
+            XCTAssertGreaterThanOrEqual(
+                darkContrast,
+                6.0,
+                "Dark mode surface for \(hex) must provide >= 6.0:1 contrast against white text (got \(darkContrast))"
+            )
+        }
+
+        // D3: Inline core.background-color (#dbeafe) and core.color (#dc2626) maintain WCAG AA in Dark Mode.
+        let marks: [ArcaMarkRangeView] = [
+            ArcaMarkRangeView(key: "core.background-color", range: ArcaScalarRange(start: 0, end: 2), value: .text("#dbeafe")),
+            ArcaMarkRangeView(key: "core.color", range: ArcaScalarRange(start: 3, end: 8), value: .text("#dc2626")),
+        ]
+        let nsAttr = ArcaRichTextAttributes.nsAttributedString(
+            visibleText: "Bg Color",
+            marks: marks,
+            inlines: []
+        )
+        let bgAttr = try XCTUnwrap(nsAttr.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? ArcaPlatformColor)
+        let bgDark = resolvedRGB(bgAttr, dark: true)
+        let bgDarkLum = srgbRelativeLuminance(r: bgDark.r, g: bgDark.g, b: bgDark.b)
+        XCTAssertGreaterThanOrEqual(
+            wcagContrast(whiteLum, bgDarkLum),
+            4.5,
+            "core.background-color #dbeafe must provide >= 4.5:1 contrast with white text in Dark Mode"
+        )
+
+        let fgAttr = try XCTUnwrap(nsAttr.attribute(.foregroundColor, at: 3, effectiveRange: nil) as? ArcaPlatformColor)
+        let fgDark = resolvedRGB(fgAttr, dark: true)
+        let fgDarkLum = srgbRelativeLuminance(r: fgDark.r, g: fgDark.g, b: fgDark.b)
+        XCTAssertGreaterThanOrEqual(
+            wcagContrast(fgDarkLum, darkCanvasLum),
+            4.5,
+            "core.color #dc2626 must lift to >= 4.5:1 contrast against dark canvas in Dark Mode"
+        )
+    }
+
+    @MainActor
+    func testEmbeddedEditorFlushLeftAlignmentTextAlignmentAndFootnoteOrdinal() async throws {
+        let doc = try await makeDocument(actorByte: 0xE7)
+        let p = try await doc.createBlock(.paragraph(text: "Note \u{FFFC}"), placement: .endOfRoot)
+        let textId = try XCTUnwrap(p.textId)
+        try await doc.insertTextInline(
+            textId: textId,
+            scalarIndex: 5,
+            kind: .footnoteReference,
+            value: .map([("identifier", .text("parity"))])
+        )
+        let fnIndex = ArcaFootnoteIndex(entries: [
+            ArcaFootnoteEntry(componentId: ArcaId(repeating: 0x99), identifier: "parity", ordinal: 1)
+        ])
+
+        #if os(macOS)
+        let configured = ArcaNativeTextEditor.makeEmbeddedScrollView(
+            document: doc,
+            textId: textId,
+            blockId: p.blockId,
+            font: ArcaRichTextAttributes.defaultFont,
+            isEditable: true,
+            isEmbeddedInBlock: true,
+            textAlignment: .center,
+            footnoteIndex: fnIndex,
+            editorController: nil,
+            blockActions: .none,
+            blockDataSource: doc,
+            onFocusChange: nil,
+            onContentMetricsChange: nil
+        )
+        let tv = try XCTUnwrap(configured.documentView as? ArcaEditorTextView)
+        XCTAssertEqual(tv.textContainer?.lineFragmentPadding ?? -1, 0, accuracy: 0.01, "Embedded text must have 0 lineFragmentPadding to eliminate +10pt horizontal shift (D6)")
+        XCTAssertEqual(tv.textContainerInset.width, 0, accuracy: 0.01, "Embedded text must have 0 horizontal textContainerInset (D6)")
+        XCTAssertEqual(tv.textAlignment, .center, "Embedded editor must store requested textAlignment (D6)")
+        tv.detach()
+        #endif
+
+        // Verify direct ArcaRichTextAttributes support for footnoteIndex + textAlignment
+        let storage = NSMutableAttributedString(string: "Eq \u{FFFC}")
+        let inlines = [
+            ArcaInlineView(
+                index: 3,
+                kind: "core.footnote-reference",
+                value: .map([("identifier", .text("parity"))])
+            )
+        ]
+        ArcaRichTextAttributes.applyAttributes(
+            to: storage,
+            visibleText: "Eq \u{FFFC}",
+            marks: [],
+            inlines: inlines,
+            baseFont: ArcaRichTextAttributes.defaultFont,
+            baseForegroundColor: ArcaRichTextAttributes.defaultForegroundColor,
+            textAlignment: .center,
+            footnoteIndex: fnIndex
+        )
+        let pStyle = try XCTUnwrap(storage.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(pStyle.alignment, .center, "applyAttributes must honor textAlignment: .center (D6)")
+        let atomLabel = storage.attribute(.arcaInlineAtomLabel, at: 3, effectiveRange: nil) as? String
+        XCTAssertEqual(atomLabel, "[1]", "Editable footnote atom must resolve ordinal [1] instead of raw [parity] (D10)")
+
+        // D7: Table column scaling expands cleanly to fill container width without collapsing narrow tables.
+        let expanded = ArcaDocumentTableGridLayout.resolvedColumnWidths(
+            baseWidths: [148, 148],
+            availableWidth: 740
+        )
+        XCTAssertEqual(expanded.reduce(0, +), 740, accuracy: 0.5)
+        XCTAssertEqual(expanded[0], 370, accuracy: 0.5)
+
+        let narrow = ArcaDocumentTableGridLayout.resolvedColumnWidths(
+            baseWidths: [148, 148, 148],
+            availableWidth: 260
+        )
+        XCTAssertEqual(narrow.reduce(0, +), 444, accuracy: 0.5, "Must preserve minimum widths when scrolling horizontally")
+    }
 }

@@ -102,6 +102,7 @@ impl Touched {
                 // barrier writes nothing.
                 Operation::ComponentPlacement(_)
                 | Operation::RegistryAppend(_)
+                | Operation::ScopePolicySet(_)
                 | Operation::MergeBarrier => {}
             }
         }

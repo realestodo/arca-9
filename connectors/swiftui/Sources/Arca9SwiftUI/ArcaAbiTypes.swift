@@ -36,3 +36,12 @@ extension ArcaStateHash {
         return out
     }
 }
+
+/// Native C ABI capability flags and v1.3 subcode constants (`connectors/swiftui/include/arcanine_ffi.h`).
+public enum ArcaNativeAbiConstants {
+    /// Matches `#define ARCA_CAP_NATIVE_ABI_V1_3 ((uint32_t)(1u << 8))` in `arcanine_ffi.h`.
+    public static let capabilityNativeAbiV1_3: UInt32 = 1 << 8
+    public static let capabilityAll: UInt32 = ARCA_CAP_ALL
+    public static let subcodeStaleUndoMarkEvicted: UInt32 = ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED
+    public static let subcodeStaleUndoMarkStale: UInt32 = ARCA_SUBCODE_STALE_UNDO_MARK_STALE
+}

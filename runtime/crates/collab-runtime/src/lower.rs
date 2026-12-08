@@ -8,14 +8,94 @@ use collab_types::inline_catalog::validate_inline;
 use collab_types::mark_catalog::validate_mark;
 use collab_types::ComponentCreate;
 
-/// Lowers one command to the operations of its change. Every command lowers to exactly one
-/// operation (RM4.5 R5): a host that creates a block steps the creating command and the placement
-/// separately, and names the identity that the creating step reported (ADR-0022 rule I4).
+/// Splits a UTF-8 string into non-empty slices, each at most `max_bytes` UTF-8 bytes long,
+/// always breaking on valid UTF-8 scalar boundaries (`ADR-0029` Item 7).
+pub(crate) fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.len() <= max_bytes {
+            chunks.push(rest);
+            break;
+        }
+        let mut split_at = max_bytes;
+        while split_at > 0 && !rest.is_char_boundary(split_at) {
+            split_at -= 1;
+        }
+        debug_assert!(split_at > 0, "max_bytes must be >= 4 for UTF-8");
+        let (head, tail) = rest.split_at(split_at);
+        chunks.push(head);
+        rest = tail;
+    }
+    chunks
+}
+
+/// Lowers one command to the operations of its change. Every command lowers to one operation,
+/// except `Command::InsertText` (and anchored `Insert`) larger than `MAX_INSERT_RUN_BYTES_V1`
+/// (`256 KiB`), which splits along valid UTF-8 scalar boundaries into chained `TextInsertRun`
+/// operations (`ADR-0029` Item 7).
 pub(crate) fn lower_command_ops(
     command: &Command,
     reads: MaterializedCowReads<'_>,
-    _creating: OperationId,
+    creating: OperationId,
 ) -> Result<Vec<Operation>> {
+    // Auto-split large InsertText (> 256 KiB) into chained TextInsertRun operations.
+    let resolved_insert = match command {
+        Command::InsertText {
+            text_id,
+            scalar_index,
+            text,
+        } if text.len() > collab_types::MAX_INSERT_RUN_BYTES_V1 => {
+            Some((*text_id, *scalar_index, text.clone()))
+        }
+        Command::AnchoredText(anchored)
+            if matches!(
+                anchored.as_ref(),
+                collab_types::AnchoredTextCommand::Insert { text, .. }
+                    if text.len() > collab_types::MAX_INSERT_RUN_BYTES_V1
+            ) =>
+        {
+            match resolve_anchored_command(anchored, reads)? {
+                Command::InsertText {
+                    text_id,
+                    scalar_index,
+                    text,
+                } => Some((text_id, scalar_index, text)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some((text_id, scalar_index, text)) = resolved_insert {
+        ensure_text_owner_not_tombstoned(reads, text_id)?;
+        let anchor = reads
+            .texts
+            .get(&text_id)
+            .ok_or(CollabError::InvalidRange)?
+            .anchor_at(scalar_index, AnchorAssociation::AfterConcurrent)?;
+        let chunks = split_utf8_chunks(&text, collab_types::MAX_INSERT_RUN_BYTES_V1);
+        let mut ops = Vec::with_capacity(chunks.len());
+        let mut left_origin = anchor.left;
+        let base_index = creating.operation_index;
+        for (i, chunk) in chunks.iter().enumerate() {
+            ops.push(Operation::TextInsertRun(TextInsertRun::new(
+                text_id,
+                left_origin,
+                anchor.right,
+                chunk,
+            )?));
+            let op_index = base_index
+                .checked_add(u32::try_from(i).map_err(|_| CollabError::InvalidOperationIndex)?)
+                .ok_or(CollabError::InvalidOperationIndex)?;
+            let run_id = OperationId::new(creating.actor_id, creating.actor_sequence, op_index)?;
+            let scalars =
+                u32::try_from(chunk.chars().count()).map_err(|_| CollabError::InvalidRange)?;
+            left_origin =
+                collab_types::AtomRef::Atom(collab_types::AtomId::new(run_id, scalars - 1));
+        }
+        return Ok(ops);
+    }
+
     let operation = lower_command(command, reads)?;
     // The admission of a mark is a property of the change alone (ADR-0024 decision 3, rules M1 and
     // M2) and the change admission refuses it as a whole when the change is built. A stepped
@@ -24,12 +104,36 @@ pub(crate) fn lower_command_ops(
     // mark admission failure, and the transaction stays usable.
     if let Operation::TextMarkSpan(span) = &operation {
         validate_mark(&span.key, &span.value)?;
+        if let Some(policy) = reads.component_kernel.owned_text_policy(span.text_id) {
+            if !policy.allows_mark(&span.key) {
+                let detail = crate::policy::text_policy_refusal_detail(
+                    reads.component_kernel,
+                    "text_policy_violation",
+                    span.text_id,
+                    Some(span.key.as_str()),
+                    None,
+                );
+                return Err(CollabError::Structural(detail.message));
+            }
+        }
     }
     // The same holds for an inline atom (ADR-0024 decision 1, rule I5): the kind is closed by its
     // type, and the value is checked against the schema of the kind with the one class of the text
     // catalogs.
     if let Operation::TextInsertInline(inline) = &operation {
         validate_inline(inline.kind, &inline.value)?;
+        if let Some(policy) = reads.component_kernel.owned_text_policy(inline.text_id) {
+            if !policy.allows_inline(inline.kind) {
+                let detail = crate::policy::text_policy_refusal_detail(
+                    reads.component_kernel,
+                    "text_policy_violation",
+                    inline.text_id,
+                    None,
+                    Some(inline.kind.id()),
+                );
+                return Err(CollabError::Structural(detail.message));
+            }
+        }
     }
     Ok(vec![operation])
 }
@@ -88,6 +192,9 @@ pub(crate) fn lower_command(
             Ok(Operation::RegistryAppend(RegistryAppend {
                 definitions: definitions.clone(),
             }))
+        }
+        Command::SetScopePolicy(policy) => {
+            Ok(Operation::ScopePolicySet(policy.clone().normalized()?))
         }
         Command::CreateComponent {
             definition,

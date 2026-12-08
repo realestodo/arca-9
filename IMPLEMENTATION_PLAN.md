@@ -90,7 +90,7 @@ targeting `macOS 26.0 / iOS 26.0`) declares three library products: pure-Swift
 `snapshotEvents()` / `patchEvents()`, `ArcaReapplyPlanCodec`, and `@Observable`
 `ArcaThinDocumentStore` with sealed-scope lineage and successor reapply
 continuation over `sync-protocol-frame` v4 tags `1..=25` against
-`arcanine-relay`), `ArcaNineSwiftUI` (statically linked against the 3-slice
+`arca9-relay`), `ArcaNineSwiftUI` (statically linked against the 3-slice
 `CArcaNineFFI.xcframework` built by `tools/build_apple_xcframework.py` over
 `native-abi` `1.2`, with Swift 6 off-main-thread
 `ArcaEngineExecutor`/`ArcaDocumentActor`, `@Observable` per-block projections,
@@ -284,7 +284,7 @@ All providers run the same conformance suite.
 Current implementation note: `MemoryProvider`, `FileSystemProvider`, and
 `PostgresProvider` (with pure-Rust `rustls` TLS negotiation and explicit schema
 installation) implement `DurableDocumentStore` alongside `AnyProvider`.
-`arcanine-relay` exposes all three via `--provider memory|filesystem|postgres`
+`arca9-relay` exposes all three via `--provider memory|filesystem|postgres`
 and supports `sync-protocol-frame` v4 delta and snapshot-plus-tail catch-up
 (tags `3, 4, 6, 7`) plus the thin-client backend API and scope
 sealing/lineage/reapply-plan continuation (tags `14..=25`).
@@ -315,7 +315,7 @@ surface. It contains a SwiftUI replay cockpit over the real Rust protocol
 debugger and a two-replica collaborative editor studio built on
 `connectors/swiftui`, with IME composition, grapheme navigation, anchored
 selection remapping and incremental UTF-16 patch rendering over a live
-`arcanine-relay`. Block-tree rendering in the demo UI, virtualization, and
+`arca9-relay`. Block-tree rendering in the demo UI, virtualization, and
 accessibility review remain open.
 
 ## 11. Official connectors

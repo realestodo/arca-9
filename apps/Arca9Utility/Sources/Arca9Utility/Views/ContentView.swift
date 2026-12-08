@@ -34,19 +34,22 @@ struct ContentView: View {
             case .editor:
                 CollaborativeEditorView(store: editorStore)
             case .replay:
-                NavigationSplitView {
+                HSplitView {
                     SidebarView(
                         report: store.report,
                         state: store.state,
                         selectedStepID: $selectedStepID
                     )
-                } detail: {
+                    .frame(minWidth: 248, idealWidth: 276, maxWidth: 340)
+
                     DetailView(
                         report: store.report,
                         selectedStep: selectedStep,
                         state: store.state
                     )
+                    .frame(minWidth: 680, maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .toolbar {
@@ -67,7 +70,8 @@ struct ContentView: View {
                             await blockLibraryStore.appendCustomMentionCard()
                         }
                     } label: {
-                        Label("Add Mention Card", systemImage: "puzzlepiece.extension")
+                        Label("Add Custom 131", systemImage: "puzzlepiece.extension")
+                            .labelStyle(.titleAndIcon)
                     }
                 case .editor:
                     Button {
@@ -76,12 +80,14 @@ struct ContentView: View {
                         }
                     } label: {
                         Label("Sync Proof", systemImage: "arrow.triangle.2.circlepath")
+                            .labelStyle(.titleAndIcon)
                     }
                 case .replay:
                     Button {
                         store.runReplay()
                     } label: {
                         Label("Run Replay", systemImage: "play.fill")
+                            .labelStyle(.titleAndIcon)
                     }
                     .disabled(store.state == .running)
                 }

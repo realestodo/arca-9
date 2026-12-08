@@ -1,9 +1,10 @@
-"""The official catalog of ADR-0023, restated from the ADR text.
+"""The official catalog of ADR-0023 (with Amendments 1 and 2) and ADR-0028, restated from the ADR text.
 
-`expected_definition` gives, for every `core.generic.v1` definition of ADR-0023 decision 1, the
-exact fields, the exact slots, and the root placement flag that the ADR states. The oracle
-compares each definition of `schemas/component-registry-official.json` with this table, so a
-registry file that drifts from the ADR fails here even when its SHA-256 pin was updated with it.
+`expected_definition` gives, for every `core.generic.v1` definition of ADR-0023 decision 1 (amended
+by ADR-0023 Amendments 1 and 2 and ADR-0028), the exact fields, the exact slots, and the root placement
+flag that the ADRs state. The oracle compares each definition of
+`schemas/component-registry-official.json` with this table, so a registry file that drifts from the
+ADRs fails here even when its SHA-256 pin was updated with it.
 
 The three definitions of the dataset family (`core.dataset@1`, `core.table-view@1`,
 `core.chart-view@1`) are not in this table: rules D1 to D4, V1, and V2 have their own checks.
@@ -71,13 +72,32 @@ BLOB_REFERENCE: Dict[str, Any] = _record({
     "external_url": ({"type": "text", "max_bytes": 2048}, True),
 })
 
-# Decision 1, shared notation: media fields (all optional), plus the block styles.
+# Decision 5 + ADR-0023 Amendment 1: Excalidraw file record carries optional opaque asset_ref.
+EXCALIDRAW_FILE: Dict[str, Any] = _record({
+    "sha256": ({"type": "bytes", "exact_size": 32}, False),
+    "byte_length": ({"type": "int", "min": 0}, False),
+    "media_type": ({"type": "text", "max_bytes": 255}, False),
+    "external_url": ({"type": "text", "max_bytes": 2048}, True),
+    "asset_ref": ({"type": "text", "max_bytes": 512}, True),
+})
+
+# Decision 1 + ADR-0023 Amendment 1: media fields (all optional), plus the block styles.
 ALIGN = _state({"type": "text", "enum": ["left", "center", "right"]})
-WIDTH = _state({"type": "text", "format": "decimal"})
+ALT = _state({"type": "text", "max_bytes": 2048})
+ASSET_REF = _state({"type": "text", "max_bytes": 512})
+WIDTH = _state({
+    "type": "one_of",
+    "options": [
+        {"type": "text", "max_bytes": 32, "format": "positive_decimal"},
+        {"type": "text", "max_bytes": 32, "format": "decimal_percent"},
+    ],
+})
 
 
 def _media(with_width: bool) -> Dict[str, Dict[str, Any]]:
     fields: Dict[str, Dict[str, Any]] = {
+        "alt": dict(ALT),
+        "asset_ref": dict(ASSET_REF),
         "blob": _state(BLOB_REFERENCE),
         "url": _state({"type": "text", "max_bytes": 2048}),
         "provider": _state({"type": "text", "max_bytes": 64}),
@@ -90,22 +110,26 @@ def _media(with_width: bool) -> Dict[str, Dict[str, Any]]:
     return fields
 
 
-# Decision 1, shared notation: FLOW.
+# Decision 1, shared notation: FLOW, and ADR-0028 capability tag for FLOW containers.
 FLOW: Tuple[str, ...] = (
     "core.paragraph", "core.heading", "core.blockquote", "core.horizontal-rule", "core.callout",
     "core.code-block", "core.column-group", "core.details", "core.equation", "core.excalidraw",
     "core.footnote-definition", "core.image", "core.video", "core.audio", "core.file",
     "core.media-embed", "core.table", "core.toc", "core.table-view", "core.chart-view",
 )
+FLOW_CAPABILITIES: Tuple[str, ...] = ("core.flow-block",)
 
 
 def _slot(allowed: Tuple[str, ...], low: int, high: Optional[int],
-          family: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+          family: Optional[Dict[str, Any]] = None,
+          allowed_capabilities: Optional[Tuple[str, ...]] = None) -> Dict[str, Any]:
     slot: Dict[str, Any] = {
         "allowed_definitions": [{"type_id": type_id, "schema_version": 1} for type_id in sorted(allowed)],
         "min": low,
         "max": high,
     }
+    if allowed_capabilities is not None:
+        slot["allowed_capabilities"] = list(allowed_capabilities)
     if family is not None:
         slot["slot_family"] = family
     return slot
@@ -141,13 +165,13 @@ _ROWS: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], bool]] = {
          **BLOCK_STYLES, **LIST_FIELDS},
         {}, True,
     ),
-    "core.blockquote": ({**BLOCK_STYLES, **LIST_FIELDS}, {"content": _slot(FLOW, 0, None)}, True),
+    "core.blockquote": ({**BLOCK_STYLES, **LIST_FIELDS}, {"content": _slot(FLOW, 0, None, allowed_capabilities=FLOW_CAPABILITIES)}, True),
     "core.horizontal-rule": ({}, {}, True),
     "core.callout": (
         {"variant": _state({"type": "text", "max_bytes": 64}),
          "icon": _state({"type": "text", "max_bytes": 64}),
          "background_color": _state({"type": "text", "max_bytes": 64, "format": "ascii"})},
-        {"content": _slot(FLOW, 0, None)}, True,
+        {"content": _slot(FLOW, 0, None, allowed_capabilities=FLOW_CAPABILITIES)}, True,
     ),
     "core.code-block": (
         {"code": _owned("plain"), "language": _state({"type": "text", "max_bytes": 64}), **BLOCK_STYLES},
@@ -156,25 +180,26 @@ _ROWS: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], bool]] = {
     "core.column-group": ({}, {"columns": _slot(("core.column",), 0, 5)}, True),
     "core.column": (
         {"width": _state({"type": "text", "format": "decimal_percent"})},
-        {"content": _slot(FLOW, 0, None)}, False,
+        {"content": _slot(FLOW, 0, None, allowed_capabilities=FLOW_CAPABILITIES)}, False,
     ),
     "core.details": (
         # The open state is local and user scoped (decision 1, rules that apply to the table).
         {"open": {"kind": "local", "state_class": "user_scoped", "required": False}, **BLOCK_STYLES},
-        {"summary": _slot(("core.paragraph", "core.heading"), 0, 1), "content": _slot(FLOW, 0, None)},
+        {"summary": _slot(("core.paragraph", "core.heading"), 0, 1),
+         "content": _slot(FLOW, 0, None, allowed_capabilities=FLOW_CAPABILITIES)},
         True,
     ),
     "core.equation": ({"tex": _owned("plain")}, {}, True),
     "core.excalidraw": (
         {"app_state": _state(_record({}, open_record=True)),
          "elements": _map(512, EXCALIDRAW_ELEMENT),
-         "files": _map(512, BLOB_REFERENCE)},
+         "files": _map(512, EXCALIDRAW_FILE)},
         {}, True,
     ),
     "core.footnote-definition": (
         {"identifier": _state({"type": "text", "max_bytes": 64, "format": "ascii_token"},
                               required=True, immutable=True)},
-        {"content": _slot(FLOW, 0, None)}, True,
+        {"content": _slot(FLOW, 0, None, allowed_capabilities=FLOW_CAPABILITIES)}, True,
     ),
     "core.image": ({"caption": _owned("rich"), **_media(True)}, {}, True),
     "core.video": ({"caption": _owned("rich"), **_media(True)}, {}, True),
@@ -185,6 +210,8 @@ _ROWS: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], bool]] = {
     ),
     "core.media-embed": (
         {"caption": _owned("rich"),
+         "alt": dict(ALT),
+         "asset_ref": dict(ASSET_REF),
          "url": _state({"type": "text", "max_bytes": 2048}, required=True),
          "provider": _state({"type": "text", "max_bytes": 64}),
          "source_url": _state({"type": "text", "max_bytes": 2048}),
@@ -203,9 +230,10 @@ _ROWS: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], bool]] = {
     "core.table-row": (
         {"height": _state({"type": "text", "format": "positive_decimal"}),
          "cell_attributes": _map(32, CELL_ATTRIBUTES)},
-        {"cell": _slot(FLOW, 0, None, CELL_FAMILY)}, False,
+        {"cell": _slot(FLOW, 0, None, CELL_FAMILY, allowed_capabilities=FLOW_CAPABILITIES)}, False,
     ),
-    "core.toc": ({}, {}, True),
+    # ADR-0023 Amendment 2: optional ASCII color register (<= 64 bytes) with SetField support.
+    "core.toc": ({"color": _state({"type": "text", "max_bytes": 64, "format": "ascii"})}, {}, True),
 }
 
 # The 24 keys of decision 1, sorted: the 21 generic definitions and the dataset family.

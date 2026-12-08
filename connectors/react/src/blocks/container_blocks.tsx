@@ -432,6 +432,19 @@ function ArcaColumnBlock({
   readonly context: ArcaBlockRenderContext;
 }): React.ReactElement {
   const width = parseColumnDecimalPercent(context.block);
+  const createParagraphInColumn = useCallback(() => {
+    if (!context.isEditable) return;
+    void context.dataSource
+      .createBlock(
+        { kind: "paragraph", text: "" },
+        { target: { kind: "slot", parentIdHex: context.blockId, slot: "content" } },
+      )
+      .then((res) => {
+        if (res.textId) context.setFocusedTextId(res.textId);
+      })
+      .catch(() => undefined);
+  }, [context]);
+
   return createElement(
     "div",
     {
@@ -443,7 +456,26 @@ function ArcaColumnBlock({
         minWidth: 0,
       }),
     },
-    context.renderSlot("content"),
+    context.renderSlot("content", {
+      emptyFallback: context.isEditable
+        ? createElement("div", {
+            "data-arca-column-empty": "true",
+            role: "button",
+            tabIndex: 0,
+            onClick: createParagraphInColumn,
+            onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                createParagraphInColumn();
+              }
+            },
+            style: arcaStyled(context.unstyled, {
+              minHeight: "1.5rem",
+              cursor: "text",
+            }),
+          })
+        : undefined,
+    }),
   );
 }
 

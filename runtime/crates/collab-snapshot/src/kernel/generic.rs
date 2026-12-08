@@ -581,6 +581,395 @@ impl ComponentKernelMetadata {
         self.generic.values().map(|component| &**component)
     }
 
+    /// Produces a sanitized structured refusal detail for a rejected placement action
+    /// (`ADR-0029` Item 10). Never includes document text content or user field values.
+    pub fn diagnose_placement_refusal(
+        &self,
+        component_id: ComponentId,
+        action: &collab_types::PlacementAction,
+        reason: Option<collab_types::PlacementConflictReason>,
+    ) -> collab_types::StructuredRefusalDetail {
+        let target = match action {
+            collab_types::PlacementAction::Attach { target, .. }
+            | collab_types::PlacementAction::Move { target, .. }
+            | collab_types::PlacementAction::Restore { target, .. } => Some(target),
+            collab_types::PlacementAction::Detach | collab_types::PlacementAction::Tombstone => {
+                None
+            }
+        };
+        let child_type_id = self
+            .generic_component(component_id)
+            .map(|c| format!("{}@{}", c.definition.type_id, c.definition.schema_version));
+        let label = reason.map_or("invalid_placement", |r| r.as_str());
+        collab_types::StructuredRefusalDetail::placement(
+            Error::InvalidPlacement.code(),
+            reason,
+            label,
+            component_id,
+            target,
+            child_type_id,
+        )
+    }
+
+    /// Produces a sanitized structured refusal detail for a rejected `CreateComponent` operation
+    /// (`ADR-0029` Item 10). Never includes field values or document text content.
+    pub fn diagnose_create_generic_refusal(
+        &self,
+        create: &ComponentCreate,
+        scope: ScopeId,
+    ) -> Option<collab_types::StructuredRefusalDetail> {
+        let hash = create.definition.definition_hash;
+        let Some(entry) = self.registry.entries.get(&hash) else {
+            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                Error::UnsupportedComponentVersion.code(),
+                "unknown_definition",
+                None,
+                None,
+                None,
+            ));
+        };
+        let key = ComponentDefinitionKey {
+            type_id: create.definition.type_id.clone(),
+            schema_version: create.definition.schema_version,
+        };
+        if entry.definition.key != key {
+            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                Error::UnsupportedComponentVersion.code(),
+                "definition_key_mismatch",
+                None,
+                None,
+                None,
+            ));
+        }
+        let fields = entry.definition.fields();
+        for (name, value) in &create.initial_fields {
+            match fields.get(name).map(|spec| &spec.kind) {
+                Some(ComponentFieldKind::ProfileState { value_schema, .. }) => {
+                    if !value_matches_schema(value, value_schema) {
+                        return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                            Error::InvalidEnvelope.code(),
+                            "field_schema_violation",
+                            None,
+                            Some(name),
+                            None,
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                        Error::InvalidEnvelope.code(),
+                        "non_profile_state_initial_field",
+                        None,
+                        Some(name),
+                        None,
+                    ));
+                }
+                None => {
+                    return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                        Error::InvalidEnvelope.code(),
+                        "unknown_field",
+                        None,
+                        Some(name),
+                        None,
+                    ));
+                }
+            }
+        }
+        for (name, spec) in fields {
+            if spec.required
+                && matches!(spec.kind, ComponentFieldKind::ProfileState { .. })
+                && !create.initial_fields.contains_key(name)
+            {
+                return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                    Error::InvalidEnvelope.code(),
+                    "missing_required_field",
+                    None,
+                    Some(name),
+                    None,
+                ));
+            }
+        }
+        if entry.definition.profile() == ComponentProfile::DatasetV3 {
+            match create.initial_fields.get(DATASET_COLUMNS) {
+                None => {
+                    return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                        Error::InvalidEnvelope.code(),
+                        "missing_dataset_columns",
+                        None,
+                        Some(DATASET_COLUMNS),
+                        None,
+                    ));
+                }
+                Some(columns) if dataset::columns_of(columns).is_err() => {
+                    return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                        Error::InvalidEnvelope.code(),
+                        "invalid_dataset_columns",
+                        None,
+                        Some(DATASET_COLUMNS),
+                        None,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for (name, spec) in fields {
+            let ComponentFieldKind::Reference {
+                targets, integrity, ..
+            } = &spec.kind
+            else {
+                continue;
+            };
+            match create.references.get(name) {
+                Some(reference) => {
+                    if reference.target_scope != scope {
+                        return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                            Error::InvalidComponentReference.code(),
+                            "cross_scope_reference",
+                            Some(reference.target_component),
+                            Some(name),
+                            None,
+                        ));
+                    }
+                    if *integrity == ReferenceIntegrity::StrongLocal {
+                        let Some(target_comp) = self.generic.get(&reference.target_component)
+                        else {
+                            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                                Error::InvalidComponentReference.code(),
+                                "missing_reference_target",
+                                Some(reference.target_component),
+                                Some(name),
+                                None,
+                            ));
+                        };
+                        if !targets.contains(&target_comp.definition) {
+                            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                                Error::InvalidComponentReference.code(),
+                                "invalid_reference_target_type",
+                                Some(reference.target_component),
+                                Some(name),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                None if spec.required => {
+                    return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                        Error::InvalidComponentReference.code(),
+                        "missing_required_reference",
+                        None,
+                        Some(name),
+                        None,
+                    ));
+                }
+                None => {}
+            }
+        }
+        for name in create.references.keys() {
+            if !matches!(
+                fields.get(name).map(|s| &s.kind),
+                Some(ComponentFieldKind::Reference { .. })
+            ) {
+                return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                    Error::InvalidComponentReference.code(),
+                    "unknown_reference_field",
+                    None,
+                    Some(name),
+                    None,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Produces a sanitized structured refusal detail for a rejected `SetField` operation
+    /// (`ADR-0029` Item 10). Never includes field values or document text content.
+    pub fn diagnose_set_generic_field_refusal(
+        &self,
+        write: &ComponentSetField,
+    ) -> Option<collab_types::StructuredRefusalDetail> {
+        let Some(component) = self.generic.get(&write.component_id) else {
+            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                Error::InvalidComponentReference.code(),
+                "unknown_component",
+                Some(write.component_id),
+                Some(&write.field),
+                write.key.as_deref(),
+            ));
+        };
+        let Some(entry) = self.registry.entries.get(&component.definition_hash) else {
+            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                Error::UnsupportedComponentVersion.code(),
+                "unknown_definition",
+                Some(write.component_id),
+                Some(&write.field),
+                write.key.as_deref(),
+            ));
+        };
+        let Some(spec) = entry.definition.fields().get(&write.field) else {
+            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                Error::InvalidEnvelope.code(),
+                "unknown_field",
+                Some(write.component_id),
+                Some(&write.field),
+                write.key.as_deref(),
+            ));
+        };
+        let (immutable, required, value_schema, key_schema) = match &spec.kind {
+            ComponentFieldKind::ProfileState {
+                immutable,
+                value_schema,
+                ..
+            } => (*immutable, spec.required, value_schema, None),
+            ComponentFieldKind::ProfileMap {
+                key_schema,
+                value_schema,
+            } => (false, false, value_schema, Some(key_schema)),
+            _ => {
+                return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                    Error::InvalidEnvelope.code(),
+                    "non_writable_field_kind",
+                    Some(write.component_id),
+                    Some(&write.field),
+                    write.key.as_deref(),
+                ));
+            }
+        };
+        match (key_schema, &write.key) {
+            (None, None) | (Some(_), Some(_)) => {}
+            _ => {
+                return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                    Error::InvalidEnvelope.code(),
+                    "map_key_presence_mismatch",
+                    Some(write.component_id),
+                    Some(&write.field),
+                    write.key.as_deref(),
+                ));
+            }
+        }
+        if immutable {
+            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                Error::InvalidEnvelope.code(),
+                "immutable_field",
+                Some(write.component_id),
+                Some(&write.field),
+                write.key.as_deref(),
+            ));
+        }
+        if let (Some(key_schema), Some(key)) = (key_schema, &write.key) {
+            if !value_matches_schema(&CanonicalValue::Text(key.clone()), key_schema) {
+                return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                    Error::InvalidEnvelope.code(),
+                    "invalid_map_key_schema",
+                    Some(write.component_id),
+                    Some(&write.field),
+                    Some(key),
+                ));
+            }
+        }
+        if let MarkValue::Set(value) = &write.value {
+            if !value_matches_schema(value, value_schema) {
+                return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                    Error::InvalidEnvelope.code(),
+                    "field_schema_violation",
+                    Some(write.component_id),
+                    Some(&write.field),
+                    write.key.as_deref(),
+                ));
+            }
+        }
+        if required && matches!(write.value, MarkValue::Clear) {
+            return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                Error::InvalidEnvelope.code(),
+                "cannot_clear_required_field",
+                Some(write.component_id),
+                Some(&write.field),
+                write.key.as_deref(),
+            ));
+        }
+        if entry.definition.profile() == ComponentProfile::DatasetV3 && write.field == DATASET_CELLS
+        {
+            let valid = component
+                .visible_value(DATASET_COLUMNS)
+                .and_then(|cols| dataset::columns_of(cols).ok())
+                .zip(write.key.as_deref())
+                .is_some_and(|(cols, key)| dataset::check_cell(&cols, key, &write.value).is_ok());
+            if !valid {
+                return Some(collab_types::StructuredRefusalDetail::field_refusal(
+                    Error::InvalidEnvelope.code(),
+                    "invalid_dataset_cell",
+                    Some(write.component_id),
+                    Some(&write.field),
+                    write.key.as_deref(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Produces a sanitized structured refusal detail for a rejected
+    /// `Command::AppendRegistryDefinitions` operation without changing [`Error::InvalidDefinition`].
+    /// Never includes raw untrusted strings or user payloads.
+    pub fn diagnose_append_registry_definitions_refusal(
+        &self,
+        definitions: &[CanonicalValue],
+    ) -> Option<collab_types::StructuredRefusalDetail> {
+        let mut seen_hashes = BTreeSet::new();
+        let mut batch_keys = BTreeSet::new();
+        let mut parsed = Vec::with_capacity(definitions.len());
+        for value in definitions {
+            if let Some(detail) = ComponentDefinition::diagnose_manifest_refusal(value) {
+                return Some(detail);
+            }
+            let definition = match ComponentDefinition::from_manifest(value.clone()) {
+                Ok(def) => def,
+                Err(err) => {
+                    return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+                        &err,
+                    ));
+                }
+            };
+            if definition.key.type_id.starts_with("core.")
+                && !official_hashes().contains(&definition.hash)
+            {
+                return Some(collab_types::StructuredRefusalDetail::manifest_refusal(
+                    Error::InvalidDefinition.code(),
+                    "reserved_core_type_id",
+                    Some(&definition.key.type_id),
+                    None,
+                    None,
+                ));
+            }
+            if !seen_hashes.insert(definition.hash) {
+                return Some(collab_types::StructuredRefusalDetail::manifest_refusal(
+                    Error::InvalidDefinition.code(),
+                    "duplicate_definition_in_append",
+                    Some(&definition.key.type_id),
+                    None,
+                    None,
+                ));
+            }
+            batch_keys.insert(definition.key.clone());
+            parsed.push(definition);
+        }
+        for definition in &parsed {
+            for (slot_name, slot) in &definition.slots {
+                let family_key = slot.family.iter().map(|rule| &rule.key_definition);
+                for allowed in slot.allowed_definitions.iter().chain(family_key) {
+                    if !self.registry.keys.contains_key(allowed) && !batch_keys.contains(allowed) {
+                        return Some(collab_types::StructuredRefusalDetail::manifest_refusal(
+                            Error::InvalidDefinition.code(),
+                            "unknown_slot_target_definition",
+                            Some(&definition.key.type_id),
+                            None,
+                            Some(slot_name),
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// The text policy of an owned text of a generic component (ADR-0022 decision 4).
     pub fn owned_text_policy(&self, text_id: TextId) -> Option<TextPolicy> {
         self.owned_texts.get(&text_id).map(|binding| binding.policy)
@@ -891,6 +1280,7 @@ impl ComponentKernelMetadata {
             ComponentFieldKind::ProfileState {
                 immutable,
                 value_schema,
+                ..
             } => (*immutable, spec.required, value_schema.clone(), None),
             ComponentFieldKind::ProfileMap {
                 key_schema,
@@ -1033,6 +1423,7 @@ impl ComponentKernelMetadata {
                 ComponentFieldKind::ProfileState {
                     immutable: _,
                     value_schema,
+                    ..
                 } => {
                     let candidates = register_from_canonical(value)?;
                     for (_, mark) in &candidates {
@@ -1165,26 +1556,31 @@ impl ComponentKernelMetadata {
     }
 
     /// The text policy of an owned text at snapshot admission (ADR-0022 decision 4; ADR-0024
-    /// decision 1, rule I4, and decision 3, rule M3): a text whose owning field is `plain` has no
-    /// formatting mark and no inline atom. The insert and delete suggestion marks are review
-    /// metadata and not content formatting, so they stay admissible. The violation is
-    /// `InvalidSnapshot` with the invariant `text_ownership`, the class of rule O1a: the definition
-    /// of the owner governs the content of its text.
+    /// decision 1, rule I4, and decision 3, rule M3; ADR-0027 Tier 1):
+    /// - `TextPolicy::Plain` rejects ALL marks (including suggestion marks while ADR-0024 decision
+    ///   6 remains deferred) and ALL inline atoms.
+    /// - `TextPolicy::Rich { marks, inlines }` enforces the allowed formatting mark bitmask and
+    ///   allowed inline kind bitmask on every mark and inline atom in the snapshot text.
+    ///
+    /// The violation is `InvalidSnapshot` with the invariant `text_ownership`.
     pub(crate) fn check_text_policies(
         &self,
         texts: &BTreeMap<TextId, crate::TextEntry>,
     ) -> Result<()> {
         for (text_id, text) in texts {
-            if self.owned_text_policy(*text_id) != Some(TextPolicy::Plain) {
+            let Some(policy) = self.owned_text_policy(*text_id) else {
                 continue;
-            }
-            let formatted = text.marks().iter().any(|mark| {
-                !matches!(
-                    collab_types::mark_catalog::mark_key_class(&mark.span.key),
-                    Some(collab_types::mark_catalog::MarkKeyClass::Suggestion)
-                )
-            });
-            if formatted || text.inline_count() > 0 {
+            };
+            let disallowed_mark = text
+                .marks()
+                .iter()
+                .any(|mark| !policy.allows_mark(&mark.span.key));
+            let disallowed_inline = text.inline_count() > 0
+                && text
+                    .inline_atoms()
+                    .iter()
+                    .any(|atom| !policy.allows_inline(atom.kind));
+            if disallowed_mark || disallowed_inline {
                 return Err(collab_types::CollabError::InvalidSnapshot {
                     invariant: collab_types::SnapshotInvariant::TextOwnership,
                 });
@@ -1766,7 +2162,7 @@ mod predecessor_tests {
             .generic_component(component)
             .unwrap()
             .owned_resources()["text"];
-        assert_eq!(kernel.owned_text_policy(text), Some(TextPolicy::Rich));
+        assert_eq!(kernel.owned_text_policy(text), Some(TextPolicy::rich_all()));
         assert_eq!(kernel.owned_text_creation(text), Some(created));
         assert_eq!(
             kernel.owned_text_creation(TextId::from_bytes([9; 16])),

@@ -29,34 +29,37 @@ rust-version = "1.89"
 [workspace.dependencies]
 base64 = "0.22"
 cddl-cat = { version = "=0.7.1", default-features = false, features = ["ciborium"] }
-collab-authoring = { path = "crates/collab-authoring", version = "0.1.0-alpha.3" }
-collab-codec = { path = "crates/collab-codec", version = "0.1.0-alpha.3" }
-collab-conformance = { path = "crates/collab-conformance", version = "0.1.0-alpha.3" }
-collab-debugger = { path = "crates/collab-debugger", version = "0.1.0-alpha.3" }
-collab-ffi = { path = "crates/collab-ffi", version = "0.1.0-alpha.3" }
-collab-history = { path = "crates/collab-history", version = "0.1.0-alpha.3" }
-collab-provider = { path = "crates/collab-provider", version = "0.1.0-alpha.3" }
-collab-relay = { path = "crates/collab-relay", version = "0.1.0-alpha.3" }
-collab-runtime = { path = "crates/collab-runtime", version = "0.1.0-alpha.3" }
-collab-snapshot = { path = "crates/collab-snapshot", version = "0.1.0-alpha.3" }
-collab-text = { path = "crates/collab-text", version = "0.1.0-alpha.3" }
-collab-text-oracle = { path = "crates/collab-text-oracle", version = "0.1.0-alpha.3" }
-collab-types = { path = "crates/collab-types", version = "0.1.0-alpha.3" }
-collab-wasm = { path = "crates/collab-wasm", version = "0.1.0-alpha.3" }
-collab-ws = { path = "crates/collab-ws", version = "0.1.0-alpha.3" }
+collab-authoring = { path = "crates/collab-authoring", version = "0.1.0-alpha.8" }
+collab-codec = { path = "crates/collab-codec", version = "0.1.0-alpha.8" }
+collab-conformance = { path = "crates/collab-conformance", version = "0.1.0-alpha.8" }
+collab-debugger = { path = "crates/collab-debugger", version = "0.1.0-alpha.8" }
+collab-ffi = { path = "crates/collab-ffi", version = "0.1.0-alpha.8" }
+collab-history = { path = "crates/collab-history", version = "0.1.0-alpha.8" }
+collab-provider = { path = "crates/collab-provider", version = "0.1.0-alpha.8" }
+collab-relay = { path = "crates/collab-relay", version = "0.1.0-alpha.8" }
+collab-runtime = { path = "crates/collab-runtime", version = "0.1.0-alpha.8" }
+collab-snapshot = { path = "crates/collab-snapshot", version = "0.1.0-alpha.8" }
+collab-text = { path = "crates/collab-text", version = "0.1.0-alpha.8" }
+collab-text-oracle = { path = "crates/collab-text-oracle", version = "0.1.0-alpha.8" }
+collab-types = { path = "crates/collab-types", version = "0.1.0-alpha.8" }
+collab-wasm = { path = "crates/collab-wasm", version = "0.1.0-alpha.8" }
+collab-ws = { path = "crates/collab-ws", version = "0.1.0-alpha.8" }
 futures-util = "0.3"
+httparse = "1.10"
+libc = "0.2"
 postgres = "0.19"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 sha2 = "0.11"
 smallvec = "1.15"
-serde_json = "1.0"
+serde_json = "1.0.157"
 tokio = "1"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots", "native-certs"] }
 tokio-tungstenite = "0.23"
 wasm-bindgen = "0.2"
 webpki-roots = "1"
+windows-sys = "0.61"
 # Dev-only micro-benchmark harness. `default-features = false` drops the
 # plotters/gnuplot HTML reporting and the rayon parallel sampler, keeping the
 # dependency surface small; `cargo_bench_support` is the feature `cargo bench`
@@ -77,3 +80,14 @@ codegen-units = 1
 
 [profile.bench]
 inherits = "release"
+
+# Size-optimized WebAssembly release profile (Wave 0 Item 13 / ADR-0020 Amendment 1).
+# Keeps canonical semantics bit-for-bit identical while eliminating debug info and
+# minimizing code size before Binaryen wasm-opt -Oz.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

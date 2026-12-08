@@ -205,6 +205,11 @@ pub enum Act {
         field: &'static str,
         value: DatasetCellValue,
     },
+    /// Session-scoped authoring privilege switch for subsequent commands in this step (ADR-0027).
+    /// Emits no wire operation; configures `DocumentRuntime::set_authoring_privileges`.
+    SetAuthoringPrivileges(collab_types::AuthoringPrivileges),
+    /// Operation 132: genesis scope policy (ADR-0027).
+    SetScopePolicy(collab_types::ScopePolicyV1),
 }
 
 /// One change of a history.
@@ -622,6 +627,10 @@ fn command_of(act: &Act, executed: &Executed, scope: ScopeId) -> Result<Command,
             value,
         )
         .map_err(|error| format!("{error:?}"))?,
+        Act::SetAuthoringPrivileges(_) => {
+            return Err("SetAuthoringPrivileges is a runtime directive, not a command".into());
+        }
+        Act::SetScopePolicy(policy) => Command::SetScopePolicy(policy.clone()),
     })
 }
 
@@ -690,6 +699,10 @@ pub fn execute(history: &History) -> Result<Executed, String> {
             .map_err(|error| fail("begin", error))?;
         for act in &step.acts {
             if matches!(act, Act::ForgeRootAttach(_)) {
+                continue;
+            }
+            if let Act::SetAuthoringPrivileges(privileges) = act {
+                runtime.set_authoring_privileges(*privileges);
                 continue;
             }
             let command = command_of(act, &executed, ScopeId::from_bytes(history.scope))?;

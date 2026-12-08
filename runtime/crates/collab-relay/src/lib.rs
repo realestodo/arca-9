@@ -3,9 +3,15 @@ use std::sync::Arc;
 
 use collab_history::ChangeRecord;
 use collab_provider::{AppendReceipt, DurableDocumentStore, ProviderError};
-use collab_runtime::{BudgetLimit, DocumentRuntime, StagedCommitError, UndoStack};
+use collab_runtime::{
+    BudgetLimit, DocumentRuntime, ScopePolicyBatchReport, ScopePolicyRefusal, StagedCommitError,
+    UndoStack,
+};
 use collab_snapshot::Snapshot;
-use collab_types::{ActorId, ChangeId, CollabError, DocumentId, KernelStateHash, ScopeId};
+use collab_types::{
+    ActorId, AuthoringPrivileges, ChangeId, CollabError, Command, ComponentKernelError, DocumentId,
+    KernelStateHash, MetadataValue, ScopeId,
+};
 
 pub type RelayResult<T> = std::result::Result<T, RelayError>;
 
@@ -34,9 +40,14 @@ pub enum RelayError {
         error: CollabError,
     },
     /// The batch is refused by a relay policy that the room's configuration enables, and the code
-    /// names the policy (`DefinitionKeyConflict`, rule R-e). Terminal.
+    /// names the policy (`DefinitionKeyConflict`, rule R-e; `PolicyRefused`, ADR-0027). Terminal.
     PolicyRefused {
         code: &'static str,
+        detail: String,
+    },
+    /// The caller lacks the required authoring permission (`SPEC-013` `"structural"` permission
+    /// for operation `132` `ScopePolicySet` or `scope_policy.protected_definitions`). Terminal.
+    Forbidden {
         detail: String,
     },
     UnknownThinSession(ActorId),
@@ -55,6 +66,205 @@ impl From<ProviderError> for RelayError {
     fn from(error: ProviderError) -> Self {
         Self::Provider(error)
     }
+}
+
+impl RelayError {
+    pub fn is_lease_lost(&self) -> bool {
+        matches!(self, Self::Provider(ProviderError::LeaseLost { .. }))
+    }
+
+    pub fn is_lease_held(&self) -> bool {
+        matches!(self, Self::Provider(ProviderError::LeaseHeld { .. }))
+    }
+
+    pub fn is_scope_purged(&self) -> bool {
+        matches!(self, Self::Provider(ProviderError::ScopePurged { .. }))
+    }
+
+    pub fn is_cursor_pruned(&self) -> bool {
+        matches!(self, Self::Provider(ProviderError::CursorPruned { .. }))
+    }
+
+    pub fn is_checkpoint_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider(ProviderError::CheckpointNotFound { .. })
+        )
+    }
+}
+
+/// Validates that a durable covering snapshot decodes canonically via `Snapshot::decode_canonical`,
+/// matches all stored metadata (`format_version`, `canonical_state_epoch`, `actor_max`, `heads`,
+/// `document_id`, `scope_id`, `snapshot_blob_hash`), and computes a canonical `state_hash`.
+/// Used by [`prune_scope_changes`] (`ADR-0031` Item 14e Hazard 2) before pruning any change rows.
+pub fn verify_covering_snapshot(
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    record: &collab_provider::SnapshotRecord,
+) -> collab_provider::ProviderResult<()> {
+    let expected_blob_hash = collab_provider::compute_snapshot_blob_hash(
+        record.snapshot_format_version,
+        &record.snapshot_bytes,
+    );
+    if expected_blob_hash != record.snapshot_blob_hash {
+        return Err(ProviderError::SnapshotChecksumMismatch);
+    }
+    let validated = Snapshot::decode_canonical(&record.snapshot_bytes).map_err(|error| {
+        ProviderError::CorruptStore(format!(
+            "covering snapshot failed canonical decode: {error}"
+        ))
+    })?;
+    let blob_hash_from_snapshot =
+        collab_snapshot::snapshot_blob_hash_for_bytes(&record.snapshot_bytes).map_err(|error| {
+            ProviderError::CorruptStore(format!(
+                "covering snapshot failed blob hash calculation: {error}"
+            ))
+        })?;
+    if blob_hash_from_snapshot != record.snapshot_blob_hash {
+        return Err(ProviderError::SnapshotChecksumMismatch);
+    }
+    let metadata_matches = record.snapshot_format_version == validated.format_version()
+        && record.canonical_state_epoch == validated.canonical_state_epoch()
+        && record.actor_max == validated.version().actor_max
+        && record.heads == validated.version().heads
+        && validated.document_id() == document_id
+        && validated.scope_id() == scope_id;
+    let cursor_ahead_of_empty = record.ingest_cursor > 0
+        && validated.actor_clock().is_empty()
+        && validated.quarantined().is_empty();
+    if !metadata_matches || cursor_ahead_of_empty {
+        return Err(ProviderError::CorruptStore(
+            "covering snapshot metadata does not match canonical snapshot payload".into(),
+        ));
+    }
+    validated.state_hash().map_err(|error| {
+        ProviderError::CorruptStore(format!(
+            "covering snapshot failed canonical state hash verification: {error}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Prunes changes for `(document_id, scope_id)` after verifying the covering snapshot with
+/// [`verify_covering_snapshot`] (`Snapshot::decode_canonical` + canonical hash + metadata).
+pub fn prune_scope_changes<P: DurableDocumentStore>(
+    provider: &P,
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    policy: collab_provider::PruneChangesPolicy,
+    chunk_size: usize,
+) -> RelayResult<collab_provider::PruneChangesReport> {
+    provider
+        .prune_changes_with_verifier(document_id, scope_id, policy, chunk_size, &|record| {
+            verify_covering_snapshot(document_id, scope_id, record)
+        })
+        .map_err(RelayError::Provider)
+}
+
+/// Evaluates any canonical `read-query` (`1..=13`) against the pinned snapshot of a named
+/// checkpoint completely off-room (`ADR-0030` Item 9).
+///
+/// Never acquires a live room write lock or mutates live room state: loads `CheckpointRecord` and
+/// its pinned `SnapshotRecord` by exact `snapshot_generation`, verifies `SnapshotBlobHash`,
+/// `Snapshot::decode_canonical`, and `KernelStateHash == checkpoint.state_hash`, instantiates an
+/// ephemeral `DocumentRuntime::from_snapshot`, and runs `runtime.read(query_bytes)`.
+/// Maximum predecessor lineage hops walked when resolving an ancestor checkpoint (`ADR-0031` EG-V1).
+pub const MAX_CHECKPOINT_LINEAGE_HOPS: usize = 1024;
+
+/// Resolves `checkpoint_id` in `(document_id, scope_id)` or, if absent there, walks backwards
+/// through `ScopePredecessorRecord` links within the same `document_id`. Returns
+/// `(owning_scope_id, checkpoint_record, chain_from_owner_to_start)`.
+fn resolve_checkpoint_in_document_lineage<P: DurableDocumentStore>(
+    provider: &P,
+    document_id: DocumentId,
+    start_scope_id: ScopeId,
+    checkpoint_id: collab_provider::CheckpointId,
+    explicit_source_scope: Option<ScopeId>,
+) -> RelayResult<(ScopeId, collab_provider::CheckpointRecord, Vec<ScopeId>)> {
+    let mut visited = BTreeSet::new();
+    let mut chain_rev = Vec::new();
+    let mut current = start_scope_id;
+    for _ in 0..=MAX_CHECKPOINT_LINEAGE_HOPS {
+        if !visited.insert(current) {
+            break;
+        }
+        chain_rev.push(current);
+        let should_check = match explicit_source_scope {
+            Some(target) => current == target,
+            None => true,
+        };
+        if should_check {
+            if let Some(record) = provider.read_checkpoint(document_id, current, checkpoint_id)? {
+                chain_rev.reverse();
+                return Ok((current, record, chain_rev));
+            }
+            if explicit_source_scope == Some(current) {
+                return Err(RelayError::Provider(ProviderError::CheckpointNotFound {
+                    document_id,
+                    scope_id: current,
+                    checkpoint_id,
+                }));
+            }
+        }
+        let lineage = provider.read_scope_lineage(document_id, current)?;
+        match lineage.predecessor {
+            Some(pred) if pred.predecessor_document_id == document_id => {
+                current = pred.predecessor_scope_id;
+            }
+            _ => break,
+        }
+    }
+    Err(RelayError::Provider(ProviderError::CheckpointNotFound {
+        document_id,
+        scope_id: explicit_source_scope.unwrap_or(start_scope_id),
+        checkpoint_id,
+    }))
+}
+
+pub fn read_as_of_checkpoint<P: DurableDocumentStore>(
+    provider: &P,
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    checkpoint_id: collab_provider::CheckpointId,
+    query_bytes: &[u8],
+) -> RelayResult<(KernelStateHash, Vec<u8>)> {
+    let (owner_scope_id, checkpoint, _chain) = resolve_checkpoint_in_document_lineage(
+        provider,
+        document_id,
+        scope_id,
+        checkpoint_id,
+        None,
+    )?;
+    let snapshot_record = provider
+        .read_snapshot_by_generation(document_id, owner_scope_id, checkpoint.snapshot_generation)?
+        .ok_or_else(|| {
+            ProviderError::CorruptStore(format!(
+                "pinned snapshot generation {} missing for checkpoint {}",
+                checkpoint.snapshot_generation, checkpoint_id
+            ))
+        })?;
+    verify_covering_snapshot(document_id, owner_scope_id, &snapshot_record)?;
+    let validated = Snapshot::decode_canonical(&snapshot_record.snapshot_bytes).map_err(|err| {
+        ProviderError::CorruptStore(format!(
+            "checkpoint snapshot failed canonical decode: {err}"
+        ))
+    })?;
+    let actual_state_hash = validated.state_hash().map_err(|err| {
+        ProviderError::CorruptStore(format!(
+            "checkpoint snapshot failed canonical state hash verification: {err}"
+        ))
+    })?;
+    if actual_state_hash != checkpoint.state_hash {
+        return Err(RelayError::Provider(ProviderError::CorruptStore(
+            "checkpoint state_hash does not match pinned snapshot".into(),
+        )));
+    }
+    let runtime = DocumentRuntime::from_snapshot(validated, ActorId::from_bytes([1; 16]))
+        .map_err(RelayError::InvalidChange)?;
+    let view_bytes = runtime
+        .read(query_bytes)
+        .map_err(RelayError::CommandRejected)?;
+    Ok((actual_state_hash, view_bytes))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,8 +294,8 @@ pub struct RelayRoomConfig {
     // Relay policy for operation 131 (ADR-0022 rule B-3 and rule R-e): when set, a batch that
     // appends a definition whose key another entry of the effective registry already holds, so that
     // the room would gain a `DefinitionKeyConflict` diagnostic, is refused with the terminal
-    // `PolicyRefused` code `DefinitionKeyConflict`. Off by default: the conflict is a registry
-    // diagnostic and both definitions stay admitted.
+    // `PolicyRefused` code `DefinitionKeyConflict`. On by default (fail-closed); pass
+    // `--allow-conflicting-definitions` only when conflict diagnostics are explicitly desired.
     pub refuse_conflicting_definitions: bool,
     // Policy governing when explicit `seal_and_seed_successor` is permitted (`ADR-0026`).
     pub seal_policy: SealPolicy,
@@ -97,7 +307,7 @@ impl Default for RelayRoomConfig {
             recovery_page_limit: 1024,
             snapshot_every_changes: 1024,
             compact_after_snapshot: true,
-            refuse_conflicting_definitions: false,
+            refuse_conflicting_definitions: true,
             seal_policy: SealPolicy::TriggeredByLimit,
         }
     }
@@ -118,6 +328,165 @@ pub struct SubmitChangesResult {
     pub snapshot_write: Option<SnapshotWriteOutcome>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThinActorMode {
+    #[default]
+    SessionActor,
+    ServiceWriter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinSessionActorSpec {
+    pub subject: String,
+    pub device_id: Option<String>,
+    pub mode: ThinActorMode,
+    /// Verified Room Ticket `sub` claim to stamp into `ChangeMetadata.principal_id` on every thin
+    /// write, bulk command, reapply plan, undo, redo, and undo-to-mark executed by this session.
+    /// `None` for unauthenticated dev/test sessions.
+    pub principal_id: Option<String>,
+    /// Verified Room Ticket `origin` override stamped into `ChangeMetadata.origin` (`ADR-0031` EG2).
+    pub origin: Option<String>,
+    /// Verified Room Ticket `acting_for` claim stamped into `ChangeMetadata.extension["arcanine.acting_for"]`
+    /// (`ADR-0031` EG2).
+    pub acting_for: Option<String>,
+}
+
+impl Default for ThinSessionActorSpec {
+    fn default() -> Self {
+        Self {
+            subject: String::new(),
+            device_id: None,
+            mode: ThinActorMode::SessionActor,
+            principal_id: None,
+            origin: None,
+            acting_for: None,
+        }
+    }
+}
+
+/// Authenticated principal-attribution enforcement policy for incoming embedded change submissions
+/// (`SPEC-013`, `ADR-0029` §5.2, `ADR-0031` EG2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedPrincipalPolicy<'a> {
+    /// Verified Room Ticket `sub` claim that every submitted change's `principal_id` must match.
+    pub expected_subject: &'a str,
+    /// Dev-only opt-out (`--allow-unattributed-embedded`). When `false` (default, fail-closed),
+    /// changes missing `ChangeMetadata.principal_id` are refused with `Forbidden`
+    /// (`reason=principal_required;`). Spoofed mismatches (`principal_id != expected_subject`)
+    /// are ALWAYS refused regardless of this flag (`reason=principal_mismatch;`).
+    pub allow_unattributed: bool,
+    /// Optional exact `ChangeMetadata.origin` required by the Room Ticket's `origin` claim.
+    pub expected_origin: Option<&'a str>,
+    /// Optional allowlist of `ChangeMetadata.origin` values from the Room Ticket's `allowed_origins`
+    /// claim. Ignored when `expected_origin` is set.
+    pub allowed_origins: Option<&'a [String]>,
+    /// Optional exact `arcanine.acting_for` value required by the Room Ticket's `acting_for` claim.
+    /// When `None`, any submitted change carrying `arcanine.acting_for` is refused fail-closed.
+    pub expected_acting_for: Option<&'a str>,
+}
+
+/// Optional compare-and-swap preconditions evaluated atomically before sealing (`ADR-0031` EG-V2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SealPreconditions {
+    pub expected_state_hash: Option<KernelStateHash>,
+    pub expected_cursor: Option<u64>,
+}
+
+/// Options for [`RelayRoom::seal_from_checkpoint_outcome_with_options`] (`ADR-0031` EG-V1 & EG-V2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SealFromCheckpointOptions {
+    pub expected_state_hash: Option<KernelStateHash>,
+    pub expected_cursor: Option<u64>,
+    /// Optional scope in this document's predecessor lineage that owns the checkpoint.
+    /// When `None`, the current scope is checked first, then predecessors within the same document.
+    pub source_scope_id: Option<ScopeId>,
+}
+
+/// Derives the deterministic room-wide `ServiceWriter` `ActorId` for `(document_id, scope_id)`
+/// (`ADR-0029` Q(a) / Addition C): `SHA-256("arca9/service-writer-actor/v1" || 0x00 || doc_id || scope_id)[..16]`.
+pub fn derive_service_writer_actor_id(document_id: DocumentId, scope_id: ScopeId) -> ActorId {
+    let mut input = Vec::with_capacity(29 + 1 + 16 + 16);
+    input.extend_from_slice(b"arca9/service-writer-actor/v1");
+    input.push(0x00);
+    input.extend_from_slice(document_id.as_bytes());
+    input.extend_from_slice(scope_id.as_bytes());
+    let digest = collab_history::sha256_bytes(&input);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    if bytes == [0u8; 16] {
+        bytes[15] = 1;
+    }
+    ActorId::from_bytes(bytes)
+}
+
+/// Derives the deterministic device-scoped thin `ActorId` for `(document_id, scope_id, subject,
+/// device_id, slot)` (`ADR-0029` Addition C):
+/// `SHA-256("arca9/thin-device-actor/v1" || 0x00 || doc_id || scope_id || len(sub) || sub || len(dev) || dev || slot)[..16]`.
+pub fn derive_thin_device_actor_id(
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    subject: &str,
+    device_id: &str,
+    slot: u64,
+) -> ActorId {
+    let mut input =
+        Vec::with_capacity(26 + 1 + 16 + 16 + 4 + subject.len() + 4 + device_id.len() + 8);
+    input.extend_from_slice(b"arca9/thin-device-actor/v1");
+    input.push(0x00);
+    input.extend_from_slice(document_id.as_bytes());
+    input.extend_from_slice(scope_id.as_bytes());
+    input.extend_from_slice(&(subject.len() as u32).to_be_bytes());
+    input.extend_from_slice(subject.as_bytes());
+    input.extend_from_slice(&(device_id.len() as u32).to_be_bytes());
+    input.extend_from_slice(device_id.as_bytes());
+    input.extend_from_slice(&slot.to_be_bytes());
+    let digest = collab_history::sha256_bytes(&input);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    if bytes == [0u8; 16] {
+        bytes[15] = 1;
+    }
+    ActorId::from_bytes(bytes)
+}
+
+/// Derives the deterministic device-scoped embedded `ActorId` for `(document_id, scope_id,
+/// subject, device_id, slot)` (Item 9b):
+/// `SHA-256("arca9/embedded-device-actor/v1" || 0x00 || doc_id || scope_id || len(sub) || sub || len(dev) || dev || slot)[..16]`.
+/// Uses a distinct domain separator from `derive_thin_device_actor_id` so embedded slots never
+/// collide with thin `SessionActor` slots for the same `(subject, device_id)`.
+pub fn derive_embedded_device_actor_id(
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    subject: &str,
+    device_id: &str,
+    slot: u64,
+) -> ActorId {
+    let mut input =
+        Vec::with_capacity(30 + 1 + 16 + 16 + 4 + subject.len() + 4 + device_id.len() + 8);
+    input.extend_from_slice(b"arca9/embedded-device-actor/v1");
+    input.push(0x00);
+    input.extend_from_slice(document_id.as_bytes());
+    input.extend_from_slice(scope_id.as_bytes());
+    input.extend_from_slice(&(subject.len() as u32).to_be_bytes());
+    input.extend_from_slice(subject.as_bytes());
+    input.extend_from_slice(&(device_id.len() as u32).to_be_bytes());
+    input.extend_from_slice(device_id.as_bytes());
+    input.extend_from_slice(&slot.to_be_bytes());
+    let digest = collab_history::sha256_bytes(&input);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    if bytes == [0u8; 16] {
+        bytes[15] = 1;
+    }
+    ActorId::from_bytes(bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealOutcome {
+    pub lineage: collab_provider::ScopeLineage,
+    pub successor_id_map_cbor: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThinSessionOpen {
     pub actor_id: ActorId,
@@ -131,6 +500,34 @@ pub struct ThinCommandResult {
     pub state_hash: KernelStateHash,
     pub patches_cbor: Vec<u8>,
     pub created_cbor: Vec<u8>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub fanout_changes: Vec<Vec<u8>>,
+    pub receipt: Option<AppendReceipt>,
+    pub snapshot_write: Option<SnapshotWriteOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinBulkCommandResult {
+    pub change_ids: Vec<ChangeId>,
+    pub state_hash: KernelStateHash,
+    pub patches_cbor: Vec<u8>,
+    pub created_cbor: Vec<u8>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub fanout_changes: Vec<Vec<u8>>,
+    pub receipt: Option<AppendReceipt>,
+    pub snapshot_write: Option<SnapshotWriteOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinUndoMarkResult {
+    pub mark_id: u64,
+    pub undo_depth: u64,
+    pub redo_depth: u64,
+    pub change_ids: Vec<ChangeId>,
+    pub state_hash: KernelStateHash,
+    pub patches_cbor: Vec<u8>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub fanout_changes: Vec<Vec<u8>>,
@@ -177,6 +574,7 @@ pub struct PendingSnapshotWrite {
     pub ingest_cursor: u64,
     pub snapshot: Snapshot,
     pub covered_base: collab_runtime::RebuildBaseHandle,
+    pub lease: Option<collab_provider::RoomLease>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,11 +612,12 @@ impl PendingSnapshotWrite {
             snapshot_blob_hash,
             ingest_cursor: self.ingest_cursor,
         };
-        match provider.compare_and_swap_snapshot(
+        match provider.compare_and_swap_snapshot_fenced(
             self.document_id,
             self.scope_id,
             self.expected_generation,
             record,
+            self.lease.as_ref(),
         ) {
             Ok(true) => SnapshotPersistResult::Persisted {
                 generation: next_generation,
@@ -241,6 +640,9 @@ pub struct DeferredSubmitResult {
     /// computes `state_hash` outside the room lock; `None` when no thin sessions exist.
     pub thin_state_snapshot: Option<Snapshot>,
     pub pending_snapshot: Option<PendingSnapshotWrite>,
+    /// `true` when `client_operation_id` matched an already-committed operation and the original
+    /// `Ack` was returned without re-evaluating preconditions or re-applying ops (`ADR-0031` EG1).
+    pub deduplicated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +691,92 @@ impl DeferredThinCommandResult {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeferredThinBulkCommandResult {
+    pub change_ids: Vec<ChangeId>,
+    pub state_snapshot: Snapshot,
+    pub patches: Vec<collab_types::Patch>,
+    pub created: Vec<collab_types::CreatedIdentity>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub fanout_changes: Vec<Vec<u8>>,
+    pub receipt: Option<AppendReceipt>,
+    pub pending_snapshot: Option<PendingSnapshotWrite>,
+}
+
+impl DeferredThinBulkCommandResult {
+    pub fn into_bulk_command_result(
+        self,
+    ) -> RelayResult<(ThinBulkCommandResult, Option<PendingSnapshotWrite>)> {
+        let state_hash = self
+            .state_snapshot
+            .state_hash()
+            .map_err(RelayError::CommandRejected)?;
+        let patches_cbor = collab_types::Patch::encode_list_v1(&self.patches)
+            .map_err(RelayError::CommandRejected)?;
+        let created_cbor = collab_history::encode_created_identities(&self.created)
+            .map_err(RelayError::CommandRejected)?;
+        Ok((
+            ThinBulkCommandResult {
+                change_ids: self.change_ids,
+                state_hash,
+                patches_cbor,
+                created_cbor,
+                can_undo: self.can_undo,
+                can_redo: self.can_redo,
+                fanout_changes: self.fanout_changes,
+                receipt: self.receipt,
+                snapshot_write: None,
+            },
+            self.pending_snapshot,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeferredThinUndoMarkResult {
+    pub mark_id: u64,
+    pub undo_depth: u64,
+    pub redo_depth: u64,
+    pub change_ids: Vec<ChangeId>,
+    pub state_snapshot: Snapshot,
+    pub patches: Vec<collab_types::Patch>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub fanout_changes: Vec<Vec<u8>>,
+    pub receipt: Option<AppendReceipt>,
+    pub pending_snapshot: Option<PendingSnapshotWrite>,
+}
+
+impl DeferredThinUndoMarkResult {
+    pub fn into_undo_mark_result(
+        self,
+    ) -> RelayResult<(ThinUndoMarkResult, Option<PendingSnapshotWrite>)> {
+        let state_hash = self
+            .state_snapshot
+            .state_hash()
+            .map_err(RelayError::CommandRejected)?;
+        let patches_cbor = collab_types::Patch::encode_list_v1(&self.patches)
+            .map_err(RelayError::CommandRejected)?;
+        Ok((
+            ThinUndoMarkResult {
+                mark_id: self.mark_id,
+                undo_depth: self.undo_depth,
+                redo_depth: self.redo_depth,
+                change_ids: self.change_ids,
+                state_hash,
+                patches_cbor,
+                can_undo: self.can_undo,
+                can_redo: self.can_redo,
+                fanout_changes: self.fanout_changes,
+                receipt: self.receipt,
+                snapshot_write: None,
+            },
+            self.pending_snapshot,
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SealedReapplyContext {
     sealed_snapshot: Snapshot,
     sealed_runtime: DocumentRuntime,
@@ -301,6 +789,15 @@ impl SealedReapplyContext {
     }
 
     pub fn plan_changes(&self, changes: &[Vec<u8>]) -> RelayResult<Vec<u8>> {
+        if matches!(
+            self.seal.seal_reason,
+            collab_provider::SealReason::CheckpointRestore { .. }
+        ) {
+            return Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                detail: "reason=checkpoint_restore_blocks_reapply".to_owned(),
+            });
+        }
         let plan = collab_runtime::plan_refused_changes_reapplication(
             &self.sealed_snapshot,
             self.seal.successor_document_id,
@@ -312,6 +809,15 @@ impl SealedReapplyContext {
     }
 
     pub fn plan_commands(&self, commands: &[Vec<u8>]) -> RelayResult<Vec<u8>> {
+        if matches!(
+            self.seal.seal_reason,
+            collab_provider::SealReason::CheckpointRestore { .. }
+        ) {
+            return Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                detail: "reason=checkpoint_restore_blocks_reapply".to_owned(),
+            });
+        }
         let plan = collab_runtime::plan_refused_commands_reapplication(
             &self.sealed_runtime,
             self.seal.successor_document_id,
@@ -338,6 +844,62 @@ pub struct CatchUpRoomAnchor<P> {
 }
 
 #[derive(Debug, Clone)]
+struct ThinSessionState {
+    writer_actor_id: ActorId,
+    mode: ThinActorMode,
+    device_slot: Option<(String, String, u64)>,
+    principal_id: Option<String>,
+    origin: Option<String>,
+    acting_for: Option<String>,
+    undo_stack: Option<UndoStack>,
+}
+
+impl ThinSessionState {
+    fn session_actor(
+        actor_id: ActorId,
+        device_slot: Option<(String, String, u64)>,
+        principal_id: Option<String>,
+        origin: Option<String>,
+        acting_for: Option<String>,
+    ) -> Self {
+        Self {
+            writer_actor_id: actor_id,
+            mode: ThinActorMode::SessionActor,
+            device_slot,
+            principal_id,
+            origin,
+            acting_for,
+            undo_stack: Some(UndoStack::default()),
+        }
+    }
+
+    fn service_writer(
+        writer_actor_id: ActorId,
+        principal_id: Option<String>,
+        origin: Option<String>,
+        acting_for: Option<String>,
+    ) -> Self {
+        Self {
+            writer_actor_id,
+            mode: ThinActorMode::ServiceWriter,
+            device_slot: None,
+            principal_id,
+            origin,
+            acting_for,
+            undo_stack: None,
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        self.undo_stack.as_ref().is_some_and(UndoStack::can_undo)
+    }
+
+    fn can_redo(&self) -> bool {
+        self.undo_stack.as_ref().is_some_and(UndoStack::can_redo)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RelayRoom<P> {
     document_id: DocumentId,
     scope_id: ScopeId,
@@ -351,11 +913,13 @@ pub struct RelayRoom<P> {
     snapshot_generation: u64,
     accepted_since_snapshot: usize,
     snapshot_in_flight: bool,
-    thin_sessions: BTreeMap<ActorId, UndoStack>,
+    thin_sessions: BTreeMap<ActorId, ThinSessionState>,
+    thin_device_slots: BTreeMap<(String, String), BTreeSet<u64>>,
     thin_actor_seed: (u64, u64),
     next_thin_actor_counter: u64,
     lineage: collab_provider::ScopeLineage,
     had_budget_refusal: bool,
+    active_lease: Option<collab_provider::RoomLease>,
 }
 
 impl<P> RelayRoom<P>
@@ -377,6 +941,27 @@ where
             relay_actor_id,
             config,
             None,
+            None,
+        )
+    }
+
+    /// Recovers the room over the official component registry with an active fenced room lease.
+    pub fn recover_with_lease(
+        provider: P,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        relay_actor_id: ActorId,
+        config: RelayRoomConfig,
+        lease: Option<collab_provider::RoomLease>,
+    ) -> RelayResult<Self> {
+        Self::recover_pinned(
+            provider,
+            document_id,
+            scope_id,
+            relay_actor_id,
+            config,
+            None,
+            lease,
         )
     }
 
@@ -397,6 +982,28 @@ where
             relay_actor_id,
             config,
             Some(registry),
+            None,
+        )
+    }
+
+    /// Recovers the room pinned to an explicit component registry with an active fenced room lease.
+    pub fn recover_with_component_registry_and_lease(
+        provider: P,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        relay_actor_id: ActorId,
+        config: RelayRoomConfig,
+        registry: collab_snapshot::kernel::ComponentRegistry,
+        lease: Option<collab_provider::RoomLease>,
+    ) -> RelayResult<Self> {
+        Self::recover_pinned(
+            provider,
+            document_id,
+            scope_id,
+            relay_actor_id,
+            config,
+            Some(registry),
+            lease,
         )
     }
 
@@ -407,11 +1014,18 @@ where
         relay_actor_id: ActorId,
         config: RelayRoomConfig,
         component_registry: Option<collab_snapshot::kernel::ComponentRegistry>,
+        active_lease: Option<collab_provider::RoomLease>,
     ) -> RelayResult<Self> {
         if config.recovery_page_limit == 0 {
             return Err(RelayError::InvalidConfig(
                 "recovery_page_limit must be greater than zero",
             ));
+        }
+        if provider.is_scope_purged(document_id, scope_id)? {
+            return Err(RelayError::Provider(ProviderError::ScopePurged {
+                document_id,
+                scope_id,
+            }));
         }
         let build_fresh_runtime = || -> RelayResult<DocumentRuntime> {
             match &component_registry {
@@ -612,11 +1226,36 @@ where
             accepted_since_snapshot: 0,
             snapshot_in_flight: false,
             thin_sessions: BTreeMap::new(),
+            thin_device_slots: BTreeMap::new(),
             thin_actor_seed,
             next_thin_actor_counter: 0,
             lineage,
             had_budget_refusal: false,
+            active_lease,
         })
+    }
+
+    pub fn room_lease(&self) -> Option<collab_provider::RoomLease> {
+        self.active_lease
+    }
+
+    pub fn set_room_lease(&mut self, lease: Option<collab_provider::RoomLease>) {
+        self.active_lease = lease;
+    }
+
+    /// Runs snapshot-verified change pruning for this room's `(document_id, scope_id)`.
+    pub fn prune_changes(
+        &self,
+        policy: collab_provider::PruneChangesPolicy,
+        chunk_size: usize,
+    ) -> RelayResult<collab_provider::PruneChangesReport> {
+        prune_scope_changes(
+            &self.provider,
+            self.document_id,
+            self.scope_id,
+            policy,
+            chunk_size,
+        )
     }
 
     pub fn document_id(&self) -> DocumentId {
@@ -655,6 +1294,52 @@ where
         self.runtime.state_hash().map_err(RelayError::InvalidChange)
     }
 
+    /// Returns the sanitized `key=value;` refusal diagnostic from the most recent failed local
+    /// command, precondition check, or undo-to-mark call (`ADR-0029` Item 10).
+    pub fn last_error_message(&self) -> Option<&str> {
+        self.runtime.last_error_message()
+    }
+
+    /// Returns the structured refusal detail recorded by the most recent failed runtime call.
+    pub fn last_error_detail(&self) -> Option<&collab_types::StructuredRefusalDetail> {
+        self.runtime.last_error_detail()
+    }
+
+    /// Returns the canonical `budget-report-view` CBOR bytes alongside the current
+    /// `KernelStateHash` (`ADR-0029` Item 8 / `ReadRequest` kind `2`).
+    pub fn read_budget_report_cbor(&self) -> RelayResult<(KernelStateHash, Vec<u8>)> {
+        let state_hash = self.state_hash()?;
+        let report_cbor = self.runtime.budget_report_cbor();
+        Ok((state_hash, report_cbor))
+    }
+
+    /// Reads the durable seal record and canonical `successor-id-map` CBOR bytes for a sealed
+    /// scope (`ADR-0029` Addition A), returning `Ok(None)` when the scope is not sealed or has no
+    /// stored successor identity map.
+    pub fn read_successor_id_map(
+        &self,
+    ) -> RelayResult<Option<(collab_provider::ScopeSealRecord, Vec<u8>)>> {
+        let seal = match self.lineage.seal.clone() {
+            Some(seal) => Some(seal),
+            None => self
+                .provider
+                .read_seal_record(self.document_id, self.scope_id)?,
+        };
+        let Some(seal) = seal else {
+            return Ok(None);
+        };
+        if let Some(bytes) = seal.successor_id_map.clone() {
+            return Ok(Some((seal, bytes)));
+        }
+        let Some(bytes) = self
+            .provider
+            .read_successor_id_map(self.document_id, self.scope_id)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((seal, bytes)))
+    }
+
     pub fn capture_catch_up_anchor(
         &self,
         _client_actor_max: &[(ActorId, u64)],
@@ -680,7 +1365,15 @@ where
     }
 
     pub fn submit_changes(&mut self, changes: &[Vec<u8>]) -> RelayResult<SubmitChangesResult> {
-        let deferred = self.submit_changes_inner(changes, true)?;
+        self.submit_changes_with_privileges(changes, AuthoringPrivileges::structural())
+    }
+
+    pub fn submit_changes_with_privileges(
+        &mut self,
+        changes: &[Vec<u8>],
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<SubmitChangesResult> {
+        let deferred = self.submit_changes_inner(changes, true, privileges, None, None)?;
         let state_hash = match &deferred.thin_state_snapshot {
             Some(snapshot) => snapshot.state_hash().map_err(RelayError::InvalidChange)?,
             None => self.state_hash()?,
@@ -705,23 +1398,468 @@ where
         &mut self,
         changes: &[Vec<u8>],
     ) -> RelayResult<DeferredSubmitResult> {
-        self.submit_changes_inner(changes, false)
+        self.submit_changes_deferred_with_privileges(changes, AuthoringPrivileges::structural())
+    }
+
+    pub fn submit_changes_deferred_with_privileges(
+        &mut self,
+        changes: &[Vec<u8>],
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_changes_inner(changes, false, privileges, None, None)
+    }
+
+    pub fn submit_changes_deferred_with_privileges_and_principal(
+        &mut self,
+        changes: &[Vec<u8>],
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_changes_inner(changes, false, privileges, principal_policy, None)
+    }
+
+    pub fn submit_changes_deferred_with_options(
+        &mut self,
+        changes: &[Vec<u8>],
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+        client_operation_id: Option<&str>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_changes_inner(
+            changes,
+            false,
+            privileges,
+            principal_policy,
+            client_operation_id,
+        )
+    }
+
+    pub fn submit_conditional_changes(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+    ) -> RelayResult<SubmitChangesResult> {
+        self.submit_conditional_changes_with_privileges(
+            changes,
+            preconditions,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn submit_conditional_changes_with_privileges(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<SubmitChangesResult> {
+        let deferred = self.submit_conditional_changes_inner(
+            changes,
+            preconditions,
+            true,
+            privileges,
+            None,
+            None,
+        )?;
+        self.resolve_submit_sync(deferred)
+    }
+
+    pub fn submit_conditional_changes_deferred(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_conditional_changes_deferred_with_privileges(
+            changes,
+            preconditions,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn submit_conditional_changes_deferred_with_privileges(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_conditional_changes_inner(changes, preconditions, false, privileges, None, None)
+    }
+
+    pub fn submit_conditional_changes_deferred_with_privileges_and_principal(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_conditional_changes_inner(
+            changes,
+            preconditions,
+            false,
+            privileges,
+            principal_policy,
+            None,
+        )
+    }
+
+    pub fn submit_conditional_changes_deferred_with_options(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+        client_operation_id: Option<&str>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_conditional_changes_inner(
+            changes,
+            preconditions,
+            false,
+            privileges,
+            principal_policy,
+            client_operation_id,
+        )
+    }
+
+    fn deduplicated_submit_result(
+        &self,
+        received_ids: Vec<ChangeId>,
+        existing_op: collab_provider::ClientOperationRecord,
+    ) -> DeferredSubmitResult {
+        let existing_ids = existing_op.accepted_change_ids;
+        let next_cursor = existing_op.resulting_ingest_cursor;
+        DeferredSubmitResult {
+            received_ids,
+            durable_ids: Vec::new(),
+            existing_ids: existing_ids.clone(),
+            fanout_changes: Vec::new(),
+            patches: Vec::new(),
+            receipt: AppendReceipt {
+                inserted_ids: Vec::new(),
+                existing_ids,
+                next_cursor,
+                inserted_cursors: Vec::new(),
+            },
+            thin_state_snapshot: None,
+            pending_snapshot: None,
+            deduplicated: true,
+        }
+    }
+
+    fn submit_conditional_changes_inner(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+        force_patches: bool,
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+        client_operation_id: Option<&str>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.runtime.clear_last_error();
+        if let Some(op_id) = client_operation_id {
+            collab_provider::validate_client_operation_id(op_id)?;
+        }
+        let submitted = decode_submitted_changes(self.document_id, self.scope_id, changes)?;
+        validate_embedded_principals(&submitted, principal_policy)?;
+        if let Some(op_id) = client_operation_id {
+            if let Some(existing_op) =
+                self.provider
+                    .lookup_client_operation(self.document_id, self.scope_id, op_id)?
+            {
+                let received_ids = submitted.keys().copied().collect();
+                return Ok(self.deduplicated_submit_result(received_ids, existing_op));
+            }
+        }
+        if let Some(seal) = &self.lineage.seal {
+            return Err(RelayError::DocumentSealed {
+                seal: Box::new(seal.clone()),
+            });
+        }
+        if preconditions.is_empty() {
+            return Err(RelayError::CommandRejected(CollabError::Structural(
+                "conditional change batch requires at least one precondition".into(),
+            )));
+        }
+        if preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS {
+            return Err(RelayError::CommandRejected(CollabError::LimitExceeded {
+                limit: collab_types::LimitKind::CborArrayEntries,
+                actual: preconditions.len() as u64,
+                maximum: collab_history::MAX_HOST_PRECONDITIONS as u64,
+            }));
+        }
+        self.runtime
+            .evaluate_preconditions(preconditions)
+            .map_err(RelayError::CommandRejected)?;
+        self.submit_changes_decoded(submitted, force_patches, privileges, client_operation_id)
+    }
+
+    pub fn submit_change_group(&mut self, changes: &[Vec<u8>]) -> RelayResult<SubmitChangesResult> {
+        self.submit_change_group_with_privileges(changes, AuthoringPrivileges::structural())
+    }
+
+    pub fn submit_change_group_with_privileges(
+        &mut self,
+        changes: &[Vec<u8>],
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<SubmitChangesResult> {
+        let deferred =
+            self.submit_change_group_inner(changes, None, true, privileges, None, None)?;
+        self.resolve_submit_sync(deferred)
+    }
+
+    pub fn submit_conditional_change_group(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: &[collab_types::TransactionPrecondition],
+    ) -> RelayResult<SubmitChangesResult> {
+        let deferred = self.submit_change_group_inner(
+            changes,
+            Some(preconditions),
+            true,
+            AuthoringPrivileges::structural(),
+            None,
+            None,
+        )?;
+        self.resolve_submit_sync(deferred)
+    }
+
+    pub fn submit_change_group_deferred(
+        &mut self,
+        changes: &[Vec<u8>],
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_change_group_deferred_with_privileges(
+            changes,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn submit_change_group_deferred_with_privileges(
+        &mut self,
+        changes: &[Vec<u8>],
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_change_group_inner(changes, None, false, privileges, None, None)
+    }
+
+    pub fn submit_change_group_deferred_with_privileges_and_principal(
+        &mut self,
+        changes: &[Vec<u8>],
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_change_group_inner(changes, None, false, privileges, principal_policy, None)
+    }
+
+    pub fn submit_conditional_change_group_deferred_with_privileges_and_principal(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: Option<&[collab_types::TransactionPrecondition]>,
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_change_group_inner(
+            changes,
+            preconditions,
+            false,
+            privileges,
+            principal_policy,
+            None,
+        )
+    }
+
+    pub fn submit_conditional_change_group_deferred_with_options(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: Option<&[collab_types::TransactionPrecondition]>,
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+        client_operation_id: Option<&str>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.submit_change_group_inner(
+            changes,
+            preconditions,
+            false,
+            privileges,
+            principal_policy,
+            client_operation_id,
+        )
+    }
+
+    fn submit_change_group_inner(
+        &mut self,
+        changes: &[Vec<u8>],
+        preconditions: Option<&[collab_types::TransactionPrecondition]>,
+        force_patches: bool,
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+        client_operation_id: Option<&str>,
+    ) -> RelayResult<DeferredSubmitResult> {
+        self.runtime.clear_last_error();
+        if let Some(op_id) = client_operation_id {
+            collab_provider::validate_client_operation_id(op_id)?;
+        }
+        if changes.is_empty() {
+            return Err(RelayError::InvalidChange(CollabError::EmptyOperations));
+        }
+        let total_bytes: usize = changes.iter().map(Vec::len).sum();
+        if total_bytes > collab_history::MAX_BULK_HOST_COMMAND_BYTES {
+            return Err(RelayError::InvalidChange(CollabError::LimitExceeded {
+                limit: collab_types::LimitKind::CborInputBytes,
+                actual: total_bytes as u64,
+                maximum: collab_history::MAX_BULK_HOST_COMMAND_BYTES as u64,
+            }));
+        }
+        let submitted = decode_submitted_changes(self.document_id, self.scope_id, changes)?;
+        validate_embedded_principals(&submitted, principal_policy)?;
+        if let Some(op_id) = client_operation_id {
+            if let Some(existing_op) =
+                self.provider
+                    .lookup_client_operation(self.document_id, self.scope_id, op_id)?
+            {
+                let received_ids = submitted.keys().copied().collect();
+                return Ok(self.deduplicated_submit_result(received_ids, existing_op));
+            }
+        }
+        if let Some(seal) = &self.lineage.seal {
+            return Err(RelayError::DocumentSealed {
+                seal: Box::new(seal.clone()),
+            });
+        }
+        if let Some(preconditions) = preconditions {
+            if preconditions.is_empty() {
+                return Err(RelayError::CommandRejected(CollabError::Structural(
+                    "conditional change group requires at least one precondition".into(),
+                )));
+            }
+            if preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS {
+                return Err(RelayError::CommandRejected(CollabError::LimitExceeded {
+                    limit: collab_types::LimitKind::CborArrayEntries,
+                    actual: preconditions.len() as u64,
+                    maximum: collab_history::MAX_HOST_PRECONDITIONS as u64,
+                }));
+            }
+        }
+        let total_ops: usize = submitted
+            .values()
+            .map(|record| record.body().operations().len())
+            .sum();
+        if total_ops > collab_history::MAX_BULK_HOST_COMMAND_OPS {
+            return Err(RelayError::InvalidChange(CollabError::LimitExceeded {
+                limit: collab_types::LimitKind::CborArrayEntries,
+                actual: total_ops as u64,
+                maximum: collab_history::MAX_BULK_HOST_COMMAND_OPS as u64,
+            }));
+        }
+        if let Some(preconditions) = preconditions {
+            self.runtime
+                .evaluate_preconditions(preconditions)
+                .map_err(RelayError::CommandRejected)?;
+        }
+        self.submit_changes_decoded(submitted, force_patches, privileges, client_operation_id)
+    }
+
+    fn resolve_submit_sync(
+        &mut self,
+        deferred: DeferredSubmitResult,
+    ) -> RelayResult<SubmitChangesResult> {
+        let state_hash = match &deferred.thin_state_snapshot {
+            Some(snapshot) => snapshot.state_hash().map_err(RelayError::InvalidChange)?,
+            None => self.state_hash()?,
+        };
+        let snapshot_write = deferred.pending_snapshot.map(|pending| {
+            let persist_result = pending.persist(&self.provider);
+            self.complete_snapshot_write(pending, persist_result)
+        });
+        Ok(SubmitChangesResult {
+            received_ids: deferred.received_ids,
+            durable_ids: deferred.durable_ids,
+            existing_ids: deferred.existing_ids,
+            fanout_changes: deferred.fanout_changes,
+            patches: deferred.patches,
+            receipt: deferred.receipt,
+            state_hash,
+            snapshot_write,
+        })
     }
 
     fn submit_changes_inner(
         &mut self,
         changes: &[Vec<u8>],
         force_patches: bool,
+        privileges: AuthoringPrivileges,
+        principal_policy: Option<EmbeddedPrincipalPolicy<'_>>,
+        client_operation_id: Option<&str>,
     ) -> RelayResult<DeferredSubmitResult> {
+        self.runtime.clear_last_error();
+        if let Some(op_id) = client_operation_id {
+            collab_provider::validate_client_operation_id(op_id)?;
+        }
+        // The edge decode: every downstream step (runtime apply, provider
+        // append, fan-out) consumes the validated records without re-decoding.
+        let submitted = decode_submitted_changes(self.document_id, self.scope_id, changes)?;
+        validate_embedded_principals(&submitted, principal_policy)?;
+        if let Some(op_id) = client_operation_id {
+            if let Some(existing_op) =
+                self.provider
+                    .lookup_client_operation(self.document_id, self.scope_id, op_id)?
+            {
+                let received_ids = submitted.keys().copied().collect();
+                return Ok(self.deduplicated_submit_result(received_ids, existing_op));
+            }
+        }
         if let Some(seal) = &self.lineage.seal {
             return Err(RelayError::DocumentSealed {
                 seal: Box::new(seal.clone()),
             });
         }
-        // The edge decode: every downstream step (runtime apply, provider
-        // append, fan-out) consumes the validated records without re-decoding.
-        let submitted = decode_submitted_changes(self.document_id, self.scope_id, changes)?;
+        self.submit_changes_decoded(submitted, force_patches, privileges, client_operation_id)
+    }
+
+    fn submit_changes_decoded(
+        &mut self,
+        submitted: BTreeMap<ChangeId, Arc<ChangeRecord>>,
+        force_patches: bool,
+        privileges: AuthoringPrivileges,
+        client_operation_id: Option<&str>,
+    ) -> RelayResult<DeferredSubmitResult> {
         let received_ids = submitted.keys().copied().collect::<Vec<_>>();
+        // Item 14e Hazard 1: pre-classify changes whose exact `(actor_id, actor_sequence) ->
+        // ChangeId` mapping is already accepted in the room's graph (including compacted snapshot
+        // coverage) so duplicate resubmissions after `arca_changes` pruning are never re-sent to
+        // `append_validated_batch` or re-fanned-out. A conflicting `ChangeId` at the same actor
+        // clock is NOT matched here and proceeds to `batch.apply` -> `ActorFork` rejection.
+        let already_known_ids: BTreeSet<ChangeId> = submitted
+            .iter()
+            .filter_map(|(&change_id, record)| {
+                let body = record.body();
+                (self
+                    .runtime
+                    .graph()
+                    .change_id_for_actor_clock(body.actor_id(), body.actor_sequence())
+                    == Some(change_id))
+                .then_some(change_id)
+            })
+            .collect();
+        // ADR-0027 / SPEC-013 durability-point policy and structural permission gate.
+        // Evaluated before mutating or persisting anything.
+        let policy_records: Vec<ChangeRecord> = submitted
+            .values()
+            .map(|record| (**record).clone())
+            .collect();
+        let mut deferred_policy_eval_error: Option<CollabError> = None;
+        match self
+            .runtime
+            .validate_batch_against_scope_policy(&policy_records, privileges)
+        {
+            Ok(ScopePolicyBatchReport::Allowed) => {}
+            Ok(ScopePolicyBatchReport::Refused(refusal)) => {
+                return Err(map_scope_policy_refusal(refusal));
+            }
+            Err(error) => {
+                // Defer to `begin_silent_record_batch` so semantic rejections preserve the exact
+                // `change_id` and budget refusals still set `had_budget_refusal`, while failing
+                // closed before persistence if the batch somehow succeeded without error.
+                deferred_policy_eval_error = Some(error);
+            }
+        }
         // The definition conflicts that the room already has, for the policy of rule R-e below.
         let conflicts_before: BTreeSet<[u8; 32]> = if self.config.refuse_conflicting_definitions {
             self.runtime
@@ -797,15 +1935,52 @@ where
                 }
             }
 
+            if let Some(error) = deferred_policy_eval_error {
+                return Err(RelayError::InvalidChange(error));
+            }
+
             // SPEC-007 persist-before-fanout: the provider append must succeed
             // while the batch is still uncommitted, so an append failure rolls
-            // the room back and surfaces the provider error.
-            let accepted_records = submitted.into_values().collect::<Vec<_>>();
-            let receipt = self.provider.append_validated_batch(
+            // the room back and surfaces the provider error. Already-known
+            // changes (including changes compacted into a snapshot whose rows
+            // may have been pruned) are withheld from provider insertion while
+            // still running the fenced provider check (purged / lease / seal).
+            // Persist and fan out accepted records in deterministic `(actor_id, actor_sequence,
+            // change_id)` order rather than random SHA-256 `ChangeId` order so per-actor causal
+            // chains and multi-chunk `arcanine.atomic-group.v1` commits remain contiguous across
+            // provider cursors, change feeds, and embedded peer fanout.
+            let mut accepted_records = submitted.into_values().collect::<Vec<_>>();
+            accepted_records.sort_by_key(|record| {
+                (
+                    record.body().actor_id(),
+                    record.body().actor_sequence(),
+                    record.id(),
+                )
+            });
+            let records_to_persist = accepted_records
+                .iter()
+                .filter(|record| !already_known_ids.contains(&record.id()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let append_outcome = self.provider.append_validated_batch_fenced_with_op_id(
                 self.document_id,
                 self.scope_id,
-                &accepted_records,
+                &records_to_persist,
+                self.active_lease.as_ref(),
+                client_operation_id,
             )?;
+            if let Some(existing_op) = append_outcome.deduplicated {
+                drop(batch);
+                return Ok(self.deduplicated_submit_result(received_ids, existing_op));
+            }
+            let mut receipt = append_outcome.receipt;
+            if !already_known_ids.is_empty() {
+                let mut merged_existing = already_known_ids;
+                merged_existing.extend(receipt.existing_ids.iter().copied());
+                receipt.existing_ids = merged_existing.into_iter().collect();
+            }
+            let next_cursor = self.recovered_cursor.unwrap_or(0).max(receipt.next_cursor);
+            receipt.next_cursor = next_cursor;
             let has_thin = !self.thin_sessions.is_empty();
             let patches = if has_thin || force_patches {
                 batch
@@ -826,7 +2001,7 @@ where
                 .filter(|record| inserted.contains(&record.id()))
                 .map(|record| record.canonical_bytes().to_vec())
                 .collect::<Vec<_>>();
-            self.recovered_cursor = Some(receipt.next_cursor);
+            self.recovered_cursor = Some(next_cursor);
             self.accepted_since_snapshot = self
                 .accepted_since_snapshot
                 .saturating_add(receipt.inserted_ids.len());
@@ -840,6 +2015,7 @@ where
                 receipt,
                 thin_state_snapshot,
                 pending_snapshot,
+                deduplicated: false,
             })
         })();
         if hit_limit_exceeded {
@@ -854,6 +2030,14 @@ where
         result: SnapshotPersistResult,
     ) -> SnapshotWriteOutcome {
         self.snapshot_in_flight = false;
+        self.apply_snapshot_write_result(pending, result)
+    }
+
+    fn apply_snapshot_write_result(
+        &mut self,
+        pending: PendingSnapshotWrite,
+        result: SnapshotPersistResult,
+    ) -> SnapshotWriteOutcome {
         match result {
             SnapshotPersistResult::Persisted { generation } => {
                 if generation > self.snapshot_generation {
@@ -890,6 +2074,7 @@ where
         &mut self,
         mut is_excluded: impl FnMut(ActorId) -> bool,
     ) -> ActorId {
+        let service_writer = derive_service_writer_actor_id(self.document_id, self.scope_id);
         loop {
             let step = self.next_thin_actor_counter;
             self.next_thin_actor_counter = self.next_thin_actor_counter.wrapping_add(1);
@@ -905,6 +2090,7 @@ where
             let candidate = ActorId::from_bytes(bytes);
             if candidate != ActorId::from_bytes([0; 16])
                 && candidate != self.relay_actor_id
+                && candidate != service_writer
                 && !self
                     .runtime
                     .graph()
@@ -912,6 +2098,10 @@ where
                     .actor_max
                     .contains_key(&candidate)
                 && !self.thin_sessions.contains_key(&candidate)
+                && !self
+                    .thin_sessions
+                    .values()
+                    .any(|session| session.writer_actor_id == candidate)
                 && !is_excluded(candidate)
             {
                 return candidate;
@@ -927,16 +2117,118 @@ where
         &mut self,
         is_excluded: impl FnMut(ActorId) -> bool,
     ) -> RelayResult<ThinSessionOpen> {
-        let actor_id = self.allocate_thin_actor_excluding(is_excluded);
+        self.open_thin_session_with_spec_excluding(ThinSessionActorSpec::default(), is_excluded)
+    }
+
+    pub fn open_thin_session_with_spec(
+        &mut self,
+        spec: ThinSessionActorSpec,
+    ) -> RelayResult<ThinSessionOpen> {
+        self.open_thin_session_with_spec_excluding(spec, |_| false)
+    }
+
+    pub fn open_thin_session_with_spec_excluding(
+        &mut self,
+        spec: ThinSessionActorSpec,
+        mut is_excluded: impl FnMut(ActorId) -> bool,
+    ) -> RelayResult<ThinSessionOpen> {
+        if let Some(ref dev) = spec.device_id {
+            if dev.is_empty() || dev.len() > 128 {
+                return Err(RelayError::CommandRejected(CollabError::Structural(
+                    "device_id must be 1..=128 UTF-8 bytes".into(),
+                )));
+            }
+        }
         let state_hash = self.state_hash()?;
         let registry_keys_cbor = self
             .runtime
             .component_registry()
             .keys_cbor()
             .map_err(RelayError::InvalidChange)?;
-        self.thin_sessions.insert(actor_id, UndoStack::default());
+        let principal_id = spec.principal_id.filter(|s| !s.is_empty());
+        let origin = spec.origin.filter(|s| !s.is_empty());
+        let acting_for = spec.acting_for.filter(|s| !s.is_empty());
+        let (session_id, state) = match spec.mode {
+            ThinActorMode::ServiceWriter => {
+                let writer_actor_id =
+                    derive_service_writer_actor_id(self.document_id, self.scope_id);
+                let session_id = self.allocate_thin_actor_excluding(|candidate| {
+                    candidate == writer_actor_id || is_excluded(candidate)
+                });
+                (
+                    session_id,
+                    ThinSessionState::service_writer(
+                        writer_actor_id,
+                        principal_id,
+                        origin,
+                        acting_for,
+                    ),
+                )
+            }
+            ThinActorMode::SessionActor => match spec.device_id {
+                None => {
+                    let actor_id = self.allocate_thin_actor_excluding(is_excluded);
+                    (
+                        actor_id,
+                        ThinSessionState::session_actor(
+                            actor_id,
+                            None,
+                            principal_id,
+                            origin,
+                            acting_for,
+                        ),
+                    )
+                }
+                Some(device_id) => {
+                    let service_writer =
+                        derive_service_writer_actor_id(self.document_id, self.scope_id);
+                    let key = (spec.subject.clone(), device_id.clone());
+                    let active_slots = self.thin_device_slots.get(&key);
+                    let mut slot = 0u64;
+                    let actor_id = loop {
+                        let slot_in_use = active_slots.is_some_and(|set| set.contains(&slot));
+                        if !slot_in_use {
+                            let candidate = derive_thin_device_actor_id(
+                                self.document_id,
+                                self.scope_id,
+                                &spec.subject,
+                                &device_id,
+                                slot,
+                            );
+                            let collides = candidate == ActorId::from_bytes([0; 16])
+                                || candidate == self.relay_actor_id
+                                || candidate == service_writer
+                                || self.thin_sessions.contains_key(&candidate)
+                                || self
+                                    .thin_sessions
+                                    .values()
+                                    .any(|session| session.writer_actor_id == candidate)
+                                || is_excluded(candidate);
+                            if !collides {
+                                break candidate;
+                            }
+                        }
+                        slot = slot.checked_add(1).ok_or(RelayError::CommandRejected(
+                            CollabError::ActorSequenceExhausted,
+                        ))?;
+                    };
+                    self.thin_device_slots.entry(key).or_default().insert(slot);
+                    (
+                        actor_id,
+                        ThinSessionState::session_actor(
+                            actor_id,
+                            Some((spec.subject, device_id, slot)),
+                            principal_id,
+                            origin,
+                            acting_for,
+                        ),
+                    )
+                }
+            },
+        };
+        self.thin_sessions.insert(session_id, state);
         Ok(ThinSessionOpen {
-            actor_id,
+            actor_id: session_id,
             state_hash,
             registry_keys_cbor,
         })
@@ -953,7 +2245,10 @@ where
             .component_registry()
             .keys_cbor()
             .map_err(RelayError::InvalidChange)?;
-        self.thin_sessions.insert(actor_id, UndoStack::default());
+        self.thin_sessions.insert(
+            actor_id,
+            ThinSessionState::session_actor(actor_id, None, None, None, None),
+        );
         Ok(ThinSessionOpen {
             actor_id,
             state_hash,
@@ -962,7 +2257,48 @@ where
     }
 
     pub fn close_thin_session(&mut self, actor_id: ActorId) -> bool {
-        self.thin_sessions.remove(&actor_id).is_some()
+        let Some(removed) = self.thin_sessions.remove(&actor_id) else {
+            return false;
+        };
+        if let Some((subject, device_id, slot)) = removed.device_slot {
+            let key = (subject, device_id);
+            if let Some(slots) = self.thin_device_slots.get_mut(&key) {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.thin_device_slots.remove(&key);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn release_thin_session_actor(&mut self, session_id: ActorId) -> bool {
+        self.close_thin_session(session_id)
+    }
+
+    pub fn thin_writer_actor_id(&self, session_id: ActorId) -> Option<ActorId> {
+        self.thin_sessions
+            .get(&session_id)
+            .map(|session| session.writer_actor_id)
+    }
+
+    /// Returns `true` if `actor_id` is currently reserved by this room's relay actor,
+    /// `ServiceWriter`, or any active thin session (session ID or writer actor ID).
+    pub fn is_reserved_actor_id(&self, actor_id: ActorId) -> bool {
+        actor_id == ActorId::from_bytes([0; 16])
+            || actor_id == self.relay_actor_id
+            || actor_id == derive_service_writer_actor_id(self.document_id, self.scope_id)
+            || self.thin_sessions.contains_key(&actor_id)
+            || self
+                .thin_sessions
+                .values()
+                .any(|session| session.writer_actor_id == actor_id)
+    }
+
+    pub fn thin_actor_mode(&self, session_id: ActorId) -> Option<ThinActorMode> {
+        self.thin_sessions
+            .get(&session_id)
+            .map(|session| session.mode)
     }
 
     pub fn has_thin_session(&self, actor_id: ActorId) -> bool {
@@ -980,8 +2316,30 @@ where
         undoable: bool,
         undo_group: Option<String>,
     ) -> RelayResult<ThinCommandResult> {
-        let deferred =
-            self.execute_thin_command_deferred(actor_id, command_cbor, undoable, undo_group)?;
+        self.execute_thin_command_with_privileges(
+            actor_id,
+            command_cbor,
+            undoable,
+            undo_group,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn execute_thin_command_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        command_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<ThinCommandResult> {
+        let deferred = self.execute_thin_command_deferred_with_privileges(
+            actor_id,
+            command_cbor,
+            undoable,
+            undo_group,
+            privileges,
+        )?;
         self.resolve_thin_command_sync(deferred)
     }
 
@@ -992,23 +2350,58 @@ where
         undoable: bool,
         undo_group: Option<String>,
     ) -> RelayResult<DeferredThinCommandResult> {
+        self.execute_thin_command_deferred_with_privileges(
+            actor_id,
+            command_cbor,
+            undoable,
+            undo_group,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn execute_thin_command_deferred_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        command_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredThinCommandResult> {
+        self.runtime.clear_last_error();
         if let Some(seal) = &self.lineage.seal {
             return Err(RelayError::DocumentSealed {
                 seal: Box::new(seal.clone()),
             });
         }
-        if !self.thin_sessions.contains_key(&actor_id) {
-            return Err(RelayError::UnknownThinSession(actor_id));
-        }
-        let commands = match collab_history::decode_host_command(command_cbor)
-            .map_err(RelayError::CommandRejected)?
-        {
-            collab_history::HostCommand::Step(command) => vec![command],
-            collab_history::HostCommand::Transaction(commands) => commands,
+        let (writer_actor_id, is_service_writer, principal_id, session_origin, acting_for) = {
+            let session = self
+                .thin_sessions
+                .get(&actor_id)
+                .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            (
+                session.writer_actor_id,
+                session.mode == ThinActorMode::ServiceWriter,
+                session.principal_id.clone(),
+                session.origin.clone(),
+                session.acting_for.clone(),
+            )
         };
+        let (preconditions, commands) = collab_history::decode_host_command(command_cbor)
+            .map_err(RelayError::CommandRejected)?
+            .into_parts();
         let metadata = collab_types::TransactionMetadata {
-            undoable,
-            undo_group,
+            origin: session_origin.clone().unwrap_or_else(|| {
+                if is_service_writer {
+                    "service-writer".to_owned()
+                } else if principal_id.is_some() {
+                    "thin".to_owned()
+                } else {
+                    "local".to_owned()
+                }
+            }),
+            principal_id: principal_id.clone(),
+            undoable: if is_service_writer { false } else { undoable },
+            undo_group: if is_service_writer { None } else { undo_group },
             ..collab_types::TransactionMetadata::default()
         };
         let mut persist_receipt: Option<AppendReceipt> = None;
@@ -1020,33 +2413,320 @@ where
                 runtime,
                 config,
                 thin_sessions,
+                active_lease,
                 ..
             } = self;
-            let undo_stack = thin_sessions
+            let session = thin_sessions
                 .get_mut(&actor_id)
                 .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            let mut service_dummy = UndoStack::default();
+            let undo_stack = session.undo_stack.as_mut().unwrap_or(&mut service_dummy);
+            let pre_commit_runtime = (!runtime.scope_policy().is_empty()
+                || commands_may_touch_scope_policy(&commands))
+            .then(|| runtime.clone());
             runtime
-                .with_actor_session(actor_id, undo_stack, |runtime| {
-                    runtime.transact_gated_deferred_hash(
-                        metadata,
-                        &commands,
-                        BudgetLimit::Hard,
-                        config.refuse_conflicting_definitions,
-                        |record| {
-                            let receipt = provider.append_validated_batch(
-                                *document_id,
-                                *scope_id,
-                                std::slice::from_ref(record),
-                            )?;
-                            persist_receipt = Some(receipt);
-                            Ok(())
-                        },
-                    )
-                })
+                .with_actor_session_attribution_context(
+                    writer_actor_id,
+                    undo_stack,
+                    privileges,
+                    principal_id,
+                    session_origin,
+                    acting_for,
+                    |runtime| {
+                        runtime.transact_gated_with_preconditions_deferred_hash(
+                            metadata,
+                            &preconditions,
+                            &commands,
+                            BudgetLimit::Hard,
+                            config.refuse_conflicting_definitions,
+                            |record| {
+                                if let Some(ref pre) = pre_commit_runtime {
+                                    match pre.validate_batch_against_scope_policy(
+                                        std::slice::from_ref(record.as_ref()),
+                                        privileges,
+                                    ) {
+                                        Ok(ScopePolicyBatchReport::Allowed) => {}
+                                        Ok(ScopePolicyBatchReport::Refused(refusal)) => {
+                                            return Err(ThinPersistError::ScopePolicy(refusal));
+                                        }
+                                        Err(error) => return Err(ThinPersistError::Runtime(error)),
+                                    }
+                                }
+                                let receipt = provider
+                                    .append_validated_batch_fenced(
+                                        *document_id,
+                                        *scope_id,
+                                        std::slice::from_ref(record),
+                                        active_lease.as_ref(),
+                                    )
+                                    .map_err(ThinPersistError::Provider)?;
+                                persist_receipt = Some(receipt);
+                                Ok(())
+                            },
+                        )
+                    },
+                )
                 .map_err(map_staged_commit_error)
         };
-        let commit = commit.map_err(|err| self.note_mutation_error(err))?;
+        let commit = match commit {
+            Ok(commit) => commit,
+            Err(RelayError::CommandRejected(CollabError::ComponentKernel(
+                ComponentKernelError::InvalidPlacement,
+            ))) => {
+                if let Some(refusal) = self.runtime.classify_invalid_placement_for_commands(
+                    writer_actor_id,
+                    &commands,
+                    privileges,
+                ) {
+                    return Err(map_scope_policy_refusal(refusal));
+                }
+                return Err(self.note_mutation_error(RelayError::CommandRejected(
+                    CollabError::ComponentKernel(ComponentKernelError::InvalidPlacement),
+                )));
+            }
+            Err(err) => return Err(self.note_mutation_error(err)),
+        };
         Ok(self.finish_thin_commit_deferred(actor_id, commit, persist_receipt))
+    }
+
+    pub fn execute_thin_bulk_command(
+        &mut self,
+        actor_id: ActorId,
+        command_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+    ) -> RelayResult<ThinBulkCommandResult> {
+        self.execute_thin_bulk_command_with_privileges(
+            actor_id,
+            command_cbor,
+            undoable,
+            undo_group,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn execute_thin_bulk_command_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        command_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<ThinBulkCommandResult> {
+        let deferred = self.execute_thin_bulk_command_deferred_with_privileges(
+            actor_id,
+            command_cbor,
+            undoable,
+            undo_group,
+            privileges,
+        )?;
+        let (mut result, pending_snapshot) = deferred.into_bulk_command_result()?;
+        result.snapshot_write = pending_snapshot.map(|pending| {
+            let persist_result = pending.persist(&self.provider);
+            self.complete_snapshot_write(pending, persist_result)
+        });
+        Ok(result)
+    }
+
+    pub fn execute_thin_bulk_command_deferred(
+        &mut self,
+        actor_id: ActorId,
+        command_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+    ) -> RelayResult<DeferredThinBulkCommandResult> {
+        self.execute_thin_bulk_command_deferred_with_privileges(
+            actor_id,
+            command_cbor,
+            undoable,
+            undo_group,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn execute_thin_bulk_command_deferred_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        command_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredThinBulkCommandResult> {
+        self.runtime.clear_last_error();
+        if let Some(seal) = &self.lineage.seal {
+            return Err(RelayError::DocumentSealed {
+                seal: Box::new(seal.clone()),
+            });
+        }
+        if !self.thin_sessions.contains_key(&actor_id) {
+            return Err(RelayError::UnknownThinSession(actor_id));
+        }
+        let command = collab_history::decode_bulk_host_command(command_cbor)
+            .map_err(RelayError::CommandRejected)?;
+        self.execute_thin_bulk_command_decoded_deferred_with_privileges(
+            actor_id, command, undoable, undo_group, privileges,
+        )
+    }
+
+    /// Executes an already-decoded [`collab_history::HostCommand`] on a thin session via chunked
+    /// commit so callers (such as `collab-ws` `BulkCommandCommit`) can decode and authorize a
+    /// large CBOR upload once off the async reactor without decoding it a second time under the
+    /// room write lock (`ADR-0029` Item 7).
+    pub fn execute_thin_bulk_command_decoded_deferred_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        command: collab_history::HostCommand,
+        undoable: bool,
+        undo_group: Option<String>,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredThinBulkCommandResult> {
+        self.runtime.clear_last_error();
+        if let Some(seal) = &self.lineage.seal {
+            return Err(RelayError::DocumentSealed {
+                seal: Box::new(seal.clone()),
+            });
+        }
+        let (writer_actor_id, is_service_writer, principal_id, session_origin, acting_for) = {
+            let session = self
+                .thin_sessions
+                .get(&actor_id)
+                .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            (
+                session.writer_actor_id,
+                session.mode == ThinActorMode::ServiceWriter,
+                session.principal_id.clone(),
+                session.origin.clone(),
+                session.acting_for.clone(),
+            )
+        };
+        let (preconditions, commands) = command.into_parts();
+        let metadata = collab_types::TransactionMetadata {
+            origin: session_origin.clone().unwrap_or_else(|| {
+                if is_service_writer {
+                    "service-writer".to_owned()
+                } else if principal_id.is_some() {
+                    "thin".to_owned()
+                } else {
+                    "local".to_owned()
+                }
+            }),
+            principal_id: principal_id.clone(),
+            undoable: if is_service_writer { false } else { undoable },
+            undo_group: if is_service_writer { None } else { undo_group },
+            ..collab_types::TransactionMetadata::default()
+        };
+        let mut persist_receipt: Option<AppendReceipt> = None;
+        let commit = {
+            let Self {
+                document_id,
+                scope_id,
+                provider,
+                runtime,
+                config,
+                thin_sessions,
+                active_lease,
+                ..
+            } = self;
+            let session = thin_sessions
+                .get_mut(&actor_id)
+                .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            let mut service_dummy = UndoStack::default();
+            let undo_stack = session.undo_stack.as_mut().unwrap_or(&mut service_dummy);
+            let pre_commit_runtime = (!runtime.scope_policy().is_empty()
+                || commands_may_touch_scope_policy(&commands))
+            .then(|| runtime.clone());
+            runtime
+                .with_actor_session_attribution_context(
+                    writer_actor_id,
+                    undo_stack,
+                    privileges,
+                    principal_id,
+                    session_origin,
+                    acting_for,
+                    |runtime| {
+                        runtime.transact_chunked_with_preconditions_gated_deferred_hash(
+                            metadata,
+                            &preconditions,
+                            &commands,
+                            BudgetLimit::Hard,
+                            config.refuse_conflicting_definitions,
+                            |records| {
+                                if let Some(ref pre) = pre_commit_runtime {
+                                    let plain_records: Vec<ChangeRecord> =
+                                        records.iter().map(|record| (**record).clone()).collect();
+                                    match pre.validate_batch_against_scope_policy(
+                                        &plain_records,
+                                        privileges,
+                                    ) {
+                                        Ok(ScopePolicyBatchReport::Allowed) => {}
+                                        Ok(ScopePolicyBatchReport::Refused(refusal)) => {
+                                            return Err(ThinPersistError::ScopePolicy(refusal));
+                                        }
+                                        Err(error) => return Err(ThinPersistError::Runtime(error)),
+                                    }
+                                }
+                                let receipt = provider
+                                    .append_validated_batch_fenced(
+                                        *document_id,
+                                        *scope_id,
+                                        records,
+                                        active_lease.as_ref(),
+                                    )
+                                    .map_err(ThinPersistError::Provider)?;
+                                persist_receipt = Some(receipt);
+                                Ok(())
+                            },
+                        )
+                    },
+                )
+                .map_err(map_staged_commit_error)
+        };
+        let commit = match commit {
+            Ok(commit) => commit,
+            Err(RelayError::CommandRejected(CollabError::ComponentKernel(
+                ComponentKernelError::InvalidPlacement,
+            ))) => {
+                if let Some(refusal) = self.runtime.classify_invalid_placement_for_commands(
+                    writer_actor_id,
+                    &commands,
+                    privileges,
+                ) {
+                    return Err(map_scope_policy_refusal(refusal));
+                }
+                return Err(self.note_mutation_error(RelayError::CommandRejected(
+                    CollabError::ComponentKernel(ComponentKernelError::InvalidPlacement),
+                )));
+            }
+            Err(err) => return Err(self.note_mutation_error(err)),
+        };
+        let receipt = persist_receipt.expect("bulk commit must invoke persist_batch once");
+        let inserted: BTreeSet<ChangeId> = receipt.inserted_ids.iter().copied().collect();
+        let mut change_ids = Vec::with_capacity(commit.changes.len());
+        let mut fanout_changes = Vec::with_capacity(commit.changes.len());
+        for record in &commit.changes {
+            change_ids.push(record.id());
+            if inserted.contains(&record.id()) {
+                fanout_changes.push(record.canonical_bytes().to_vec());
+            }
+        }
+        let state_snapshot = self.runtime.capture_snapshot_unencoded();
+        self.recovered_cursor = Some(receipt.next_cursor);
+        self.accepted_since_snapshot = self
+            .accepted_since_snapshot
+            .saturating_add(receipt.inserted_ids.len());
+        let pending_snapshot = self.capture_pending_snapshot_if_due();
+        let session = &self.thin_sessions[&actor_id];
+        Ok(DeferredThinBulkCommandResult {
+            change_ids,
+            state_snapshot,
+            patches: commit.patches,
+            created: commit.created,
+            can_undo: session.can_undo(),
+            can_redo: session.can_redo(),
+            fanout_changes,
+            receipt: Some(receipt),
+            pending_snapshot,
+        })
     }
 
     pub fn execute_thin_reapply_plan(
@@ -1056,8 +2736,26 @@ where
         undoable: bool,
         undo_group: Option<String>,
     ) -> RelayResult<ThinCommandResult> {
-        let deferred =
-            self.execute_thin_reapply_plan_deferred(actor_id, plan_cbor, undoable, undo_group)?;
+        self.execute_thin_reapply_plan_with_privileges(
+            actor_id,
+            plan_cbor,
+            undoable,
+            undo_group,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn execute_thin_reapply_plan_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        plan_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<ThinCommandResult> {
+        let deferred = self.execute_thin_reapply_plan_deferred_with_privileges(
+            actor_id, plan_cbor, undoable, undo_group, privileges,
+        )?;
         self.resolve_thin_command_sync(deferred)
     }
 
@@ -1068,19 +2766,57 @@ where
         undoable: bool,
         undo_group: Option<String>,
     ) -> RelayResult<DeferredThinCommandResult> {
+        self.execute_thin_reapply_plan_deferred_with_privileges(
+            actor_id,
+            plan_cbor,
+            undoable,
+            undo_group,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn execute_thin_reapply_plan_deferred_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        plan_cbor: &[u8],
+        undoable: bool,
+        undo_group: Option<String>,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredThinCommandResult> {
+        self.runtime.clear_last_error();
         if let Some(seal) = &self.lineage.seal {
             return Err(RelayError::DocumentSealed {
                 seal: Box::new(seal.clone()),
             });
         }
-        if !self.thin_sessions.contains_key(&actor_id) {
-            return Err(RelayError::UnknownThinSession(actor_id));
-        }
+        let (writer_actor_id, is_service_writer, principal_id, session_origin, acting_for) = {
+            let session = self
+                .thin_sessions
+                .get(&actor_id)
+                .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            (
+                session.writer_actor_id,
+                session.mode == ThinActorMode::ServiceWriter,
+                session.principal_id.clone(),
+                session.origin.clone(),
+                session.acting_for.clone(),
+            )
+        };
         let plan = collab_history::decode_successor_reapply_plan(plan_cbor)
             .map_err(RelayError::CommandRejected)?;
         let metadata = collab_types::TransactionMetadata {
-            undoable,
-            undo_group,
+            origin: session_origin.clone().unwrap_or_else(|| {
+                if is_service_writer {
+                    "service-writer".to_owned()
+                } else if principal_id.is_some() {
+                    "thin".to_owned()
+                } else {
+                    "local".to_owned()
+                }
+            }),
+            principal_id: principal_id.clone(),
+            undoable: if is_service_writer { false } else { undoable },
+            undo_group: if is_service_writer { None } else { undo_group },
             ..collab_types::TransactionMetadata::default()
         };
         let mut receipt_opt: Option<AppendReceipt> = None;
@@ -1092,29 +2828,55 @@ where
                 runtime,
                 config,
                 thin_sessions,
+                active_lease,
                 ..
             } = self;
-            let undo_stack = thin_sessions
+            let session = thin_sessions
                 .get_mut(&actor_id)
                 .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            let mut service_dummy = UndoStack::default();
+            let undo_stack = session.undo_stack.as_mut().unwrap_or(&mut service_dummy);
+            let pre_commit_runtime = runtime.clone();
             runtime
-                .with_actor_session(actor_id, undo_stack, |runtime| {
-                    runtime.apply_reapply_plan_gated_deferred_hash(
-                        &plan,
-                        metadata,
-                        BudgetLimit::Hard,
-                        config.refuse_conflicting_definitions,
-                        |records| {
-                            let receipt = provider.append_validated_batch(
-                                *document_id,
-                                *scope_id,
-                                records,
-                            )?;
-                            receipt_opt = Some(receipt);
-                            Ok(())
-                        },
-                    )
-                })
+                .with_actor_session_attribution_context(
+                    writer_actor_id,
+                    undo_stack,
+                    privileges,
+                    principal_id,
+                    session_origin,
+                    acting_for,
+                    |runtime| {
+                        runtime.apply_reapply_plan_gated_deferred_hash(
+                            &plan,
+                            metadata,
+                            BudgetLimit::Hard,
+                            config.refuse_conflicting_definitions,
+                            |records| {
+                                let plain_records: Vec<ChangeRecord> =
+                                    records.iter().map(|record| (**record).clone()).collect();
+                                match pre_commit_runtime
+                                    .validate_batch_against_scope_policy(&plain_records, privileges)
+                                {
+                                    Ok(ScopePolicyBatchReport::Allowed) => {}
+                                    Ok(ScopePolicyBatchReport::Refused(refusal)) => {
+                                        return Err(ThinPersistError::ScopePolicy(refusal));
+                                    }
+                                    Err(error) => return Err(ThinPersistError::Runtime(error)),
+                                }
+                                let receipt = provider
+                                    .append_validated_batch_fenced(
+                                        *document_id,
+                                        *scope_id,
+                                        records,
+                                        active_lease.as_ref(),
+                                    )
+                                    .map_err(ThinPersistError::Provider)?;
+                                receipt_opt = Some(receipt);
+                                Ok(())
+                            },
+                        )
+                    },
+                )
                 .map_err(map_staged_commit_error)
         };
         let commits = match commits {
@@ -1160,7 +2922,15 @@ where
     }
 
     pub fn thin_undo(&mut self, actor_id: ActorId) -> RelayResult<ThinCommandResult> {
-        let deferred = self.thin_undo_deferred(actor_id)?;
+        self.thin_undo_with_privileges(actor_id, AuthoringPrivileges::structural())
+    }
+
+    pub fn thin_undo_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<ThinCommandResult> {
+        let deferred = self.thin_undo_deferred_with_privileges(actor_id, privileges)?;
         self.resolve_thin_command_sync(deferred)
     }
 
@@ -1168,11 +2938,27 @@ where
         &mut self,
         actor_id: ActorId,
     ) -> RelayResult<DeferredThinCommandResult> {
-        self.thin_replay_deferred(actor_id, true)
+        self.thin_undo_deferred_with_privileges(actor_id, AuthoringPrivileges::structural())
+    }
+
+    pub fn thin_undo_deferred_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredThinCommandResult> {
+        self.thin_replay_deferred(actor_id, true, privileges)
     }
 
     pub fn thin_redo(&mut self, actor_id: ActorId) -> RelayResult<ThinCommandResult> {
-        let deferred = self.thin_redo_deferred(actor_id)?;
+        self.thin_redo_with_privileges(actor_id, AuthoringPrivileges::structural())
+    }
+
+    pub fn thin_redo_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<ThinCommandResult> {
+        let deferred = self.thin_redo_deferred_with_privileges(actor_id, privileges)?;
         self.resolve_thin_command_sync(deferred)
     }
 
@@ -1180,14 +2966,24 @@ where
         &mut self,
         actor_id: ActorId,
     ) -> RelayResult<DeferredThinCommandResult> {
-        self.thin_replay_deferred(actor_id, false)
+        self.thin_redo_deferred_with_privileges(actor_id, AuthoringPrivileges::structural())
+    }
+
+    pub fn thin_redo_deferred_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredThinCommandResult> {
+        self.thin_replay_deferred(actor_id, false, privileges)
     }
 
     fn thin_replay_deferred(
         &mut self,
         actor_id: ActorId,
         undo: bool,
+        privileges: AuthoringPrivileges,
     ) -> RelayResult<DeferredThinCommandResult> {
+        self.runtime.clear_last_error();
         if let Some(seal) = &self.lineage.seal {
             return Err(RelayError::DocumentSealed {
                 seal: Box::new(seal.clone()),
@@ -1202,41 +2998,103 @@ where
                 runtime,
                 config,
                 thin_sessions,
+                active_lease,
                 ..
             } = self;
-            let undo_stack = thin_sessions
+            let session = thin_sessions
                 .get_mut(&actor_id)
                 .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            let writer_actor_id = session.writer_actor_id;
+            let principal_id = session.principal_id.clone();
+            let session_origin = session.origin.clone();
+            let acting_for = session.acting_for.clone();
+            let Some(undo_stack) = session.undo_stack.as_mut() else {
+                return Err(RelayError::PolicyRefused {
+                    code: "Rejected",
+                    detail: "reason=service_writer_no_undo; mode=service_writer;".to_owned(),
+                });
+            };
+            let pre_commit_runtime = runtime.clone();
             runtime
-                .with_actor_session(actor_id, undo_stack, |runtime| {
-                    let mut persist = |record: &Arc<ChangeRecord>| {
-                        let receipt = provider.append_validated_batch(
-                            *document_id,
-                            *scope_id,
-                            std::slice::from_ref(record),
-                        )?;
-                        persist_receipt = Some(receipt);
-                        Ok(())
-                    };
-                    if undo {
-                        runtime.undo_gated_deferred_hash(
-                            BudgetLimit::Hard,
-                            config.refuse_conflicting_definitions,
-                            &mut persist,
-                        )
-                    } else {
-                        runtime.redo_gated_deferred_hash(
-                            BudgetLimit::Hard,
-                            config.refuse_conflicting_definitions,
-                            &mut persist,
-                        )
-                    }
-                })
+                .with_actor_session_attribution_context(
+                    writer_actor_id,
+                    undo_stack,
+                    privileges,
+                    principal_id,
+                    session_origin,
+                    acting_for,
+                    |runtime| {
+                        let mut persist = |records: &[Arc<ChangeRecord>]| {
+                            let plain_records: Vec<ChangeRecord> =
+                                records.iter().map(|record| (**record).clone()).collect();
+                            match pre_commit_runtime
+                                .validate_batch_against_scope_policy(&plain_records, privileges)
+                            {
+                                Ok(ScopePolicyBatchReport::Allowed) => {}
+                                Ok(ScopePolicyBatchReport::Refused(refusal)) => {
+                                    return Err(ThinPersistError::ScopePolicy(refusal));
+                                }
+                                Err(error) => return Err(ThinPersistError::Runtime(error)),
+                            }
+                            let receipt = provider
+                                .append_validated_batch_fenced(
+                                    *document_id,
+                                    *scope_id,
+                                    records,
+                                    active_lease.as_ref(),
+                                )
+                                .map_err(ThinPersistError::Provider)?;
+                            persist_receipt = Some(receipt);
+                            Ok(())
+                        };
+                        if undo {
+                            runtime.undo_chunked_gated_deferred_hash(
+                                BudgetLimit::Hard,
+                                config.refuse_conflicting_definitions,
+                                &mut persist,
+                            )
+                        } else {
+                            runtime.redo_chunked_gated_deferred_hash(
+                                BudgetLimit::Hard,
+                                config.refuse_conflicting_definitions,
+                                &mut persist,
+                            )
+                        }
+                    },
+                )
                 .map_err(map_staged_commit_error)
         };
         let committed = committed.map_err(|err| self.note_mutation_error(err))?;
         match committed {
-            Some(commit) => Ok(self.finish_thin_commit_deferred(actor_id, commit, persist_receipt)),
+            Some(commit) => {
+                let receipt = persist_receipt.expect("persisted before install");
+                let inserted: BTreeSet<ChangeId> = receipt.inserted_ids.iter().copied().collect();
+                let mut fanout_changes = Vec::with_capacity(commit.changes.len());
+                for record in &commit.changes {
+                    if inserted.contains(&record.id()) {
+                        fanout_changes.push(record.canonical_bytes().to_vec());
+                    }
+                }
+                let last_change_id = commit.changes.last().map(|record| record.id());
+                let state_snapshot = self.runtime.capture_snapshot_unencoded();
+                self.recovered_cursor = Some(receipt.next_cursor);
+                self.accepted_since_snapshot = self
+                    .accepted_since_snapshot
+                    .saturating_add(receipt.inserted_ids.len());
+                let pending_snapshot = self.capture_pending_snapshot_if_due();
+                let stack = &self.thin_sessions[&actor_id];
+                Ok(DeferredThinCommandResult {
+                    change_id: last_change_id,
+                    state_snapshot,
+                    patches: commit.patches,
+                    created: commit.created,
+                    can_undo: stack.can_undo(),
+                    can_redo: stack.can_redo(),
+                    fanout_changes,
+                    receipt: Some(receipt),
+                    pending_snapshot,
+                })
+            }
             None => self.noop_thin_command_deferred(actor_id),
         }
     }
@@ -1250,21 +3108,356 @@ where
         &mut self,
         actor_id: ActorId,
     ) -> RelayResult<DeferredThinCommandResult> {
+        self.runtime.clear_last_error();
         if let Some(seal) = &self.lineage.seal {
             return Err(RelayError::DocumentSealed {
                 seal: Box::new(seal.clone()),
             });
         }
-        let stack = self
+        let session = self
             .thin_sessions
             .get_mut(&actor_id)
             .ok_or(RelayError::UnknownThinSession(actor_id))?;
+        let Some(stack) = session.undo_stack.as_mut() else {
+            return Err(RelayError::PolicyRefused {
+                code: "Rejected",
+                detail: "reason=service_writer_no_undo; mode=service_writer;".to_owned(),
+            });
+        };
         stack.close_group();
         self.noop_thin_command_deferred(actor_id)
     }
 
+    pub fn create_thin_undo_mark(&mut self, actor_id: ActorId) -> RelayResult<ThinUndoMarkResult> {
+        let deferred = self.create_thin_undo_mark_deferred(actor_id)?;
+        let (result, _) = deferred.into_undo_mark_result()?;
+        Ok(result)
+    }
+
+    pub fn create_thin_undo_mark_deferred(
+        &mut self,
+        actor_id: ActorId,
+    ) -> RelayResult<DeferredThinUndoMarkResult> {
+        self.runtime.clear_last_error();
+        if let Some(seal) = &self.lineage.seal {
+            return Err(RelayError::DocumentSealed {
+                seal: Box::new(seal.clone()),
+            });
+        }
+        let session = self
+            .thin_sessions
+            .get_mut(&actor_id)
+            .ok_or(RelayError::UnknownThinSession(actor_id))?;
+        let Some(stack) = session.undo_stack.as_mut() else {
+            return Err(RelayError::PolicyRefused {
+                code: "Rejected",
+                detail: "reason=service_writer_no_undo; mode=service_writer;".to_owned(),
+            });
+        };
+        let mark_id = stack.undo_mark();
+        let undo_depth = stack.undo_depth() as u64;
+        let redo_depth = stack.redo_depth() as u64;
+        let can_undo = stack.can_undo();
+        let can_redo = stack.can_redo();
+        Ok(DeferredThinUndoMarkResult {
+            mark_id,
+            undo_depth,
+            redo_depth,
+            change_ids: Vec::new(),
+            state_snapshot: self.runtime.capture_snapshot_unencoded(),
+            patches: Vec::new(),
+            can_undo,
+            can_redo,
+            fanout_changes: Vec::new(),
+            receipt: None,
+            pending_snapshot: None,
+        })
+    }
+
+    pub fn thin_undo_to_mark(
+        &mut self,
+        actor_id: ActorId,
+        mark_id: u64,
+    ) -> RelayResult<ThinUndoMarkResult> {
+        self.thin_undo_to_mark_with_privileges(actor_id, mark_id, AuthoringPrivileges::structural())
+    }
+
+    pub fn thin_undo_to_mark_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        mark_id: u64,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<ThinUndoMarkResult> {
+        let deferred =
+            self.thin_undo_to_mark_deferred_with_privileges(actor_id, mark_id, privileges)?;
+        let (mut result, pending_snapshot) = deferred.into_undo_mark_result()?;
+        result.snapshot_write = pending_snapshot.map(|pending| {
+            let persist_result = pending.persist(&self.provider);
+            self.complete_snapshot_write(pending, persist_result)
+        });
+        Ok(result)
+    }
+
+    pub fn thin_undo_to_mark_deferred(
+        &mut self,
+        actor_id: ActorId,
+        mark_id: u64,
+    ) -> RelayResult<DeferredThinUndoMarkResult> {
+        self.thin_undo_to_mark_deferred_with_privileges(
+            actor_id,
+            mark_id,
+            AuthoringPrivileges::structural(),
+        )
+    }
+
+    pub fn thin_undo_to_mark_deferred_with_privileges(
+        &mut self,
+        actor_id: ActorId,
+        mark_id: u64,
+        privileges: AuthoringPrivileges,
+    ) -> RelayResult<DeferredThinUndoMarkResult> {
+        self.runtime.clear_last_error();
+        if let Some(seal) = &self.lineage.seal {
+            return Err(RelayError::DocumentSealed {
+                seal: Box::new(seal.clone()),
+            });
+        }
+        let mut persist_receipt: Option<AppendReceipt> = None;
+        let undone = {
+            let Self {
+                document_id,
+                scope_id,
+                provider,
+                runtime,
+                config,
+                thin_sessions,
+                active_lease,
+                ..
+            } = self;
+            let session = thin_sessions
+                .get_mut(&actor_id)
+                .ok_or(RelayError::UnknownThinSession(actor_id))?;
+            let writer_actor_id = session.writer_actor_id;
+            let principal_id = session.principal_id.clone();
+            let session_origin = session.origin.clone();
+            let acting_for = session.acting_for.clone();
+            let Some(undo_stack) = session.undo_stack.as_mut() else {
+                return Err(RelayError::PolicyRefused {
+                    code: "Rejected",
+                    detail: "reason=service_writer_no_undo; mode=service_writer;".to_owned(),
+                });
+            };
+            let pre_commit_runtime = runtime.clone();
+            runtime
+                .with_actor_session_attribution_context(
+                    writer_actor_id,
+                    undo_stack,
+                    privileges,
+                    principal_id,
+                    session_origin,
+                    acting_for,
+                    |runtime| {
+                        runtime.undo_to_mark_gated_deferred_hash(
+                            mark_id,
+                            BudgetLimit::Hard,
+                            config.refuse_conflicting_definitions,
+                            |records| {
+                                let plain_records: Vec<ChangeRecord> =
+                                    records.iter().map(|record| (**record).clone()).collect();
+                                match pre_commit_runtime
+                                    .validate_batch_against_scope_policy(&plain_records, privileges)
+                                {
+                                    Ok(ScopePolicyBatchReport::Allowed) => {}
+                                    Ok(ScopePolicyBatchReport::Refused(refusal)) => {
+                                        return Err(ThinPersistError::ScopePolicy(refusal));
+                                    }
+                                    Err(error) => return Err(ThinPersistError::Runtime(error)),
+                                }
+                                let receipt = provider
+                                    .append_validated_batch_fenced(
+                                        *document_id,
+                                        *scope_id,
+                                        records,
+                                        active_lease.as_ref(),
+                                    )
+                                    .map_err(ThinPersistError::Provider)?;
+                                persist_receipt = Some(receipt);
+                                Ok(())
+                            },
+                        )
+                    },
+                )
+                .map_err(map_staged_commit_error)
+        };
+        let undone = undone.map_err(|err| self.note_mutation_error(err))?;
+        let state_snapshot = self.runtime.capture_snapshot_unencoded();
+        let (fanout_changes, pending_snapshot) = if let Some(ref receipt) = persist_receipt {
+            let inserted: BTreeSet<ChangeId> = receipt.inserted_ids.iter().copied().collect();
+            let fanout: Vec<Vec<u8>> = undone
+                .change_ids
+                .iter()
+                .zip(undone.changes)
+                .filter(|(id, _)| inserted.contains(id))
+                .map(|(_, bytes)| bytes)
+                .collect();
+            self.recovered_cursor = Some(receipt.next_cursor);
+            self.accepted_since_snapshot = self
+                .accepted_since_snapshot
+                .saturating_add(receipt.inserted_ids.len());
+            (fanout, self.capture_pending_snapshot_if_due())
+        } else {
+            (Vec::new(), None)
+        };
+        Ok(DeferredThinUndoMarkResult {
+            mark_id: undone.mark_id,
+            undo_depth: undone.undo_depth as u64,
+            redo_depth: undone.redo_depth as u64,
+            change_ids: undone.change_ids,
+            state_snapshot,
+            patches: undone.patches,
+            can_undo: undone.can_undo,
+            can_redo: undone.can_redo,
+            fanout_changes,
+            receipt: persist_receipt,
+            pending_snapshot,
+        })
+    }
+
     pub fn lineage(&self) -> &collab_provider::ScopeLineage {
         &self.lineage
+    }
+
+    fn evaluate_seal_preconditions(
+        &self,
+        expected_state_hash: Option<KernelStateHash>,
+        expected_cursor: Option<u64>,
+    ) -> RelayResult<()> {
+        if let Some(expected) = expected_state_hash {
+            let actual = self.state_hash()?;
+            if actual != expected {
+                return Err(RelayError::CommandRejected(
+                    CollabError::PreconditionFailed {
+                        reason: format!(
+                            "index=0; kind=state_hash; expected={}; actual={}; detail=seal_state_hash_mismatch;",
+                            expected.to_hex(),
+                            actual.to_hex(),
+                        ),
+                    },
+                ));
+            }
+        }
+        if let Some(expected) = expected_cursor {
+            let actual = self.recovered_cursor.unwrap_or(0);
+            if actual != expected {
+                return Err(RelayError::CommandRejected(
+                    CollabError::PreconditionFailed {
+                        reason: format!(
+                            "index=0; kind=ingest_cursor; expected={expected}; actual={actual}; detail=seal_cursor_mismatch;",
+                        ),
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Composes a 1-to-1 injective [`collab_types::SuccessorIdMap`] when restoring a checkpoint
+    /// from an ancestor scope `chain[0]` while sealing the active scope `chain[chain.len() - 1]`.
+    ///
+    /// - For every component/text in the restored checkpoint that survived along `chain` into the
+    ///   active scope as `curr_id`, emits `curr_id -> new_id` (re-keying live threads cleanly).
+    /// - For every component/text in the restored checkpoint that was deleted in an intermediate
+    ///   scope before the active scope (and is now revived by the restore), emits `anc_id -> new_id`
+    ///   (provided `anc_id` does not collide with any live `curr_id` key).
+    fn compose_predecessor_successor_id_map(
+        &self,
+        chain_from_anc_to_curr: &[ScopeId],
+        anc_to_new: &collab_types::SuccessorIdMap,
+    ) -> RelayResult<collab_types::SuccessorIdMap> {
+        if chain_from_anc_to_curr.len() <= 1 {
+            return Ok(anc_to_new.clone());
+        }
+        let mut hop_maps = Vec::with_capacity(chain_from_anc_to_curr.len() - 1);
+        for &scope_id in &chain_from_anc_to_curr[..chain_from_anc_to_curr.len() - 1] {
+            let decoded = match self
+                .provider
+                .read_successor_id_map(self.document_id, scope_id)?
+            {
+                Some(bytes) if !bytes.is_empty() => Some(
+                    collab_history::decode_successor_id_map(&bytes)
+                        .map_err(RelayError::InvalidChange)?,
+                ),
+                _ => None,
+            };
+            hop_maps.push(decoded);
+        }
+
+        let mut composed_components = BTreeMap::new();
+        let mut revived_components = Vec::new();
+        for (&anc_id, &new_id) in &anc_to_new.components {
+            let mut cur = Some(anc_id);
+            for hop in &hop_maps {
+                cur = match (cur, hop) {
+                    (Some(id), Some(map)) => map.components.get(&id).copied(),
+                    _ => None,
+                };
+            }
+            if let Some(curr_id) = cur {
+                composed_components.insert(curr_id, new_id);
+            } else {
+                revived_components.push((anc_id, new_id));
+            }
+        }
+        for (anc_id, new_id) in revived_components {
+            composed_components.entry(anc_id).or_insert(new_id);
+        }
+
+        let mut composed_texts = BTreeMap::new();
+        let mut revived_texts = Vec::new();
+        for (&anc_id, &new_id) in &anc_to_new.texts {
+            let mut cur = Some(anc_id);
+            for hop in &hop_maps {
+                cur = match (cur, hop) {
+                    (Some(id), Some(map)) => map.texts.get(&id).copied(),
+                    _ => None,
+                };
+            }
+            if let Some(curr_id) = cur {
+                composed_texts.insert(curr_id, new_id);
+            } else {
+                revived_texts.push((anc_id, new_id));
+            }
+        }
+        for (anc_id, new_id) in revived_texts {
+            composed_texts.entry(anc_id).or_insert(new_id);
+        }
+
+        let mut composed_comments = BTreeMap::new();
+        let mut revived_comments = Vec::new();
+        for (&anc_id, &new_id) in &anc_to_new.comments {
+            let mut cur = Some(anc_id);
+            for hop in &hop_maps {
+                cur = match (cur, hop) {
+                    (Some(id), Some(map)) => map.comments.get(&id).copied(),
+                    _ => None,
+                };
+            }
+            if let Some(curr_id) = cur {
+                composed_comments.insert(curr_id, new_id);
+            } else {
+                revived_comments.push((anc_id, new_id));
+            }
+        }
+        for (anc_id, new_id) in revived_comments {
+            composed_comments.entry(anc_id).or_insert(new_id);
+        }
+
+        Ok(collab_types::SuccessorIdMap {
+            components: composed_components,
+            texts: composed_texts,
+            comments: composed_comments,
+            seed_text_runs: anc_to_new.seed_text_runs.clone(),
+        })
     }
 
     pub fn seal_and_seed_successor(
@@ -1272,6 +3465,29 @@ where
         successor_document_id: DocumentId,
         successor_scope_id: ScopeId,
     ) -> RelayResult<collab_provider::ScopeLineage> {
+        self.seal_and_seed_successor_outcome(successor_document_id, successor_scope_id)
+            .map(|outcome| outcome.lineage)
+    }
+
+    pub fn seal_and_seed_successor_outcome(
+        &mut self,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+    ) -> RelayResult<SealOutcome> {
+        self.seal_and_seed_successor_outcome_with_preconditions(
+            successor_document_id,
+            successor_scope_id,
+            SealPreconditions::default(),
+        )
+    }
+
+    pub fn seal_and_seed_successor_outcome_with_preconditions(
+        &mut self,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        preconditions: SealPreconditions,
+    ) -> RelayResult<SealOutcome> {
+        self.runtime.clear_last_error();
         if (successor_document_id, successor_scope_id) == (self.document_id, self.scope_id) {
             return Err(RelayError::InvalidChange(CollabError::InvalidRange));
         }
@@ -1279,7 +3495,17 @@ where
             if (existing.successor_document_id, existing.successor_scope_id)
                 == (successor_document_id, successor_scope_id)
             {
-                return Ok(self.lineage.clone());
+                let successor_id_map_cbor = match existing.successor_id_map.clone() {
+                    Some(bytes) => bytes,
+                    None => self
+                        .provider
+                        .read_successor_id_map(self.document_id, self.scope_id)?
+                        .unwrap_or_default(),
+                };
+                return Ok(SealOutcome {
+                    lineage: self.lineage.clone(),
+                    successor_id_map_cbor,
+                });
             }
             return Err(RelayError::DocumentSealed {
                 seal: Box::new(existing.clone()),
@@ -1290,6 +3516,10 @@ where
                 detail: "room has not reached a budget limit or critical threshold".to_owned(),
             });
         }
+        self.evaluate_seal_preconditions(
+            preconditions.expected_state_hash,
+            preconditions.expected_cursor,
+        )?;
 
         let sealed_snapshot = self.runtime.current_snapshot();
         let sealed_state_hash = sealed_snapshot
@@ -1305,6 +3535,8 @@ where
             self.relay_actor_id,
         )
         .map_err(RelayError::InvalidChange)?;
+        let successor_id_map_cbor = collab_history::encode_successor_id_map(&seeded.id_map)
+            .map_err(RelayError::InvalidChange)?;
 
         let pred_record = collab_provider::ScopePredecessorRecord {
             document_id: successor_document_id,
@@ -1322,10 +3554,23 @@ where
             sealed_ingest_cursor,
             successor_document_id,
             successor_scope_id,
-        };
+            successor_id_map: None,
+            seal_reason: collab_provider::SealReason::LimitOrCompaction,
+        }
+        .with_successor_id_map(successor_id_map_cbor.clone());
+
+        // If this room is fenced by a lease, verify the predecessor lease before touching the
+        // successor scope so a fenced-out relay cannot leave orphan seed records behind.
+        if let Some(lease) = self.active_lease.as_ref() {
+            self.provider
+                .verify_room_lease(self.document_id, self.scope_id, lease)?;
+        }
 
         // Step A: Record predecessor link on successor scope BEFORE sealing predecessor.
-        match self.provider.record_scope_predecessor(pred_record) {
+        match self
+            .provider
+            .record_scope_predecessor_fenced(pred_record, None)
+        {
             Ok(()) => {}
             Err(
                 ProviderError::NonEmptySuccessorScope
@@ -1345,10 +3590,11 @@ where
         // Step B: Persist seeded changes and generation-1 snapshot on successor scope.
         let seeded_arc_records: Vec<Arc<ChangeRecord>> =
             seeded.seed_changes.into_iter().map(Arc::new).collect();
-        let receipt = self.provider.append_validated_batch(
+        let receipt = self.provider.append_validated_batch_fenced(
             successor_document_id,
             successor_scope_id,
             &seeded_arc_records,
+            None,
         )?;
         if self
             .provider
@@ -1362,6 +3608,7 @@ where
                 ingest_cursor: receipt.next_cursor,
                 snapshot: seeded.runtime.capture_snapshot_unencoded(),
                 covered_base: seeded.runtime.capture_rebuild_base(),
+                lease: None,
             };
             match pending_snapshot.persist(&self.provider) {
                 SnapshotPersistResult::Persisted { .. } | SnapshotPersistResult::Lost => {}
@@ -1375,8 +3622,11 @@ where
             }
         }
 
-        // Step C: Durably seal the predecessor scope.
-        match self.provider.seal_scope(seal_record.clone()) {
+        // Step C: Durably seal the predecessor scope (fenced by active_lease when present).
+        match self
+            .provider
+            .seal_scope_fenced(seal_record.clone(), self.active_lease.as_ref())
+        {
             Ok(()) => {}
             Err(ProviderError::ScopeAlreadySealed(existing)) => {
                 return Err(RelayError::DocumentSealed { seal: existing });
@@ -1389,7 +3639,390 @@ where
             .seal(successor_document_id, successor_scope_id)
             .map_err(RelayError::InvalidChange)?;
         self.lineage.seal = Some(seal_record);
-        Ok(self.lineage.clone())
+        Ok(SealOutcome {
+            lineage: self.lineage.clone(),
+            successor_id_map_cbor,
+        })
+    }
+
+    /// Creates a host-named checkpoint pinning the room's current state (`ADR-0030` Item 9).
+    ///
+    /// Reuses the latest persisted snapshot when its `ingest_cursor` and verified `state_hash`
+    /// already match the room's current tip; otherwise persists a fresh CAS snapshot fenced by
+    /// `active_lease` and pins its generation via `create_checkpoint_fenced`.
+    pub fn create_checkpoint(
+        &mut self,
+        label: String,
+        created_by: Option<String>,
+    ) -> RelayResult<collab_provider::CheckpointRecord> {
+        if label.len() > collab_provider::MAX_CHECKPOINT_LABEL_BYTES {
+            return Err(RelayError::PolicyRefused {
+                code: "InvalidFrame",
+                detail: "reason=checkpoint_label_too_long;".to_owned(),
+            });
+        }
+        if let Some(lease) = self.active_lease.as_ref() {
+            self.provider
+                .verify_room_lease(self.document_id, self.scope_id, lease)?;
+        } else if self
+            .provider
+            .is_scope_purged(self.document_id, self.scope_id)?
+        {
+            return Err(RelayError::Provider(ProviderError::ScopePurged {
+                document_id: self.document_id,
+                scope_id: self.scope_id,
+            }));
+        }
+        let current_state_hash = self.state_hash()?;
+        let current_cursor = self.recovered_cursor.unwrap_or(0);
+        let match_or_sync_latest = |room: &mut Self| -> RelayResult<Option<u64>> {
+            match room
+                .provider
+                .read_latest_snapshot(room.document_id, room.scope_id)?
+            {
+                Some(latest) => {
+                    room.snapshot_generation = room.snapshot_generation.max(latest.generation);
+                    if latest.ingest_cursor == current_cursor {
+                        match Snapshot::decode_canonical(&latest.snapshot_bytes)
+                            .and_then(|snap| snap.state_hash())
+                        {
+                            Ok(hash) if hash == current_state_hash => Ok(Some(latest.generation)),
+                            _ => Ok(None),
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                }
+                None => Ok(None),
+            }
+        };
+        let snapshot_generation = match match_or_sync_latest(self)? {
+            Some(gen) => gen,
+            None => {
+                let mut retried_after_loss = false;
+                loop {
+                    match self.persist_snapshot() {
+                        SnapshotWriteOutcome::Persisted { generation }
+                        | SnapshotWriteOutcome::CompactionFailed { generation, .. } => {
+                            break generation;
+                        }
+                        SnapshotWriteOutcome::WriteFailed(error) => {
+                            return Err(RelayError::Provider(error));
+                        }
+                        SnapshotWriteOutcome::EncodeFailed(error)
+                        | SnapshotWriteOutcome::RoundTripRefused(error) => {
+                            return Err(RelayError::InvalidChange(error));
+                        }
+                        SnapshotWriteOutcome::Lost => {
+                            // Re-sync `snapshot_generation` from the provider's latest snapshot:
+                            // if a concurrent background snapshot task landed the exact current
+                            // state, adopt its generation; otherwise retry CAS once against the
+                            // synced generation.
+                            if let Some(gen) = match_or_sync_latest(self)? {
+                                break gen;
+                            }
+                            if !retried_after_loss {
+                                retried_after_loss = true;
+                                continue;
+                            }
+                            return Err(RelayError::Provider(ProviderError::Database(
+                                "snapshot CAS lost while creating checkpoint".into(),
+                            )));
+                        }
+                    }
+                }
+            }
+        };
+        let record = collab_provider::CheckpointRecord {
+            document_id: self.document_id,
+            scope_id: self.scope_id,
+            checkpoint_id: collab_provider::CheckpointId::random(),
+            snapshot_generation,
+            state_hash: current_state_hash,
+            ingest_cursor: current_cursor,
+            label,
+            created_by,
+            created_at_unix_secs: 0,
+        };
+        self.provider
+            .create_checkpoint_fenced(record, self.active_lease.as_ref())
+            .map_err(RelayError::Provider)
+    }
+
+    /// Lists all named checkpoints for this room ordered ascending by `(snapshot_generation, checkpoint_id)`.
+    pub fn list_checkpoints(&self) -> RelayResult<Vec<collab_provider::CheckpointRecord>> {
+        self.provider
+            .list_checkpoints(self.document_id, self.scope_id)
+            .map_err(RelayError::Provider)
+    }
+
+    /// Deletes a named checkpoint from this room (fenced by `active_lease`), returning `true` if
+    /// it existed.
+    pub fn delete_checkpoint(
+        &mut self,
+        checkpoint_id: collab_provider::CheckpointId,
+    ) -> RelayResult<bool> {
+        self.provider
+            .delete_checkpoint_fenced(
+                self.document_id,
+                self.scope_id,
+                checkpoint_id,
+                self.active_lease.as_ref(),
+            )
+            .map_err(RelayError::Provider)
+    }
+
+    /// Seals this room and seeds `(successor_document_id, successor_scope_id)` from the pinned
+    /// snapshot of `checkpoint_id` (`ADR-0030` Item 9), returning only the updated [`ScopeLineage`].
+    pub fn seal_from_checkpoint(
+        &mut self,
+        checkpoint_id: collab_provider::CheckpointId,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+    ) -> RelayResult<collab_provider::ScopeLineage> {
+        self.seal_from_checkpoint_outcome(checkpoint_id, successor_document_id, successor_scope_id)
+            .map(|outcome| outcome.lineage)
+    }
+
+    /// Seals this room and seeds `(successor_document_id, successor_scope_id)` from the pinned
+    /// snapshot of `checkpoint_id` (`ADR-0030` Item 9).
+    ///
+    /// Permitted regardless of `SealPolicy::TriggeredByLimit`. Records `SealReason::CheckpointRestore`
+    /// on the sealed scope (blocking silent `PlanReapply` of pre-restore offline changes) and embeds
+    /// `arcanine.checkpoint-restore.v1` in the successor's genesis change metadata alongside
+    /// `predecessor` lineage and carried-forward canonical `scope_policy` (op `132`).
+    pub fn seal_from_checkpoint_outcome(
+        &mut self,
+        checkpoint_id: collab_provider::CheckpointId,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+    ) -> RelayResult<SealOutcome> {
+        self.seal_from_checkpoint_outcome_with_options(
+            checkpoint_id,
+            successor_document_id,
+            successor_scope_id,
+            SealFromCheckpointOptions::default(),
+        )
+    }
+
+    pub fn seal_from_checkpoint_outcome_with_options(
+        &mut self,
+        checkpoint_id: collab_provider::CheckpointId,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        options: SealFromCheckpointOptions,
+    ) -> RelayResult<SealOutcome> {
+        self.runtime.clear_last_error();
+        if (successor_document_id, successor_scope_id) == (self.document_id, self.scope_id) {
+            return Err(RelayError::InvalidChange(CollabError::InvalidRange));
+        }
+        if let Some(existing) = &self.lineage.seal {
+            let same_target = (existing.successor_document_id, existing.successor_scope_id)
+                == (successor_document_id, successor_scope_id);
+            let same_checkpoint = matches!(
+                existing.seal_reason,
+                collab_provider::SealReason::CheckpointRestore {
+                    checkpoint_id: existing_ckpt,
+                    ..
+                } if existing_ckpt == checkpoint_id
+            );
+            if same_target && same_checkpoint {
+                let successor_id_map_cbor = match existing.successor_id_map.clone() {
+                    Some(bytes) => bytes,
+                    None => self
+                        .provider
+                        .read_successor_id_map(self.document_id, self.scope_id)?
+                        .unwrap_or_default(),
+                };
+                return Ok(SealOutcome {
+                    lineage: self.lineage.clone(),
+                    successor_id_map_cbor,
+                });
+            }
+            return Err(RelayError::DocumentSealed {
+                seal: Box::new(existing.clone()),
+            });
+        }
+
+        // Verify the active lease (or purge state) BEFORE reading/seeding the successor scope.
+        if let Some(lease) = self.active_lease.as_ref() {
+            self.provider
+                .verify_room_lease(self.document_id, self.scope_id, lease)?;
+        } else if self
+            .provider
+            .is_scope_purged(self.document_id, self.scope_id)?
+        {
+            return Err(RelayError::Provider(ProviderError::ScopePurged {
+                document_id: self.document_id,
+                scope_id: self.scope_id,
+            }));
+        }
+
+        self.evaluate_seal_preconditions(options.expected_state_hash, options.expected_cursor)?;
+
+        let (owner_scope_id, checkpoint, lineage_chain) = resolve_checkpoint_in_document_lineage(
+            &self.provider,
+            self.document_id,
+            self.scope_id,
+            checkpoint_id,
+            options.source_scope_id,
+        )?;
+        let snapshot_record = self
+            .provider
+            .read_snapshot_by_generation(
+                self.document_id,
+                owner_scope_id,
+                checkpoint.snapshot_generation,
+            )?
+            .ok_or_else(|| {
+                ProviderError::CorruptStore(format!(
+                    "pinned snapshot generation {} missing for checkpoint {}",
+                    checkpoint.snapshot_generation, checkpoint_id
+                ))
+            })?;
+        verify_covering_snapshot(self.document_id, owner_scope_id, &snapshot_record)?;
+        let ckpt_snapshot =
+            Snapshot::decode_canonical(&snapshot_record.snapshot_bytes).map_err(|error| {
+                ProviderError::CorruptStore(format!(
+                    "checkpoint snapshot failed canonical decode: {error}"
+                ))
+            })?;
+        let restored_state_hash = ckpt_snapshot.state_hash().map_err(|error| {
+            ProviderError::CorruptStore(format!(
+                "checkpoint snapshot failed canonical state hash verification: {error}"
+            ))
+        })?;
+        if restored_state_hash != checkpoint.state_hash {
+            return Err(RelayError::Provider(ProviderError::CorruptStore(
+                "checkpoint state_hash does not match pinned snapshot".into(),
+            )));
+        }
+
+        let live_snapshot = self.runtime.current_snapshot();
+        let sealed_state_hash = live_snapshot
+            .state_hash()
+            .map_err(RelayError::InvalidChange)?;
+        let sealed_heads = live_snapshot.version().heads.clone();
+        let sealed_ingest_cursor = self.recovered_cursor.unwrap_or(0);
+
+        let restore_meta = collab_runtime::CheckpointRestoreExtension {
+            checkpoint_id: *checkpoint_id.as_bytes(),
+            restored_state_hash,
+        };
+        let seeded = collab_runtime::seed_successor_from_snapshot_with_restore_metadata(
+            &ckpt_snapshot,
+            successor_document_id,
+            successor_scope_id,
+            self.relay_actor_id,
+            Some(restore_meta),
+        )
+        .map_err(RelayError::InvalidChange)?;
+        let composed_id_map =
+            self.compose_predecessor_successor_id_map(&lineage_chain, &seeded.id_map)?;
+        let successor_id_map_cbor = collab_history::encode_successor_id_map(&composed_id_map)
+            .map_err(RelayError::InvalidChange)?;
+
+        let pred_record = collab_provider::ScopePredecessorRecord {
+            document_id: successor_document_id,
+            scope_id: successor_scope_id,
+            predecessor_document_id: self.document_id,
+            predecessor_scope_id: self.scope_id,
+            predecessor_state_hash: sealed_state_hash,
+            predecessor_heads: sealed_heads.clone(),
+        };
+        let seal_record = collab_provider::ScopeSealRecord {
+            document_id: self.document_id,
+            scope_id: self.scope_id,
+            sealed_state_hash,
+            sealed_heads,
+            sealed_ingest_cursor,
+            successor_document_id,
+            successor_scope_id,
+            successor_id_map: None,
+            seal_reason: collab_provider::SealReason::CheckpointRestore {
+                checkpoint_id,
+                restored_state_hash,
+            },
+        }
+        .with_successor_id_map(successor_id_map_cbor.clone());
+
+        // Step A: Record predecessor link on successor scope BEFORE sealing predecessor.
+        match self
+            .provider
+            .record_scope_predecessor_fenced(pred_record, None)
+        {
+            Ok(()) => {}
+            Err(
+                ProviderError::NonEmptySuccessorScope
+                | ProviderError::PredecessorAlreadyRecorded(_),
+            ) => {
+                return Err(RelayError::PolicyRefused {
+                    code: "Rejected",
+                    detail: "successor scope is not empty".to_owned(),
+                });
+            }
+            Err(ProviderError::InvalidLineageTarget) => {
+                return Err(RelayError::InvalidChange(CollabError::InvalidRange));
+            }
+            Err(other) => return Err(RelayError::Provider(other)),
+        }
+
+        // Step B: Persist seeded changes and generation-1 snapshot on successor scope.
+        let seeded_arc_records: Vec<Arc<ChangeRecord>> =
+            seeded.seed_changes.into_iter().map(Arc::new).collect();
+        let receipt = self.provider.append_validated_batch_fenced(
+            successor_document_id,
+            successor_scope_id,
+            &seeded_arc_records,
+            None,
+        )?;
+        if self
+            .provider
+            .latest_snapshot_generation(successor_document_id, successor_scope_id)?
+            .is_none()
+        {
+            let pending_snapshot = PendingSnapshotWrite {
+                document_id: successor_document_id,
+                scope_id: successor_scope_id,
+                expected_generation: 0,
+                ingest_cursor: receipt.next_cursor,
+                snapshot: seeded.runtime.capture_snapshot_unencoded(),
+                covered_base: seeded.runtime.capture_rebuild_base(),
+                lease: None,
+            };
+            match pending_snapshot.persist(&self.provider) {
+                SnapshotPersistResult::Persisted { .. } | SnapshotPersistResult::Lost => {}
+                SnapshotPersistResult::EncodeFailed(error)
+                | SnapshotPersistResult::RoundTripRefused(error) => {
+                    return Err(RelayError::InvalidChange(error));
+                }
+                SnapshotPersistResult::WriteFailed(error) => {
+                    return Err(RelayError::Provider(error));
+                }
+            }
+        }
+
+        // Step C: Durably seal the predecessor scope (fenced by active_lease when present).
+        match self
+            .provider
+            .seal_scope_fenced(seal_record.clone(), self.active_lease.as_ref())
+        {
+            Ok(()) => {}
+            Err(ProviderError::ScopeAlreadySealed(existing)) => {
+                return Err(RelayError::DocumentSealed { seal: existing });
+            }
+            Err(other) => return Err(RelayError::Provider(other)),
+        }
+
+        // Step D: Seal in-memory runtime and update cached lineage.
+        self.runtime
+            .seal(successor_document_id, successor_scope_id)
+            .map_err(RelayError::InvalidChange)?;
+        self.lineage.seal = Some(seal_record);
+        Ok(SealOutcome {
+            lineage: self.lineage.clone(),
+            successor_id_map_cbor,
+        })
     }
 
     pub fn capture_sealed_reapply_context(&self) -> RelayResult<SealedReapplyContext> {
@@ -1399,6 +4032,15 @@ where
             .as_ref()
             .ok_or(RelayError::NotSealed)?
             .clone();
+        if matches!(
+            seal.seal_reason,
+            collab_provider::SealReason::CheckpointRestore { .. }
+        ) {
+            return Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                detail: "reason=checkpoint_restore_blocks_reapply".to_owned(),
+            });
+        }
         let sealed_snapshot = self.runtime.current_snapshot();
         Ok(SealedReapplyContext {
             sealed_snapshot,
@@ -1496,6 +4138,17 @@ where
         })
     }
 
+    pub fn thin_budget_report(&self, actor_id: ActorId) -> RelayResult<ThinReadResult> {
+        if !self.thin_sessions.contains_key(&actor_id) {
+            return Err(RelayError::UnknownThinSession(actor_id));
+        }
+        let (state_hash, view_cbor) = self.read_budget_report_cbor()?;
+        Ok(ThinReadResult {
+            state_hash,
+            view_cbor,
+        })
+    }
+
     fn finish_thin_commit_deferred(
         &mut self,
         actor_id: ActorId,
@@ -1577,11 +4230,13 @@ where
             ingest_cursor: self.recovered_cursor.unwrap_or(0),
             snapshot: self.runtime.capture_snapshot_unencoded(),
             covered_base: self.runtime.capture_rebuild_base(),
+            lease: self.active_lease,
         })
     }
 
-    #[cfg(test)]
-    fn write_snapshot_record(&mut self) -> SnapshotWriteOutcome {
+    /// Captures and persists a snapshot immediately (fenced by `active_lease` when present),
+    /// advancing `snapshot_generation` and compacting proven history when configured.
+    pub fn persist_snapshot(&mut self) -> SnapshotWriteOutcome {
         let pending = PendingSnapshotWrite {
             document_id: self.document_id,
             scope_id: self.scope_id,
@@ -1589,9 +4244,15 @@ where
             ingest_cursor: self.recovered_cursor.unwrap_or(0),
             snapshot: self.runtime.capture_snapshot_unencoded(),
             covered_base: self.runtime.capture_rebuild_base(),
+            lease: self.active_lease,
         };
         let persist_result = pending.persist(&self.provider);
-        self.complete_snapshot_write(pending, persist_result)
+        self.apply_snapshot_write_result(pending, persist_result)
+    }
+
+    #[cfg(test)]
+    fn write_snapshot_record(&mut self) -> SnapshotWriteOutcome {
+        self.persist_snapshot()
     }
 }
 
@@ -1621,6 +4282,62 @@ fn decode_submitted_changes(
     Ok(submitted)
 }
 
+fn validate_embedded_principals(
+    submitted: &BTreeMap<ChangeId, Arc<ChangeRecord>>,
+    policy: Option<EmbeddedPrincipalPolicy<'_>>,
+) -> RelayResult<()> {
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+    for record in submitted.values() {
+        let meta = record.body().metadata();
+        match meta.principal_id.as_ref() {
+            Some(MetadataValue::Text(subject)) if subject == policy.expected_subject => {}
+            Some(_) => {
+                return Err(RelayError::Forbidden {
+                    detail: "reason=principal_mismatch;".to_owned(),
+                });
+            }
+            None if policy.allow_unattributed => {}
+            None => {
+                return Err(RelayError::Forbidden {
+                    detail: "reason=principal_required;".to_owned(),
+                });
+            }
+        }
+        if let Some(expected_origin) = policy.expected_origin {
+            if meta.origin.as_deref() != Some(expected_origin) {
+                return Err(RelayError::Forbidden {
+                    detail: "reason=origin_mismatch;".to_owned(),
+                });
+            }
+        } else if let Some(allowed) = policy.allowed_origins {
+            let actual = meta.origin.as_deref();
+            if !actual.is_some_and(|origin| allowed.iter().any(|candidate| candidate == origin)) {
+                return Err(RelayError::Forbidden {
+                    detail: "reason=origin_not_allowed;".to_owned(),
+                });
+            }
+        }
+        let actual_acting_for = meta.acting_for();
+        match (policy.expected_acting_for, actual_acting_for) {
+            (Some(expected), Some(actual)) if actual == expected => {}
+            (Some(_), _) => {
+                return Err(RelayError::Forbidden {
+                    detail: "reason=acting_for_mismatch;".to_owned(),
+                });
+            }
+            (None, Some(_)) => {
+                return Err(RelayError::Forbidden {
+                    detail: "reason=acting_for_not_authorized;".to_owned(),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
 fn pending_change_ids(runtime: &DocumentRuntime) -> Vec<ChangeId> {
     runtime.graph().pending().keys().copied().collect()
 }
@@ -1632,8 +4349,53 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+enum ThinPersistError {
+    Provider(ProviderError),
+    ScopePolicy(ScopePolicyRefusal),
+    Runtime(CollabError),
+}
+
+fn map_scope_policy_refusal(refusal: ScopePolicyRefusal) -> RelayError {
+    match refusal {
+        ScopePolicyRefusal::StructuralPermissionRequired { detail, .. } => {
+            RelayError::Forbidden { detail }
+        }
+        ScopePolicyRefusal::PolicyViolation { code, detail, .. } => RelayError::PolicyRefused {
+            code: "PolicyRefused",
+            detail: format!("policy={code}; {detail}"),
+        },
+    }
+}
+
+fn commands_may_touch_scope_policy(commands: &[Command]) -> bool {
+    commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            Command::SetScopePolicy(_)
+                | Command::AppendRegistryDefinitions { .. }
+                | Command::CreateComponent { .. }
+                | Command::AttachComponent { .. }
+                | Command::MoveComponent { .. }
+                | Command::RestoreComponent { .. }
+        )
+    })
+}
+
+fn is_scope_policy_structural_error(message: &str) -> bool {
+    message.contains("scope_policy.")
+        || message.contains("scope policy")
+        || message.starts_with("reason=text_policy_override_violation;")
+}
+
 fn map_thin_runtime_error(error: CollabError) -> RelayError {
     match error {
+        CollabError::PermissionDenied { reason } => RelayError::Forbidden { detail: reason },
+        CollabError::Structural(detail) if is_scope_policy_structural_error(&detail) => {
+            RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                detail,
+            }
+        }
         CollabError::LimitExceeded {
             limit:
                 collab_types::LimitKind::LiveComponents
@@ -1648,7 +4410,7 @@ fn map_thin_runtime_error(error: CollabError) -> RelayError {
     }
 }
 
-fn map_staged_commit_error(error: StagedCommitError<ProviderError>) -> RelayError {
+fn map_staged_commit_error(error: StagedCommitError<ThinPersistError>) -> RelayError {
     match error {
         StagedCommitError::Runtime(error) => map_thin_runtime_error(error),
         StagedCommitError::ConflictingDefinitions => RelayError::PolicyRefused {
@@ -1656,7 +4418,15 @@ fn map_staged_commit_error(error: StagedCommitError<ProviderError>) -> RelayErro
             detail: "the command appends a definition whose key another definition holds"
                 .to_owned(),
         },
-        StagedCommitError::Persist(error) => RelayError::Provider(error),
+        StagedCommitError::Persist(ThinPersistError::Provider(error)) => {
+            RelayError::Provider(error)
+        }
+        StagedCommitError::Persist(ThinPersistError::ScopePolicy(refusal)) => {
+            map_scope_policy_refusal(refusal)
+        }
+        StagedCommitError::Persist(ThinPersistError::Runtime(error)) => {
+            map_thin_runtime_error(error)
+        }
     }
 }
 
@@ -4450,6 +7220,13 @@ mod tests {
                             inserted_ids: changes.iter().map(|record| record.id()).collect(),
                             existing_ids: Vec::new(),
                             next_cursor: 1_000,
+                            inserted_cursors: changes
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, record)| {
+                                    (record.id(), 1_000 - changes.len() as u64 + 1 + idx as u64)
+                                })
+                                .collect(),
                         }),
                         Err(other) => Err(other),
                     }
@@ -5077,7 +7854,7 @@ mod tests {
                     total_reads += 1;
                 }
             }
-            assert_eq!(total_reads, 10 + 9 + 15);
+            assert_eq!(total_reads, 10 + 10 + 15);
         }
 
         #[test]
@@ -6093,5 +8870,3186 @@ mod tests {
                 .predecessor_document_id,
             doc_1
         );
+    }
+
+    #[test]
+    fn scope_policy_enforces_structural_privileges_policy_refusals_and_successor_carry_forward() {
+        use collab_history::{
+            decode_created_identities, decode_scope_policy_view, encode_host_command,
+            encode_host_step, encode_read_query, HostCommand, ReadQuery,
+        };
+        use collab_snapshot::kernel::{
+            ComponentDefinition, ComponentDefinitionKey, ComponentRegistry,
+        };
+        use collab_types::{
+            AnchorAssociation, AtomRef, BlockRef, CanonicalValue, ComponentCreate,
+            ComponentPlacementOp, ComponentSetField, CreatedIdentity, DefinitionKey,
+            MarkBoundaryMode, MarkValue, PinnedDefinitionKey, PlacementAction, PlacementTarget,
+            ProtectedAction, ProtectedDefinitionRule, ScopePolicyV1, ScopeRootLeading,
+            ScopeRootLeadingEntry, ScopeRootPolicy, TextMarkSpan, TextPolicyOverride,
+        };
+
+        fn cv_map(entries: Vec<(&str, CanonicalValue)>) -> CanonicalValue {
+            let mut mapped: Vec<(CanonicalValue, CanonicalValue)> = entries
+                .into_iter()
+                .map(|(k, v)| (CanonicalValue::Text(k.to_owned()), v))
+                .collect();
+            mapped.sort_by(|(a, _), (b, _)| {
+                let (CanonicalValue::Text(ak), CanonicalValue::Text(bk)) = (a, b) else {
+                    unreachable!()
+                };
+                ak.len().cmp(&bk.len()).then_with(|| ak.cmp(bk))
+            });
+            CanonicalValue::Map(mapped)
+        }
+
+        fn official_pin(type_id: &str) -> PinnedDefinitionKey {
+            let key = ComponentDefinitionKey {
+                type_id: type_id.to_owned(),
+                schema_version: 1,
+            };
+            let official = ComponentRegistry::official();
+            let def = official.definition(&key).unwrap();
+            PinnedDefinitionKey {
+                type_id: type_id.to_owned(),
+                schema_version: 1,
+                definition_hash: def.hash(),
+            }
+        }
+
+        let section_manifest = cv_map(vec![
+            ("manifest_format", CanonicalValue::Int(1)),
+            (
+                "type_id",
+                CanonicalValue::Text("com.irrumpe.section".into()),
+            ),
+            ("schema_version", CanonicalValue::Int(1)),
+            (
+                "state_profile",
+                CanonicalValue::Text("core.generic.v1".into()),
+            ),
+            ("capabilities", CanonicalValue::Array(Vec::new())),
+            (
+                "fields",
+                cv_map(vec![
+                    (
+                        "section_key",
+                        cv_map(vec![
+                            ("kind", CanonicalValue::Text("profile_state".into())),
+                            ("state_class", CanonicalValue::Text("replicated".into())),
+                            (
+                                "value_schema",
+                                cv_map(vec![
+                                    ("type", CanonicalValue::Text("text".into())),
+                                    ("max_bytes", CanonicalValue::Int(64)),
+                                ]),
+                            ),
+                            ("required", CanonicalValue::Bool(true)),
+                            ("immutable", CanonicalValue::Bool(true)),
+                            ("unique_among_siblings", CanonicalValue::Bool(true)),
+                        ]),
+                    ),
+                    (
+                        "title",
+                        cv_map(vec![
+                            ("kind", CanonicalValue::Text("profile_state".into())),
+                            ("state_class", CanonicalValue::Text("replicated".into())),
+                            (
+                                "value_schema",
+                                cv_map(vec![
+                                    ("type", CanonicalValue::Text("text".into())),
+                                    ("max_bytes", CanonicalValue::Int(128)),
+                                ]),
+                            ),
+                            ("required", CanonicalValue::Bool(false)),
+                            ("immutable", CanonicalValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "slots",
+                cv_map(vec![(
+                    "content",
+                    cv_map(vec![
+                        ("allowed_definitions", CanonicalValue::Array(Vec::new())),
+                        (
+                            "allowed_capabilities",
+                            CanonicalValue::Array(vec![CanonicalValue::Text(
+                                "core.flow-block".into(),
+                            )]),
+                        ),
+                        ("min", CanonicalValue::Int(0)),
+                        ("max", CanonicalValue::Null),
+                    ]),
+                )]),
+            ),
+            ("commands", CanonicalValue::Array(Vec::new())),
+            ("anchors", CanonicalValue::Array(Vec::new())),
+            (
+                "migration_policy",
+                CanonicalValue::Text("explicit_only".into()),
+            ),
+        ]);
+        let section_def = ComponentDefinition::from_manifest(section_manifest.clone()).unwrap();
+        let section_pin = PinnedDefinitionKey {
+            type_id: section_def.key().type_id.clone(),
+            schema_version: section_def.key().schema_version,
+            definition_hash: section_def.hash(),
+        };
+        let heading_pin = official_pin("core.heading");
+        let paragraph_pin = official_pin("core.paragraph");
+        let code_pin = official_pin("core.code-block");
+
+        let policy = ScopePolicyV1 {
+            scope_root: Some(ScopeRootPolicy {
+                allowed_definitions: vec![DefinitionKey::new("com.irrumpe.section", 1)],
+                allowed_capabilities: Vec::new(),
+                max: Some(64),
+                leading: Some(ScopeRootLeading {
+                    entries: vec![
+                        ScopeRootLeadingEntry {
+                            definition: DefinitionKey::new("core.heading", 1),
+                            field_equals: BTreeMap::from([(
+                                "level".into(),
+                                CanonicalValue::Int(1),
+                            )]),
+                            empty_texts: BTreeSet::new(),
+                        },
+                        ScopeRootLeadingEntry {
+                            definition: DefinitionKey::new("core.paragraph", 1),
+                            field_equals: BTreeMap::new(),
+                            empty_texts: BTreeSet::from(["text".into()]),
+                        },
+                    ],
+                    max: 4,
+                }),
+            }),
+            protected_definitions: vec![ProtectedDefinitionRule {
+                definition: DefinitionKey::new("com.irrumpe.section", 1),
+                protected_actions: BTreeSet::from([
+                    ProtectedAction::Create,
+                    ProtectedAction::Attach,
+                    ProtectedAction::Move,
+                    ProtectedAction::Detach,
+                    ProtectedAction::Tombstone,
+                    ProtectedAction::Restore,
+                ]),
+                protected_fields: BTreeSet::from(["title".into()]),
+            }],
+            text_policy_overrides: vec![TextPolicyOverride {
+                definition: DefinitionKey::new("core.heading", 1),
+                field: "text".into(),
+                allowed_marks: Some(BTreeSet::from(["core.bold".into(), "core.italic".into()])),
+                allowed_inlines: Some(BTreeSet::new()),
+            }],
+        };
+
+        let doc_id = document(220);
+        let scope_id = scope(220);
+        let provider = MemoryProvider::default();
+        let mut relay = RelayRoom::recover(
+            provider.clone(),
+            doc_id,
+            scope_id,
+            actor(250),
+            RelayRoomConfig {
+                seal_policy: SealPolicy::Anytime,
+                ..RelayRoomConfig::default()
+            },
+        )
+        .unwrap();
+        let thin_session = relay.open_thin_session().unwrap().actor_id;
+
+        let persisted_count = |p: &MemoryProvider, d: DocumentId, s: ScopeId| -> usize {
+            p.load_after_cursor(d, s, None, usize::MAX)
+                .unwrap()
+                .records
+                .len()
+        };
+
+        // 1. Standard (non-structural) privileges cannot set scope_policy over embedded OR thin.
+        let mut admin_client = DocumentRuntime::new(doc_id, scope_id, actor(1))
+            .with_authoring_privileges(AuthoringPrivileges::structural());
+        let set_policy_commit = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::SetScopePolicy(policy.clone())],
+            )
+            .unwrap();
+        let err = relay
+            .submit_changes_with_privileges(
+                std::slice::from_ref(&set_policy_commit.outbound_change),
+                AuthoringPrivileges::standard(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, RelayError::Forbidden { .. }), "got {err:?}");
+        assert_eq!(persisted_count(&provider, doc_id, scope_id), 0);
+
+        let set_policy_cbor = encode_host_step(&Command::SetScopePolicy(policy.clone())).unwrap();
+        let err = relay
+            .execute_thin_command_with_privileges(
+                thin_session,
+                &set_policy_cbor,
+                false,
+                None,
+                AuthoringPrivileges::standard(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, RelayError::Forbidden { .. }), "got {err:?}");
+        assert_eq!(persisted_count(&provider, doc_id, scope_id), 0);
+        // RAII guard must keep room runtime at default standard privileges after error.
+        assert_eq!(
+            relay.runtime().authoring_privileges(),
+            AuthoringPrivileges::standard()
+        );
+
+        // 2. Structural privilege sets scope_policy, registers section manifest, and seeds
+        //    leading [h1(level=1), empty paragraph] + section("intro") via embedded + thin.
+        relay
+            .submit_changes_with_privileges(
+                std::slice::from_ref(&set_policy_commit.outbound_change),
+                AuthoringPrivileges::structural(),
+            )
+            .unwrap();
+        let read_view = relay
+            .thin_read(
+                thin_session,
+                &encode_read_query(&ReadQuery::ScopePolicy).unwrap(),
+            )
+            .unwrap();
+        let active_state = decode_scope_policy_view(&read_view.view_cbor)
+            .unwrap()
+            .expect("scope policy must be active");
+        assert_eq!(active_state.effective(), Some(&policy));
+
+        let reg_commit = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::AppendRegistryDefinitions {
+                    definitions: vec![section_manifest.clone()],
+                }],
+            )
+            .unwrap();
+        relay
+            .submit_changes_with_privileges(
+                std::slice::from_ref(&reg_commit.outbound_change),
+                AuthoringPrivileges::structural(),
+            )
+            .unwrap();
+
+        // Seed leading h1(level=1) + empty spacer paragraph + section("intro").
+        let h1_create = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: heading_pin.clone(),
+                    initial_fields: BTreeMap::from([("level".into(), CanonicalValue::Int(1))]),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let h1_id = h1_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let h1_text_id = h1_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Text(text_id) => Some(*text_id),
+                _ => None,
+            })
+            .unwrap();
+        let h1_attach = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[
+                    Command::AttachComponent {
+                        component_id: h1_id,
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::End,
+                    },
+                    Command::InsertText {
+                        text_id: h1_text_id,
+                        scalar_index: 0,
+                        text: "Doc Title".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let spacer_create = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: paragraph_pin.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let spacer_id = spacer_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let spacer_text_id = spacer_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Text(text_id) => Some(*text_id),
+                _ => None,
+            })
+            .unwrap();
+        let spacer_attach = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::AttachComponent {
+                    component_id: spacer_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Component(h1_id),
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        let sec_create = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: section_pin.clone(),
+                    initial_fields: BTreeMap::from([
+                        ("section_key".into(), CanonicalValue::Text("intro".into())),
+                        ("title".into(), CanonicalValue::Text("Intro".into())),
+                    ]),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let sec_id = sec_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let sec_attach = admin_client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::AttachComponent {
+                    component_id: sec_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Component(spacer_id),
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        relay
+            .submit_changes_with_privileges(
+                &[
+                    h1_create.outbound_change,
+                    h1_attach.outbound_change,
+                    spacer_create.outbound_change,
+                    spacer_attach.outbound_change,
+                    sec_create.outbound_change,
+                    sec_attach.outbound_change,
+                ],
+                AuthoringPrivileges::structural(),
+            )
+            .unwrap();
+
+        // Thin structural command creates a second section ("body") undoably, and verify
+        // standard privilege cannot thin_undo a protected section creation!
+        let thin_sec_res = relay
+            .execute_thin_command_with_privileges(
+                thin_session,
+                &encode_host_step(&Command::CreateComponent {
+                    definition: section_pin.clone(),
+                    initial_fields: BTreeMap::from([(
+                        "section_key".into(),
+                        CanonicalValue::Text("body".into()),
+                    )]),
+                    references: BTreeMap::new(),
+                })
+                .unwrap(),
+                true,
+                None,
+                AuthoringPrivileges::structural(),
+            )
+            .unwrap();
+        let thin_sec_id = decode_created_identities(&thin_sec_res.created_cbor)
+            .unwrap()
+            .into_iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        relay
+            .execute_thin_command_with_privileges(
+                thin_session,
+                &encode_host_step(&Command::AttachComponent {
+                    component_id: thin_sec_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Component(sec_id),
+                    after: BlockRef::End,
+                })
+                .unwrap(),
+                false,
+                None,
+                AuthoringPrivileges::structural(),
+            )
+            .unwrap();
+        let count_before_undo_refusal = persisted_count(&provider, doc_id, scope_id);
+        let undo_err = relay
+            .thin_undo_with_privileges(thin_session, AuthoringPrivileges::standard())
+            .unwrap_err();
+        assert!(
+            matches!(undo_err, RelayError::Forbidden { .. }),
+            "thin_undo without structural must be refused on protected section, got {undo_err:?}"
+        );
+        assert_eq!(
+            persisted_count(&provider, doc_id, scope_id),
+            count_before_undo_refusal
+        );
+
+        // 3. Standard privilege is refused with Forbidden on protected actions/fields over thin,
+        //    while editing a paragraph inside section's `content` slot succeeds!
+        let count_before_forbidden = persisted_count(&provider, doc_id, scope_id);
+        for forbidden_cmd in [
+            Command::CreateComponent {
+                definition: section_pin.clone(),
+                initial_fields: BTreeMap::from([(
+                    "section_key".into(),
+                    CanonicalValue::Text("rogue".into()),
+                )]),
+                references: BTreeMap::new(),
+            },
+            Command::MoveComponent {
+                component_id: sec_id,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Component(thin_sec_id),
+                after: BlockRef::End,
+            },
+            Command::DetachComponent {
+                component_id: sec_id,
+            },
+            Command::TombstoneComponent {
+                component_id: sec_id,
+            },
+            Command::SetField {
+                component_id: sec_id,
+                field: "title".into(),
+                key: None,
+                value: MarkValue::Set(CanonicalValue::Text("Hijacked".into())),
+            },
+        ] {
+            let err = relay
+                .execute_thin_command_with_privileges(
+                    thin_session,
+                    &encode_host_step(&forbidden_cmd).unwrap(),
+                    false,
+                    None,
+                    AuthoringPrivileges::standard(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, RelayError::Forbidden { .. }), "got {err:?}");
+        }
+        assert_eq!(
+            persisted_count(&provider, doc_id, scope_id),
+            count_before_forbidden
+        );
+
+        let child_para = relay
+            .execute_thin_command_with_privileges(
+                thin_session,
+                &encode_host_step(&Command::CreateComponent {
+                    definition: paragraph_pin.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                })
+                .unwrap(),
+                false,
+                None,
+                AuthoringPrivileges::standard(),
+            )
+            .unwrap();
+        let child_para_created = decode_created_identities(&child_para.created_cbor).unwrap();
+        let child_para_id = child_para_created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let child_para_text = child_para_created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Text(text_id) => Some(*text_id),
+                _ => None,
+            })
+            .unwrap();
+        relay
+            .execute_thin_command_with_privileges(
+                thin_session,
+                &encode_host_command(&HostCommand::Transaction(vec![
+                    Command::AttachComponent {
+                        component_id: child_para_id,
+                        target: PlacementTarget::ComponentSlot {
+                            parent: sec_id,
+                            slot: "content".into(),
+                        },
+                        before: BlockRef::Start,
+                        after: BlockRef::End,
+                    },
+                    Command::InsertText {
+                        text_id: child_para_text,
+                        scalar_index: 0,
+                        text: "Editable content inside protected section".into(),
+                    },
+                ]))
+                .unwrap(),
+                false,
+                None,
+                AuthoringPrivileges::standard(),
+            )
+            .unwrap();
+
+        // 4. All 6 Tier 2 policy violations are rejected with PolicyRefused and ZERO persistence
+        //    on BOTH unauthenticated `submit_changes` AND unauthenticated `execute_thin_command`!
+        let baseline_heads: Vec<ChangeId> = relay
+            .runtime()
+            .graph()
+            .version()
+            .heads
+            .iter()
+            .copied()
+            .collect();
+        let raw_change = |actor_byte: u8, seq: u64, ops: Vec<Operation>| -> Vec<u8> {
+            ChangeBody::new(ChangeBodyInit {
+                document_id: doc_id,
+                scope_id,
+                actor_id: actor(actor_byte),
+                actor_sequence: seq,
+                dependencies: baseline_heads.clone(),
+                transaction_id: TransactionId::from_bytes([actor_byte; 16]),
+                metadata: collab_types::ChangeMetadata::default(),
+                operations: ops,
+            })
+            .unwrap()
+            .canonical_bytes()
+            .unwrap()
+        };
+
+        let baseline_count = persisted_count(&provider, doc_id, scope_id);
+        let baseline_hash = relay.state_hash().unwrap();
+
+        // 4a. Duplicate section_key ("intro")
+        let dup_op_id = OperationId::new(actor(50), 1, 0).unwrap();
+        let dup_comp_id = collab_history::component_id_for_create(dup_op_id).unwrap();
+        let dup_change = raw_change(
+            50,
+            1,
+            vec![
+                Operation::ComponentCreate(ComponentCreate {
+                    definition: section_pin.clone(),
+                    initial_fields: BTreeMap::from([(
+                        "section_key".into(),
+                        CanonicalValue::Text("intro".into()),
+                    )]),
+                    references: BTreeMap::new(),
+                }),
+                Operation::ComponentPlacement(ComponentPlacementOp {
+                    component_id: dup_comp_id,
+                    action: PlacementAction::Attach {
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(thin_sec_id),
+                        after: BlockRef::End,
+                    },
+                }),
+            ],
+        );
+        assert!(matches!(
+            relay.submit_changes(&[dup_change]),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+
+        // 4b. Root non-section block (core.code-block@1 at ScopeRoot)
+        let code_op_id = OperationId::new(actor(51), 1, 0).unwrap();
+        let code_comp_id = collab_history::component_id_for_create(code_op_id).unwrap();
+        let root_code_change = raw_change(
+            51,
+            1,
+            vec![
+                Operation::ComponentCreate(ComponentCreate {
+                    definition: code_pin.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                }),
+                Operation::ComponentPlacement(ComponentPlacementOp {
+                    component_id: code_comp_id,
+                    action: PlacementAction::Attach {
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(thin_sec_id),
+                        after: BlockRef::End,
+                    },
+                }),
+            ],
+        );
+        assert!(matches!(
+            relay.submit_changes(&[root_code_change]),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+
+        // 4c. h2 (level=2) in leading area
+        let h2_op_id = OperationId::new(actor(52), 1, 0).unwrap();
+        let h2_comp_id = collab_history::component_id_for_create(h2_op_id).unwrap();
+        let h2_change = raw_change(
+            52,
+            1,
+            vec![
+                Operation::ComponentCreate(ComponentCreate {
+                    definition: heading_pin.clone(),
+                    initial_fields: BTreeMap::from([("level".into(), CanonicalValue::Int(2))]),
+                    references: BTreeMap::new(),
+                }),
+                Operation::ComponentPlacement(ComponentPlacementOp {
+                    component_id: h2_comp_id,
+                    action: PlacementAction::Attach {
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::Component(h1_id),
+                    },
+                }),
+            ],
+        );
+        assert!(matches!(
+            relay.submit_changes(&[h2_change]),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+
+        // 4d. Changing leading h1 to level=2 (embedded + thin)
+        let h1_to_h2_change = raw_change(
+            53,
+            1,
+            vec![Operation::ComponentSetField(ComponentSetField {
+                component_id: h1_id,
+                field: "level".into(),
+                key: None,
+                value: MarkValue::Set(CanonicalValue::Int(2)),
+            })],
+        );
+        assert!(matches!(
+            relay.submit_changes(&[h1_to_h2_change]),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+        assert!(matches!(
+            relay.execute_thin_command(
+                thin_session,
+                &encode_host_step(&Command::SetField {
+                    component_id: h1_id,
+                    field: "level".into(),
+                    key: None,
+                    value: MarkValue::Set(CanonicalValue::Int(2)),
+                })
+                .unwrap(),
+                false,
+                None,
+            ),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+
+        // 4e. Typing into leading empty paragraph (embedded + thin)
+        let type_spacer_change = raw_change(
+            54,
+            1,
+            vec![Operation::TextInsertRun(
+                TextInsertRun::new(spacer_text_id, AtomRef::Start, AtomRef::End, "nope").unwrap(),
+            )],
+        );
+        assert!(matches!(
+            relay.submit_changes(&[type_spacer_change]),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+        assert!(matches!(
+            relay.execute_thin_command(
+                thin_session,
+                &encode_host_step(&Command::InsertText {
+                    text_id: spacer_text_id,
+                    scalar_index: 0,
+                    text: "nope".into(),
+                })
+                .unwrap(),
+                false,
+                None,
+            ),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+
+        // 4f. Disallowed mark (`core.highlight`) on heading under text_policy_overrides (embedded + thin)
+        let h1_start = relay
+            .runtime()
+            .anchor_at(h1_text_id, 0, AnchorAssociation::BeforeConcurrent)
+            .unwrap();
+        let h1_end = relay
+            .runtime()
+            .anchor_at(h1_text_id, 3, AnchorAssociation::AfterConcurrent)
+            .unwrap();
+        let bad_mark_change = raw_change(
+            55,
+            1,
+            vec![Operation::TextMarkSpan(TextMarkSpan {
+                text_id: h1_text_id,
+                start: h1_start,
+                end: h1_end,
+                key: "core.highlight".into(),
+                value: MarkValue::Set(CanonicalValue::Bool(true)),
+                boundary_mode: MarkBoundaryMode::Fixed,
+                explicit_start_association: None,
+                explicit_end_association: None,
+            })],
+        );
+        assert!(matches!(
+            relay.submit_changes(&[bad_mark_change]),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+        assert!(matches!(
+            relay.execute_thin_command(
+                thin_session,
+                &encode_host_step(&Command::SetMark {
+                    text_id: h1_text_id,
+                    start_scalar: 0,
+                    end_scalar: 3,
+                    key: "core.highlight".into(),
+                    value: CanonicalValue::Bool(true),
+                    boundary_mode: MarkBoundaryMode::Fixed,
+                })
+                .unwrap(),
+                false,
+                None,
+            ),
+            Err(RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                ..
+            })
+        ));
+
+        assert_eq!(persisted_count(&provider, doc_id, scope_id), baseline_count);
+        assert_eq!(relay.state_hash().unwrap(), baseline_hash);
+
+        // 4g. Also verify thin `AttachComponent(ScopeRoot)` for duplicate `section_key`,
+        //     root non-section block, and `h2(level=2)` all return `PolicyRefused`!
+        let create_detached = |relay: &mut RelayRoom<MemoryProvider>,
+                               def: PinnedDefinitionKey,
+                               fields: BTreeMap<String, CanonicalValue>|
+         -> collab_types::ComponentId {
+            let res = relay
+                .execute_thin_command(
+                    thin_session,
+                    &encode_host_step(&Command::CreateComponent {
+                        definition: def,
+                        initial_fields: fields,
+                        references: BTreeMap::new(),
+                    })
+                    .unwrap(),
+                    false,
+                    None,
+                )
+                .unwrap();
+            decode_created_identities(&res.created_cbor)
+                .unwrap()
+                .into_iter()
+                .find_map(|c| match c {
+                    CreatedIdentity::Component(id) => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let detached_dup_sec = create_detached(
+            &mut relay,
+            section_pin.clone(),
+            BTreeMap::from([("section_key".into(), CanonicalValue::Text("intro".into()))]),
+        );
+        let detached_code = create_detached(&mut relay, code_pin, BTreeMap::new());
+        let detached_h2 = create_detached(
+            &mut relay,
+            heading_pin,
+            BTreeMap::from([("level".into(), CanonicalValue::Int(2))]),
+        );
+        let count_after_detached = persisted_count(&provider, doc_id, scope_id);
+        for (bad_id, before, after) in [
+            (
+                detached_dup_sec,
+                BlockRef::Component(thin_sec_id),
+                BlockRef::End,
+            ),
+            (
+                detached_code,
+                BlockRef::Component(thin_sec_id),
+                BlockRef::End,
+            ),
+            (detached_h2, BlockRef::Start, BlockRef::Component(h1_id)),
+        ] {
+            let err = relay
+                .execute_thin_command(
+                    thin_session,
+                    &encode_host_step(&Command::AttachComponent {
+                        component_id: bad_id,
+                        target: PlacementTarget::ScopeRoot,
+                        before,
+                        after,
+                    })
+                    .unwrap(),
+                    false,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RelayError::PolicyRefused {
+                        code: "PolicyRefused",
+                        ..
+                    }
+                ),
+                "expected PolicyRefused for thin AttachComponent of {bad_id}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            persisted_count(&provider, doc_id, scope_id),
+            count_after_detached
+        );
+
+        // 5. Seal and verify successor carries scope_policy forward seamlessly!
+        let succ_scope = scope(221);
+        relay.seal_and_seed_successor(doc_id, succ_scope).unwrap();
+        let mut succ_room = RelayRoom::recover(
+            provider.clone(),
+            doc_id,
+            succ_scope,
+            actor(251),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(succ_room.runtime().effective_scope_policy(), Some(&policy));
+        let succ_thin = succ_room.open_thin_session().unwrap().actor_id;
+        let succ_view = succ_room
+            .thin_read(
+                succ_thin,
+                &encode_read_query(&ReadQuery::ScopePolicy).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            decode_scope_policy_view(&succ_view.view_cbor)
+                .unwrap()
+                .and_then(|s| s.effective().cloned()),
+            Some(policy)
+        );
+        // Successor continues enforcing protected_definitions!
+        let succ_err = succ_room
+            .execute_thin_command_with_privileges(
+                succ_thin,
+                &encode_host_step(&Command::CreateComponent {
+                    definition: section_pin,
+                    initial_fields: BTreeMap::from([(
+                        "section_key".into(),
+                        CanonicalValue::Text("new-sec".into()),
+                    )]),
+                    references: BTreeMap::new(),
+                })
+                .unwrap(),
+                false,
+                None,
+                AuthoringPrivileges::standard(),
+            )
+            .unwrap_err();
+        assert!(matches!(succ_err, RelayError::Forbidden { .. }));
+    }
+
+    #[test]
+    fn relay_tier2_gate_blocks_lower_change_id_actor_fork_smuggling() {
+        use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+        use collab_types::inline_catalog::InlineKind;
+        use collab_types::{
+            AnchorAssociation, AtomRef, BlockRef, CanonicalValue, ComponentCreate,
+            ComponentPlacementOp, ComponentSetField, CreatedIdentity, DefinitionKey,
+            MarkBoundaryMode, MarkValue, PinnedDefinitionKey, PlacementAction, PlacementTarget,
+            ScopePolicyV1, ScopeRootLeading, ScopeRootLeadingEntry, ScopeRootPolicy,
+            TextInsertInline, TextMarkSpan, TextPolicyOverride,
+        };
+
+        let official_pin = |type_id: &str| -> PinnedDefinitionKey {
+            let key = ComponentDefinitionKey {
+                type_id: type_id.into(),
+                schema_version: 1,
+            };
+            let hash = ComponentRegistry::official()
+                .definition(&key)
+                .unwrap()
+                .hash();
+            PinnedDefinitionKey {
+                type_id: type_id.into(),
+                schema_version: 1,
+                definition_hash: hash,
+            }
+        };
+        let heading_pin = official_pin("core.heading");
+        let paragraph_pin = official_pin("core.paragraph");
+        let callout_pin = official_pin("core.callout");
+
+        let policy = ScopePolicyV1 {
+            scope_root: Some(ScopeRootPolicy {
+                allowed_definitions: vec![DefinitionKey::new("core.callout", 1)],
+                allowed_capabilities: Vec::new(),
+                max: Some(64),
+                leading: Some(ScopeRootLeading {
+                    entries: vec![
+                        ScopeRootLeadingEntry {
+                            definition: DefinitionKey::new("core.heading", 1),
+                            field_equals: BTreeMap::from([(
+                                "level".into(),
+                                CanonicalValue::Int(1),
+                            )]),
+                            empty_texts: BTreeSet::new(),
+                        },
+                        ScopeRootLeadingEntry {
+                            definition: DefinitionKey::new("core.paragraph", 1),
+                            field_equals: BTreeMap::new(),
+                            empty_texts: BTreeSet::from(["text".into()]),
+                        },
+                    ],
+                    max: 4,
+                }),
+            }),
+            protected_definitions: Vec::new(),
+            text_policy_overrides: vec![TextPolicyOverride {
+                definition: DefinitionKey::new("core.heading", 1),
+                field: "text".into(),
+                allowed_marks: Some(BTreeSet::from(["core.bold".into()])),
+                allowed_inlines: Some(BTreeSet::new()),
+            }],
+        };
+
+        let doc_id = document(225);
+        let scope_id = scope(225);
+        let provider = MemoryProvider::default();
+        let mut relay = RelayRoom::recover(
+            provider.clone(),
+            doc_id,
+            scope_id,
+            actor(250),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+
+        let persisted_count = |p: &MemoryProvider| -> usize {
+            p.load_after_cursor(doc_id, scope_id, None, usize::MAX)
+                .unwrap()
+                .records
+                .len()
+        };
+
+        let mut admin = DocumentRuntime::new(doc_id, scope_id, actor(1))
+            .with_authoring_privileges(AuthoringPrivileges::structural());
+        let set_policy = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::SetScopePolicy(policy)],
+            )
+            .unwrap();
+        let h1_create = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: heading_pin.clone(),
+                    initial_fields: BTreeMap::from([("level".into(), CanonicalValue::Int(1))]),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let h1_id = h1_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let h1_text_id = h1_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Text(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let h1_attach = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[
+                    Command::AttachComponent {
+                        component_id: h1_id,
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::End,
+                    },
+                    Command::InsertText {
+                        text_id: h1_text_id,
+                        scalar_index: 0,
+                        text: "Doc Title".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let spacer_create = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: paragraph_pin.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let spacer_id = spacer_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let spacer_text_id = spacer_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Text(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let spacer_attach = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::AttachComponent {
+                    component_id: spacer_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Component(h1_id),
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        let callout_create = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: callout_pin.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let callout_id = callout_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let callout_attach = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::AttachComponent {
+                    component_id: callout_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Component(spacer_id),
+                    after: BlockRef::End,
+                }],
+            )
+            .unwrap();
+        relay
+            .submit_changes_with_privileges(
+                &[
+                    set_policy.outbound_change,
+                    h1_create.outbound_change,
+                    h1_attach.outbound_change,
+                    spacer_create.outbound_change,
+                    spacer_attach.outbound_change,
+                    callout_create.outbound_change,
+                    callout_attach.outbound_change,
+                ],
+                AuthoringPrivileges::structural(),
+            )
+            .unwrap();
+
+        let make_change = |actor_id: ActorId,
+                           seq: u64,
+                           deps: Vec<ChangeId>,
+                           nonce: u64,
+                           ops: Vec<Operation>|
+         -> ChangeRecord {
+            let mut tx = [0u8; 16];
+            tx[..8].copy_from_slice(&nonce.to_be_bytes());
+            tx[8..].copy_from_slice(&seq.to_be_bytes());
+            let body = ChangeBody::new(ChangeBodyInit {
+                document_id: doc_id,
+                scope_id,
+                actor_id,
+                actor_sequence: seq,
+                dependencies: deps,
+                transaction_id: TransactionId::from_bytes(tx),
+                metadata: collab_types::ChangeMetadata::default(),
+                operations: ops,
+            })
+            .unwrap();
+            ChangeRecord::from_body(body).unwrap()
+        };
+
+        // Deterministically mine a same-clock pair (C_high, C_low) where C_low.id() < C_high.id().
+        let mine_lower_fork = |actor_id: ActorId,
+                               seq: u64,
+                               deps: &[ChangeId],
+                               benign_ops: Vec<Operation>,
+                               malicious_ops: Vec<Operation>|
+         -> (ChangeRecord, ChangeRecord) {
+            for hi_nonce in 1u64..1000 {
+                let c_high =
+                    make_change(actor_id, seq, deps.to_vec(), hi_nonce, benign_ops.clone());
+                for lo_nonce in 10_000u64..10_100 {
+                    let c_low = make_change(
+                        actor_id,
+                        seq,
+                        deps.to_vec(),
+                        lo_nonce,
+                        malicious_ops.clone(),
+                    );
+                    if c_low.id() < c_high.id() {
+                        return (c_high, c_low);
+                    }
+                }
+            }
+            panic!("failed to mine lower ChangeId fork");
+        };
+
+        let harmless_create = || {
+            Operation::ComponentCreate(ComponentCreate {
+                definition: paragraph_pin.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            })
+        };
+
+        let h1_start = relay
+            .runtime()
+            .anchor_at(h1_text_id, 0, AnchorAssociation::BeforeConcurrent)
+            .unwrap();
+        let h1_end = relay
+            .runtime()
+            .anchor_at(h1_text_id, 3, AnchorAssociation::AfterConcurrent)
+            .unwrap();
+
+        let heads_now = |relay: &RelayRoom<MemoryProvider>| -> Vec<ChangeId> {
+            relay
+                .runtime()
+                .graph()
+                .version()
+                .heads
+                .iter()
+                .copied()
+                .collect()
+        };
+
+        // 1. Smuggle h2 (level=2) into ScopeRoot leading via lower-ChangeId fork.
+        let a1 = actor(61);
+        let h2_comp =
+            collab_history::component_id_for_create(OperationId::new(a1, 1, 0).unwrap()).unwrap();
+        let (c_hi_1, c_lo_1) = mine_lower_fork(
+            a1,
+            1,
+            &heads_now(&relay),
+            vec![harmless_create()],
+            vec![
+                Operation::ComponentCreate(ComponentCreate {
+                    definition: heading_pin.clone(),
+                    initial_fields: BTreeMap::from([("level".into(), CanonicalValue::Int(2))]),
+                    references: BTreeMap::new(),
+                }),
+                Operation::ComponentPlacement(ComponentPlacementOp {
+                    component_id: h2_comp,
+                    action: PlacementAction::Attach {
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::Component(h1_id),
+                    },
+                }),
+            ],
+        );
+
+        // 2. Mutate leading h1 -> level=2 via SetField in lower-ChangeId fork.
+        let a2 = actor(62);
+        let (c_hi_2, c_lo_2) = mine_lower_fork(
+            a2,
+            1,
+            &heads_now(&relay),
+            vec![harmless_create()],
+            vec![Operation::ComponentSetField(ComponentSetField {
+                component_id: h1_id,
+                field: "level".into(),
+                key: None,
+                value: MarkValue::Set(CanonicalValue::Int(2)),
+            })],
+        );
+
+        // 3. Insert text into leading empty paragraph via TextInsertRun + harmless ComponentCreate.
+        let a3 = actor(63);
+        let (c_hi_3, c_lo_3) = mine_lower_fork(
+            a3,
+            1,
+            &heads_now(&relay),
+            vec![harmless_create()],
+            vec![
+                harmless_create(),
+                Operation::TextInsertRun(
+                    TextInsertRun::new(spacer_text_id, AtomRef::Start, AtomRef::End, "smuggled")
+                        .unwrap(),
+                ),
+            ],
+        );
+
+        // 4. Insert inline atom into leading empty paragraph via TextInsertInline + harmless ComponentCreate.
+        let a4 = actor(64);
+        let (c_hi_4, c_lo_4) = mine_lower_fork(
+            a4,
+            1,
+            &heads_now(&relay),
+            vec![harmless_create()],
+            vec![
+                harmless_create(),
+                Operation::TextInsertInline(TextInsertInline {
+                    text_id: spacer_text_id,
+                    left_origin: AtomRef::Start,
+                    right_origin: AtomRef::End,
+                    kind: InlineKind::Date,
+                    value: CanonicalValue::Map(vec![(
+                        CanonicalValue::Text("value".into()),
+                        CanonicalValue::Text("2026-12-05".into()),
+                    )]),
+                }),
+            ],
+        );
+
+        // 5. Disallowed mark (`core.highlight`) on h1.text under text_policy_overrides + harmless ComponentCreate.
+        let a5 = actor(65);
+        let (c_hi_5, c_lo_5) = mine_lower_fork(
+            a5,
+            1,
+            &heads_now(&relay),
+            vec![harmless_create()],
+            vec![
+                harmless_create(),
+                Operation::TextMarkSpan(TextMarkSpan {
+                    text_id: h1_text_id,
+                    start: h1_start,
+                    end: h1_end,
+                    key: "core.highlight".into(),
+                    value: MarkValue::Set(CanonicalValue::Bool(true)),
+                    boundary_mode: MarkBoundaryMode::Fixed,
+                    explicit_start_association: None,
+                    explicit_end_association: None,
+                }),
+            ],
+        );
+
+        // 6. Disallowed inline (`core.date`) on h1.text under text_policy_overrides + harmless ComponentCreate.
+        let a6 = actor(66);
+        let (c_hi_6, c_lo_6) = mine_lower_fork(
+            a6,
+            1,
+            &heads_now(&relay),
+            vec![harmless_create()],
+            vec![
+                harmless_create(),
+                Operation::TextInsertInline(TextInsertInline {
+                    text_id: h1_text_id,
+                    left_origin: AtomRef::Start,
+                    right_origin: AtomRef::End,
+                    kind: InlineKind::Date,
+                    value: CanonicalValue::Map(vec![(
+                        CanonicalValue::Text("value".into()),
+                        CanonicalValue::Text("2026-12-05".into()),
+                    )]),
+                }),
+            ],
+        );
+
+        // 7. Attach non-empty core.paragraph@1 into ScopeRoot via lower-ChangeId fork.
+        let a7 = actor(67);
+        let ne_op = OperationId::new(a7, 1, 0).unwrap();
+        let ne_comp = collab_history::component_id_for_create(ne_op).unwrap();
+        let ne_text = collab_history::owned_text_id_for_create(ne_op, "text").unwrap();
+        let (c_hi_7, c_lo_7) = mine_lower_fork(
+            a7,
+            1,
+            &heads_now(&relay),
+            vec![harmless_create()],
+            vec![
+                Operation::ComponentCreate(ComponentCreate {
+                    definition: paragraph_pin.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                }),
+                Operation::TextInsertRun(
+                    TextInsertRun::new(ne_text, AtomRef::Start, AtomRef::End, "non-empty").unwrap(),
+                ),
+                Operation::ComponentPlacement(ComponentPlacementOp {
+                    component_id: ne_comp,
+                    action: PlacementAction::Attach {
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(h1_id),
+                        after: BlockRef::Component(callout_id),
+                    },
+                }),
+            ],
+        );
+
+        for (label, c_high, c_low) in [
+            ("smuggle h2 into leading", c_hi_1, c_lo_1),
+            ("mutate h1->h2 via SetField", c_hi_2, c_lo_2),
+            ("insert text into leading empty paragraph", c_hi_3, c_lo_3),
+            ("insert inline into leading empty paragraph", c_hi_4, c_lo_4),
+            (
+                "disallowed mark under text_policy_overrides",
+                c_hi_5,
+                c_lo_5,
+            ),
+            (
+                "disallowed inline under text_policy_overrides",
+                c_hi_6,
+                c_lo_6,
+            ),
+            ("attach non-empty paragraph into ScopeRoot", c_hi_7, c_lo_7),
+        ] {
+            relay
+                .submit_changes(&[c_high.canonical_bytes().to_vec()])
+                .unwrap();
+            let count_before = persisted_count(&provider);
+            let hash_before = relay.state_hash().unwrap();
+
+            let err = relay
+                .submit_changes(&[c_low.canonical_bytes().to_vec()])
+                .expect_err(&format!("lower-ChangeId fork MUST be refused for: {label}"));
+            assert!(
+                matches!(
+                    err,
+                    RelayError::PolicyRefused {
+                        code: "PolicyRefused",
+                        ..
+                    }
+                ),
+                "{label}: expected PolicyRefused, got {err:?}"
+            );
+            assert_eq!(
+                persisted_count(&provider),
+                count_before,
+                "{label}: refused fork must persist zero changes"
+            );
+            assert_eq!(
+                relay.state_hash().unwrap(),
+                hash_before,
+                "{label}: refused fork must leave state hash unchanged"
+            );
+        }
+
+        // 8. Pure text-only lower-ChangeId fork replacing a prior Detach on `spacer_id`!
+        //    Without fork detection in `needs_scratch`, `!needs_scratch` sees `spacer_id` as
+        //    detached (from `c_high_detach`) and would allow `TextInsertRun`, then the rebuild
+        //    un-detaches `spacer_id` with smuggled text still attached at ScopeRoot!
+        let a8 = actor(68);
+        let (c_hi_detach, c_lo_text) = mine_lower_fork(
+            a8,
+            1,
+            &heads_now(&relay),
+            vec![Operation::ComponentPlacement(ComponentPlacementOp {
+                component_id: spacer_id,
+                action: PlacementAction::Detach,
+            })],
+            vec![Operation::TextInsertRun(
+                TextInsertRun::new(spacer_text_id, AtomRef::Start, AtomRef::End, "stealth")
+                    .unwrap(),
+            )],
+        );
+        relay
+            .submit_changes(&[c_hi_detach.canonical_bytes().to_vec()])
+            .unwrap();
+        let count_before_a8 = persisted_count(&provider);
+        let hash_before_a8 = relay.state_hash().unwrap();
+        let err_a8 = relay
+            .submit_changes(&[c_lo_text.canonical_bytes().to_vec()])
+            .expect_err("text-only lower-ChangeId fork replacing Detach must be refused");
+        assert!(
+            matches!(
+                err_a8,
+                RelayError::PolicyRefused {
+                    code: "PolicyRefused",
+                    ..
+                }
+            ),
+            "expected PolicyRefused for pure-text Detach fork, got {err_a8:?}"
+        );
+        assert_eq!(persisted_count(&provider), count_before_a8);
+        assert_eq!(relay.state_hash().unwrap(), hash_before_a8);
+
+        // 9. Concurrent replay-order inversion fork:
+        //    Create a detached heading h1_b (level=1). Low actor commits benign C_high;
+        //    high actor concurrently attaches h1_b at ScopeRoot. Low actor then submits
+        //    C_low (forking C_high) setting h1_b.level = 2. During rebuild, C_low replays
+        //    BEFORE high actor's Attach, so h1_b is still detached when C_low executes,
+        //    yet ends up attached at ScopeRoot with level=2 — MUST be refused!
+        let h1_b_create = admin
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateComponent {
+                    definition: heading_pin.clone(),
+                    initial_fields: BTreeMap::from([("level".into(), CanonicalValue::Int(1))]),
+                    references: BTreeMap::new(),
+                }],
+            )
+            .unwrap();
+        let h1_b_id = h1_b_create
+            .created
+            .iter()
+            .find_map(|c| match c {
+                CreatedIdentity::Component(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        relay
+            .submit_changes(&[h1_b_create.outbound_change])
+            .unwrap();
+        let deps_after_h1_b = heads_now(&relay);
+        let a_low_inv = actor(2);
+        let a_high_inv = actor(200);
+        let (c_hi_inv, c_lo_inv) = mine_lower_fork(
+            a_low_inv,
+            1,
+            &deps_after_h1_b,
+            vec![harmless_create()],
+            vec![Operation::ComponentSetField(ComponentSetField {
+                component_id: h1_b_id,
+                field: "level".into(),
+                key: None,
+                value: MarkValue::Set(CanonicalValue::Int(2)),
+            })],
+        );
+        let c_attach_inv = make_change(
+            a_high_inv,
+            1,
+            deps_after_h1_b,
+            777,
+            vec![Operation::ComponentPlacement(ComponentPlacementOp {
+                component_id: h1_b_id,
+                action: PlacementAction::Attach {
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::Component(h1_id),
+                },
+            })],
+        );
+        relay
+            .submit_changes(&[
+                c_hi_inv.canonical_bytes().to_vec(),
+                c_attach_inv.canonical_bytes().to_vec(),
+            ])
+            .unwrap();
+        let count_before_inv = persisted_count(&provider);
+        let hash_before_inv = relay.state_hash().unwrap();
+        let err_inv = relay
+            .submit_changes(&[c_lo_inv.canonical_bytes().to_vec()])
+            .expect_err("replay-order-inversion lower-ChangeId fork must be refused");
+        assert!(
+            matches!(
+                err_inv,
+                RelayError::PolicyRefused {
+                    code: "PolicyRefused",
+                    ..
+                }
+            ),
+            "expected PolicyRefused for replay-order-inversion fork, got {err_inv:?}"
+        );
+        assert_eq!(persisted_count(&provider), count_before_inv);
+        assert_eq!(relay.state_hash().unwrap(), hash_before_inv);
+    }
+
+    #[test]
+    fn thin_invalid_placement_classification_distinguishes_policy_and_non_policy_errors() {
+        use collab_history::{
+            decode_created_identities, encode_host_command, encode_host_step, HostCommand,
+        };
+        use collab_snapshot::kernel::{
+            ComponentDefinition, ComponentDefinitionKey, ComponentRegistry,
+        };
+        use collab_types::{
+            BlockRef, CanonicalValue, CreatedIdentity, DefinitionKey, PinnedDefinitionKey,
+            PlacementTarget, ScopePolicyV1, ScopeRootLeading, ScopeRootLeadingEntry,
+            ScopeRootPolicy,
+        };
+
+        let official_pin = |type_id: &str| -> PinnedDefinitionKey {
+            let key = ComponentDefinitionKey {
+                type_id: type_id.into(),
+                schema_version: 1,
+            };
+            let hash = ComponentRegistry::official()
+                .definition(&key)
+                .unwrap()
+                .hash();
+            PinnedDefinitionKey {
+                type_id: type_id.into(),
+                schema_version: 1,
+                definition_hash: hash,
+            }
+        };
+        let cv_map = |mut pairs: Vec<(&str, CanonicalValue)>| -> CanonicalValue {
+            pairs.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+            CanonicalValue::Map(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (CanonicalValue::Text(k.into()), v))
+                    .collect(),
+            )
+        };
+        let unique_manifest = cv_map(vec![
+            ("manifest_format", CanonicalValue::Int(1)),
+            (
+                "type_id",
+                CanonicalValue::Text("com.example.unique-sec".into()),
+            ),
+            ("schema_version", CanonicalValue::Int(1)),
+            (
+                "state_profile",
+                CanonicalValue::Text("core.generic.v1".into()),
+            ),
+            ("capabilities", CanonicalValue::Array(Vec::new())),
+            (
+                "fields",
+                cv_map(vec![(
+                    "section_key",
+                    cv_map(vec![
+                        ("kind", CanonicalValue::Text("profile_state".into())),
+                        ("state_class", CanonicalValue::Text("replicated".into())),
+                        ("required", CanonicalValue::Bool(true)),
+                        ("immutable", CanonicalValue::Bool(true)),
+                        ("unique_among_siblings", CanonicalValue::Bool(true)),
+                        (
+                            "value_schema",
+                            cv_map(vec![("type", CanonicalValue::Text("text".into()))]),
+                        ),
+                    ]),
+                )]),
+            ),
+            ("slots", cv_map(Vec::new())),
+            ("commands", CanonicalValue::Array(Vec::new())),
+            ("anchors", CanonicalValue::Array(Vec::new())),
+            (
+                "migration_policy",
+                CanonicalValue::Text("explicit_only".into()),
+            ),
+        ]);
+        let unique_def = ComponentDefinition::from_manifest(unique_manifest.clone()).unwrap();
+        let unique_pin = PinnedDefinitionKey {
+            type_id: unique_def.key().type_id.clone(),
+            schema_version: unique_def.key().schema_version,
+            definition_hash: unique_def.hash(),
+        };
+
+        let heading_pin = official_pin("core.heading");
+        let code_pin = official_pin("core.code-block");
+        let table_row_pin = official_pin("core.table-row");
+
+        // Part A: With `scope_policy.scope_root` (+ leading) active, non-policy errors MUST stay
+        // `CommandRejected(InvalidPlacement)`, NOT `PolicyRefused`.
+        let doc_a = document(226);
+        let scope_a = scope(226);
+        let prov_a = MemoryProvider::default();
+        let mut relay_a = RelayRoom::recover(
+            prov_a.clone(),
+            doc_a,
+            scope_a,
+            actor(250),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+        let thin_a = relay_a.open_thin_session().unwrap().actor_id;
+
+        let policy = ScopePolicyV1 {
+            scope_root: Some(ScopeRootPolicy {
+                allowed_definitions: vec![DefinitionKey::new("com.example.unique-sec", 1)],
+                allowed_capabilities: Vec::new(),
+                max: Some(16),
+                leading: Some(ScopeRootLeading {
+                    entries: vec![ScopeRootLeadingEntry {
+                        definition: DefinitionKey::new("core.heading", 1),
+                        field_equals: BTreeMap::from([("level".into(), CanonicalValue::Int(1))]),
+                        empty_texts: BTreeSet::new(),
+                    }],
+                    max: 2,
+                }),
+            }),
+            protected_definitions: Vec::new(),
+            text_policy_overrides: Vec::new(),
+        };
+        relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_command(&HostCommand::Transaction(vec![
+                    Command::SetScopePolicy(policy),
+                    Command::AppendRegistryDefinitions {
+                        definitions: vec![unique_manifest.clone()],
+                    },
+                ]))
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap();
+
+        let create_thin = |relay: &mut RelayRoom<MemoryProvider>,
+                           session: ActorId,
+                           def: PinnedDefinitionKey,
+                           fields: BTreeMap<String, CanonicalValue>|
+         -> collab_types::ComponentId {
+            let res = relay
+                .execute_thin_command(
+                    session,
+                    &encode_host_step(&Command::CreateComponent {
+                        definition: def,
+                        initial_fields: fields,
+                        references: BTreeMap::new(),
+                    })
+                    .unwrap(),
+                    false,
+                    None,
+                )
+                .unwrap();
+            decode_created_identities(&res.created_cbor)
+                .unwrap()
+                .into_iter()
+                .find_map(|c| match c {
+                    CreatedIdentity::Component(id) => Some(id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        let sec_ok = create_thin(
+            &mut relay_a,
+            thin_a,
+            unique_pin.clone(),
+            BTreeMap::from([("section_key".into(), CanonicalValue::Text("s1".into()))]),
+        );
+        let row_id = create_thin(&mut relay_a, thin_a, table_row_pin, BTreeMap::new());
+        let code_id = create_thin(&mut relay_a, thin_a, code_pin, BTreeMap::new());
+        let h2_id = create_thin(
+            &mut relay_a,
+            thin_a,
+            heading_pin,
+            BTreeMap::from([("level".into(), CanonicalValue::Int(2))]),
+        );
+        let tomb_sec = create_thin(
+            &mut relay_a,
+            thin_a,
+            unique_pin.clone(),
+            BTreeMap::from([("section_key".into(), CanonicalValue::Text("tomb".into()))]),
+        );
+        relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_step(&Command::TombstoneComponent {
+                    component_id: tomb_sec,
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap();
+
+        // A1: InvalidAnchorOrder (`before: End, after: Start`) on allowed component -> InvalidPlacement!
+        let err_anchor = relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_step(&Command::AttachComponent {
+                    component_id: sec_ok,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::End,
+                    after: BlockRef::Start,
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_anchor,
+                RelayError::CommandRejected(CollabError::ComponentKernel(
+                    ComponentKernelError::InvalidPlacement
+                ))
+            ),
+            "InvalidAnchorOrder must NOT be misclassified as PolicyRefused, got {err_anchor:?}"
+        );
+
+        // A2: `root_placeable: false` (`core.table-row`) -> InvalidPlacement!
+        let err_not_root = relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_step(&Command::AttachComponent {
+                    component_id: row_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_not_root,
+                RelayError::CommandRejected(CollabError::ComponentKernel(
+                    ComponentKernelError::InvalidPlacement
+                ))
+            ),
+            "root_placeable=false must NOT be misclassified as PolicyRefused, got {err_not_root:?}"
+        );
+
+        // A3a: Attaching a tombstoned component stays `CommandRejected(ComponentTombstoned)`!
+        let err_tomb = relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_step(&Command::AttachComponent {
+                    component_id: tomb_sec,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_tomb,
+                RelayError::CommandRejected(CollabError::ComponentKernel(
+                    ComponentKernelError::ComponentTombstoned
+                ))
+            ),
+            "attaching tombstoned component must stay ComponentTombstoned, got {err_tomb:?}"
+        );
+
+        // A3b: InvalidLifecycleTransition (Restore a never-tombstoned component) -> InvalidPlacement!
+        let err_lifecycle = relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_step(&Command::RestoreComponent {
+                    component_id: sec_ok,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_lifecycle,
+                RelayError::CommandRejected(CollabError::ComponentKernel(
+                    ComponentKernelError::InvalidPlacement
+                ))
+            ),
+            "InvalidLifecycleTransition must NOT be misclassified as PolicyRefused, got {err_lifecycle:?}"
+        );
+
+        // A4: Genuine `scope_root` policy violation (`core.code-block`) -> PolicyRefused!
+        let err_code = relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_step(&Command::AttachComponent {
+                    component_id: code_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_code,
+                RelayError::PolicyRefused {
+                    code: "PolicyRefused",
+                    ref detail,
+                } if detail.contains("ScopeRootPolicyViolation")
+            ),
+            "disallowed root_placeable block must be PolicyRefused, got {err_code:?}"
+        );
+
+        // A5: Genuine `scope_root.leading` live violation (`h2(level=2)`) -> PolicyRefused!
+        let err_h2 = relay_a
+            .execute_thin_command(
+                thin_a,
+                &encode_host_step(&Command::AttachComponent {
+                    component_id: h2_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_h2,
+                RelayError::PolicyRefused {
+                    code: "PolicyRefused",
+                    ref detail,
+                } if detail.contains("ScopeRootLeadingViolation")
+            ),
+            "h2(level=2) in leading must be PolicyRefused, got {err_h2:?}"
+        );
+
+        // Part B: WITHOUT `scope_policy`, two duplicate-key creates attached in the SAME thin
+        // transaction MUST classify as `PolicyRefused("policy=DuplicateSiblingKey; ...")` with zero persistence!
+        let doc_b = document(227);
+        let scope_b = scope(227);
+        let prov_b = MemoryProvider::default();
+        let mut relay_b = RelayRoom::recover(
+            prov_b.clone(),
+            doc_b,
+            scope_b,
+            actor(250),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+        let thin_b = relay_b.open_thin_session().unwrap().actor_id;
+        relay_b
+            .execute_thin_command(
+                thin_b,
+                &encode_host_step(&Command::AppendRegistryDefinitions {
+                    definitions: vec![unique_manifest],
+                })
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap();
+        let next_seq = relay_b
+            .runtime()
+            .graph()
+            .version()
+            .actor_max
+            .get(&thin_b)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        let c1_id =
+            collab_history::component_id_for_create(OperationId::new(thin_b, next_seq, 0).unwrap())
+                .unwrap();
+        // Op 0 = Create c1, Op 1 = Attach c1, Op 2 = Create c2, Op 3 = Attach c2
+        let c2_id =
+            collab_history::component_id_for_create(OperationId::new(thin_b, next_seq, 2).unwrap())
+                .unwrap();
+        let count_before_b = prov_b
+            .load_after_cursor(doc_b, scope_b, None, usize::MAX)
+            .unwrap()
+            .records
+            .len();
+        let err_intra_dup = relay_b
+            .execute_thin_command(
+                thin_b,
+                &encode_host_command(&HostCommand::Transaction(vec![
+                    Command::CreateComponent {
+                        definition: unique_pin.clone(),
+                        initial_fields: BTreeMap::from([(
+                            "section_key".into(),
+                            CanonicalValue::Text("same".into()),
+                        )]),
+                        references: BTreeMap::new(),
+                    },
+                    Command::AttachComponent {
+                        component_id: c1_id,
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Start,
+                        after: BlockRef::End,
+                    },
+                    Command::CreateComponent {
+                        definition: unique_pin,
+                        initial_fields: BTreeMap::from([(
+                            "section_key".into(),
+                            CanonicalValue::Text("same".into()),
+                        )]),
+                        references: BTreeMap::new(),
+                    },
+                    Command::AttachComponent {
+                        component_id: c2_id,
+                        target: PlacementTarget::ScopeRoot,
+                        before: BlockRef::Component(c1_id),
+                        after: BlockRef::End,
+                    },
+                ]))
+                .unwrap(),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_intra_dup,
+                RelayError::PolicyRefused {
+                    code: "PolicyRefused",
+                    ref detail,
+                } if detail.contains("DuplicateSiblingKey")
+            ),
+            "intra-tx duplicate sibling key without scope_policy must be PolicyRefused, got {err_intra_dup:?}"
+        );
+        assert_eq!(
+            prov_b
+                .load_after_cursor(doc_b, scope_b, None, usize::MAX)
+                .unwrap()
+                .records
+                .len(),
+            count_before_b
+        );
+    }
+
+    // ---- Wave 2 Stage 2A tests: RelayRoom 14f leases, 14c purge, 14e verified pruning ----
+
+    #[test]
+    fn relay_room_fenced_mutations_reject_with_lease_lost_after_takeover() {
+        let provider = MemoryProvider::default();
+        let doc = document(230);
+        let scp = scope(230);
+        let succ = scope(231);
+        let owner1 = collab_provider::RoomLeaseOwnerId::random();
+        let owner2 = collab_provider::RoomLeaseOwnerId::random();
+
+        let lease1 = provider.acquire_room_lease(doc, scp, owner1, 15).unwrap();
+        let mut room = RelayRoom::recover_with_lease(
+            provider.clone(),
+            doc,
+            scp,
+            actor(10),
+            RelayRoomConfig {
+                snapshot_every_changes: 0,
+                seal_policy: SealPolicy::Anytime,
+                ..RelayRoomConfig::default()
+            },
+            Some(lease1),
+        )
+        .unwrap();
+        assert_eq!(room.room_lease(), Some(lease1));
+
+        // 1. Fenced submit_changes, thin command, and persist_snapshot succeed while lease1 is active.
+        let mut client = DocumentRuntime::new(doc, scp, actor(1));
+        let c1 = client.seed_root_text("seed").unwrap();
+        let text_id = root_text_id(&c1);
+        let res1 = room.submit_changes(&[c1.outbound_change]).unwrap();
+        assert_eq!(res1.durable_ids.len(), 1);
+
+        let thin = room.open_thin_session().unwrap();
+        let cmd_cbor = collab_history::encode_host_command(&collab_history::HostCommand::Step(
+            Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "hello".into(),
+            },
+        ))
+        .unwrap();
+        let thin_res = room
+            .execute_thin_command(thin.actor_id, &cmd_cbor, true, None)
+            .unwrap();
+        assert!(thin_res.change_id.is_some());
+        assert!(matches!(
+            room.persist_snapshot(),
+            SnapshotWriteOutcome::Persisted { generation: 1 }
+        ));
+        let hash_before_loss = room.state_hash().unwrap();
+
+        // 2. Owner 1's lease is released and Owner 2 acquires generation 2.
+        assert!(provider
+            .release_room_lease(doc, scp, owner1, lease1.fencing_generation)
+            .unwrap());
+        let lease2 = provider.acquire_room_lease(doc, scp, owner2, 15).unwrap();
+        assert_eq!(lease2.fencing_generation, 2);
+
+        // 3. Owner 1's submit_changes fails with LeaseLost and rolls back in-memory runtime!
+        let c2 = client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: "world".into(),
+                }],
+            )
+            .unwrap();
+        let err_submit = room.submit_changes(&[c2.outbound_change]).unwrap_err();
+        assert!(
+            err_submit.is_lease_lost(),
+            "expected LeaseLost on stale submit_changes, got {err_submit:?}"
+        );
+        assert_eq!(
+            room.state_hash().unwrap(),
+            hash_before_loss,
+            "LeaseLost must roll back in-memory room state"
+        );
+
+        // 4. Owner 1's execute_thin_command fails with LeaseLost and rolls back!
+        let err_thin = room
+            .execute_thin_command(thin.actor_id, &cmd_cbor, true, None)
+            .unwrap_err();
+        assert!(
+            err_thin.is_lease_lost(),
+            "expected LeaseLost on stale execute_thin_command, got {err_thin:?}"
+        );
+        assert_eq!(room.state_hash().unwrap(), hash_before_loss);
+
+        // 5. Owner 1's persist_snapshot surfaces WriteFailed(LeaseLost)!
+        let snap_outcome = room.persist_snapshot();
+        assert!(
+            matches!(
+                snap_outcome,
+                SnapshotWriteOutcome::WriteFailed(ProviderError::LeaseLost {
+                    expected_generation: 1,
+                    ..
+                })
+            ),
+            "expected SnapshotWriteOutcome::WriteFailed(LeaseLost), got {snap_outcome:?}"
+        );
+
+        // 6. Owner 1's seal_and_seed_successor fails with LeaseLost BEFORE touching successor!
+        let err_seal = room.seal_and_seed_successor(doc, succ).unwrap_err();
+        assert!(
+            err_seal.is_lease_lost(),
+            "expected LeaseLost on stale seal_and_seed_successor, got {err_seal:?}"
+        );
+        assert!(
+            provider
+                .load_after_cursor(doc, succ, None, 10)
+                .unwrap()
+                .records
+                .is_empty(),
+            "fenced-out seal must not leave orphan seed changes in successor scope"
+        );
+        assert!(
+            provider
+                .read_scope_lineage(doc, succ)
+                .unwrap()
+                .predecessor
+                .is_none(),
+            "fenced-out seal must not record predecessor in successor scope"
+        );
+
+        // Updating the room's active lease to lease2 restores fenced sealing.
+        room.set_room_lease(Some(lease2));
+        let lineage = room.seal_and_seed_successor(doc, succ).unwrap();
+        assert!(lineage.seal.is_some());
+    }
+
+    #[test]
+    fn relay_room_rejects_recovery_and_writes_on_tombstoned_purged_scope() {
+        let provider = MemoryProvider::default();
+        let doc = document(232);
+        let scp = scope(232);
+
+        let mut room = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            scp,
+            actor(10),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+        let mut client = DocumentRuntime::new(doc, scp, actor(1));
+        let c1 = client.seed_root_text("initial").unwrap();
+        let text_id = root_text_id(&c1);
+        room.submit_changes(&[c1.outbound_change]).unwrap();
+
+        let outcome = provider
+            .purge_scope(doc, scp, collab_provider::PurgeMode::Tombstone)
+            .unwrap();
+        assert!(outcome.tombstoned);
+
+        // Recovery on a tombstoned scope fails cleanly with ScopePurged.
+        let rec_err = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            scp,
+            actor(10),
+            RelayRoomConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            rec_err.is_scope_purged(),
+            "expected ScopePurged on recover, got {rec_err:?}"
+        );
+
+        // Stale live room attempting to submit fails cleanly with ScopePurged.
+        let c2 = client
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: "after-purge".into(),
+                }],
+            )
+            .unwrap();
+        let sub_err = room.submit_changes(&[c2.outbound_change]).unwrap_err();
+        assert!(
+            sub_err.is_scope_purged(),
+            "expected ScopePurged on submit, got {sub_err:?}"
+        );
+    }
+
+    fn assert_relay_room_post_prune_lifecycle<P: DurableDocumentStore + Clone>(
+        provider: P,
+        doc: DocumentId,
+        scp: ScopeId,
+        succ: ScopeId,
+    ) {
+        let mut room = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            scp,
+            actor(10),
+            RelayRoomConfig {
+                snapshot_every_changes: 0,
+                seal_policy: SealPolicy::Anytime,
+                ..RelayRoomConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut client1 = DocumentRuntime::new(doc, scp, actor(1));
+        let c1 = client1.seed_root_text("alpha").unwrap();
+        let text_id = root_text_id(&c1);
+        let c2 = client1
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id,
+                    scalar_index: 5,
+                    text: " beta".into(),
+                }],
+            )
+            .unwrap();
+        let c3 = client1
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id,
+                    scalar_index: 10,
+                    text: " delta".into(),
+                }],
+            )
+            .unwrap();
+        room.submit_changes(&[
+            c1.outbound_change.clone(),
+            c2.outbound_change.clone(),
+            c3.outbound_change.clone(),
+        ])
+        .unwrap();
+
+        // Persist covering snapshot at cursor 3, then run verified pruning of ALL 3 rows!
+        assert!(matches!(
+            room.persist_snapshot(),
+            SnapshotWriteOutcome::Persisted { generation: 1 }
+        ));
+        let hash_at_prune = room.state_hash().unwrap();
+
+        let report = room
+            .prune_changes(
+                collab_provider::PruneChangesPolicy::SnapshotAge {
+                    min_age_secs: 0,
+                    retain_tail: 0,
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(report.pruned_rows, 3);
+        assert_eq!(report.pruned_through_cursor, 3);
+        assert_eq!(report.high_water_cursor, 3);
+        assert_eq!(report.remaining_rows, 0);
+        assert_eq!(provider.latest_ingest_cursor(doc, scp).unwrap(), Some(3));
+
+        // 1. Fresh RelayRoom recovery succeeds post-prune with identical state hash!
+        let mut recovered = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            scp,
+            actor(10),
+            RelayRoomConfig {
+                snapshot_every_changes: 0,
+                seal_policy: SealPolicy::Anytime,
+                ..RelayRoomConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered.state_hash().unwrap(), hash_at_prune);
+        assert_eq!(recovered.recovered_cursor(), Some(3));
+
+        // 2. Hazard 1: Resubmitting already-pruned changes classifies them as existing_ids
+        //    with ZERO fan-out and ZERO rows re-inserted into the provider!
+        let dup_res = recovered
+            .submit_changes(&[c1.outbound_change.clone(), c2.outbound_change.clone()])
+            .unwrap();
+        assert!(dup_res.durable_ids.is_empty());
+        assert!(dup_res.fanout_changes.is_empty());
+        assert_eq!(dup_res.existing_ids.len(), 2);
+        assert_eq!(dup_res.receipt.next_cursor, 3);
+        assert!(provider
+            .load_after_cursor(doc, scp, Some(3), 10)
+            .unwrap()
+            .records
+            .is_empty());
+
+        // 3. Conflicting ActorFork at a pruned (actor, seq) is STILL rejected terminally!
+        let mut fork_client = DocumentRuntime::new(doc, scp, actor(1));
+        let forked_seq1 = fork_client.seed_root_text("conflicting-fork").unwrap();
+        let fork_err = recovered
+            .submit_changes(&[forked_seq1.outbound_change])
+            .unwrap_err();
+        assert!(
+            matches!(
+                fork_err,
+                RelayError::SemanticRejected {
+                    error: CollabError::ActorFork { .. },
+                    ..
+                }
+            ),
+            "conflicting ActorFork at pruned clock must be rejected with ActorFork, got {fork_err:?}"
+        );
+
+        // 4. New post-prune commit gets monotonic cursor 4 and sealing succeeds cleanly!
+        let c4 = client1
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id,
+                    scalar_index: 16,
+                    text: " gamma".into(),
+                }],
+            )
+            .unwrap();
+        let res4 = recovered.submit_changes(&[c4.outbound_change]).unwrap();
+        assert_eq!(res4.durable_ids, vec![c4.change_id]);
+        assert_eq!(res4.receipt.next_cursor, 4);
+        assert_eq!(recovered.recovered_cursor(), Some(4));
+
+        let lineage = recovered.seal_and_seed_successor(doc, succ).unwrap();
+        assert_eq!(lineage.seal.as_ref().unwrap().sealed_ingest_cursor, 4);
+    }
+
+    #[test]
+    fn relay_room_recovers_resubmits_and_seals_cleanly_after_pruning_memory_and_fs() {
+        let mem = MemoryProvider::default();
+        assert_relay_room_post_prune_lifecycle(mem, document(234), scope(234), scope(235));
+
+        let root = temp_relay_dir("prune-lifecycle");
+        let fs_provider = FileSystemProvider::open(&root).unwrap();
+        assert_relay_room_post_prune_lifecycle(
+            fs_provider.clone(),
+            document(236),
+            scope(236),
+            scope(237),
+        );
+
+        // Also verify:
+        // (a) corrupt CBOR snapshot with valid blob hash is refused by prune_scope_changes, and
+        // (b) corrupting snapshot on disk AFTER pruning makes RelayRoom::recover fail loudly with CursorPruned!
+        let doc_bad = document(238);
+        let scp_bad = scope(238);
+        let mut client = DocumentRuntime::new(doc_bad, scp_bad, actor(1));
+        let c1 = client.seed_root_text("corrupt-check").unwrap();
+        fs_provider
+            .append_batch(doc_bad, scp_bad, &[c1.outbound_change])
+            .unwrap();
+        let fake_cbor = b"not-a-valid-canonical-snapshot-cbor".to_vec();
+        let bad_snap = collab_provider::SnapshotRecord {
+            generation: 1,
+            actor_max: BTreeMap::from([(actor(1), 1)]),
+            heads: BTreeSet::from([c1.change_id]),
+            snapshot_format_version: collab_snapshot::SNAPSHOT_FORMAT_VERSION,
+            canonical_state_epoch: collab_snapshot::CANONICAL_STATE_EPOCH,
+            snapshot_blob_hash: collab_provider::compute_snapshot_blob_hash(
+                collab_snapshot::SNAPSHOT_FORMAT_VERSION,
+                &fake_cbor,
+            ),
+            snapshot_bytes: fake_cbor,
+            ingest_cursor: 1,
+        };
+        assert!(fs_provider
+            .compare_and_swap_snapshot(doc_bad, scp_bad, 0, bad_snap)
+            .unwrap());
+        let prune_err = prune_scope_changes(
+            &fs_provider,
+            doc_bad,
+            scp_bad,
+            collab_provider::PruneChangesPolicy::SnapshotAge {
+                min_age_secs: 0,
+                retain_tail: 0,
+            },
+            10,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(prune_err, RelayError::Provider(ProviderError::CorruptStore(_))),
+            "prune_scope_changes must refuse corrupt-CBOR snapshot even with valid blob hash, got {prune_err:?}"
+        );
+
+        // Now corrupt the snapshot file on disk for the already-pruned scope (236, 236):
+        let snap_blob = root
+            .join(document(236).to_hex())
+            .join(scope(236).to_hex())
+            .join("snapshots")
+            .join("1.bin");
+        std::fs::write(&snap_blob, b"corrupted-after-prune").unwrap();
+        let rec_err = RelayRoom::recover(
+            fs_provider,
+            document(236),
+            scope(236),
+            actor(10),
+            RelayRoomConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            rec_err.is_cursor_pruned(),
+            "recovery with corrupt snapshot after pruning must fail loudly with CursorPruned, got {rec_err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adr0029_seal_persists_successor_id_map_and_survives_recovery() {
+        let root = temp_relay_dir("adr0029-seal-id-map");
+        let fs_provider = FileSystemProvider::open(&root).unwrap();
+        let doc_1 = document(240);
+        let scope_1 = scope(240);
+        let doc_2 = document(241);
+        let scope_2 = scope(241);
+
+        let mut room = RelayRoom::recover(
+            fs_provider.clone(),
+            doc_1,
+            scope_1,
+            actor(240),
+            RelayRoomConfig {
+                seal_policy: SealPolicy::Anytime,
+                ..RelayRoomConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut author = DocumentRuntime::new(doc_1, scope_1, actor(241));
+        let seed = author.seed_root_text("hello successor").unwrap();
+        let old_root_text = root_text_id(&seed);
+        let comment = author
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateTextComment {
+                    text_id: old_root_text,
+                    start_scalar: 0,
+                    end_scalar: 5,
+                    body: "keep me".into(),
+                    created_by: collab_types::MetadataValue::Text("alice".into()),
+                    quoted_context: Some("hello".into()),
+                }],
+            )
+            .unwrap();
+        let old_comment = comment
+            .created
+            .iter()
+            .find_map(|c| match c {
+                collab_types::CreatedIdentity::Comment(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let (comp_change, old_comp) = create_dataset(&mut author);
+        let attach_comp = author
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::AttachComponent {
+                    component_id: old_comp,
+                    target: collab_types::PlacementTarget::ScopeRoot,
+                    before: collab_types::BlockRef::Start,
+                    after: collab_types::BlockRef::End,
+                }],
+            )
+            .unwrap();
+        room.submit_changes(&[
+            seed.outbound_change,
+            comment.outbound_change,
+            comp_change,
+            attach_comp.outbound_change,
+        ])
+        .unwrap();
+
+        let outcome = room
+            .seal_and_seed_successor_outcome(doc_2, scope_2)
+            .unwrap();
+        assert!(!outcome.successor_id_map_cbor.is_empty());
+        let decoded_map =
+            collab_history::decode_successor_id_map(&outcome.successor_id_map_cbor).unwrap();
+        assert!(decoded_map.components.contains_key(&old_comp));
+        assert!(decoded_map.texts.contains_key(&old_root_text));
+        assert!(decoded_map.comments.contains_key(&old_comment));
+        let new_root_text = decoded_map.texts[&old_root_text];
+        assert!(decoded_map.seed_text_runs.contains_key(&new_root_text));
+
+        // Recover sealed room from FileSystemProvider and verify read_successor_id_map().
+        let recovered = RelayRoom::recover(
+            fs_provider,
+            doc_1,
+            scope_1,
+            actor(242),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+        let (seal_rec, persisted_bytes) = recovered.read_successor_id_map().unwrap().unwrap();
+        assert_eq!(seal_rec.successor_document_id, doc_2);
+        assert_eq!(seal_rec.successor_scope_id, scope_2);
+        assert_eq!(persisted_bytes, outcome.successor_id_map_cbor);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adr0029_service_writer_and_thin_device_slot_reuse() {
+        let doc = document(242);
+        let scp = scope(242);
+        let provider = MemoryProvider::default();
+        let mut room =
+            RelayRoom::recover(provider, doc, scp, actor(243), RelayRoomConfig::default()).unwrap();
+
+        // Seed one root text via an initial ServiceWriter session.
+        let sw_spec = ThinSessionActorSpec {
+            subject: "svc-bot".into(),
+            device_id: None,
+            mode: ThinActorMode::ServiceWriter,
+            principal_id: Some("svc-bot".into()),
+            ..ThinSessionActorSpec::default()
+        };
+        let sw_open = room.open_thin_session_with_spec(sw_spec.clone()).unwrap();
+        let create_cmd = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+        let created = room
+            .execute_thin_command(sw_open.actor_id, &create_cmd, true, Some("grp".into()))
+            .unwrap();
+        assert!(!created.can_undo, "ServiceWriter forces non-undoable");
+        assert!(matches!(
+            room.thin_undo(sw_open.actor_id),
+            Err(RelayError::PolicyRefused { .. })
+        ));
+        assert!(matches!(
+            room.create_thin_undo_mark(sw_open.actor_id),
+            Err(RelayError::PolicyRefused { .. })
+        ));
+        let text_id = collab_history::decode_created_identities(&created.created_cbor)
+            .unwrap()
+            .into_iter()
+            .find_map(|id| match id {
+                collab_types::CreatedIdentity::RootText(tid) => Some(tid),
+                _ => None,
+            })
+            .unwrap();
+        room.close_thin_session(sw_open.actor_id);
+
+        // 49 more ServiceWriter writes across fresh sessions -> still only 1 writer actor!
+        for _ in 0..49 {
+            let s = room.open_thin_session_with_spec(sw_spec.clone()).unwrap();
+            let cmd = collab_history::encode_host_step(&Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "a".into(),
+            })
+            .unwrap();
+            let res = room
+                .execute_thin_command(s.actor_id, &cmd, true, None)
+                .unwrap();
+            assert!(!res.can_undo);
+            room.close_thin_session(s.actor_id);
+        }
+        let expected_sw_actor = derive_service_writer_actor_id(doc, scp);
+        assert_eq!(
+            room.runtime().current_snapshot().version().actor_max.len(),
+            1
+        );
+        assert_eq!(
+            room.runtime()
+                .current_snapshot()
+                .version()
+                .actor_max
+                .get(&expected_sw_actor),
+            Some(&50)
+        );
+
+        // 200 sequential (sub="alice", device_id="mac-1") sessions -> reuses slot 0 every time!
+        let dev_spec = ThinSessionActorSpec {
+            subject: "alice".into(),
+            device_id: Some("mac-1".into()),
+            mode: ThinActorMode::SessionActor,
+            principal_id: Some("alice".into()),
+            ..ThinSessionActorSpec::default()
+        };
+        let slot0_actor = derive_thin_device_actor_id(doc, scp, "alice", "mac-1", 0);
+        let slot1_actor = derive_thin_device_actor_id(doc, scp, "alice", "mac-1", 1);
+        for _ in 0..200 {
+            let s = room.open_thin_session_with_spec(dev_spec.clone()).unwrap();
+            assert_eq!(s.actor_id, slot0_actor);
+            let cmd = collab_history::encode_host_step(&Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "b".into(),
+            })
+            .unwrap();
+            room.execute_thin_command(s.actor_id, &cmd, true, None)
+                .unwrap();
+            room.close_thin_session(s.actor_id);
+        }
+        assert_eq!(
+            room.runtime()
+                .current_snapshot()
+                .version()
+                .actor_max
+                .get(&slot0_actor),
+            Some(&200)
+        );
+
+        // Two concurrent (sub="alice", device_id="mac-1") sessions get slot 0 and slot 1!
+        let c1 = room.open_thin_session_with_spec(dev_spec.clone()).unwrap();
+        let c2 = room.open_thin_session_with_spec(dev_spec.clone()).unwrap();
+        assert_eq!(c1.actor_id, slot0_actor);
+        assert_eq!(c2.actor_id, slot1_actor);
+        let cmd = collab_history::encode_host_step(&Command::InsertText {
+            text_id,
+            scalar_index: 0,
+            text: "c".into(),
+        })
+        .unwrap();
+        room.execute_thin_command(c1.actor_id, &cmd, true, None)
+            .unwrap();
+        room.execute_thin_command(c2.actor_id, &cmd, true, None)
+            .unwrap();
+        room.close_thin_session(c1.actor_id);
+        room.close_thin_session(c2.actor_id);
+
+        // Total actors: 1 service writer + 2 device slots = 3, zero forks/quarantined!
+        assert_eq!(
+            room.runtime().current_snapshot().version().actor_max.len(),
+            3
+        );
+        assert!(room.runtime().graph().quarantined().is_empty());
+        // Reopening after both closed picks slot 0 again!
+        let c3 = room.open_thin_session_with_spec(dev_spec).unwrap();
+        assert_eq!(c3.actor_id, slot0_actor);
+        room.close_thin_session(c3.actor_id);
+    }
+
+    #[test]
+    fn adr0029_conditional_writes_undo_marks_diagnostics_and_bulk_commits() {
+        let doc = document(244);
+        let scp = scope(244);
+        let provider = MemoryProvider::default();
+        let mut room = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            scp,
+            actor(244),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+
+        // Create two paragraph blocks attached to ScopeRoot so SubtreeHashEquals can isolate them!
+        let thin = room.open_thin_session().unwrap();
+        let para_pin = {
+            let official = collab_snapshot::kernel::ComponentRegistry::official();
+            let def = official
+                .definition(&collab_snapshot::kernel::ComponentDefinitionKey {
+                    type_id: "core.paragraph".into(),
+                    schema_version: 1,
+                })
+                .unwrap();
+            collab_types::PinnedDefinitionKey {
+                type_id: "core.paragraph".into(),
+                schema_version: 1,
+                definition_hash: def.hash(),
+            }
+        };
+        let create_para = collab_history::encode_host_step(&Command::CreateComponent {
+            definition: para_pin.clone(),
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .unwrap();
+        let pa = room
+            .execute_thin_command(thin.actor_id, &create_para, true, None)
+            .unwrap();
+        let pb = room
+            .execute_thin_command(thin.actor_id, &create_para, true, None)
+            .unwrap();
+        let created_a = collab_history::decode_created_identities(&pa.created_cbor).unwrap();
+        let created_b = collab_history::decode_created_identities(&pb.created_cbor).unwrap();
+        let comp_a = match created_a[0] {
+            collab_types::CreatedIdentity::Component(id) => id,
+            _ => panic!("expected component"),
+        };
+        let text_a = match created_a[1] {
+            collab_types::CreatedIdentity::Text(id) => id,
+            _ => panic!("expected owned text"),
+        };
+        let comp_b = match created_b[0] {
+            collab_types::CreatedIdentity::Component(id) => id,
+            _ => panic!("expected component"),
+        };
+        let text_b = match created_b[1] {
+            collab_types::CreatedIdentity::Text(id) => id,
+            _ => panic!("expected owned text"),
+        };
+
+        // Snapshot subtree hash of A BEFORE editing B.
+        let hash_a = room
+            .runtime()
+            .subtree_hash(comp_a, true, true, None)
+            .unwrap();
+        // Edit B concurrently.
+        let edit_b = collab_history::encode_host_step(&Command::InsertText {
+            text_id: text_b,
+            scalar_index: 0,
+            text: "section B".into(),
+        })
+        .unwrap();
+        room.execute_thin_command(thin.actor_id, &edit_b, true, None)
+            .unwrap();
+
+        // Conditional write guarded on A's SubtreeHashEquals MUST succeed despite B's edit!
+        let cond_a = collab_history::encode_host_conditional_transaction(
+            &[collab_types::TransactionPrecondition::SubtreeHashEquals {
+                component_id: comp_a,
+                include_texts: true,
+                include_comments: true,
+                max_depth: None,
+                expected_subtree_sha256: hash_a,
+            }],
+            &[Command::InsertText {
+                text_id: text_a,
+                scalar_index: 0,
+                text: "section A".into(),
+            }],
+        )
+        .unwrap();
+        room.execute_thin_command(thin.actor_id, &cond_a, true, None)
+            .unwrap();
+        assert_eq!(room.runtime().visible_text(text_a), "section A");
+        assert_eq!(room.runtime().visible_text(text_b), "section B");
+
+        // Re-submitting with stale hash_a fails with PreconditionFailed, leaves state intact, keeps session alive!
+        let hash_before_fail = room.state_hash().unwrap();
+        let err = room
+            .execute_thin_command(thin.actor_id, &cond_a, true, None)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RelayError::CommandRejected(CollabError::PreconditionFailed { .. })
+        ));
+        assert_eq!(room.state_hash().unwrap(), hash_before_fail);
+
+        // Embedded submit_conditional_changes checks preconditions atomically.
+        let emb_snap = Snapshot::decode_canonical(
+            &room
+                .runtime()
+                .current_snapshot()
+                .snapshot_blob_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut emb = DocumentRuntime::from_snapshot(emb_snap, actor(245)).unwrap();
+        let emb_c = emb
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id: text_b,
+                    scalar_index: 9,
+                    text: "!".into(),
+                }],
+            )
+            .unwrap();
+        let bad_hash = KernelStateHash::from_bytes([0xff; 32]);
+        assert!(matches!(
+            room.submit_conditional_changes(
+                std::slice::from_ref(&emb_c.outbound_change),
+                &[collab_types::TransactionPrecondition::StateHashEquals(
+                    bad_hash
+                )],
+            ),
+            Err(RelayError::CommandRejected(
+                CollabError::PreconditionFailed { .. }
+            ))
+        ));
+        room.submit_conditional_changes(
+            std::slice::from_ref(&emb_c.outbound_change),
+            &[collab_types::TransactionPrecondition::StateHashEquals(
+                hash_before_fail,
+            )],
+        )
+        .unwrap();
+        assert_eq!(room.runtime().visible_text(text_b), "section B!");
+
+        // Thin UndoMark: mark -> 2 edits -> undo_to_mark rolls back both in 1 batch!
+        let mark = room.create_thin_undo_mark(thin.actor_id).unwrap();
+        assert!(mark.change_ids.is_empty());
+        let mark_depth = mark.undo_depth;
+        for s in [" one", " two"] {
+            let cmd = collab_history::encode_host_step(&Command::InsertText {
+                text_id: text_a,
+                scalar_index: room.runtime().visible_text(text_a).chars().count(),
+                text: s.into(),
+            })
+            .unwrap();
+            room.execute_thin_command(thin.actor_id, &cmd, true, None)
+                .unwrap();
+        }
+        assert_eq!(room.runtime().visible_text(text_a), "section A one two");
+        let rolled = room.thin_undo_to_mark(thin.actor_id, mark.mark_id).unwrap();
+        assert_eq!(rolled.change_ids.len(), 2);
+        assert_eq!(rolled.undo_depth, mark_depth);
+        assert_eq!(room.runtime().visible_text(text_a), "section A");
+        // Calling undo_to_mark for a future mark returns UndoMarkStale.
+        assert_eq!(
+            room.thin_undo_to_mark(thin.actor_id, mark.mark_id + 99),
+            Err(RelayError::CommandRejected(CollabError::UndoMarkStale))
+        );
+
+        // BudgetReport read works via thin_budget_report.
+        let budget_read = room.thin_budget_report(thin.actor_id).unwrap();
+        let report = collab_history::decode_budget_report_view(&budget_read.view_cbor).unwrap();
+        assert_eq!(report.version, collab_history::BUDGET_REPORT_VIEW_VERSION);
+        assert!(!report.dimensions.is_empty());
+
+        // Invalid placement records structured last_error_message().
+        let bad_place = collab_history::encode_host_step(&Command::AttachComponent {
+            component_id: comp_b,
+            target: collab_types::PlacementTarget::ComponentSlot {
+                parent: comp_a,
+                slot: "no_such_slot".into(),
+            },
+            before: collab_types::BlockRef::Start,
+            after: collab_types::BlockRef::End,
+        })
+        .unwrap();
+        assert!(room
+            .execute_thin_command(thin.actor_id, &bad_place, true, None)
+            .is_err());
+        let detail = room.last_error_message().unwrap_or_default();
+        assert!(
+            !detail.is_empty(),
+            "structured refusal detail must be recorded"
+        );
+
+        // Bulk command (>5,000 ops across multiple chunks) commits atomically in 1 batch!
+        let bulk_ops: Vec<Command> = (0..5_100)
+            .map(|_| Command::InsertText {
+                text_id: text_a,
+                scalar_index: 0,
+                text: "x".into(),
+            })
+            .collect();
+        let bulk_cbor = collab_history::encode_host_transaction(&bulk_ops).unwrap();
+        let bulk_res = room
+            .execute_thin_bulk_command(thin.actor_id, &bulk_cbor, false, None)
+            .unwrap();
+        assert!(bulk_res.change_ids.len() >= 3);
+        assert_eq!(
+            room.runtime().visible_text(text_a).len(),
+            5_100 + "section A".len()
+        );
+
+        // Failed bulk command (last op invalid) rolls back completely (0 changes persisted)!
+        let cursor_before = provider.latest_ingest_cursor(doc, scp).unwrap();
+        let hash_before = room.state_hash().unwrap();
+        let mut failing_ops: Vec<Command> = (0..2_100)
+            .map(|_| Command::InsertText {
+                text_id: text_a,
+                scalar_index: 0,
+                text: "y".into(),
+            })
+            .collect();
+        failing_ops.push(Command::DeleteText {
+            text_id: text_a,
+            start_scalar: 999_999,
+            end_scalar: 1_000_000,
+        });
+        let failing_cbor = collab_history::encode_host_transaction(&failing_ops).unwrap();
+        assert_eq!(
+            room.execute_thin_bulk_command(thin.actor_id, &failing_cbor, false, None),
+            Err(RelayError::CommandRejected(CollabError::InvalidRange))
+        );
+        assert_eq!(
+            provider.latest_ingest_cursor(doc, scp).unwrap(),
+            cursor_before
+        );
+        assert_eq!(room.state_hash().unwrap(), hash_before);
+
+        // submit_change_group commits 3 chained changes atomically; invalid 3rd rolls back all!
+        let grp_snap = Snapshot::decode_canonical(
+            &room
+                .runtime()
+                .current_snapshot()
+                .snapshot_blob_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut grp_author = DocumentRuntime::from_snapshot(grp_snap, actor(246)).unwrap();
+        let mut group_changes = Vec::new();
+        for ch in ["1", "2", "3"] {
+            group_changes.push(
+                grp_author
+                    .transact(
+                        TransactionMetadata::default(),
+                        &[Command::InsertText {
+                            text_id: text_b,
+                            scalar_index: 0,
+                            text: ch.into(),
+                        }],
+                    )
+                    .unwrap()
+                    .outbound_change,
+            );
+        }
+        let mut bad_group = group_changes.clone();
+        bad_group[2] = b"not-cbor".to_vec();
+        assert!(room.submit_change_group(&bad_group).is_err());
+        assert_eq!(
+            provider.latest_ingest_cursor(doc, scp).unwrap(),
+            cursor_before
+        );
+        let grp_res = room.submit_change_group(&group_changes).unwrap();
+        assert_eq!(grp_res.durable_ids.len(), 3);
+        assert!(room.runtime().visible_text(text_b).starts_with("321"));
+    }
+
+    #[test]
+    fn adr0030_checkpoint_create_reuse_as_of_read_restore_seal_and_reapply_refusal() {
+        let provider = MemoryProvider::default().with_snapshot_retention(
+            collab_provider::SnapshotRetention::KeepLatest(std::num::NonZeroUsize::new(2).unwrap()),
+        );
+        let doc = document(250);
+        let scp = scope(250);
+        let succ_scp = scope(251);
+
+        // Explicitly use `SealPolicy::TriggeredByLimit` to verify `seal_from_checkpoint_outcome`
+        // bypasses the budget ceiling requirement!
+        let mut room = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            scp,
+            actor(250),
+            RelayRoomConfig {
+                seal_policy: SealPolicy::TriggeredByLimit,
+                snapshot_every_changes: 1,
+                ..RelayRoomConfig::default()
+            },
+        )
+        .unwrap();
+
+        let thin = room.open_thin_session().unwrap();
+        let encode_step = |cmd: Command| {
+            collab_history::encode_host_command(&collab_history::HostCommand::Step(cmd)).unwrap()
+        };
+        let policy = collab_types::ScopePolicyV1 {
+            scope_root: Some(collab_types::ScopeRootPolicy {
+                allowed_definitions: vec![collab_types::DefinitionKey {
+                    type_id: "core.paragraph".into(),
+                    schema_version: 1,
+                }],
+                allowed_capabilities: Vec::new(),
+                max: None,
+                leading: None,
+            }),
+            protected_definitions: Vec::new(),
+            text_policy_overrides: Vec::new(),
+        };
+        let policy_cmd = encode_step(Command::SetScopePolicy(policy.clone()));
+        room.execute_thin_command_with_privileges(
+            thin.actor_id,
+            &policy_cmd,
+            false,
+            None,
+            AuthoringPrivileges::structural(),
+        )
+        .unwrap();
+
+        let create_text_cmd = encode_step(Command::CreateRootText);
+        let created = room
+            .execute_thin_command(thin.actor_id, &create_text_cmd, false, None)
+            .unwrap();
+        let created_ids = collab_history::decode_created_identities(&created.created_cbor).unwrap();
+        let collab_types::CreatedIdentity::RootText(text_id) = created_ids[0] else {
+            panic!("expected RootText");
+        };
+        let ins_v1 = encode_step(Command::InsertText {
+            text_id,
+            scalar_index: 0,
+            text: "version-one".into(),
+        });
+        room.execute_thin_command(thin.actor_id, &ins_v1, true, None)
+            .unwrap();
+
+        // Label > 256 bytes rejected cleanly with PolicyRefused("InvalidFrame", ...).
+        let long_label = "x".repeat(257);
+        assert_eq!(
+            room.create_checkpoint(long_label, None),
+            Err(RelayError::PolicyRefused {
+                code: "InvalidFrame",
+                detail: "reason=checkpoint_label_too_long;".to_owned(),
+            })
+        );
+
+        // Create checkpoint at v1, then create a second checkpoint at the same state -> reuses same generation!
+        let ckpt1 = room
+            .create_checkpoint("v1".into(), Some("user:alice".into()))
+            .unwrap();
+        let ckpt1_dup = room
+            .create_checkpoint("v1-alias".into(), Some("user:bob".into()))
+            .unwrap();
+        assert_eq!(ckpt1.snapshot_generation, ckpt1_dup.snapshot_generation);
+        assert_eq!(ckpt1.state_hash, ckpt1_dup.state_hash);
+        assert_eq!(ckpt1.created_by.as_deref(), Some("user:alice"));
+        assert!(room.delete_checkpoint(ckpt1_dup.checkpoint_id).unwrap());
+
+        // Author 3 more edits (generating newer snapshots that trigger KeepLatest(2) pruning!).
+        for suffix in [" + edit2", " + edit3", " + edit4"] {
+            let len = room.runtime().visible_text(text_id).chars().count();
+            let cmd = encode_step(Command::InsertText {
+                text_id,
+                scalar_index: len,
+                text: suffix.into(),
+            });
+            room.execute_thin_command(thin.actor_id, &cmd, true, None)
+                .unwrap();
+        }
+        let live_hash_before = room.state_hash().unwrap();
+        assert_eq!(
+            room.runtime().visible_text(text_id),
+            "version-one + edit2 + edit3 + edit4"
+        );
+
+        // Off-room `read_as_of_checkpoint` reads v1 cleanly without mutating live room!
+        let text_query =
+            collab_history::encode_read_query(&collab_history::ReadQuery::Text(text_id)).unwrap();
+        let (as_of_hash, as_of_view) =
+            read_as_of_checkpoint(&provider, doc, scp, ckpt1.checkpoint_id, &text_query).unwrap();
+        assert_eq!(as_of_hash, ckpt1.state_hash);
+        let decoded_text = collab_history::decode_text_view(&as_of_view).unwrap();
+        assert_eq!(decoded_text.visible, "version-one");
+        assert_eq!(room.state_hash().unwrap(), live_hash_before);
+
+        // Unknown checkpoint fails with ProviderError::CheckpointNotFound.
+        let missing_id = collab_provider::CheckpointId::from_bytes([0xee; 16]);
+        assert!(matches!(
+            read_as_of_checkpoint(&provider, doc, scp, missing_id, &text_query),
+            Err(RelayError::Provider(
+                ProviderError::CheckpointNotFound { .. }
+            ))
+        ));
+
+        // Ordinary `seal_and_seed_successor` is refused under TriggeredByLimit,
+        // whereas `seal_from_checkpoint_outcome` succeeds!
+        assert!(matches!(
+            room.seal_and_seed_successor_outcome(doc, succ_scp),
+            Err(RelayError::SealNotAllowed { .. })
+        ));
+        let outcome = room
+            .seal_from_checkpoint_outcome(ckpt1.checkpoint_id, doc, succ_scp)
+            .unwrap();
+        let seal = outcome.lineage.seal.as_ref().expect("sealed");
+        assert_eq!(seal.successor_document_id, doc);
+        assert_eq!(seal.successor_scope_id, succ_scp);
+        assert_eq!(
+            seal.seal_reason,
+            collab_provider::SealReason::CheckpointRestore {
+                checkpoint_id: ckpt1.checkpoint_id,
+                restored_state_hash: ckpt1.state_hash,
+            }
+        );
+        let id_map =
+            collab_history::decode_successor_id_map(&outcome.successor_id_map_cbor).unwrap();
+        let new_text_id = *id_map.texts.get(&text_id).unwrap();
+
+        // Idempotent repeat of identical (checkpoint_id, target) succeeds; different target returns DocumentSealed.
+        let repeat = room
+            .seal_from_checkpoint_outcome(ckpt1.checkpoint_id, doc, succ_scp)
+            .unwrap();
+        assert_eq!(repeat.lineage.seal, outcome.lineage.seal);
+        assert!(matches!(
+            room.seal_from_checkpoint_outcome(ckpt1.checkpoint_id, doc, scope(252)),
+            Err(RelayError::DocumentSealed { .. })
+        ));
+
+        // PlanReapply MUST be refused with PolicyRefused("PolicyRefused", "reason=checkpoint_restore_blocks_reapply")!
+        assert_eq!(
+            room.capture_sealed_reapply_context().unwrap_err(),
+            RelayError::PolicyRefused {
+                code: "PolicyRefused",
+                detail: "reason=checkpoint_restore_blocks_reapply".to_owned(),
+            }
+        );
+
+        // Recovering successor scope reveals restored v1 content + intact scope_policy,
+        // and replaying its persisted genesis seed changes verifies `arcanine.checkpoint-restore.v1`!
+        let succ_room = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            succ_scp,
+            actor(251),
+            RelayRoomConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(succ_room.runtime().visible_text(new_text_id), "version-one");
+        assert_eq!(succ_room.runtime().effective_scope_policy(), Some(&policy));
+        let seed_page = provider.load_after_cursor(doc, succ_scp, None, 64).unwrap();
+        assert!(!seed_page.records.is_empty());
+        let mut replayed_succ = DocumentRuntime::new(doc, succ_scp, actor(252));
+        for stored in &seed_page.records {
+            replayed_succ.apply_change(&stored.canonical_bytes).unwrap();
+        }
+        assert_eq!(
+            replayed_succ.genesis_checkpoint_restore(),
+            Some(collab_runtime::CheckpointRestoreExtension {
+                checkpoint_id: *ckpt1.checkpoint_id.as_bytes(),
+                restored_state_hash: ckpt1.state_hash,
+            })
+        );
+    }
+
+    #[test]
+    fn adr0030_create_checkpoint_resyncs_generation_after_earlier_background_snapshot() {
+        let doc = document(252);
+        let scp = scope(252);
+        let provider = MemoryProvider::default();
+        let mut room = RelayRoom::recover(
+            provider.clone(),
+            doc,
+            scp,
+            actor(252),
+            RelayRoomConfig {
+                snapshot_every_changes: 1,
+                ..RelayRoomConfig::default()
+            },
+        )
+        .unwrap();
+        let thin = room.open_thin_session().unwrap();
+        let encode_step = |cmd: Command| {
+            collab_history::encode_host_command(&collab_history::HostCommand::Step(cmd)).unwrap()
+        };
+
+        // Commit 1 (deferred): captures a background `PendingSnapshotWrite` at cursor N
+        // (`expected_generation = 0`) and sets `snapshot_in_flight = true`.
+        let create_text_cmd = encode_step(Command::CreateRootText);
+        let deferred1 = room
+            .execute_thin_command_deferred(thin.actor_id, &create_text_cmd, false, None)
+            .unwrap();
+        let (created1, pending_bg_snap) = deferred1.into_command_result().unwrap();
+        let created_ids =
+            collab_history::decode_created_identities(&created1.created_cbor).unwrap();
+        let collab_types::CreatedIdentity::RootText(text_id) = created_ids[0] else {
+            panic!("expected RootText");
+        };
+        let pending_bg_snap =
+            pending_bg_snap.expect("snapshot_every_changes=1 must capture background snapshot");
+        assert!(room.is_snapshot_in_flight());
+        assert_eq!(room.snapshot_generation(), 0);
+
+        // Simulate the background snapshot task committing generation G=1 at cursor N
+        // in the provider BEFORE `complete_snapshot_write` updates `room.snapshot_generation`.
+        let bg_persist_res = pending_bg_snap.persist(&provider);
+        assert!(matches!(
+            bg_persist_res,
+            SnapshotPersistResult::Persisted { generation: 1 }
+        ));
+
+        // Commit 2 advances `recovered_cursor` to N + 1 while `room.snapshot_generation()` is
+        // still 0 and `room.is_snapshot_in_flight()` is still true.
+        let ins_v2 = encode_step(Command::InsertText {
+            text_id,
+            scalar_index: 0,
+            text: "after-bg-snap".into(),
+        });
+        let deferred2 = room
+            .execute_thin_command_deferred(thin.actor_id, &ins_v2, true, None)
+            .unwrap();
+        let (_, pending_snap_2) = deferred2.into_command_result().unwrap();
+        assert!(
+            pending_snap_2.is_none(),
+            "no second background snapshot while snapshot_in_flight == true"
+        );
+        assert_eq!(room.snapshot_generation(), 0);
+        assert!(room.is_snapshot_in_flight());
+
+        // `create_checkpoint` must sync `latest.generation` (G=1), succeed cleanly on G+1=2
+        // without CAS Lost / ProviderUnavailable, and MUST NOT prematurely clear
+        // `snapshot_in_flight` while the unrelated background task is still pending.
+        let ckpt = room
+            .create_checkpoint("v2-after-bg-snap".into(), Some("user:race".into()))
+            .expect("create_checkpoint must succeed at generation G + 1");
+        assert_eq!(ckpt.snapshot_generation, 2);
+        assert_eq!(room.snapshot_generation(), 2);
+        assert!(
+            room.is_snapshot_in_flight(),
+            "create_checkpoint must not prematurely clear unrelated background snapshot_in_flight"
+        );
+
+        // Completing the earlier background snapshot clears `snapshot_in_flight` without
+        // regressing `snapshot_generation`.
+        let _ = room.complete_snapshot_write(pending_bg_snap, bg_persist_res);
+        assert!(!room.is_snapshot_in_flight());
+        assert_eq!(room.snapshot_generation(), 2);
     }
 }

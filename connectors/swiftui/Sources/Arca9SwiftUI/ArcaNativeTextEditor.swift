@@ -57,7 +57,9 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
             onMentionTrigger: blockActions.onMentionTrigger ?? ctrl?.onMentionTrigger,
             onPasteFiles: blockActions.onPasteFiles ?? ctrl?.onPasteFiles,
             onPasteUrl: blockActions.onPasteUrl ?? ctrl?.onPasteUrl,
-            onBeforeBlockDelete: blockActions.onBeforeBlockDelete ?? ctrl?.onBeforeBlockDelete
+            onBeforeBlockDelete: blockActions.onBeforeBlockDelete ?? ctrl?.onBeforeBlockDelete,
+            resolveAssetURL: blockActions.resolveAssetURL ?? ctrl?.resolveAssetURL,
+            mediaUrlPolicy: blockActions.mediaUrlPolicy ?? ctrl?.mediaUrlPolicy
         )
     }
 
@@ -92,6 +94,29 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         didSet {
             guard editorFont != oldValue else { return }
             refreshAttributesForFontChange()
+        }
+    }
+
+    public var textAlignment: TextAlignment = .leading {
+        didSet {
+            guard textAlignment != oldValue else { return }
+            self.alignment = Self.nsTextAlignment(for: textAlignment)
+            refreshAttributesForFontChange()
+        }
+    }
+
+    public var footnoteIndex: ArcaFootnoteIndex = ArcaFootnoteIndex() {
+        didSet {
+            guard footnoteIndex != oldValue else { return }
+            refreshAttributesForFontChange()
+        }
+    }
+
+    internal static func nsTextAlignment(for alignment: TextAlignment) -> NSTextAlignment {
+        switch alignment {
+        case .leading: return .natural
+        case .center: return .center
+        case .trailing: return .right
         }
     }
 
@@ -592,13 +617,17 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         textId: ArcaId
     ) {
         let proj = doc.text(id: textId)
+        let nsAlign = Self.nsTextAlignment(for: textAlignment)
+        self.alignment = nsAlign
         ArcaRichTextAttributes.applyAttributes(
             to: storage,
             visibleText: doc.visibleText(for: textId),
             marks: proj?.marks ?? [],
             inlines: proj?.inlines ?? [],
             baseFont: editorFont,
-            baseForegroundColor: ArcaRichTextAttributes.defaultForegroundColor
+            baseForegroundColor: ArcaRichTextAttributes.defaultForegroundColor,
+            textAlignment: textAlignment == .leading ? nil : nsAlign,
+            footnoteIndex: footnoteIndex
         )
     }
 
@@ -1647,6 +1676,8 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
     public var isEditable: Bool
     public var isEmbeddedInBlock: Bool
     public var minHeight: CGFloat
+    public var textAlignment: TextAlignment
+    public var footnoteIndex: ArcaFootnoteIndex
     public var editorController: ArcaEditorController?
     public var blockActions: ArcaBlockActions
     public var blockDataSource: (any ArcaBlockDataSource)?
@@ -1661,6 +1692,8 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         isEditable: Bool = true,
         isEmbeddedInBlock: Bool = false,
         minHeight: CGFloat = 24,
+        textAlignment: TextAlignment = .leading,
+        footnoteIndex: ArcaFootnoteIndex = ArcaFootnoteIndex(),
         editorController: ArcaEditorController? = nil,
         blockActions: ArcaBlockActions = .none,
         blockDataSource: (any ArcaBlockDataSource)? = nil,
@@ -1674,6 +1707,8 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         self.isEditable = isEditable
         self.isEmbeddedInBlock = isEmbeddedInBlock
         self.minHeight = minHeight
+        self.textAlignment = textAlignment
+        self.footnoteIndex = footnoteIndex
         self.editorController = editorController
         self.blockActions = blockActions
         self.blockDataSource = blockDataSource
@@ -1681,7 +1716,22 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         self.onContentMetricsChange = onContentMetricsChange
     }
 
-    public func makeNSView(context: Context) -> NSScrollView {
+    @MainActor
+    internal static func makeEmbeddedScrollView(
+        document: ArcaObservableDocument,
+        textId: ArcaId?,
+        blockId: ArcaId?,
+        font: NSFont?,
+        isEditable: Bool,
+        isEmbeddedInBlock: Bool,
+        textAlignment: TextAlignment,
+        footnoteIndex: ArcaFootnoteIndex,
+        editorController: ArcaEditorController?,
+        blockActions: ArcaBlockActions,
+        blockDataSource: (any ArcaBlockDataSource)?,
+        onFocusChange: (@MainActor (Bool) -> Void)?,
+        onContentMetricsChange: (@MainActor (CGFloat, Bool) -> Void)?
+    ) -> NSScrollView {
         let scrollView = ArcaPassThroughScrollView()
         scrollView.forwardsScrollWheel = isEmbeddedInBlock
         scrollView.hasVerticalScroller = !isEmbeddedInBlock
@@ -1699,6 +1749,7 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
             containerSize: NSSize(width: contentSize.width, height: CGFloat.greatestFiniteMagnitude)
         )
         textContainer.widthTracksTextView = true
+        textContainer.lineFragmentPadding = isEmbeddedInBlock ? 0 : 5
         layoutManager.addTextContainer(textContainer)
 
         let textView = ArcaEditorTextView(
@@ -1723,11 +1774,13 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.textContainerInset = isEmbeddedInBlock
-            ? NSSize(width: 4, height: 4)
+            ? NSSize(width: 0, height: 1)
             : NSSize(width: 12, height: 12)
         textView.drawsBackground = !isEmbeddedInBlock
         textView.backgroundColor = isEmbeddedInBlock ? .clear : .textBackgroundColor
         textView.insertionPointColor = .controlAccentColor
+        textView.textAlignment = textAlignment
+        textView.footnoteIndex = footnoteIndex
         if let font {
             textView.editorFont = font
         }
@@ -1746,6 +1799,24 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         return scrollView
     }
 
+    public func makeNSView(context: Context) -> NSScrollView {
+        Self.makeEmbeddedScrollView(
+            document: document,
+            textId: textId,
+            blockId: blockId,
+            font: font,
+            isEditable: isEditable,
+            isEmbeddedInBlock: isEmbeddedInBlock,
+            textAlignment: textAlignment,
+            footnoteIndex: footnoteIndex,
+            editorController: editorController,
+            blockActions: blockActions,
+            blockDataSource: blockDataSource,
+            onFocusChange: onFocusChange,
+            onContentMetricsChange: onContentMetricsChange
+        )
+    }
+
     public func updateNSView(_ scrollView: NSScrollView, context: Context) {
         if let passThrough = scrollView as? ArcaPassThroughScrollView {
             passThrough.forwardsScrollWheel = isEmbeddedInBlock
@@ -1760,8 +1831,9 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         textView.isEmbeddedMode = isEmbeddedInBlock
         textView.drawsBackground = !isEmbeddedInBlock
         textView.backgroundColor = isEmbeddedInBlock ? .clear : .textBackgroundColor
+        textView.textContainer?.lineFragmentPadding = isEmbeddedInBlock ? 0 : 5
         textView.textContainerInset = isEmbeddedInBlock
-            ? NSSize(width: 4, height: 4)
+            ? NSSize(width: 0, height: 1)
             : NSSize(width: 12, height: 12)
         textView.onFocusChange = onFocusChange
         textView.onContentMetricsChange = onContentMetricsChange
@@ -1773,6 +1845,12 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
             blockActions: blockActions,
             blockDataSource: blockDataSource
         )
+        if textView.textAlignment != textAlignment {
+            textView.textAlignment = textAlignment
+        }
+        if textView.footnoteIndex != footnoteIndex {
+            textView.footnoteIndex = footnoteIndex
+        }
         if let font, textView.editorFont != font {
             textView.editorFont = font
         }

@@ -58,7 +58,9 @@ public final class ArcaUIKitEditorTextView: UITextView, UITextViewDelegate {
             onMentionTrigger: blockActions.onMentionTrigger ?? ctrl?.onMentionTrigger,
             onPasteFiles: blockActions.onPasteFiles ?? ctrl?.onPasteFiles,
             onPasteUrl: blockActions.onPasteUrl ?? ctrl?.onPasteUrl,
-            onBeforeBlockDelete: blockActions.onBeforeBlockDelete ?? ctrl?.onBeforeBlockDelete
+            onBeforeBlockDelete: blockActions.onBeforeBlockDelete ?? ctrl?.onBeforeBlockDelete,
+            resolveAssetURL: blockActions.resolveAssetURL ?? ctrl?.resolveAssetURL,
+            mediaUrlPolicy: blockActions.mediaUrlPolicy ?? ctrl?.mediaUrlPolicy
         )
     }
 
@@ -89,6 +91,29 @@ public final class ArcaUIKitEditorTextView: UITextView, UITextViewDelegate {
         didSet {
             guard editorFont != oldValue else { return }
             refreshAttributesForFontChange()
+        }
+    }
+
+    public var blockTextAlignment: TextAlignment = .leading {
+        didSet {
+            guard blockTextAlignment != oldValue else { return }
+            self.textAlignment = Self.nsTextAlignment(for: blockTextAlignment)
+            refreshAttributesForFontChange()
+        }
+    }
+
+    public var footnoteIndex: ArcaFootnoteIndex = ArcaFootnoteIndex() {
+        didSet {
+            guard footnoteIndex != oldValue else { return }
+            refreshAttributesForFontChange()
+        }
+    }
+
+    internal static func nsTextAlignment(for alignment: TextAlignment) -> NSTextAlignment {
+        switch alignment {
+        case .leading: return .natural
+        case .center: return .center
+        case .trailing: return .right
         }
     }
 
@@ -1510,13 +1535,17 @@ public final class ArcaUIKitEditorTextView: UITextView, UITextViewDelegate {
         textId: ArcaId
     ) {
         let proj = doc.text(id: textId)
+        let nsAlign = Self.nsTextAlignment(for: blockTextAlignment)
+        self.textAlignment = nsAlign
         ArcaRichTextAttributes.applyAttributes(
             to: storage,
             visibleText: doc.visibleText(for: textId),
             marks: proj?.marks ?? [],
             inlines: proj?.inlines ?? [],
             baseFont: editorFont,
-            baseForegroundColor: ArcaRichTextAttributes.defaultForegroundColor
+            baseForegroundColor: ArcaRichTextAttributes.defaultForegroundColor,
+            textAlignment: blockTextAlignment == .leading ? nil : nsAlign,
+            footnoteIndex: footnoteIndex
         )
     }
 
@@ -1641,6 +1670,8 @@ public struct ArcaNativeTextEditor: UIViewRepresentable {
     public var isEditable: Bool
     public var isEmbeddedInBlock: Bool
     public var minHeight: CGFloat
+    public var textAlignment: TextAlignment
+    public var footnoteIndex: ArcaFootnoteIndex
     public var editorController: ArcaEditorController?
     public var blockActions: ArcaBlockActions
     public var blockDataSource: (any ArcaBlockDataSource)?
@@ -1655,6 +1686,8 @@ public struct ArcaNativeTextEditor: UIViewRepresentable {
         isEditable: Bool = true,
         isEmbeddedInBlock: Bool = false,
         minHeight: CGFloat = 24,
+        textAlignment: TextAlignment = .leading,
+        footnoteIndex: ArcaFootnoteIndex = ArcaFootnoteIndex(),
         editorController: ArcaEditorController? = nil,
         blockActions: ArcaBlockActions = .none,
         blockDataSource: (any ArcaBlockDataSource)? = nil,
@@ -1668,6 +1701,8 @@ public struct ArcaNativeTextEditor: UIViewRepresentable {
         self.isEditable = isEditable
         self.isEmbeddedInBlock = isEmbeddedInBlock
         self.minHeight = minHeight
+        self.textAlignment = textAlignment
+        self.footnoteIndex = footnoteIndex
         self.editorController = editorController
         self.blockActions = blockActions
         self.blockDataSource = blockDataSource
@@ -1686,9 +1721,12 @@ public struct ArcaNativeTextEditor: UIViewRepresentable {
         textView.smartDashesType = .no
         textView.smartInsertDeleteType = .no
         textView.isEditable = isEditable
+        textView.textContainer.lineFragmentPadding = isEmbeddedInBlock ? 0 : 5
         textView.textContainerInset = isEmbeddedInBlock
-            ? UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+            ? UIEdgeInsets(top: 1, left: 0, bottom: 1, right: 0)
             : UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        textView.blockTextAlignment = textAlignment
+        textView.footnoteIndex = footnoteIndex
         if let font {
             textView.editorFont = font
         }
@@ -1710,8 +1748,9 @@ public struct ArcaNativeTextEditor: UIViewRepresentable {
         textView.isScrollEnabled = !isEmbeddedInBlock
         textView.isEmbeddedMode = isEmbeddedInBlock
         textView.backgroundColor = isEmbeddedInBlock ? .clear : .systemBackground
+        textView.textContainer.lineFragmentPadding = isEmbeddedInBlock ? 0 : 5
         textView.textContainerInset = isEmbeddedInBlock
-            ? UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+            ? UIEdgeInsets(top: 1, left: 0, bottom: 1, right: 0)
             : UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         textView.onFocusChange = onFocusChange
         textView.onContentMetricsChange = onContentMetricsChange
@@ -1723,6 +1762,12 @@ public struct ArcaNativeTextEditor: UIViewRepresentable {
             blockActions: blockActions,
             blockDataSource: blockDataSource
         )
+        if textView.blockTextAlignment != textAlignment {
+            textView.blockTextAlignment = textAlignment
+        }
+        if textView.footnoteIndex != footnoteIndex {
+            textView.footnoteIndex = footnoteIndex
+        }
         if let font, textView.editorFont != font {
             textView.editorFont = font
         }

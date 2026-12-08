@@ -11,12 +11,18 @@ import {
   createArcaError,
   isArcaError,
   type AnchorAssociation,
-  type ApplyResult,
+  type BudgetReportSnapshot,
+  type BudgetUsageSnapshot,
   type ChartProjectionSnapshot,
+  type ChunkedCommitResult,
   type CommandResult,
   type CommitResult,
   type DatasetCellValueSpec,
   type DatasetFieldSpec,
+  type DeferredApplyResult,
+  type DeferredChunkedCommitResult,
+  type DeferredCommitResult,
+  type DeferredUndoToMarkResult,
   type MarkBoundaryMode,
   type MarkValueInput,
   type MarkValueSpec,
@@ -26,34 +32,53 @@ import {
   type ScalarRange,
   type SnapshotArtifact,
   type TableProjectionSnapshot,
+  type UndoToMarkResult,
   type Utf16Range,
   type WasmRuntimeBindings,
 } from "./runtime_core";
 import type { CborValue } from "./cbor_codec";
 import {
+  appendCommentStep,
   dateValue,
+  encodeHostStep,
   extractCanonicalStateMetadata,
   extractSnapshotCoverage,
   footnoteReferenceValue,
   inlineEquationValue,
+  insertInlineStep,
   mentionValue,
+  setCommentStatusStep,
+  setScopePolicyStep,
   type CommentStatus,
+  type CreatedIdentity,
+  type HostPrecondition,
+  type HostStepCommand,
   type InlineKind,
   type PinnedDefinitionKey,
   type PlacementTarget,
   type RegistryKey,
+  type ScopePolicyV1Input,
 } from "./host_command";
 import type {
+  BudgetReportView,
   CommentView,
   ComponentView,
+  DocumentReadOptions,
+  DocumentView,
   EffectiveRegistryEntryView,
+  PlacementDiagnosticView,
+  ReadQuerySingle,
   ReferenceResolutionView,
+  ScopePolicyState,
+  SubtreeReadOptions,
+  SubtreeView,
   TextView,
 } from "./read_surface";
 import {
   decodeSuccessorReapplyPlan,
   type ArcaDocumentSeal,
   type ArcaPredecessorLink,
+  type ArcaSuccessorIdMap,
   type ArcaSuccessorReapplyPlan,
 } from "./reapply_plan";
 import { computeChangeIdHex } from "./wire_frames";
@@ -62,6 +87,8 @@ export interface SeededSuccessorSessionResult {
   readonly predecessor: ArcaPredecessorLink;
   readonly seedActorIdHex: string;
   readonly seedChanges: readonly Uint8Array[];
+  readonly successorIdMapCbor: Uint8Array;
+  readonly successorIdMap: ArcaSuccessorIdMap;
   readonly session: ArcaDocumentSession;
 }
 
@@ -88,11 +115,76 @@ export type PatchEventSource =
   | "transaction"
   | "resync";
 
+export type ArcaSessionHashMode = "deferred" | "eager";
+
+export interface ArcaDocumentSessionOptions {
+  /**
+   * Controls whether `ArcaDocumentSession` computes canonical `KernelStateHash` eagerly on
+   * every mutation (`"eager"`) or defers hashing until `stateHashHex()` / sync boundaries
+   * (`"deferred"`, the default per ADR-0020 Amendment 1).
+   */
+  readonly hashMode?: ArcaSessionHashMode;
+  /**
+   * Optional default `ChangeMetadata.principal_id` stamped onto locally authored changes
+   * (`SPEC-013`, `ADR-0029` §5.2). When omitted or `null`, `ArcaRelaySyncSession`
+   * automatically populates it from the connected Room Ticket `sub` claim. Set this
+   * explicitly for offline or pre-connect edits when using an async/function `ticket` provider.
+   */
+  readonly principalId?: string | null;
+}
+
+export interface SessionCommitResult {
+  readonly changeIdHex: string;
+  readonly stateHashHex: string | null;
+  readonly outboundChange: Uint8Array;
+  readonly patchFormatVersion: number;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+  /** The canonical `created-identities` list of the change (wire-protocol.cddl). */
+  readonly createdBytes: Uint8Array;
+  /** The identities that the change created, in creation order. */
+  readonly created: readonly CreatedIdentity[];
+}
+
+export interface SessionApplyResult {
+  readonly acceptedChanges: number;
+  readonly pendingChanges: number;
+  readonly stateHashHex: string | null;
+  readonly patchFormatVersion: number;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+}
+
+export interface SessionUndoToMarkResult {
+  readonly markId: bigint;
+  readonly undoDepth: number;
+  readonly redoDepth: number;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  readonly changeIdsHex: readonly string[];
+  readonly outboundChanges: readonly Uint8Array[];
+  readonly stateHashHex: string | null;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+}
+
+export interface SessionChunkedCommitResult {
+  readonly groupIdHex: string;
+  readonly changeIdsHex: readonly string[];
+  readonly outboundChanges: readonly Uint8Array[];
+  readonly stateHashHex: string | null;
+  readonly patchFormatVersion: number;
+  readonly patchesBytes: Uint8Array;
+  readonly patches: readonly Patch[];
+  readonly createdBytes: Uint8Array;
+  readonly created: readonly CreatedIdentity[];
+}
+
 export interface ArcaPatchStreamEvent {
   readonly revision: number;
   readonly source: PatchEventSource;
   readonly changeIdHex: string | null;
-  readonly stateHashHex: string;
+  readonly stateHashHex: string | null;
   readonly patchFormatVersion: number;
   readonly patchesBytes: Uint8Array;
   readonly patches: readonly Patch[];
@@ -100,7 +192,7 @@ export interface ArcaPatchStreamEvent {
 
 export interface ArcaDocumentSessionSnapshot {
   readonly revision: number;
-  readonly stateHashHex: string;
+  readonly stateHashHex: string | null;
   readonly canUndoLocal: boolean;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
@@ -510,13 +602,16 @@ export class ArcaDocumentSession {
   private openTxCount = 0;
   private readonly liveOpenTxHandles = new Set<bigint>();
   private hadRemoteApplyWhileTxOpen = false;
-  private lastStateHashHex: string;
+  public readonly hashMode: ArcaSessionHashMode;
+  private lastRuntimeRevision: bigint;
+  private lastStateHashHex: string | null;
   private currentSnapshot: ArcaDocumentSessionSnapshot;
   public ids: RuntimeIds;
 
   constructor(
     private runtime: ArcaRuntime,
     ids?: RuntimeIds,
+    options?: ArcaDocumentSessionOptions,
   ) {
     const resolvedIds: RuntimeIds = Object.freeze({
       documentIdHex: runtime.documentIdHex,
@@ -536,15 +631,30 @@ export class ArcaDocumentSession {
       }
     }
     this.ids = resolvedIds;
-    this.lastStateHashHex = runtime.isDisposed() ? "" : runtime.stateHashHex();
+    this.hashMode = options?.hashMode ?? "deferred";
+    if (options?.principalId !== undefined && !runtime.isDisposed()) {
+      runtime.setPrincipalId(options.principalId);
+    }
+    this.lastRuntimeRevision = runtime.isDisposed()
+      ? 0n
+      : runtime.projectionCursor().revision;
+    this.lastStateHashHex =
+      runtime.isDisposed() || this.hashMode === "deferred"
+        ? null
+        : runtime.stateHashHex();
     this.currentSnapshot = this.buildSnapshot();
   }
 
   static create(
     ids: RuntimeIds,
     bindings?: WasmRuntimeBindings,
+    options?: ArcaDocumentSessionOptions,
   ): ArcaDocumentSession {
-    return new ArcaDocumentSession(ArcaRuntime.create(ids, bindings), ids);
+    return new ArcaDocumentSession(
+      ArcaRuntime.create(ids, bindings),
+      ids,
+      options,
+    );
   }
 
   static fromSnapshot(
@@ -552,6 +662,7 @@ export class ArcaDocumentSession {
     actorIdHex: string,
     ids?: RuntimeIds,
     bindings?: WasmRuntimeBindings,
+    options?: ArcaDocumentSessionOptions,
   ): ArcaDocumentSession {
     const runtime = ArcaRuntime.fromSnapshot(
       snapshotBytes,
@@ -559,7 +670,7 @@ export class ArcaDocumentSession {
       bindings,
     );
     try {
-      return new ArcaDocumentSession(runtime, ids);
+      return new ArcaDocumentSession(runtime, ids, options);
     } catch (err) {
       runtime.free();
       throw err;
@@ -624,6 +735,36 @@ export class ArcaDocumentSession {
     return this.outboundQueue.length;
   }
 
+  /**
+   * Switches the local `ActorId` of this session without altering replicated document state
+   * (`ADR-0029` Addition C). Used by `ArcaRelaySyncSession` to install a leased device actor
+   * once initial catch-up completes before the first local commit, or to rotate fail-closed.
+   */
+  setActor(actorIdHex: string): void {
+    const normalized = bytesToLowerHex(hexToFixedBytes(actorIdHex, 16, "actorIdHex"));
+    if (normalized === this.ids.actorIdHex) {
+      return;
+    }
+    if (this.openTxCount > 0) {
+      throw createArcaError(
+        "PreconditionFailed",
+        "Cannot change session actor while a transaction is open",
+      );
+    }
+    const nextRuntime = this.runtime.withActor(normalized);
+    const oldRuntime = this.runtime;
+    this.runtime = nextRuntime;
+    oldRuntime.free();
+    this.ids = Object.freeze({
+      documentIdHex: nextRuntime.documentIdHex,
+      scopeIdHex: nextRuntime.scopeIdHex,
+      actorIdHex: nextRuntime.actorIdHex,
+    });
+    this.lastRuntimeRevision = nextRuntime.projectionCursor().revision;
+    this.currentSnapshot = this.buildSnapshot();
+    this.notifyStateListeners();
+  }
+
   canUndoLocal(): boolean {
     return this.localUndoStack.length > 0;
   }
@@ -642,6 +783,9 @@ export class ArcaDocumentSession {
   stateHashHex(): string {
     if (this.runtime.isDisposed() || this.openTxCount > 0) {
       return this.runtime.stateHashHex();
+    }
+    if (this.lastStateHashHex === null) {
+      this.lastStateHashHex = this.runtime.stateHashHex();
     }
     return this.lastStateHashHex;
   }
@@ -704,7 +848,7 @@ export class ArcaDocumentSession {
         }
       }
       if (tailChanges.length > 0) {
-        nextRuntime.applyChanges(tailChanges);
+        nextRuntime.applyChangesDeferredHash(tailChanges);
       }
       tailStateHashHex = nextRuntime.stateHashHex();
       if (options?.expectedTailStateHashHex !== undefined) {
@@ -720,9 +864,9 @@ export class ArcaDocumentSession {
           });
         }
       }
-      const localApplyResults: ApplyResult[] = [];
+      const localApplyResults: DeferredApplyResult[] = [];
       for (const change of localChangesToReapply) {
-        localApplyResults.push(nextRuntime.applyChange(change));
+        localApplyResults.push(nextRuntime.applyChangeDeferredHash(change));
       }
       finalStateHashHex = nextRuntime.stateHashHex();
       if (options?.requireNonDestructive === true) {
@@ -845,6 +989,7 @@ export class ArcaDocumentSession {
       );
     }
 
+    this.lastRuntimeRevision = nextRuntime.projectionCursor().revision;
     this.lastStateHashHex = finalStateHashHex;
     this.liveOpenTxHandles.clear();
     this.openTxCount = 0;
@@ -1011,8 +1156,15 @@ export class ArcaDocumentSession {
     textIdHex: string,
     scalarIndex: number,
     text: string,
-  ): CommitResult {
-    const result = this.runtime.insertText(textIdHex, scalarIndex, text);
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "insertText", textIdHex, scalarIndex, text },
+            ]),
+          )
+        : this.runtime.insertText(textIdHex, scalarIndex, text);
     this.localUndoStack.push(result.changeIdHex);
     this.recordLocalCommit(result, "local");
     return result;
@@ -1028,8 +1180,19 @@ export class ArcaDocumentSession {
     scalarIndex: number,
     kind: InlineKind,
     value: CborValue,
-  ): CommitResult {
-    const result = this.runtime.insertInline(textIdHex, scalarIndex, kind, value);
+  ): SessionCommitResult {
+    const validScalarIndex = assertValidScalarIndex(scalarIndex, "scalarIndex");
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactHostCommandDeferredHash(
+              true,
+              encodeHostStep(
+                insertInlineStep(textIdHex, validScalarIndex, kind, value),
+              ),
+            ),
+          )
+        : this.runtime.insertInline(textIdHex, validScalarIndex, kind, value);
     this.localUndoStack.push(result.changeIdHex);
     this.recordLocalCommit(result, "local");
     return result;
@@ -1041,17 +1204,17 @@ export class ArcaDocumentSession {
     scalarIndex: number,
     ref: string,
     label?: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.insertInline(textIdHex, scalarIndex, "core.mention", mentionValue(ref, label));
   }
 
   /** Inserts a date at a visible gap. */
-  insertDate(textIdHex: string, scalarIndex: number, value: string): CommitResult {
+  insertDate(textIdHex: string, scalarIndex: number, value: string): SessionCommitResult {
     return this.insertInline(textIdHex, scalarIndex, "core.date", dateValue(value));
   }
 
   /** Inserts an inline equation (TeX source) at a visible gap. */
-  insertInlineEquation(textIdHex: string, scalarIndex: number, tex: string): CommitResult {
+  insertInlineEquation(textIdHex: string, scalarIndex: number, tex: string): SessionCommitResult {
     return this.insertInline(
       textIdHex,
       scalarIndex,
@@ -1065,7 +1228,7 @@ export class ArcaDocumentSession {
     textIdHex: string,
     scalarIndex: number,
     identifier: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.insertInline(
       textIdHex,
       scalarIndex,
@@ -1082,7 +1245,7 @@ export class ArcaDocumentSession {
     textIdHex: string,
     scalarIndex: number,
     text: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     const validScalarIndex = assertValidScalarIndex(scalarIndex, "scalarIndex");
     const insertedScalars = ArcaTextBridge.scalarCount(text);
     const newCaret = assertValidScalarIndex(
@@ -1090,9 +1253,21 @@ export class ArcaDocumentSession {
       "endScalar",
     );
     const marks = this.typingMarks();
-    let result: CommitResult;
+    let result: SessionCommitResult;
     if (marks.length === 0 || insertedScalars === 0) {
-      result = this.runtime.insertText(textIdHex, validScalarIndex, text);
+      result =
+        this.hashMode === "deferred"
+          ? toSessionCommitResult(
+              this.runtime.transactDeferredHash(true, [
+                {
+                  kind: "insertText",
+                  textIdHex,
+                  scalarIndex: validScalarIndex,
+                  text,
+                },
+              ]),
+            )
+          : this.runtime.insertText(textIdHex, validScalarIndex, text);
       if (insertedScalars > 0) {
         this.localUndoStack.push(result.changeIdHex);
       }
@@ -1116,7 +1291,10 @@ export class ArcaDocumentSession {
           }),
         ),
       ];
-      result = this.runtime.transact(true, commands);
+      result =
+        this.hashMode === "deferred"
+          ? toSessionCommitResult(this.runtime.transactDeferredHash(true, commands))
+          : this.runtime.transact(true, commands);
     }
     const normalizedTextId = textIdHex.toLowerCase();
     this.trackedSelections.set(
@@ -1141,7 +1319,7 @@ export class ArcaDocumentSession {
     startUtf16: number,
     deleteLenUtf16: number,
     insertStr: string,
-  ): CommitResult | null {
+  ): SessionCommitResult | null {
     const currentText = this.visibleText(textIdHex);
     const scalarRange = ArcaTextBridge.utf16RangeToScalarRange(
       currentText,
@@ -1183,20 +1361,22 @@ export class ArcaDocumentSession {
       }
     }
 
-    const result =
-      commands.length === 1 && commands[0]!.kind === "insertText"
-        ? this.runtime.insertText(
-            textIdHex,
-            scalarRange.startScalar,
-            insertStr,
-          )
-        : commands.length === 1 && commands[0]!.kind === "deleteText"
-          ? this.runtime.deleteText(
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(this.runtime.transactDeferredHash(true, commands))
+        : commands.length === 1 && commands[0]!.kind === "insertText"
+          ? this.runtime.insertText(
               textIdHex,
               scalarRange.startScalar,
-              scalarRange.endScalar,
+              insertStr,
             )
-          : this.runtime.transact(true, commands);
+          : commands.length === 1 && commands[0]!.kind === "deleteText"
+            ? this.runtime.deleteText(
+                textIdHex,
+                scalarRange.startScalar,
+                scalarRange.endScalar,
+              )
+            : this.runtime.transact(true, commands);
 
     if (
       insertScalars > 0 &&
@@ -1224,8 +1404,15 @@ export class ArcaDocumentSession {
     textIdHex: string,
     startScalar: number,
     endScalar: number,
-  ): CommitResult {
-    const result = this.runtime.deleteText(textIdHex, startScalar, endScalar);
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "deleteText", textIdHex, startScalar, endScalar },
+            ]),
+          )
+        : this.runtime.deleteText(textIdHex, startScalar, endScalar);
     this.recordLocalCommit(result, "local");
     return result;
   }
@@ -1254,7 +1441,7 @@ export class ArcaDocumentSession {
     return range;
   }
 
-  deleteBackwardByGrapheme(textIdHex: string): CommitResult | null {
+  deleteBackwardByGrapheme(textIdHex: string): SessionCommitResult | null {
     const current = this.trackedSelectionScalar(textIdHex);
     const text = this.visibleText(textIdHex);
     let start = current.startScalar;
@@ -1265,7 +1452,14 @@ export class ArcaDocumentSession {
       }
       start = ArcaTextBridge.previousGraphemeScalarIndex(text, start);
     }
-    const result = this.runtime.deleteText(textIdHex, start, end);
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "deleteText", textIdHex, startScalar: start, endScalar: end },
+            ]),
+          )
+        : this.runtime.deleteText(textIdHex, start, end);
     const normalizedTextId = textIdHex.toLowerCase();
     this.trackedSelections.set(
       normalizedTextId,
@@ -1280,7 +1474,7 @@ export class ArcaDocumentSession {
     return result;
   }
 
-  deleteForwardByGrapheme(textIdHex: string): CommitResult | null {
+  deleteForwardByGrapheme(textIdHex: string): SessionCommitResult | null {
     const current = this.trackedSelectionScalar(textIdHex);
     const text = this.visibleText(textIdHex);
     const start = current.startScalar;
@@ -1292,7 +1486,14 @@ export class ArcaDocumentSession {
       }
       end = next;
     }
-    const result = this.runtime.deleteText(textIdHex, start, end);
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "deleteText", textIdHex, startScalar: start, endScalar: end },
+            ]),
+          )
+        : this.runtime.deleteText(textIdHex, start, end);
     const normalizedTextId = textIdHex.toLowerCase();
     this.trackedSelections.set(
       normalizedTextId,
@@ -1314,15 +1515,30 @@ export class ArcaDocumentSession {
     key: string,
     value: MarkValueInput,
     boundaryMode: MarkBoundaryMode,
-  ): CommitResult {
-    const result = this.runtime.setMark(
-      textIdHex,
-      startScalar,
-      endScalar,
-      key,
-      value,
-      boundaryMode,
-    );
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              {
+                kind: "setMark",
+                textIdHex,
+                startScalar,
+                endScalar,
+                key,
+                value,
+                boundaryMode,
+              },
+            ]),
+          )
+        : this.runtime.setMark(
+            textIdHex,
+            startScalar,
+            endScalar,
+            key,
+            value,
+            boundaryMode,
+          );
     this.recordLocalCommit(result, "local");
     return result;
   }
@@ -1333,14 +1549,28 @@ export class ArcaDocumentSession {
     endScalar: number,
     key: string,
     boundaryMode: MarkBoundaryMode,
-  ): CommitResult {
-    const result = this.runtime.clearMark(
-      textIdHex,
-      startScalar,
-      endScalar,
-      key,
-      boundaryMode,
-    );
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              {
+                kind: "clearMark",
+                textIdHex,
+                startScalar,
+                endScalar,
+                key,
+                boundaryMode,
+              },
+            ]),
+          )
+        : this.runtime.clearMark(
+            textIdHex,
+            startScalar,
+            endScalar,
+            key,
+            boundaryMode,
+          );
     this.recordLocalCommit(result, "local");
     return result;
   }
@@ -1352,15 +1582,30 @@ export class ArcaDocumentSession {
     body: string,
     createdBy: string,
     quotedContext?: string | null,
-  ): CommitResult {
-    const result = this.runtime.createTextComment(
-      textIdHex,
-      startScalar,
-      endScalar,
-      body,
-      createdBy,
-      quotedContext,
-    );
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              {
+                kind: "createTextComment",
+                textIdHex,
+                startScalar,
+                endScalar,
+                body,
+                createdBy,
+                quotedContext,
+              },
+            ]),
+          )
+        : this.runtime.createTextComment(
+            textIdHex,
+            startScalar,
+            endScalar,
+            body,
+            createdBy,
+            quotedContext,
+          );
     this.recordLocalCommit(result, "local");
     return result;
   }
@@ -1370,28 +1615,57 @@ export class ArcaDocumentSession {
    * lists the identity of the text in `created` as kind `rootText`: a text exists only after this
    * command, and a host never chooses a text identity.
    */
-  createRootText(): CommitResult {
-    const result = this.runtime.createRootText();
+  createRootText(): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactHostCommandDeferredHash(
+              true,
+              encodeHostStep({ kind: "createRootText" }),
+            ),
+          )
+        : this.runtime.createRootText();
     this.recordLocalCommit(result, "local");
     return result;
   }
 
   /** Appends a paragraph at `blockIndex` among the attached text blocks (one host-command change). */
-  createParagraph(blockIndex: number): CommitResult {
-    const result = this.runtime.createParagraph(blockIndex);
+  createParagraph(blockIndex: number): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "createParagraph", blockIndex },
+            ]),
+          )
+        : this.runtime.createParagraph(blockIndex);
     this.recordLocalCommit(result, "local");
     return result;
   }
 
   /** Appends a heading of `level` (1 to 6) at `blockIndex`. */
-  createHeading(level: number, blockIndex: number): CommitResult {
-    const result = this.runtime.createHeading(level, blockIndex);
+  createHeading(level: number, blockIndex: number): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "createHeading", level, blockIndex },
+            ]),
+          )
+        : this.runtime.createHeading(level, blockIndex);
     this.recordLocalCommit(result, "local");
     return result;
   }
 
-  createDataset(fields: readonly DatasetFieldSpec[]): CommitResult {
-    const result = this.runtime.createDataset(fields);
+  createDataset(fields: readonly DatasetFieldSpec[]): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "createDataset", fields },
+            ]),
+          )
+        : this.runtime.createDataset(fields);
     this.recordLocalCommit(result, "local");
     return result;
   }
@@ -1401,19 +1675,33 @@ export class ArcaDocumentSession {
     rowId: string,
     fieldId: string,
     value: DatasetCellValueSpec | string | number | bigint,
-  ): CommitResult {
-    const result = this.runtime.setDatasetCell(
-      datasetIdHex,
-      rowId,
-      fieldId,
-      value,
-    );
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "setDatasetCell", datasetIdHex, rowId, fieldId, value },
+            ]),
+          )
+        : this.runtime.setDatasetCell(
+            datasetIdHex,
+            rowId,
+            fieldId,
+            value,
+          );
     this.recordLocalCommit(result, "local");
     return result;
   }
 
-  createTableView(datasetIdHex: string): CommitResult {
-    const result = this.runtime.createTableView(datasetIdHex);
+  createTableView(datasetIdHex: string): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "createTableView", datasetIdHex },
+            ]),
+          )
+        : this.runtime.createTableView(datasetIdHex);
     this.recordLocalCommit(result, "local");
     return result;
   }
@@ -1422,12 +1710,19 @@ export class ArcaDocumentSession {
     datasetIdHex: string,
     labelFieldId: string,
     valueFieldId: string,
-  ): CommitResult {
-    const result = this.runtime.createChartView(
-      datasetIdHex,
-      labelFieldId,
-      valueFieldId,
-    );
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactDeferredHash(true, [
+              { kind: "createChartView", datasetIdHex, labelFieldId, valueFieldId },
+            ]),
+          )
+        : this.runtime.createChartView(
+            datasetIdHex,
+            labelFieldId,
+            valueFieldId,
+          );
     this.recordLocalCommit(result, "local");
     return result;
   }
@@ -1443,54 +1738,185 @@ export class ArcaDocumentSession {
     body: string,
     createdBy: string,
     quotedContext?: string | null,
-  ): CommitResult {
-    const result = this.runtime.createComment(
-      textIdHex,
-      startScalar,
-      endScalar,
-      body,
-      createdBy,
-      quotedContext,
-    );
+  ): SessionCommitResult {
+    const validStart = assertValidScalarIndex(startScalar, "startScalar");
+    const validEnd = assertValidScalarIndex(endScalar, "endScalar");
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactHostCommandDeferredHash(
+              true,
+              encodeHostStep({
+                kind: "createComment",
+                textIdHex,
+                startScalar: validStart,
+                endScalar: validEnd,
+                body,
+                createdBy,
+                quotedContext: quotedContext ?? null,
+              }),
+            ),
+          )
+        : this.runtime.createComment(
+            textIdHex,
+            validStart,
+            validEnd,
+            body,
+            createdBy,
+            quotedContext,
+          );
     this.recordLocalCommit(result, "local");
     return result;
   }
 
   /** Appends one reply to a comment thread through the host command `AppendComment` (tag 17). */
-  appendComment(commentIdHex: string, body: string, author: string): CommitResult {
-    const result = this.runtime.appendComment(commentIdHex, body, author);
+  appendComment(commentIdHex: string, body: string, author: string): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactHostCommandDeferredHash(
+              true,
+              encodeHostStep(appendCommentStep(commentIdHex, body, author)),
+            ),
+          )
+        : this.runtime.appendComment(commentIdHex, body, author);
     this.recordLocalCommit(result, "local");
     return result;
   }
 
   /** Writes a comment thread's status through the host command `SetCommentStatus` (tag 18). */
-  setCommentStatus(commentIdHex: string, status: CommentStatus): CommitResult {
-    const result = this.runtime.setCommentStatus(commentIdHex, status);
+  setCommentStatus(commentIdHex: string, status: CommentStatus): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactHostCommandDeferredHash(
+              true,
+              encodeHostStep(setCommentStatusStep(commentIdHex, status)),
+            ),
+          )
+        : this.runtime.setCommentStatus(commentIdHex, status);
     this.recordLocalCommit(result, "local");
     return result;
   }
 
   /** Resolves a comment thread through the host command `SetCommentStatus` (tag 18). */
-  resolveComment(commentIdHex: string): CommitResult {
-    const result = this.runtime.resolveComment(commentIdHex);
-    this.recordLocalCommit(result, "local");
-    return result;
+  resolveComment(commentIdHex: string): SessionCommitResult {
+    return this.setCommentStatus(commentIdHex, "resolved");
   }
 
   /** Reopens a comment thread through the host command `SetCommentStatus` (tag 18). */
-  reopenComment(commentIdHex: string): CommitResult {
-    const result = this.runtime.reopenComment(commentIdHex);
-    this.recordLocalCommit(result, "local");
-    return result;
+  reopenComment(commentIdHex: string): SessionCommitResult {
+    return this.setCommentStatus(commentIdHex, "open");
   }
 
   /**
    * Runs one host command (canonical CBOR in the closed `host-command` grammar) as one change and
    * records the commit like any local command.
    */
-  transactHostCommand(undoable: boolean, command: Uint8Array): CommitResult {
-    const result = this.runtime.transactHostCommand(undoable, command);
+  transactHostCommand(undoable: boolean, command: Uint8Array): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactHostCommandDeferredHash(undoable, command),
+          )
+        : this.runtime.transactHostCommand(undoable, command);
     this.recordLocalCommit(result, "local");
+    return result;
+  }
+
+  /** Runs a host command and commits it in chunked `arcanine.atomic-group.v1` changes when needed (`ADR-0029` Item 7). */
+  transactHostCommandChunked(
+    undoable: boolean,
+    command: Uint8Array,
+  ): SessionChunkedCommitResult {
+    const result: SessionChunkedCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionChunkedCommitResult(
+            this.runtime.transactHostCommandChunkedDeferredHash(undoable, command),
+          )
+        : this.runtime.transactHostCommandChunked(undoable, command);
+    this.recordLocalMultiCommit(
+      {
+        changeIdsHex: result.changeIdsHex,
+        outboundChanges: result.outboundChanges,
+        stateHashHex: result.stateHashHex,
+        patchFormatVersion: result.patchFormatVersion,
+        patchesBytes: result.patchesBytes,
+        patches: result.patches,
+      },
+      "local",
+    );
+    return result;
+  }
+
+  /**
+   * Atomically checks `preconditions` and executes `steps` through host command `20`
+   * (`ConditionalTransaction`, `ADR-0029` Item 4).
+   */
+  transactConditionalHostCommand(
+    undoable: boolean,
+    preconditions: readonly HostPrecondition[],
+    steps: readonly HostStepCommand[],
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactConditionalHostCommandDeferredHash(
+              undoable,
+              preconditions,
+              steps,
+            ),
+          )
+        : this.runtime.transactConditionalHostCommand(
+            undoable,
+            preconditions,
+            steps,
+          );
+    this.recordLocalCommit(result, "local");
+    return result;
+  }
+
+  /** Atomically tombstones `componentIdHex` and every live descendant bottom-up (`ADR-0029` Item 8). */
+  tombstoneSubtree(componentIdHex: string, undoable = true): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.tombstoneSubtreeDeferredHash(componentIdHex, undoable),
+          )
+        : this.runtime.tombstoneSubtree(componentIdHex, undoable);
+    this.recordLocalCommit(result, "local");
+    return result;
+  }
+
+  /**
+   * Tombstones `componentIdHex` and every live descendant bottom-up, automatically splitting into
+   * `arcanine.atomic-group.v1` chunks when the subtree exceeds the 4,096-operation single-change
+   * ceiling (`ADR-0029` Item 8).
+   */
+  tombstoneSubtreeChunked(
+    componentIdHex: string,
+    undoable = true,
+  ): SessionChunkedCommitResult {
+    const result: SessionChunkedCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionChunkedCommitResult(
+            this.runtime.tombstoneSubtreeChunkedDeferredHash(
+              componentIdHex,
+              undoable,
+            ),
+          )
+        : this.runtime.tombstoneSubtreeChunked(componentIdHex, undoable);
+    this.recordLocalMultiCommit(
+      {
+        changeIdsHex: result.changeIdsHex,
+        outboundChanges: result.outboundChanges,
+        stateHashHex: result.stateHashHex,
+        patchFormatVersion: result.patchFormatVersion,
+        patchesBytes: result.patchesBytes,
+        patches: result.patches,
+      },
+      "local",
+    );
     return result;
   }
 
@@ -1532,6 +1958,155 @@ export class ArcaDocumentSession {
     return this.runtime.effectiveRegistry();
   }
 
+  /** Reads the canonical scope-policy state (read query 9, ADR-0027), or `null` when unset. */
+  readScopePolicy(): ScopePolicyState | null {
+    return this.runtime.readScopePolicy();
+  }
+
+  /** Reads a component subtree in one query (read query 10, ADR-0029 Item 6). */
+  readSubtree(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): SubtreeView {
+    return this.runtime.readSubtree(componentIdHex, options);
+  }
+
+  /** Reads a component subtree along with its canonical `subtree-view` CBOR bytes and plain SHA-256 hash. */
+  readSubtreeWithHash(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): {
+    readonly view: SubtreeView;
+    readonly viewBytes: Uint8Array;
+    readonly subtreeHashHex: string;
+  } {
+    return this.runtime.readSubtreeWithHash(componentIdHex, options);
+  }
+
+  /** Reads the whole document tree in one query (read query 11, ADR-0029 Item 6). */
+  readDocument(options?: DocumentReadOptions): DocumentView {
+    return this.runtime.readDocument(options);
+  }
+
+  /** Executes a batch of up to 256 non-nested read queries (read query 12, ADR-0029 Item 6). */
+  readBatch(queries: readonly ReadQuerySingle[]): readonly Uint8Array[] {
+    return this.runtime.readBatch(queries);
+  }
+
+  /** Reads every retained placement-conflict diagnostic (read query 13, ADR-0029 Item 10). */
+  readPlacementDiagnostics(): readonly PlacementDiagnosticView[] {
+    return this.runtime.readPlacementDiagnostics();
+  }
+
+  /** Returns the current O(1) runtime budget usage counters (`ADR-0029` Item 8). */
+  budgetUsage(): BudgetUsageSnapshot {
+    return this.runtime.budgetUsage();
+  }
+
+  /** Returns the O(1) upper-bound budget report across all 5 dimensions (`ADR-0029` Item 8). */
+  budgetReport(): BudgetReportSnapshot {
+    return this.runtime.budgetReport();
+  }
+
+  /**
+   * Returns the checked budget report across all 5 dimensions (`ADR-0029` Item 8). Pass
+   * `{ exact: true }` (or call `exactBudgetReport()`) to force an unconditional exact walk.
+   */
+  checkedBudgetReport(options?: {
+    readonly exact?: boolean;
+  }): BudgetReportSnapshot {
+    return this.runtime.checkedBudgetReport(options);
+  }
+
+  /** Runs an unconditional exact walk across all 5 budget dimensions (`exact: true`). */
+  exactBudgetReport(): BudgetReportSnapshot {
+    return this.runtime.exactBudgetReport();
+  }
+
+  /** Returns the canonical CBOR `budget-report-view-v1` payload (`ADR-0029` Item 8). */
+  budgetReportCbor(): Uint8Array {
+    return this.runtime.budgetReportCbor();
+  }
+
+  /** Decodes `budgetReportCbor()` into the wire-canonical `BudgetReportView` (`ADR-0029` Item 8). */
+  readBudgetReport(): BudgetReportView {
+    return this.runtime.readBudgetReport();
+  }
+
+  /** Returns the structured diagnostic message recorded by the last refusal, if any (`ADR-0029` Item 10). */
+  lastErrorMessage(): string | null {
+    return this.runtime.lastErrorMessage();
+  }
+
+  /**
+   * Sets the document scope policy at genesis through host command `19` (`SetScopePolicy`, ADR-0027)
+   * and records the commit like any local command. Requires `setAuthoringPrivileges(true)`.
+   */
+  setScopePolicy(policy: ScopePolicyV1Input, undoable = false): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.transactHostCommandDeferredHash(
+              undoable,
+              encodeHostStep(setScopePolicyStep(policy)),
+            ),
+          )
+        : this.runtime.setScopePolicy(policy, undoable);
+    this.recordLocalCommit(result, "local");
+    return result;
+  }
+
+  /**
+   * Sets whether this local document session holds structural authoring privilege (`ADR-0027`),
+   * gating host command `19` (`SetScopePolicy`) and `scope_policy.protected_definitions`.
+   */
+  setAuthoringPrivileges(structural: boolean): void {
+    this.runtime.setAuthoringPrivileges(structural);
+  }
+
+  /** Returns whether this local document session currently holds structural authoring privilege. */
+  hasStructuralPrivilege(): boolean {
+    return this.runtime.hasStructuralPrivilege();
+  }
+
+  /**
+   * Sets the default `ChangeMetadata.principal_id` stamped onto locally authored changes
+   * (including transactions, chunked commits, undo, redo, and undo-to-mark) whenever the
+   * transaction metadata does not specify one explicitly (`SPEC-013`, `ADR-0029` §5.2).
+   * Passing `null` or an empty string clears the default principal.
+   */
+  setPrincipalId(principalId: string | null): void {
+    this.runtime.setPrincipalId(principalId);
+  }
+
+  /**
+   * Returns the default `ChangeMetadata.principal_id` configured on this document session, if any
+   * (`SPEC-013`, `ADR-0029` §5.2).
+   */
+  principalId(): string | null {
+    return this.runtime.principalId();
+  }
+
+  /** Sets the default `ChangeMetadata.origin` stamped on locally authored changes (`0.1.0-alpha.5` Item 9). */
+  setOrigin(origin: string | null): void {
+    this.runtime.setOrigin(origin);
+  }
+
+  /** Returns the configured default `ChangeMetadata.origin`, or `null` when using `"local"`. */
+  origin(): string | null {
+    return this.runtime.origin();
+  }
+
+  /** Sets the default `acting_for` principal stamped on locally authored changes (`0.1.0-alpha.5` Item 9). */
+  setActingFor(actingFor: string | null): void {
+    this.runtime.setActingFor(actingFor);
+  }
+
+  /** Returns the configured default `acting_for` principal, or `null` if unset. */
+  actingFor(): string | null {
+    return this.runtime.actingFor();
+  }
+
   /** Resolves a definition key to the hash that a `CreateComponent` pins (rule R-c). */
   resolveDefinition(typeId: string, schemaVersion = 1): PinnedDefinitionKey {
     return this.runtime.resolveDefinition(typeId, schemaVersion);
@@ -1569,11 +2144,16 @@ export class ArcaDocumentSession {
     return this.runtime.executeHostCommand(txHandle, command);
   }
 
-  commitTransaction(txHandle: number | bigint): CommitResult {
+  commitTransaction(txHandle: number | bigint): SessionCommitResult {
     const normalizedHandle = BigInt(txHandle);
     const hadQueuedRemote = this.hadRemoteApplyWhileTxOpen;
     try {
-      const result = this.runtime.commitTransaction(txHandle);
+      const result: SessionCommitResult =
+        this.hashMode === "deferred"
+          ? toSessionCommitResult(
+              this.runtime.commitTransactionDeferredHash(txHandle),
+            )
+          : this.runtime.commitTransaction(txHandle);
       this.liveOpenTxHandles.delete(normalizedHandle);
       this.openTxCount = this.liveOpenTxHandles.size;
       if (this.openTxCount === 0) {
@@ -1585,15 +2165,17 @@ export class ArcaDocumentSession {
       this.recordLocalCommit(result, "transaction");
       return result;
     } catch (err) {
-      const actualHash = this.runtime.isDisposed()
-        ? ""
-        : this.runtime.stateHashHex();
+      const hadOpenTx = this.openTxCount > 0;
+      const currentRuntimeRevision = this.readRuntimeRevision();
+      const runtimeChanged =
+        !this.runtime.isDisposed() &&
+        currentRuntimeRevision !== this.lastRuntimeRevision;
       if (
         (isArcaError(err) &&
           (err.code === "UnknownTransaction" ||
             err.code === "StaleTransaction" ||
             err.code === "PreconditionFailed")) ||
-        actualHash !== this.lastStateHashHex
+        runtimeChanged
       ) {
         this.liveOpenTxHandles.delete(normalizedHandle);
         this.openTxCount = this.liveOpenTxHandles.size;
@@ -1601,13 +2183,78 @@ export class ArcaDocumentSession {
           this.hadRemoteApplyWhileTxOpen = false;
         }
       }
-      this.syncAfterTransactionDrain(actualHash);
+      this.syncAfterTransactionDrain(
+        currentRuntimeRevision,
+        hadOpenTx && this.openTxCount === 0,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Commits an open transaction, automatically splitting into `arcanine.atomic-group.v1` chunks
+   * when exceeding single-change op/byte caps (`ADR-0029` Item 7).
+   */
+  commitTransactionChunked(txHandle: number | bigint): SessionChunkedCommitResult {
+    const normalizedHandle = BigInt(txHandle);
+    const hadQueuedRemote = this.hadRemoteApplyWhileTxOpen;
+    try {
+      const result: SessionChunkedCommitResult =
+        this.hashMode === "deferred"
+          ? toSessionChunkedCommitResult(
+              this.runtime.commitTransactionChunkedDeferredHash(txHandle),
+            )
+          : this.runtime.commitTransactionChunked(txHandle);
+      this.liveOpenTxHandles.delete(normalizedHandle);
+      this.openTxCount = this.liveOpenTxHandles.size;
+      if (this.openTxCount === 0) {
+        this.hadRemoteApplyWhileTxOpen = false;
+      }
+      if (hadQueuedRemote) {
+        this.textCache.clear();
+      }
+      this.recordLocalMultiCommit(
+        {
+          changeIdsHex: result.changeIdsHex,
+          outboundChanges: result.outboundChanges,
+          stateHashHex: result.stateHashHex,
+          patchFormatVersion: result.patchFormatVersion,
+          patchesBytes: result.patchesBytes,
+          patches: result.patches,
+        },
+        "transaction",
+      );
+      return result;
+    } catch (err) {
+      const hadOpenTx = this.openTxCount > 0;
+      const currentRuntimeRevision = this.readRuntimeRevision();
+      const runtimeChanged =
+        !this.runtime.isDisposed() &&
+        currentRuntimeRevision !== this.lastRuntimeRevision;
+      if (
+        (isArcaError(err) &&
+          (err.code === "UnknownTransaction" ||
+            err.code === "StaleTransaction" ||
+            err.code === "PreconditionFailed")) ||
+        runtimeChanged
+      ) {
+        this.liveOpenTxHandles.delete(normalizedHandle);
+        this.openTxCount = this.liveOpenTxHandles.size;
+        if (this.openTxCount === 0) {
+          this.hadRemoteApplyWhileTxOpen = false;
+        }
+      }
+      this.syncAfterTransactionDrain(
+        currentRuntimeRevision,
+        hadOpenTx && this.openTxCount === 0,
+      );
       throw err;
     }
   }
 
   abortTransaction(txHandle: number | bigint): void {
     const normalizedHandle = BigInt(txHandle);
+    const hadOpenTx = this.openTxCount > 0;
     try {
       this.runtime.abortTransaction(txHandle);
       this.liveOpenTxHandles.delete(normalizedHandle);
@@ -1617,7 +2264,10 @@ export class ArcaDocumentSession {
       }
     } finally {
       if (!this.runtime.isDisposed()) {
-        this.syncAfterTransactionDrain(this.runtime.stateHashHex());
+        this.syncAfterTransactionDrain(
+          this.readRuntimeRevision(),
+          hadOpenTx && this.openTxCount === 0,
+        );
       }
     }
   }
@@ -1625,8 +2275,11 @@ export class ArcaDocumentSession {
   transact(
     undoable: boolean,
     commands: readonly RuntimeCommandSpec[],
-  ): CommitResult {
-    const result = this.runtime.transact(undoable, commands);
+  ): SessionCommitResult {
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(this.runtime.transactDeferredHash(undoable, commands))
+        : this.runtime.transact(undoable, commands);
     if (
       undoable &&
       commands.length > 0 &&
@@ -1638,9 +2291,14 @@ export class ArcaDocumentSession {
     return result;
   }
 
-  undoChange(targetChangeIdHex: string): CommitResult {
+  undoChange(targetChangeIdHex: string): SessionCommitResult {
     const normalizedTarget = targetChangeIdHex.toLowerCase();
-    const result = this.runtime.undoChange(normalizedTarget);
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(
+            this.runtime.undoChangeDeferredHash(normalizedTarget),
+          )
+        : this.runtime.undoChange(normalizedTarget);
     const idx = this.localUndoStack.lastIndexOf(normalizedTarget);
     if (idx >= 0) {
       this.localUndoStack.splice(idx, 1);
@@ -1659,6 +2317,50 @@ export class ArcaDocumentSession {
     return this.runtime.canRedo();
   }
 
+  /** Number of entries currently on the session undo stack (`ADR-0029` Item 10). */
+  undoDepth(): number {
+    return this.runtime.undoDepth();
+  }
+
+  /** Number of entries currently on the session redo stack (`ADR-0029` Item 10). */
+  redoDepth(): number {
+    return this.runtime.redoDepth();
+  }
+
+  /**
+   * Closes any open undo coalescing group and returns a monotonic `markId` representing the
+   * current undo-stack position (`ADR-0029` Item 10).
+   */
+  undoMark(): bigint {
+    return this.runtime.undoMark();
+  }
+
+  /**
+   * Unwinds the session undo stack back to `markId` (`ADR-0029` Item 10), recording every
+   * emitted undo change into the outbound queue and patch stream.
+   */
+  undoToMark(markId: number | bigint): SessionUndoToMarkResult {
+    const result: SessionUndoToMarkResult =
+      this.hashMode === "deferred"
+        ? toSessionUndoToMarkResult(this.runtime.undoToMarkDeferredHash(markId))
+        : this.runtime.undoToMark(markId);
+    if (result.changeIdsHex.length > 0) {
+      this.localUndoStack.length = 0;
+      this.recordLocalMultiCommit(
+        {
+          changeIdsHex: result.changeIdsHex,
+          outboundChanges: result.outboundChanges,
+          stateHashHex: result.stateHashHex,
+          patchFormatVersion: 1,
+          patchesBytes: result.patchesBytes,
+          patches: result.patches,
+        },
+        "undo",
+      );
+    }
+    return result;
+  }
+
   /** Ends the current runtime session undo entry (native-abi 1.2, RM7a). */
   closeUndoGroup(): void {
     this.runtime.closeUndoGroup();
@@ -1669,8 +2371,16 @@ export class ArcaDocumentSession {
    * fields, and placement) as one local change, recorded and queued like every local commit, or
    * returns `null` when there is nothing to undo (native-abi 1.2, RM7a).
    */
-  undoSession(): CommitResult | null {
-    const result = this.runtime.undoSession();
+  undoSession(): SessionCommitResult | null {
+    const result: SessionCommitResult | undefined =
+      this.hashMode === "deferred"
+        ? (() => {
+            const deferred = this.runtime.undoSessionDeferredHash();
+            return deferred === undefined
+              ? undefined
+              : toSessionCommitResult(deferred);
+          })()
+        : this.runtime.undoSession();
     if (result === undefined) {
       return null;
     }
@@ -1683,8 +2393,16 @@ export class ArcaDocumentSession {
    * Redoes the newest runtime session redo entry as one local change, or returns `null` when there
    * is nothing to redo (native-abi 1.2, RM7a).
    */
-  redoSession(): CommitResult | null {
-    const result = this.runtime.redoSession();
+  redoSession(): SessionCommitResult | null {
+    const result: SessionCommitResult | undefined =
+      this.hashMode === "deferred"
+        ? (() => {
+            const deferred = this.runtime.redoSessionDeferredHash();
+            return deferred === undefined
+              ? undefined
+              : toSessionCommitResult(deferred);
+          })()
+        : this.runtime.redoSession();
     if (result === undefined) {
       return null;
     }
@@ -1694,33 +2412,46 @@ export class ArcaDocumentSession {
   }
 
   /** Undoes the newest recorded insertion; a failed undo keeps its entry. */
-  undoLastLocalChange(): CommitResult | null {
+  undoLastLocalChange(): SessionCommitResult | null {
     const target = this.localUndoStack.at(-1);
     if (target === undefined) {
       return null;
     }
-    const result = this.runtime.undoChange(target);
+    const result: SessionCommitResult =
+      this.hashMode === "deferred"
+        ? toSessionCommitResult(this.runtime.undoChangeDeferredHash(target))
+        : this.runtime.undoChange(target);
     this.localUndoStack.pop();
     this.recordLocalCommit(result, "undo");
     return result;
   }
 
-  applyChange(canonicalChange: Uint8Array): ApplyResult {
-    const prevHash = this.lastStateHashHex;
+  applyChange(canonicalChange: Uint8Array): SessionApplyResult {
+    const prevRuntimeRevision = this.lastRuntimeRevision;
     if (this.openTxCount > 0) {
       this.hadRemoteApplyWhileTxOpen = true;
     }
-    const result = this.runtime.applyChange(canonicalChange);
-    return this.recordRemoteApplyResult(result, prevHash);
+    const result: SessionApplyResult =
+      this.hashMode === "deferred"
+        ? toSessionApplyResult(
+            this.runtime.applyChangeDeferredHash(canonicalChange),
+          )
+        : this.runtime.applyChange(canonicalChange);
+    return this.recordRemoteApplyResult(result, prevRuntimeRevision);
   }
 
-  applyChanges(changesOrCbor: readonly Uint8Array[] | Uint8Array): ApplyResult {
-    const prevHash = this.lastStateHashHex;
+  applyChanges(changesOrCbor: readonly Uint8Array[] | Uint8Array): SessionApplyResult {
+    const prevRuntimeRevision = this.lastRuntimeRevision;
     if (this.openTxCount > 0) {
       this.hadRemoteApplyWhileTxOpen = true;
     }
-    const result = this.runtime.applyChanges(changesOrCbor);
-    return this.recordRemoteApplyResult(result, prevHash);
+    const result: SessionApplyResult =
+      this.hashMode === "deferred"
+        ? toSessionApplyResult(
+            this.runtime.applyChangesDeferredHash(changesOrCbor),
+          )
+        : this.runtime.applyChanges(changesOrCbor);
+    return this.recordRemoteApplyResult(result, prevRuntimeRevision);
   }
 
   resolveCommentRange(commentIdHex: string): ScalarRange {
@@ -1747,7 +2478,9 @@ export class ArcaDocumentSession {
       successorDocumentIdHex,
       successorScopeIdHex,
     );
-    this.lastStateHashHex = this.runtime.stateHashHex();
+    this.lastRuntimeRevision = this.readRuntimeRevision();
+    this.lastStateHashHex =
+      this.hashMode === "eager" ? this.runtime.stateHashHex() : null;
     this.revision += 1;
     this.currentSnapshot = this.buildSnapshot();
     this.notifyStateListeners();
@@ -1777,11 +2510,15 @@ export class ArcaDocumentSession {
       localActorIdHex,
     );
     try {
-      const session = new ArcaDocumentSession(seeded.runtime);
+      const session = new ArcaDocumentSession(seeded.runtime, undefined, {
+        hashMode: this.hashMode,
+      });
       return Object.freeze({
         predecessor: seeded.predecessor,
         seedActorIdHex: seeded.seedActorIdHex,
         seedChanges: seeded.seedChanges,
+        successorIdMapCbor: seeded.successorIdMapCbor,
+        successorIdMap: seeded.successorIdMap,
         session,
       });
     } catch (err) {
@@ -1862,7 +2599,7 @@ export class ArcaDocumentSession {
     this.liveOpenTxHandles.clear();
     this.openTxCount = 0;
     this.hadRemoteApplyWhileTxOpen = false;
-    this.lastStateHashHex = "";
+    this.lastStateHashHex = null;
     this.runtime.free();
     this.currentSnapshot = this.buildSnapshot();
   }
@@ -1871,28 +2608,48 @@ export class ArcaDocumentSession {
     this.free();
   }
 
-  private syncAfterTransactionDrain(actualHash: string): void {
-    if (actualHash !== "" && actualHash !== this.lastStateHashHex) {
+  private readRuntimeRevision(): bigint {
+    if (this.runtime.isDisposed()) {
+      return this.lastRuntimeRevision;
+    }
+    return this.runtime.projectionCursor().revision;
+  }
+
+  private syncAfterTransactionDrain(
+    currentRuntimeRevision: bigint,
+    notifyOnDrainToZero = false,
+  ): void {
+    if (this.runtime.isDisposed()) {
+      return;
+    }
+    if (currentRuntimeRevision !== this.lastRuntimeRevision) {
       this.textCache.clear();
-      this.lastStateHashHex = actualHash;
+      this.lastRuntimeRevision = currentRuntimeRevision;
+      this.lastStateHashHex =
+        this.hashMode === "eager" ? this.runtime.stateHashHex() : null;
       this.revision += 1;
       this.currentSnapshot = this.buildSnapshot();
+      this.notifyStateListeners();
+    } else if (notifyOnDrainToZero) {
       this.notifyStateListeners();
     }
   }
 
   private recordRemoteApplyResult(
-    result: ApplyResult,
-    prevHash: string,
-  ): ApplyResult {
+    result: SessionApplyResult,
+    prevRuntimeRevision: bigint,
+  ): SessionApplyResult {
+    const currentRuntimeRevision = this.readRuntimeRevision();
+    const runtimeChanged = currentRuntimeRevision !== prevRuntimeRevision;
     if (result.patches.length > 0) {
       this.applyPatchesToCache(result.patches);
     }
     if (
       result.acceptedChanges > 0 ||
       result.patches.length > 0 ||
-      result.stateHashHex !== prevHash
+      runtimeChanged
     ) {
+      this.lastRuntimeRevision = currentRuntimeRevision;
       this.lastStateHashHex = result.stateHashHex;
       this.revision += 1;
       this.currentSnapshot = this.buildSnapshot();
@@ -1910,13 +2667,16 @@ export class ArcaDocumentSession {
       }
       this.notifyStateListeners();
     } else {
-      this.lastStateHashHex = result.stateHashHex;
+      this.lastRuntimeRevision = currentRuntimeRevision;
+      if (result.stateHashHex !== null) {
+        this.lastStateHashHex = result.stateHashHex;
+      }
     }
     return result;
   }
 
   private recordLocalCommit(
-    result: CommitResult,
+    result: SessionCommitResult,
     source: "local" | "undo" | "redo" | "transaction",
   ): void {
     const hadQueuedRemote = this.hadRemoteApplyWhileTxOpen;
@@ -1932,6 +2692,7 @@ export class ArcaDocumentSession {
     }
     const outboundCopy = new Uint8Array(result.outboundChange);
     this.outboundQueue.push(outboundCopy);
+    this.lastRuntimeRevision = this.readRuntimeRevision();
     this.lastStateHashHex = result.stateHashHex;
     this.revision += 1;
     this.currentSnapshot = this.buildSnapshot();
@@ -1949,6 +2710,55 @@ export class ArcaDocumentSession {
     this.notifyStateListeners();
     for (const listener of this.outboundListeners) {
       listener(outboundCopy);
+    }
+  }
+
+  private recordLocalMultiCommit(
+    result: {
+      readonly changeIdsHex: readonly string[];
+      readonly outboundChanges: readonly Uint8Array[];
+      readonly stateHashHex: string | null;
+      readonly patchFormatVersion: number;
+      readonly patchesBytes: Uint8Array;
+      readonly patches: readonly Patch[];
+    },
+    source: "local" | "undo" | "redo" | "transaction",
+  ): void {
+    const hadQueuedRemote = this.hadRemoteApplyWhileTxOpen;
+    if (this.liveOpenTxHandles.size > 0) {
+      this.liveOpenTxHandles.clear();
+      this.openTxCount = 0;
+    }
+    this.hadRemoteApplyWhileTxOpen = false;
+    if (hadQueuedRemote) {
+      this.textCache.clear();
+    } else {
+      this.applyPatchesToCache(result.patches);
+    }
+    const outboundCopies = result.outboundChanges.map((c) => new Uint8Array(c));
+    for (const copy of outboundCopies) {
+      this.outboundQueue.push(copy);
+    }
+    this.lastRuntimeRevision = this.readRuntimeRevision();
+    this.lastStateHashHex = result.stateHashHex;
+    this.revision += 1;
+    this.currentSnapshot = this.buildSnapshot();
+
+    const event: ArcaPatchStreamEvent = Object.freeze({
+      revision: this.revision,
+      source,
+      changeIdHex: result.changeIdsHex.at(-1) ?? null,
+      stateHashHex: result.stateHashHex,
+      patchFormatVersion: result.patchFormatVersion,
+      patchesBytes: result.patchesBytes,
+      patches: result.patches,
+    });
+    this.notifyPatchListeners(event);
+    this.notifyStateListeners();
+    for (const copy of outboundCopies) {
+      for (const listener of this.outboundListeners) {
+        listener(copy);
+      }
     }
   }
 
@@ -1973,7 +2783,8 @@ export class ArcaDocumentSession {
     const disposed = this.runtime.isDisposed();
     return Object.freeze({
       revision: this.revision,
-      stateHashHex: disposed ? "" : this.lastStateHashHex,
+      stateHashHex:
+        disposed || this.hashMode === "deferred" ? null : this.lastStateHashHex,
       canUndoLocal: this.localUndoStack.length > 0,
       canUndo: disposed ? false : this.runtime.canUndo(),
       canRedo: disposed ? false : this.runtime.canRedo(),
@@ -1992,4 +2803,63 @@ export class ArcaDocumentSession {
       listener();
     }
   }
+}
+
+function toSessionCommitResult(
+  result: DeferredCommitResult,
+): SessionCommitResult {
+  return {
+    changeIdHex: result.changeIdHex,
+    stateHashHex: null,
+    outboundChange: result.outboundChange,
+    patchFormatVersion: result.patchFormatVersion,
+    patchesBytes: result.patchesBytes,
+    patches: result.patches,
+    createdBytes: result.createdBytes,
+    created: result.created,
+  };
+}
+
+function toSessionApplyResult(result: DeferredApplyResult): SessionApplyResult {
+  return {
+    acceptedChanges: result.acceptedChanges,
+    pendingChanges: result.pendingChanges,
+    stateHashHex: null,
+    patchFormatVersion: result.patchFormatVersion,
+    patchesBytes: result.patchesBytes,
+    patches: result.patches,
+  };
+}
+
+function toSessionUndoToMarkResult(
+  result: DeferredUndoToMarkResult,
+): SessionUndoToMarkResult {
+  return Object.freeze({
+    markId: result.markId,
+    undoDepth: result.undoDepth,
+    redoDepth: result.redoDepth,
+    canUndo: result.canUndo,
+    canRedo: result.canRedo,
+    changeIdsHex: result.changeIdsHex,
+    outboundChanges: result.outboundChanges,
+    stateHashHex: null,
+    patchesBytes: result.patchesBytes,
+    patches: result.patches,
+  });
+}
+
+function toSessionChunkedCommitResult(
+  result: DeferredChunkedCommitResult,
+): SessionChunkedCommitResult {
+  return Object.freeze({
+    groupIdHex: result.groupIdHex,
+    changeIdsHex: result.changeIdsHex,
+    outboundChanges: result.outboundChanges,
+    stateHashHex: null,
+    patchFormatVersion: result.patchFormatVersion,
+    patchesBytes: result.patchesBytes,
+    patches: result.patches,
+    createdBytes: result.createdBytes,
+    created: result.created,
+  });
 }

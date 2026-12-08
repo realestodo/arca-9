@@ -43,6 +43,30 @@ impl DocumentRuntime {
         None
     }
 
+    /// Returns the `CheckpointRestoreExtension` recorded in the genesis `successor-seed` change
+    /// (`ADR-0030` Item 9) when this runtime holds uncompacted genesis history from a
+    /// checkpoint-seeded restore.
+    pub fn genesis_checkpoint_restore(&self) -> Option<collab_history::CheckpointRestoreExtension> {
+        for ((_, sequence), change_id) in self.graph.actor_clock_entries() {
+            if sequence != 1 {
+                continue;
+            }
+            let Some(record) = self.graph.record(&change_id) else {
+                continue;
+            };
+            if !record.body().dependencies().is_empty() {
+                continue;
+            }
+            if let Some(ext) = record.body().metadata().extension.as_ref() {
+                if let Ok(Some(restore)) = collab_history::decode_checkpoint_restore_extension(ext)
+                {
+                    return Some(restore);
+                }
+            }
+        }
+        None
+    }
+
     pub fn text(&self, text_id: TextId) -> Option<&ProductionTextState> {
         self.texts.get(&text_id).map(|entry| &**entry)
     }

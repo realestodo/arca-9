@@ -21,7 +21,15 @@ import {
   type ArcaEmbeddedStoreLike,
   type ArcaThinStoreLike,
 } from "./data_source";
-import { ArcaEditorController } from "./editor_controller";
+import { createArcaDocumentSelectionClipboard } from "./document_selection_clipboard";
+import { createArcaDocumentSelectionEditing } from "./document_selection_editing";
+import { createArcaDocumentSelectionLayer } from "./document_selection_layer";
+import { createArcaDocumentSelectionPresenter } from "./document_selection_paint";
+import { installArcaDropListeners } from "./block_drag";
+import {
+  ArcaEditorController,
+  type ArcaControllerViewBindings,
+} from "./editor_controller";
 import {
   ArcaBlockRendererRegistry,
   createArcaBlockRenderContext,
@@ -32,10 +40,16 @@ import {
   mergeArcaBlockTheme,
   type ArcaBlockTheme,
 } from "./theme";
-import { normalizeArcaHexId, type ArcaBlockActions } from "./types";
+import {
+  normalizeArcaHexId,
+  type ArcaBlockActions,
+  type ArcaEditorShortcutOptions,
+} from "./types";
+import type { ArcaMentionTriggerOptions } from "./editor_controller";
 
 const EMPTY_ACTIONS: ArcaBlockActions = Object.freeze({});
 const EMPTY_ANCESTORS: ReadonlySet<string> = new Set();
+const NOOP_UNSUBSCRIBE = (): void => {};
 let lastActiveEditableContainer: HTMLElement | null = null;
 
 export interface ArcaBlockNodeProps {
@@ -52,6 +66,8 @@ export interface ArcaBlockNodeProps {
   readonly setFocusedTextId: (textId: string | null) => void;
   readonly onBlurText?: (textId: string) => void;
   readonly ancestorIds?: ReadonlySet<string>;
+  readonly linkSchemes?: readonly string[];
+  readonly shortcuts?: ArcaEditorShortcutOptions;
 }
 
 /**
@@ -73,6 +89,8 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
   setFocusedTextId,
   onBlurText,
   ancestorIds = EMPTY_ANCESTORS,
+  linkSchemes,
+  shortcuts,
 }: ArcaBlockNodeProps): React.ReactElement | null {
   const normalizedId = normalizeArcaHexId(blockId);
 
@@ -85,6 +103,19 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
     [dataSource, normalizedId],
   );
   const block = useSyncExternalStore(subscribeBlock, getBlock, getBlock);
+
+  const subscribeReadOnly = useCallback(
+    (listener: () => void) =>
+      dataSource.subscribeBlockReadOnly
+        ? dataSource.subscribeBlockReadOnly(normalizedId, listener)
+        : NOOP_UNSUBSCRIBE,
+    [dataSource, normalizedId],
+  );
+  const getReadOnly = useCallback(
+    () => dataSource.isBlockReadOnly?.(normalizedId) ?? false,
+    [dataSource, normalizedId],
+  );
+  const blockReadOnly = useSyncExternalStore(subscribeReadOnly, getReadOnly, getReadOnly);
 
   const nextAncestors = useMemo(() => {
     const next = new Set<string>(ancestorIds);
@@ -112,6 +143,8 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
         focusedTextId,
         setFocusedTextId,
         onBlurText,
+        linkSchemes,
+        shortcuts,
         ancestorIds: nextAncestors,
       });
     },
@@ -128,6 +161,8 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
       focusedTextId,
       setFocusedTextId,
       onBlurText,
+      linkSchemes,
+      shortcuts,
     ],
   );
 
@@ -150,7 +185,10 @@ export const ArcaBlockNode = memo(function ArcaBlockNode({
     setFocusedTextId,
     onBlurText,
     renderBlock: renderChildBlock,
+    linkSchemes,
+    shortcuts,
     visited: ancestorIds,
+    blockReadOnly,
   });
 
   if (!context) {
@@ -177,7 +215,23 @@ export interface ArcaDocumentViewProps {
   readonly className?: string;
   readonly style?: CSSProperties;
   readonly emptyState?: ReactNode;
+  /**
+   * URL schemes allowed for rendered `core.link` marks and pasted links. Default
+   * `["http", "https", "mailto", "tel"]`. `javascript`, `data` and `vbscript` are refused even if listed.
+   */
+  readonly linkSchemes?: readonly string[];
   readonly onFocusTextChange?: (textId: string | null) => void;
+  /**
+   * Options of the `@` mention trigger for every editor of this view: `boundaryChars` lists characters,
+   * besides whitespace and the start of the text, that may precede `@` (default none); `appendSpace`
+   * makes `insertMention` add one space after the atom in the same transaction and place the caret after it.
+   */
+  readonly mentionTrigger?: ArcaMentionTriggerOptions;
+  /**
+   * Per-view input shortcut configuration (`markdown`, `horizontalRule`, `slashTrigger`, `mentionTrigger`).
+   * Every option defaults to `true` when omitted.
+   */
+  readonly shortcuts?: ArcaEditorShortcutOptions;
 }
 
 /**
@@ -204,6 +258,9 @@ export function ArcaDocumentView({
   style,
   emptyState,
   onFocusTextChange,
+  linkSchemes,
+  mentionTrigger,
+  shortcuts,
 }: ArcaDocumentViewProps): React.ReactElement {
   const [ownedLocalState] = useState<ArcaBlockLocalState>(
     () => new ArcaBlockLocalState(),
@@ -223,6 +280,18 @@ export function ArcaDocumentView({
       activeController.setContainer(null);
     };
   }, [activeController]);
+
+  const mentionBoundaryChars = mentionTrigger?.boundaryChars;
+  const mentionAppendSpace = mentionTrigger?.appendSpace;
+  useEffect(() => {
+    activeController.setMentionTriggerOptions({
+      boundaryChars: mentionBoundaryChars,
+      appendSpace: mentionAppendSpace,
+    });
+    return () => {
+      activeController.setMentionTriggerOptions(undefined);
+    };
+  }, [activeController, mentionBoundaryChars, mentionAppendSpace]);
 
   const resolvedTheme = useMemo(
     () => (theme ? mergeArcaBlockTheme(theme) : DEFAULT_ARCA_BLOCK_THEME),
@@ -263,6 +332,103 @@ export function ArcaDocumentView({
       ownedAdapter.detach();
     };
   }, [ownedAdapter]);
+
+  const actionsRef = useRef<ArcaBlockActions>(activeActions);
+  actionsRef.current = activeActions;
+
+  // Content-keyed so a host passing a new array literal each render does not re-render every block.
+  const linkSchemesKey =
+    linkSchemes === undefined ? null : linkSchemes.join("\u0000");
+  const activeLinkSchemes = useMemo(() => linkSchemes, [linkSchemesKey]);
+  const linkSchemesRef = useRef<readonly string[] | undefined>(activeLinkSchemes);
+  linkSchemesRef.current = activeLinkSchemes;
+
+  // Content-keyed so an inline shortcuts object literal does not re-render every block.
+  const shortcutsKey =
+    shortcuts === undefined
+      ? null
+      : [
+          Array.isArray(shortcuts.markdown)
+            ? `arr:${shortcuts.markdown.join(",")}`
+            : String(shortcuts.markdown),
+          String(shortcuts.horizontalRule),
+          String(shortcuts.slashTrigger),
+          String(shortcuts.mentionTrigger),
+        ].join("\u0000");
+  const activeShortcuts = useMemo(() => shortcuts, [shortcutsKey]);
+
+  useEffect(() => {
+    if (!activeDataSource) {
+      return undefined;
+    }
+    const bindings: ArcaControllerViewBindings = {
+      dataSource: activeDataSource,
+      getActions: () => actionsRef.current,
+    };
+    activeController.setViewBindings(bindings);
+    return () => {
+      activeController.clearViewBindings(bindings);
+    };
+  }, [activeController, activeDataSource]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!isEditable || !activeDataSource || !container) {
+      return undefined;
+    }
+    return installArcaDropListeners({
+      container,
+      dataSource: activeDataSource,
+      getActions: () => actionsRef.current,
+    });
+  }, [activeDataSource, isEditable]);
+
+  // Document selection input (mouse drag, Shift+click, Shift+arrows, Mod+A): inert until the pointer or
+  // keyboard leaves one editor. Created only for editable views over a data source that can edit inline.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (
+      !isEditable ||
+      !activeDataSource ||
+      !activeDataSource.canEditInline ||
+      typeof activeDataSource.replaceDocumentRange !== "function" ||
+      !container ||
+      typeof document === "undefined"
+    ) {
+      return undefined;
+    }
+    const layer = createArcaDocumentSelectionLayer({
+      container,
+      controller: activeController,
+      dataSource: activeDataSource,
+    });
+    const presenter = createArcaDocumentSelectionPresenter({
+      container,
+      controller: activeController,
+      dataSource: activeDataSource,
+      getActions: () => actionsRef.current,
+    });
+    const editing = createArcaDocumentSelectionEditing({
+      container,
+      controller: activeController,
+      dataSource: activeDataSource,
+      getActions: () => actionsRef.current,
+    });
+    const clipboard = createArcaDocumentSelectionClipboard({
+      container,
+      controller: activeController,
+      dataSource: activeDataSource,
+      getActions: () => actionsRef.current,
+      commands: editing.commands,
+      getLinkSchemes: () => linkSchemesRef.current,
+    });
+    return () => {
+      clipboard.dispose();
+      editing.dispose();
+      presenter.dispose();
+      layer.dispose();
+    };
+  }, [activeController, activeDataSource, isEditable]);
 
   useEffect(() => {
     if (!isEditable || !activeDataSource || typeof document === "undefined") {
@@ -318,11 +484,45 @@ export function ArcaDocumentView({
       }
     };
 
+    let pointerInsideView = false;
+    const handlePointerDown = (event: PointerEvent) => {
+      pointerInsideView = event.target instanceof Node && container.contains(event.target);
+    };
+    const handleBackNavigationKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.key !== "Backspace" || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      const active = document.activeElement;
+      if (active instanceof HTMLElement) {
+        if (
+          active.isContentEditable ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          (active.tagName === "INPUT" &&
+            !["checkbox", "radio", "button", "submit", "reset"].includes((active as HTMLInputElement).type.toLowerCase()))
+        ) {
+          return;
+        }
+      }
+      const anchor = document.getSelection()?.anchorNode ?? null;
+      const insideView =
+        pointerInsideView ||
+        (active !== null && container.contains(active)) ||
+        (anchor !== null && container.contains(anchor));
+      if (insideView) {
+        event.preventDefault();
+      }
+    };
+
     container.addEventListener("focusin", handleFocusIn);
     document.addEventListener("keydown", handleDocKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleBackNavigationKey);
     return () => {
       container.removeEventListener("focusin", handleFocusIn);
       document.removeEventListener("keydown", handleDocKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleBackNavigationKey);
       if (lastActiveEditableContainer === container) {
         lastActiveEditableContainer = null;
       }
@@ -423,6 +623,8 @@ export function ArcaDocumentView({
             setFocusedTextId,
             onBlurText,
             ancestorIds: EMPTY_ANCESTORS,
+            linkSchemes: activeLinkSchemes,
+            shortcuts: activeShortcuts,
           }),
         ),
   );

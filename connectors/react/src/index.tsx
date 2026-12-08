@@ -24,12 +24,18 @@ import {
   type AnchorAssociation,
   type ApplyResult,
   type ArcaDocumentSeal,
+  type ArcaDocumentSessionOptions,
   type ArcaDocumentSessionSnapshot,
   type ArcaError,
   type ArcaPatchStreamEvent,
   type ArcaPredecessorLink,
   type ArcaRelaySyncSnapshot,
+  type ArcaSessionHashMode,
+  type ArcaSuccessorIdMap,
   type ArcaSuccessorReapplyPlan,
+  type BudgetReportSnapshot,
+  type BudgetReportView,
+  type BudgetUsageSnapshot,
   type CborValue,
   type ChartProjectionSnapshot,
   type CommandResult,
@@ -42,13 +48,23 @@ import {
   type ConnectorVectorDigest,
   type DatasetCellValueSpec,
   type DatasetFieldSpec,
+  type DeferredApplyResult,
+  type DeferredCommitResult,
+  type DocumentReadOptions,
+  type DocumentView,
   type EffectiveRegistryEntryView,
+  type HostPrecondition,
+  type HostStepCommand,
   type InlineKind,
   type MarkBoundaryMode,
   type MarkValueInput,
   type MarkValueSpec,
   type Patch,
+  type PlacementDiagnosticView,
   type PlacementTarget,
+  type ProjectedDeferredApplyResult,
+  type ProjectedDeferredCommitResult,
+  type ReadQuerySingle,
   type ReferenceResolutionState,
   type ReferenceResolutionView,
   type RegistryKey,
@@ -56,11 +72,19 @@ import {
   type RuntimeCommandSpec,
   type RuntimeIds,
   type ScalarRange,
+  type ScopePolicyState,
+  type ScopePolicyV1Input,
   type SeededSuccessorRuntimeResult,
   type SeededSuccessorSessionResult,
   type SelectionAffinity,
   type SelectionAnchorPair,
+  type SessionApplyResult,
+  type SessionChunkedCommitResult,
+  type SessionCommitResult,
+  type SessionUndoToMarkResult,
   type SnapshotArtifact,
+  type SubtreeReadOptions,
+  type SubtreeView,
   type TableProjectionSnapshot,
   type TextView,
   type TypingMarkSpec,
@@ -69,6 +93,7 @@ import {
 } from "@arca9/collab";
 
 export {
+  ArcaDeviceActorLeaseManager,
   ArcaDocumentSession,
   ArcaRelaySyncSession,
   ArcaRuntime,
@@ -80,12 +105,35 @@ export {
   buildArcaWebSocketProtocols,
   computeChangeIdHex,
   computeSnapshotBlobHashHex,
+  computeSubtreeViewHashHex,
+  computeTextViewHashHex,
+  conditionalTransactionStep,
+  createBrowserLocalStorageDeviceActorStorage,
+  createMemoryDeviceActorLock,
+  createMemoryDeviceActorStorage,
+  createWebLocksDeviceActorLock,
+  decodeBudgetReportView,
+  decodeDocumentView,
+  decodePlacementDiagnosticsView,
+  decodeReadBatchView,
+  decodeSubtreeView,
+  decodeSuccessorIdMap,
+  encodeHostConditionalTransaction,
+  encodeSuccessorIdMap,
   extractCanonicalStateMetadata,
   extractSnapshotCoverage,
   extractSnapshotMetadata,
   initializeBrowserWasmBindings,
   initializeBrowserWasmBindingsSync,
   isArcaError,
+  preconditionComponentLifecycle,
+  preconditionFieldValueEquals,
+  preconditionFrontierEquals,
+  preconditionSlotChildrenEquals,
+  preconditionStateHashEquals,
+  preconditionSubtreeHashEquals,
+  preconditionTextEquals,
+  preconditionTextHashEquals,
   runConnectorConformanceSuite,
   dateValue,
   footnoteReferenceValue,
@@ -95,36 +143,72 @@ export {
   type ApplyResult,
   type ArcaActorMaxEntry,
   type ArcaCatchUpMode,
+  type ArcaDeviceActorLease,
+  type ArcaDeviceActorLock,
+  type ArcaDeviceActorLockHandle,
+  type ArcaDeviceActorOptions,
+  type ArcaDeviceActorRecord,
+  type ArcaDeviceActorRotationReason,
+  type ArcaDeviceActorStorage,
+  type ArcaDocumentSessionOptions,
   type ArcaDocumentSessionSnapshot,
   type ArcaError,
   type ArcaPatchStreamEvent,
+  type ArcaRelayAckResult,
   type ArcaRelayConnectionStatus,
   type ArcaRelayConnectOptions,
   type ArcaRelayNackError,
+  type ArcaRelayReconnectPolicy,
+  type ArcaRelayRefreshOptions,
+  type ArcaRelaySuccessorIdMapOutcome,
   type ArcaRelaySyncSessionOptions,
   type ArcaRelaySyncSnapshot,
   type ArcaResyncResult,
   type ArcaRoomTicketProvider,
+  type ArcaSeedTextRunSpan,
+  type ArcaSessionHashMode,
+  type ArcaSuccessorIdMap,
+  type BudgetDimensionView,
+  type BudgetMetricSnapshot,
+  type BudgetReportSnapshot,
+  type BudgetReportView,
+  type BudgetTierName,
+  type BudgetUsageSnapshot,
   type CborValue,
   type ChartPointProjection,
   type ChartProjectionSnapshot,
+  type ChunkedCommitResult,
   type CommandResult,
   type CommentView,
   type CommitResult,
+  type ComponentLifecycleExpected,
   type ComponentView,
   type ConformanceVectorBundle,
   type ConnectorRuntimeFactory,
   type ConnectorVectorDigest,
   type DatasetCellValueSpec,
   type DatasetFieldSpec,
+  type DeferredApplyResult,
+  type DeferredChunkedCommitResult,
+  type DeferredCommitResult,
+  type DeferredUndoToMarkResult,
+  type DocumentReadOptions,
+  type DocumentView,
   type EffectiveRegistryEntryView,
+  type HostPrecondition,
+  type HostStepCommand,
   type InlineKind,
   type MarkBoundaryMode,
   type MarkValueInput,
   type MarkValueSpec,
   type Patch,
   type PatchKind,
+  type PlacementConflictReason,
+  type PlacementDiagnosticView,
   type PlacementTarget,
+  type ProjectedDeferredApplyResult,
+  type ProjectedDeferredCommitResult,
+  type ReadQuerySingle,
   type ReferenceResolutionState,
   type ReferenceResolutionView,
   type RegistryKey,
@@ -132,18 +216,27 @@ export {
   type RuntimeCommandSpec,
   type RuntimeIds,
   type ScalarRange,
+  type ScopePolicyState,
+  type ScopePolicyV1Input,
   type SeededSuccessorRuntimeResult,
   type SeededSuccessorSessionResult,
   type SelectionAffinity,
   type SelectionAnchorPair,
+  type SessionApplyResult,
+  type SessionChunkedCommitResult,
+  type SessionCommitResult,
+  type SessionUndoToMarkResult,
   type SnapshotArtifact,
   type SnapshotCoverage,
   type SnapshotMetadata,
+  type SubtreeReadOptions,
+  type SubtreeView,
   type TableCellProjection,
   type TableProjectionSnapshot,
   type TableRowProjection,
   type TextView,
   type TypingMarkSpec,
+  type UndoToMarkResult,
   type Utf16Range,
 } from "@arca9/collab";
 
@@ -151,6 +244,8 @@ export interface SeededSuccessorStoreResult {
   readonly predecessor: ArcaPredecessorLink;
   readonly seedActorIdHex: string;
   readonly seedChanges: readonly Uint8Array[];
+  readonly successorIdMapCbor: Uint8Array;
+  readonly successorIdMap: ArcaSuccessorIdMap;
   readonly store: ArcaReactStore;
 }
 
@@ -237,8 +332,9 @@ export class ArcaReactStore {
   static create(
     ids: RuntimeIds,
     bindings?: WasmRuntimeBindings,
+    options?: ArcaDocumentSessionOptions,
   ): ArcaReactStore {
-    return new ArcaReactStore(ArcaDocumentSession.create(ids, bindings));
+    return new ArcaReactStore(ArcaDocumentSession.create(ids, bindings, options));
   }
 
   static fromSnapshot(
@@ -246,9 +342,10 @@ export class ArcaReactStore {
     actorIdHex: string,
     ids?: RuntimeIds,
     bindings?: WasmRuntimeBindings,
+    options?: ArcaDocumentSessionOptions,
   ): ArcaReactStore {
     return new ArcaReactStore(
-      ArcaDocumentSession.fromSnapshot(snapshot, actorIdHex, ids, bindings),
+      ArcaDocumentSession.fromSnapshot(snapshot, actorIdHex, ids, bindings, options),
     );
   }
 
@@ -277,6 +374,11 @@ export class ArcaReactStore {
     return this.session.pendingOutboundChangeCount();
   }
 
+  /** Switches the local actor identity of the underlying session without altering replicated state. */
+  setActor(actorIdHex: string): void {
+    this.session.setActor(actorIdHex);
+  }
+
   canUndoLocal(): boolean {
     return this.session.canUndoLocal();
   }
@@ -285,7 +387,7 @@ export class ArcaReactStore {
     textIdHex: string,
     scalarIndex: number,
     text: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.insertText(textIdHex, scalarIndex, text);
   }
 
@@ -293,7 +395,7 @@ export class ArcaReactStore {
     textIdHex: string,
     scalarIndex: number,
     text: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.insertTextWithTypingMarks(textIdHex, scalarIndex, text);
   }
 
@@ -302,7 +404,7 @@ export class ArcaReactStore {
     startUtf16: number,
     deleteLenUtf16: number,
     insertStr: string,
-  ): CommitResult | null {
+  ): SessionCommitResult | null {
     return this.session.replaceUtf16Range(
       textIdHex,
       startUtf16,
@@ -315,7 +417,7 @@ export class ArcaReactStore {
     textIdHex: string,
     startScalar: number,
     endScalar: number,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.deleteText(textIdHex, startScalar, endScalar);
   }
 
@@ -326,7 +428,7 @@ export class ArcaReactStore {
     key: string,
     value: MarkValueInput,
     boundaryMode: MarkBoundaryMode,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.setMark(
       textIdHex,
       startScalar,
@@ -343,7 +445,7 @@ export class ArcaReactStore {
     endScalar: number,
     key: string,
     boundaryMode: MarkBoundaryMode,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.clearMark(
       textIdHex,
       startScalar,
@@ -360,7 +462,7 @@ export class ArcaReactStore {
     body: string,
     createdBy: string,
     quotedContext?: string | null,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.createTextComment(
       textIdHex,
       startScalar,
@@ -381,7 +483,7 @@ export class ArcaReactStore {
     scalarIndex: number,
     kind: InlineKind,
     value: CborValue,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.insertInline(textIdHex, scalarIndex, kind, value);
   }
 
@@ -391,12 +493,12 @@ export class ArcaReactStore {
     scalarIndex: number,
     ref: string,
     label?: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.insertMention(textIdHex, scalarIndex, ref, label);
   }
 
   /** Inserts a date at a visible gap. */
-  insertDate(textIdHex: string, scalarIndex: number, value: string): CommitResult {
+  insertDate(textIdHex: string, scalarIndex: number, value: string): SessionCommitResult {
     return this.session.insertDate(textIdHex, scalarIndex, value);
   }
 
@@ -405,7 +507,7 @@ export class ArcaReactStore {
     textIdHex: string,
     scalarIndex: number,
     tex: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.insertInlineEquation(textIdHex, scalarIndex, tex);
   }
 
@@ -414,7 +516,7 @@ export class ArcaReactStore {
     textIdHex: string,
     scalarIndex: number,
     identifier: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.insertFootnoteReference(textIdHex, scalarIndex, identifier);
   }
 
@@ -423,22 +525,22 @@ export class ArcaReactStore {
    * the text is derived by the runtime and read from `created` of the result as kind `rootText`: a
    * text exists only after this command, and a host never chooses a text identity.
    */
-  createRootText(): CommitResult {
+  createRootText(): SessionCommitResult {
     return this.session.createRootText();
   }
 
   /** Appends a paragraph at `blockIndex` among the attached text blocks (a host-command change). */
-  createParagraph(blockIndex: number): CommitResult {
+  createParagraph(blockIndex: number): SessionCommitResult {
     return this.session.createParagraph(blockIndex);
   }
 
   /** Appends a heading of `level` (1 to 6) at `blockIndex`. */
-  createHeading(level: number, blockIndex: number): CommitResult {
+  createHeading(level: number, blockIndex: number): SessionCommitResult {
     return this.session.createHeading(level, blockIndex);
   }
 
   /** Creates a dataset; its identity is derived and read from `created` of the result. */
-  createDataset(fields: readonly DatasetFieldSpec[]): CommitResult {
+  createDataset(fields: readonly DatasetFieldSpec[]): SessionCommitResult {
     return this.session.createDataset(fields);
   }
 
@@ -447,11 +549,11 @@ export class ArcaReactStore {
     rowId: string,
     fieldId: string,
     value: DatasetCellValueSpec | string | number | bigint,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.setDatasetCell(datasetIdHex, rowId, fieldId, value);
   }
 
-  createTableView(datasetIdHex: string): CommitResult {
+  createTableView(datasetIdHex: string): SessionCommitResult {
     return this.session.createTableView(datasetIdHex);
   }
 
@@ -459,7 +561,7 @@ export class ArcaReactStore {
     datasetIdHex: string,
     labelFieldId: string,
     valueFieldId: string,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.createChartView(
       datasetIdHex,
       labelFieldId,
@@ -475,7 +577,7 @@ export class ArcaReactStore {
     body: string,
     createdBy: string,
     quotedContext?: string | null,
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.createComment(
       textIdHex,
       startScalar,
@@ -487,22 +589,22 @@ export class ArcaReactStore {
   }
 
   /** Appends one reply to a comment thread through the host command `AppendComment` (tag 17). */
-  appendComment(commentIdHex: string, body: string, author: string): CommitResult {
+  appendComment(commentIdHex: string, body: string, author: string): SessionCommitResult {
     return this.session.appendComment(commentIdHex, body, author);
   }
 
   /** Writes a comment thread's status through the host command `SetCommentStatus` (tag 18). */
-  setCommentStatus(commentIdHex: string, status: CommentStatus): CommitResult {
+  setCommentStatus(commentIdHex: string, status: CommentStatus): SessionCommitResult {
     return this.session.setCommentStatus(commentIdHex, status);
   }
 
   /** Resolves a comment thread through the host command `SetCommentStatus` (tag 18). */
-  resolveComment(commentIdHex: string): CommitResult {
+  resolveComment(commentIdHex: string): SessionCommitResult {
     return this.session.resolveComment(commentIdHex);
   }
 
   /** Reopens a comment thread through the host command `SetCommentStatus` (tag 18). */
-  reopenComment(commentIdHex: string): CommitResult {
+  reopenComment(commentIdHex: string): SessionCommitResult {
     return this.session.reopenComment(commentIdHex);
   }
 
@@ -535,8 +637,12 @@ export class ArcaReactStore {
     return this.session.executeHostCommand(txHandle, command);
   }
 
-  commitTransaction(txHandle: number | bigint): CommitResult {
+  commitTransaction(txHandle: number | bigint): SessionCommitResult {
     return this.session.commitTransaction(txHandle);
+  }
+
+  commitTransactionChunked(txHandle: number | bigint): SessionChunkedCommitResult {
+    return this.session.commitTransactionChunked(txHandle);
   }
 
   abortTransaction(txHandle: number | bigint): void {
@@ -546,7 +652,7 @@ export class ArcaReactStore {
   transact(
     undoable: boolean,
     commands: readonly RuntimeCommandSpec[],
-  ): CommitResult {
+  ): SessionCommitResult {
     return this.session.transact(undoable, commands);
   }
 
@@ -556,8 +662,38 @@ export class ArcaReactStore {
    * as appending a host definition (operation 131) or creating a component of any definition
    * (operation 129).
    */
-  transactHostCommand(undoable: boolean, command: Uint8Array): CommitResult {
+  transactHostCommand(undoable: boolean, command: Uint8Array): SessionCommitResult {
     return this.session.transactHostCommand(undoable, command);
+  }
+
+  transactHostCommandChunked(
+    undoable: boolean,
+    command: Uint8Array,
+  ): SessionChunkedCommitResult {
+    return this.session.transactHostCommandChunked(undoable, command);
+  }
+
+  transactConditionalHostCommand(
+    undoable: boolean,
+    preconditions: readonly HostPrecondition[],
+    steps: readonly HostStepCommand[],
+  ): SessionCommitResult {
+    return this.session.transactConditionalHostCommand(
+      undoable,
+      preconditions,
+      steps,
+    );
+  }
+
+  tombstoneSubtree(componentIdHex: string, undoable = true): SessionCommitResult {
+    return this.session.tombstoneSubtree(componentIdHex, undoable);
+  }
+
+  tombstoneSubtreeChunked(
+    componentIdHex: string,
+    undoable = true,
+  ): SessionChunkedCommitResult {
+    return this.session.tombstoneSubtreeChunked(componentIdHex, undoable);
   }
 
   /** The keys of the effective registry (`registry-keys`), sorted by definition hash. */
@@ -598,11 +734,130 @@ export class ArcaReactStore {
     return this.session.effectiveRegistry();
   }
 
-  undoChange(targetChangeIdHex: string): CommitResult {
+  /** Reads the canonical scope-policy state (read query 9, ADR-0027), or `null` when unset. */
+  readScopePolicy(): ScopePolicyState | null {
+    return this.session.readScopePolicy();
+  }
+
+  readSubtree(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): SubtreeView {
+    return this.session.readSubtree(componentIdHex, options);
+  }
+
+  readSubtreeWithHash(
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): {
+    readonly view: SubtreeView;
+    readonly viewBytes: Uint8Array;
+    readonly subtreeHashHex: string;
+  } {
+    return this.session.readSubtreeWithHash(componentIdHex, options);
+  }
+
+  readDocument(options?: DocumentReadOptions): DocumentView {
+    return this.session.readDocument(options);
+  }
+
+  readBatch(queries: readonly ReadQuerySingle[]): readonly Uint8Array[] {
+    return this.session.readBatch(queries);
+  }
+
+  readPlacementDiagnostics(): readonly PlacementDiagnosticView[] {
+    return this.session.readPlacementDiagnostics();
+  }
+
+  budgetUsage(): BudgetUsageSnapshot {
+    return this.session.budgetUsage();
+  }
+
+  budgetReport(): BudgetReportSnapshot {
+    return this.session.budgetReport();
+  }
+
+  checkedBudgetReport(options?: {
+    readonly exact?: boolean;
+  }): BudgetReportSnapshot {
+    return this.session.checkedBudgetReport(options);
+  }
+
+  exactBudgetReport(): BudgetReportSnapshot {
+    return this.session.exactBudgetReport();
+  }
+
+  budgetReportCbor(): Uint8Array {
+    return this.session.budgetReportCbor();
+  }
+
+  readBudgetReport(): BudgetReportView {
+    return this.session.readBudgetReport();
+  }
+
+  lastErrorMessage(): string | null {
+    return this.session.lastErrorMessage();
+  }
+
+  /**
+   * Sets the document scope policy at genesis through host command `19` (`SetScopePolicy`, ADR-0027).
+   * Requires `setAuthoringPrivileges(true)` on this local store.
+   */
+  setScopePolicy(policy: ScopePolicyV1Input, undoable = false): SessionCommitResult {
+    return this.session.setScopePolicy(policy, undoable);
+  }
+
+  /**
+   * Sets whether this local store holds structural authoring privilege (`ADR-0027`),
+   * gating host command `19` (`SetScopePolicy`) and `scope_policy.protected_definitions`.
+   */
+  setAuthoringPrivileges(structural: boolean): void {
+    this.session.setAuthoringPrivileges(structural);
+  }
+
+  /** Returns whether this local store currently holds structural authoring privilege. */
+  hasStructuralPrivilege(): boolean {
+    return this.session.hasStructuralPrivilege();
+  }
+
+  /**
+   * Sets the default `ChangeMetadata.principal_id` stamped onto locally authored changes
+   * (`SPEC-013`, `ADR-0029` §5.2). Passing `null` or an empty string clears the default principal.
+   */
+  setPrincipalId(principalId: string | null): void {
+    this.session.setPrincipalId(principalId);
+  }
+
+  /** Returns the default `ChangeMetadata.principal_id` configured on this local store, if any. */
+  principalId(): string | null {
+    return this.session.principalId();
+  }
+
+  /** Sets the default `ChangeMetadata.origin` stamped on locally authored changes (`0.1.0-alpha.5` Item 9). */
+  setOrigin(origin: string | null): void {
+    this.session.setOrigin(origin);
+  }
+
+  /** Returns the default `ChangeMetadata.origin` configured on this local store, or `null` for `"local"`. */
+  origin(): string | null {
+    return this.session.origin();
+  }
+
+  /** Sets the default `acting_for` principal stamped on locally authored changes (`0.1.0-alpha.5` Item 9). */
+  setActingFor(actingFor: string | null): void {
+    this.session.setActingFor(actingFor);
+  }
+
+  /** Returns the default `acting_for` principal configured on this local store, if any. */
+  actingFor(): string | null {
+    return this.session.actingFor();
+  }
+
+  undoChange(targetChangeIdHex: string): SessionCommitResult {
     return this.session.undoChange(targetChangeIdHex);
   }
 
-  undoLastLocalChange(): CommitResult | null {
+  undoLastLocalChange(): SessionCommitResult | null {
     return this.session.undoLastLocalChange();
   }
 
@@ -616,26 +871,46 @@ export class ArcaReactStore {
     return this.session.canRedo();
   }
 
+  /** Number of entries currently on the session undo stack (`ADR-0029` Item 10). */
+  undoDepth(): number {
+    return this.session.undoDepth();
+  }
+
+  /** Number of entries currently on the session redo stack (`ADR-0029` Item 10). */
+  redoDepth(): number {
+    return this.session.redoDepth();
+  }
+
+  /** Closes any open undo group and returns a monotonic `markId` (`ADR-0029` Item 10). */
+  undoMark(): bigint {
+    return this.session.undoMark();
+  }
+
+  /** Unwinds the session undo stack back to `markId` (`ADR-0029` Item 10). */
+  undoToMark(markId: number | bigint): SessionUndoToMarkResult {
+    return this.session.undoToMark(markId);
+  }
+
   /** Ends the current runtime session undo entry (native-abi 1.2, RM7a). */
   closeUndoGroup(): void {
     this.session.closeUndoGroup();
   }
 
   /** Undoes the newest runtime session undo entry, or returns `null` (native-abi 1.2, RM7a). */
-  undoSession(): CommitResult | null {
+  undoSession(): SessionCommitResult | null {
     return this.session.undoSession();
   }
 
   /** Redoes the newest runtime session redo entry, or returns `null` (native-abi 1.2, RM7a). */
-  redoSession(): CommitResult | null {
+  redoSession(): SessionCommitResult | null {
     return this.session.redoSession();
   }
 
-  applyChange(canonicalChange: Uint8Array): ApplyResult {
+  applyChange(canonicalChange: Uint8Array): SessionApplyResult {
     return this.session.applyChange(canonicalChange);
   }
 
-  applyChanges(changesOrCbor: readonly Uint8Array[] | Uint8Array): ApplyResult {
+  applyChanges(changesOrCbor: readonly Uint8Array[] | Uint8Array): SessionApplyResult {
     return this.session.applyChanges(changesOrCbor);
   }
 
@@ -723,11 +998,11 @@ export class ArcaReactStore {
     return this.session.moveCaretRightByGrapheme(textIdHex);
   }
 
-  deleteBackwardByGrapheme(textIdHex: string): CommitResult | null {
+  deleteBackwardByGrapheme(textIdHex: string): SessionCommitResult | null {
     return this.session.deleteBackwardByGrapheme(textIdHex);
   }
 
-  deleteForwardByGrapheme(textIdHex: string): CommitResult | null {
+  deleteForwardByGrapheme(textIdHex: string): SessionCommitResult | null {
     return this.session.deleteForwardByGrapheme(textIdHex);
   }
 
@@ -835,6 +1110,8 @@ export class ArcaReactStore {
       predecessor: seeded.predecessor,
       seedActorIdHex: seeded.seedActorIdHex,
       seedChanges: seeded.seedChanges,
+      successorIdMapCbor: seeded.successorIdMapCbor,
+      successorIdMap: seeded.successorIdMap,
       store: ArcaReactStore.fromSession(seeded.session),
     });
   }
@@ -911,7 +1188,7 @@ export function runReactConnectorConformanceSuite(
 ): ConnectorVectorDigest[] {
   const reactStoreFactory: ConnectorRuntimeFactory = {
     create(ids: RuntimeIds): ArcaRuntime {
-      const store = ArcaReactStore.create(ids, bindings);
+      const store = ArcaReactStore.create(ids, bindings, { hashMode: "eager" });
       return store as unknown as ArcaRuntime;
     },
     fromSnapshot(snapshotBytes: Uint8Array, actorIdHex: string): ArcaRuntime {
@@ -920,6 +1197,7 @@ export function runReactConnectorConformanceSuite(
         actorIdHex,
         undefined,
         bindings,
+        { hashMode: "eager" },
       );
       return store as unknown as ArcaRuntime;
     },
@@ -971,7 +1249,6 @@ export function useArcaText(
   const cacheRef = useRef<{
     readonly store: ArcaReactStore;
     readonly revision: number;
-    readonly stateHashHex: string;
     readonly key: string;
     readonly value: string;
   } | null>(null);
@@ -980,7 +1257,6 @@ export function useArcaText(
     cached !== null &&
     cached.store === store &&
     cached.revision === snapshot.revision &&
-    cached.stateHashHex === snapshot.stateHashHex &&
     cached.key === normalizedTextId
   ) {
     return cached.value;
@@ -989,7 +1265,6 @@ export function useArcaText(
   cacheRef.current = {
     store,
     revision: snapshot.revision,
-    stateHashHex: snapshot.stateHashHex,
     key: normalizedTextId,
     value,
   };
@@ -1034,8 +1309,8 @@ export interface ArcaSelectionAnchorsHookResult {
   readonly resolveAnchors: (anchors: SelectionAnchorPair) => ScalarRange;
   readonly moveCaretLeft: () => ScalarRange;
   readonly moveCaretRight: () => ScalarRange;
-  readonly deleteBackward: () => CommitResult | null;
-  readonly deleteForward: () => CommitResult | null;
+  readonly deleteBackward: () => SessionCommitResult | null;
+  readonly deleteForward: () => SessionCommitResult | null;
 }
 
 /**
@@ -1119,7 +1394,6 @@ export function useArcaSelectionAnchors(
   const cacheRef = useRef<{
     readonly store: ArcaReactStore;
     readonly revision: number;
-    readonly stateHashHex: string;
     readonly selRev: number;
     readonly localTick: number;
     readonly key: string;
@@ -1130,7 +1404,6 @@ export function useArcaSelectionAnchors(
     cached !== null &&
     cached.store === store &&
     cached.revision === snapshot.revision &&
-    cached.stateHashHex === snapshot.stateHashHex &&
     cached.selRev === selRev &&
     cached.localTick === localTick &&
     cached.key === normalizedTextId
@@ -1153,7 +1426,6 @@ export function useArcaSelectionAnchors(
   cacheRef.current = {
     store,
     revision: snapshot.revision,
-    stateHashHex: snapshot.stateHashHex,
     selRev,
     localTick,
     key: normalizedTextId,
@@ -1170,15 +1442,13 @@ export function useArcaTextBlockOrder(
   const cacheRef = useRef<{
     readonly store: ArcaReactStore;
     readonly revision: number;
-    readonly stateHashHex: string;
     readonly value: readonly string[];
   } | null>(null);
   const cached = cacheRef.current;
   if (
     cached !== null &&
     cached.store === store &&
-    cached.revision === snapshot.revision &&
-    cached.stateHashHex === snapshot.stateHashHex
+    cached.revision === snapshot.revision
   ) {
     return cached.value;
   }
@@ -1187,7 +1457,6 @@ export function useArcaTextBlockOrder(
   cacheRef.current = {
     store,
     revision: snapshot.revision,
-    stateHashHex: snapshot.stateHashHex,
     value,
   };
   return value;
@@ -1201,15 +1470,13 @@ export function useArcaRootChildren(
   const cacheRef = useRef<{
     readonly store: ArcaReactStore;
     readonly revision: number;
-    readonly stateHashHex: string;
     readonly value: readonly string[];
   } | null>(null);
   const cached = cacheRef.current;
   if (
     cached !== null &&
     cached.store === store &&
-    cached.revision === snapshot.revision &&
-    cached.stateHashHex === snapshot.stateHashHex
+    cached.revision === snapshot.revision
   ) {
     return cached.value;
   }
@@ -1218,7 +1485,6 @@ export function useArcaRootChildren(
   cacheRef.current = {
     store,
     revision: snapshot.revision,
-    stateHashHex: snapshot.stateHashHex,
     value,
   };
   return value;
@@ -1234,7 +1500,6 @@ export function useArcaCommentRange(
   const cacheRef = useRef<{
     readonly store: ArcaReactStore;
     readonly revision: number;
-    readonly stateHashHex: string;
     readonly key: string;
     readonly value: ScalarRange;
   } | null>(null);
@@ -1243,7 +1508,6 @@ export function useArcaCommentRange(
     cached !== null &&
     cached.store === store &&
     cached.revision === snapshot.revision &&
-    cached.stateHashHex === snapshot.stateHashHex &&
     cached.key === normalizedCommentId
   ) {
     return cached.value;
@@ -1252,7 +1516,6 @@ export function useArcaCommentRange(
   cacheRef.current = {
     store,
     revision: snapshot.revision,
-    stateHashHex: snapshot.stateHashHex,
     key: normalizedCommentId,
     value,
   };
@@ -1269,7 +1532,6 @@ export function useArcaTableProjection(
   const cacheRef = useRef<{
     readonly store: ArcaReactStore;
     readonly revision: number;
-    readonly stateHashHex: string;
     readonly key: string;
     readonly value: TableProjectionSnapshot;
   } | null>(null);
@@ -1278,7 +1540,6 @@ export function useArcaTableProjection(
     cached !== null &&
     cached.store === store &&
     cached.revision === snapshot.revision &&
-    cached.stateHashHex === snapshot.stateHashHex &&
     cached.key === normalizedViewId
   ) {
     return cached.value;
@@ -1287,7 +1548,6 @@ export function useArcaTableProjection(
   cacheRef.current = {
     store,
     revision: snapshot.revision,
-    stateHashHex: snapshot.stateHashHex,
     key: normalizedViewId,
     value,
   };
@@ -1304,7 +1564,6 @@ export function useArcaChartProjection(
   const cacheRef = useRef<{
     readonly store: ArcaReactStore;
     readonly revision: number;
-    readonly stateHashHex: string;
     readonly key: string;
     readonly value: ChartProjectionSnapshot;
   } | null>(null);
@@ -1313,7 +1572,6 @@ export function useArcaChartProjection(
     cached !== null &&
     cached.store === store &&
     cached.revision === snapshot.revision &&
-    cached.stateHashHex === snapshot.stateHashHex &&
     cached.key === normalizedViewId
   ) {
     return cached.value;
@@ -1322,7 +1580,6 @@ export function useArcaChartProjection(
   cacheRef.current = {
     store,
     revision: snapshot.revision,
-    stateHashHex: snapshot.stateHashHex,
     key: normalizedViewId,
     value,
   };

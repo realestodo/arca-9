@@ -217,6 +217,59 @@
         }
       ]
     },
+    "capability_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$",
+      "anyOf": [
+        {
+          "enum": [
+            "core.chart-projection",
+            "core.comments",
+            "core.container",
+            "core.dataset-view",
+            "core.flow-block",
+            "core.shared-views",
+            "core.structured-data",
+            "core.table-projection",
+            "core.text-input",
+            "core.text-marks"
+          ]
+        },
+        {
+          "not": {
+            "pattern": "^core\\."
+          }
+        }
+      ]
+    },
+    "mark_catalog_key": {
+      "enum": [
+        "core.bold",
+        "core.italic",
+        "core.underline",
+        "core.strikethrough",
+        "core.code",
+        "core.subscript",
+        "core.superscript",
+        "core.highlight",
+        "core.kbd",
+        "core.color",
+        "core.background-color",
+        "core.font-size",
+        "core.font-family",
+        "core.link"
+      ]
+    },
+    "inline_kind_id": {
+      "enum": [
+        "core.mention",
+        "core.date",
+        "core.inline-equation",
+        "core.footnote-reference"
+      ]
+    },
     "definition_key": {
       "type": "object",
       "required": [
@@ -248,28 +301,19 @@
       "properties": {
         "allowed_definitions": {
           "type": "array",
-          "minItems": 1,
+          "minItems": 0,
           "maxItems": 64,
           "items": {
-            "type": "object",
-            "required": [
-              "type_id",
-              "schema_version"
-            ],
-            "properties": {
-              "type_id": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128,
-                "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
-              },
-              "schema_version": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 4294967295
-              }
-            },
-            "additionalProperties": false
+            "$ref": "#/$defs/definition_key"
+          }
+        },
+        "allowed_capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/capability_id"
           }
         },
         "min": {
@@ -307,30 +351,26 @@
               "pattern": "^[a-z][a-z0-9_]*$"
             },
             "key_definition": {
-              "type": "object",
-              "required": [
-                "type_id",
-                "schema_version"
-              ],
-              "properties": {
-                "type_id": {
-                  "type": "string",
-                  "minLength": 1,
-                  "maxLength": 128,
-                  "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
-                },
-                "schema_version": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 4294967295
-                }
-              },
-              "additionalProperties": false
+              "$ref": "#/$defs/definition_key"
             }
           },
           "additionalProperties": false
         }
       },
+      "anyOf": [
+        {
+          "properties": {
+            "allowed_definitions": {
+              "minItems": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "allowed_capabilities"
+          ]
+        }
+      ],
       "additionalProperties": false
     },
     "command": {
@@ -418,99 +458,7 @@
             "pattern": "^[a-z][a-z0-9_]*$"
           },
           "additionalProperties": {
-            "type": "object",
-            "required": [
-              "allowed_definitions",
-              "min",
-              "max"
-            ],
-            "properties": {
-              "allowed_definitions": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 64,
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "type_id",
-                    "schema_version"
-                  ],
-                  "properties": {
-                    "type_id": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 128,
-                      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
-                    },
-                    "schema_version": {
-                      "type": "integer",
-                      "minimum": 1,
-                      "maximum": 4294967295
-                    }
-                  },
-                  "additionalProperties": false
-                }
-              },
-              "min": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 65536
-              },
-              "max": {
-                "oneOf": [
-                  {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 65536
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "slot_family": {
-                "type": "object",
-                "required": [
-                  "prefix",
-                  "key_slot",
-                  "key_definition"
-                ],
-                "properties": {
-                  "prefix": {
-                    "const": "cell"
-                  },
-                  "key_slot": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 64,
-                    "pattern": "^[a-z][a-z0-9_]*$"
-                  },
-                  "key_definition": {
-                    "type": "object",
-                    "required": [
-                      "type_id",
-                      "schema_version"
-                    ],
-                    "properties": {
-                      "type_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 128,
-                        "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
-                      },
-                      "schema_version": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 4294967295
-                      }
-                    },
-                    "additionalProperties": false
-                  }
-                },
-                "additionalProperties": false
-              }
-            },
-            "additionalProperties": false
+            "$ref": "#/$defs/slot"
           }
         },
         "commands": {
@@ -559,10 +507,7 @@
           "uniqueItems": true,
           "maxItems": 64,
           "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128,
-            "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+            "$ref": "#/$defs/capability_id"
           }
         },
         "root_placeable": {
@@ -603,6 +548,45 @@
                 "rich",
                 "plain"
               ]
+            },
+            "allowed_marks": {
+              "type": "array",
+              "maxItems": 14,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/mark_catalog_key"
+              }
+            },
+            "allowed_inlines": {
+              "type": "array",
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/inline_kind_id"
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "text_policy": {
+                "const": "plain"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "allowed_marks"
+                  ]
+                },
+                {
+                  "required": [
+                    "allowed_inlines"
+                  ]
+                }
+              ]
             }
           },
           "additionalProperties": false
@@ -631,6 +615,29 @@
             },
             "value_schema": {
               "$ref": "#/$defs/value_schema"
+            },
+            "unique_among_siblings": {
+              "type": "boolean"
+            }
+          },
+          "if": {
+            "required": [
+              "unique_among_siblings"
+            ],
+            "properties": {
+              "unique_among_siblings": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "required": {
+                "const": true
+              },
+              "immutable": {
+                "const": true
+              }
             }
           },
           "additionalProperties": false
@@ -862,8 +869,7 @@
           "maxItems": 64,
           "uniqueItems": true,
           "items": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+            "$ref": "#/$defs/capability_id"
           }
         },
         "migration_policy": {

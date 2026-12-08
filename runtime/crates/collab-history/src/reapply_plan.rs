@@ -30,6 +30,242 @@ use crate::{
 pub const SUCCESSOR_REAPPLY_PLAN_VERSION: u16 = 1;
 const SUCCESSOR_SEED_ACTOR_DOMAIN: &[u8] = b"collab-runtime/successor-seed-actor/v1";
 const LINEAGE_EXTENSION_KIND: &str = "arcanine.successor-seed.v1";
+/// Advisory `ChangeMetadata.extension` (`key 255`) kind for multi-change chunked commits
+/// (`ADR-0029` Item 7).
+pub const ATOMIC_GROUP_EXTENSION_KIND: &str = "arcanine.atomic-group.v1";
+/// Genesis `ChangeMetadata.extension` (`key 255`) kind for checkpoint-seeded restore scopes
+/// (`ADR-0030` Item 9).
+pub const CHECKPOINT_RESTORE_EXTENSION_KIND: &str = "arcanine.checkpoint-restore.v1";
+
+/// Decoded `arcanine.checkpoint-restore.v1` payload recording the pinned checkpoint that seeded
+/// a restored successor scope (`ADR-0030` Item 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointRestoreExtension {
+    pub checkpoint_id: [u8; 16],
+    pub restored_state_hash: KernelStateHash,
+}
+
+/// Encodes an `arcanine.checkpoint-restore.v1` `ChangeMetadata.extension` map in canonical CBOR
+/// text-key order (`"kind"`, `"checkpoint_id"`, `"restored_state_hash"`).
+pub fn encode_checkpoint_restore_extension(ext: &CheckpointRestoreExtension) -> CanonicalValue {
+    CanonicalValue::Map(vec![
+        (
+            CanonicalValue::Text("kind".into()),
+            CanonicalValue::Text(CHECKPOINT_RESTORE_EXTENSION_KIND.into()),
+        ),
+        (
+            CanonicalValue::Text("checkpoint_id".into()),
+            CanonicalValue::Bytes(ext.checkpoint_id.to_vec()),
+        ),
+        (
+            CanonicalValue::Text("restored_state_hash".into()),
+            CanonicalValue::Bytes(ext.restored_state_hash.as_bytes().to_vec()),
+        ),
+    ])
+}
+
+fn decode_standalone_checkpoint_restore_map(
+    entries: &[(CanonicalValue, CanonicalValue)],
+) -> Result<CheckpointRestoreExtension> {
+    let mut fields: BTreeMap<&str, &CanonicalValue> = BTreeMap::new();
+    for (k, v) in entries {
+        let CanonicalValue::Text(name) = k else {
+            return Err(CollabError::Structural(
+                "checkpoint restore extension keys must be text".into(),
+            ));
+        };
+        if fields.insert(name.as_str(), v).is_some() {
+            return Err(CollabError::Structural(
+                "duplicate key in checkpoint restore extension".into(),
+            ));
+        }
+    }
+    if fields.len() != 3 {
+        return Err(CollabError::Structural(
+            "checkpoint restore extension must have exactly three fields".into(),
+        ));
+    }
+    let get = |name: &'static str| -> Result<&CanonicalValue> {
+        fields.get(name).copied().ok_or_else(|| {
+            CollabError::Structural(format!("missing {name} in checkpoint restore extension"))
+        })
+    };
+    let CanonicalValue::Bytes(raw_checkpoint_id) = get("checkpoint_id")? else {
+        return Err(CollabError::Structural(
+            "checkpoint_id in checkpoint restore extension must be bytes".into(),
+        ));
+    };
+    let checkpoint_id: [u8; 16] =
+        raw_checkpoint_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| CollabError::InvalidIdLength {
+                expected: 16,
+                actual: raw_checkpoint_id.len(),
+            })?;
+    let restored_state_hash = KernelStateHash::from_cbor_as(
+        canonical_value_to_cbor(get("restored_state_hash")?)?,
+        "restored-state-hash",
+    )?;
+    Ok(CheckpointRestoreExtension {
+        checkpoint_id,
+        restored_state_hash,
+    })
+}
+
+/// Decodes a `CheckpointRestoreExtension` from either a standalone
+/// `arcanine.checkpoint-restore.v1` map or the nested `"checkpoint_restore"` field of an
+/// `arcanine.successor-seed.v1` genesis lineage extension map (`ADR-0030` Item 9).
+///
+/// Returns `Ok(None)` for unrelated extension payloads and fails closed when the kind matches
+/// (or `"checkpoint_restore"` is present on a lineage extension) but any field is malformed.
+pub fn decode_checkpoint_restore_extension(
+    value: &CanonicalValue,
+) -> Result<Option<CheckpointRestoreExtension>> {
+    let CanonicalValue::Map(entries) = value else {
+        return Ok(None);
+    };
+    let kind = entries.iter().find_map(|(k, v)| match k {
+        CanonicalValue::Text(name) if name == "kind" => Some(v),
+        _ => None,
+    });
+    match kind {
+        Some(CanonicalValue::Text(kind_str)) if kind_str == CHECKPOINT_RESTORE_EXTENSION_KIND => {
+            decode_standalone_checkpoint_restore_map(entries).map(Some)
+        }
+        Some(CanonicalValue::Text(kind_str)) if kind_str == LINEAGE_EXTENSION_KIND => {
+            let nested = entries.iter().find_map(|(k, v)| match k {
+                CanonicalValue::Text(name) if name == "checkpoint_restore" => Some(v),
+                _ => None,
+            });
+            let Some(nested_value) = nested else {
+                return Ok(None);
+            };
+            let CanonicalValue::Map(nested_entries) = nested_value else {
+                return Err(CollabError::Structural(
+                    "checkpoint_restore in successor lineage extension must be a map".into(),
+                ));
+            };
+            let nested_kind = nested_entries.iter().find_map(|(k, v)| match k {
+                CanonicalValue::Text(name) if name == "kind" => Some(v),
+                _ => None,
+            });
+            match nested_kind {
+                Some(CanonicalValue::Text(s)) if s == CHECKPOINT_RESTORE_EXTENSION_KIND => {
+                    decode_standalone_checkpoint_restore_map(nested_entries).map(Some)
+                }
+                _ => Err(CollabError::Structural(
+                    "checkpoint_restore must have kind arcanine.checkpoint-restore.v1".into(),
+                )),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Decoded advisory `arcanine.atomic-group.v1` payload carried in `ChangeMetadata.extension`
+/// (`key 255`) on every chunk of a multi-change chunked commit (`ADR-0029` Item 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomicGroupExtension {
+    pub group_id: [u8; 16],
+    pub index: u64,
+    pub count: u64,
+}
+
+/// Encodes an advisory `arcanine.atomic-group.v1` `ChangeMetadata.extension` map in canonical
+/// CBOR text-key order (`"kind"`, `"count"`, `"index"`, `"group_id"`).
+pub fn encode_atomic_group_extension(group_id: [u8; 16], index: u64, count: u64) -> CanonicalValue {
+    CanonicalValue::Map(vec![
+        (
+            CanonicalValue::Text("kind".into()),
+            CanonicalValue::Text(ATOMIC_GROUP_EXTENSION_KIND.into()),
+        ),
+        (
+            CanonicalValue::Text("count".into()),
+            CanonicalValue::Int(i128::from(count)),
+        ),
+        (
+            CanonicalValue::Text("index".into()),
+            CanonicalValue::Int(i128::from(index)),
+        ),
+        (
+            CanonicalValue::Text("group_id".into()),
+            CanonicalValue::Bytes(group_id.to_vec()),
+        ),
+    ])
+}
+
+/// Decodes an advisory `arcanine.atomic-group.v1` `ChangeMetadata.extension` value. Returns
+/// `Ok(None)` when `value` is a map carrying a different `kind` (or no `kind`), and `Err` when
+/// `kind == "arcanine.atomic-group.v1"` but its fields are malformed.
+pub fn decode_atomic_group_extension(
+    value: &CanonicalValue,
+) -> Result<Option<AtomicGroupExtension>> {
+    let CanonicalValue::Map(entries) = value else {
+        return Ok(None);
+    };
+    let mut kind: Option<&str> = None;
+    let mut group_id: Option<&[u8]> = None;
+    let mut index: Option<u64> = None;
+    let mut count: Option<u64> = None;
+    for (k, v) in entries {
+        let CanonicalValue::Text(key) = k else {
+            continue;
+        };
+        match key.as_str() {
+            "kind" => {
+                if let CanonicalValue::Text(text) = v {
+                    kind = Some(text.as_str());
+                }
+            }
+            "group_id" => {
+                if let CanonicalValue::Bytes(bytes) = v {
+                    group_id = Some(bytes.as_slice());
+                }
+            }
+            "index" => {
+                if let CanonicalValue::Int(val) = v {
+                    index = u64::try_from(*val).ok();
+                }
+            }
+            "count" => {
+                if let CanonicalValue::Int(val) = v {
+                    count = u64::try_from(*val).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind != Some(ATOMIC_GROUP_EXTENSION_KIND) {
+        return Ok(None);
+    }
+    let Some(raw_group_id) = group_id else {
+        return Err(CollabError::Structural(
+            "atomic-group extension missing 16-byte group_id".into(),
+        ));
+    };
+    let group_id: [u8; 16] = raw_group_id
+        .try_into()
+        .map_err(|_| CollabError::InvalidIdLength {
+            expected: 16,
+            actual: raw_group_id.len(),
+        })?;
+    let Some(count) = count.filter(|&c| c >= 2) else {
+        return Err(CollabError::Structural(
+            "atomic-group extension requires count >= 2".into(),
+        ));
+    };
+    let Some(index) = index.filter(|&i| i < count) else {
+        return Err(CollabError::Structural(
+            "atomic-group extension requires index < count".into(),
+        ));
+    };
+    Ok(Some(AtomicGroupExtension {
+        group_id,
+        index,
+        count,
+    }))
+}
 
 const STEP_INSERT_TEXT: u64 = 1;
 const STEP_DELETE_TEXT: u64 = 2;
@@ -76,36 +312,57 @@ pub fn derive_successor_seed_actor(
 
 /// Encodes `PredecessorLink` as the genesis `ChangeMetadata.extension` (`key 255`) map (`ADR-0026`).
 pub fn encode_lineage_extension(link: &PredecessorLink) -> CanonicalValue {
+    encode_lineage_extension_with_checkpoint_restore(link, None)
+}
+
+/// Encodes `PredecessorLink` with optional `arcanine.checkpoint-restore.v1` restore metadata as
+/// the genesis `ChangeMetadata.extension` (`key 255`) map (`ADR-0026`, `ADR-0030` Item 9).
+///
+/// When `restore` is `None`, the encoded map is bit-for-bit identical to
+/// [`encode_lineage_extension`]. When `restore` is `Some`, `"checkpoint_restore"` is inserted in
+/// canonical CBOR text-key order alongside the five predecessor lineage fields so both
+/// [`decode_lineage_extension`] and [`decode_checkpoint_restore_extension`] succeed cleanly.
+pub fn encode_lineage_extension_with_checkpoint_restore(
+    link: &PredecessorLink,
+    restore: Option<&CheckpointRestoreExtension>,
+) -> CanonicalValue {
     let heads = link
         .predecessor_heads
         .iter()
         .map(|id| CanonicalValue::Bytes(id.as_bytes().to_vec()))
         .collect();
     // Canonical CBOR text-key order: shorter byte lengths first, then lexicographic UTF-8 bytes:
-    // "kind" (4), "predecessor_heads" (17), "predecessor_scope_id" (20),
-    // "predecessor_state_hash" (22), "predecessor_document_id" (23).
-    CanonicalValue::Map(vec![
-        (
-            CanonicalValue::Text("kind".into()),
-            CanonicalValue::Text(LINEAGE_EXTENSION_KIND.into()),
-        ),
-        (
-            CanonicalValue::Text("predecessor_heads".into()),
-            CanonicalValue::Array(heads),
-        ),
-        (
-            CanonicalValue::Text("predecessor_scope_id".into()),
-            CanonicalValue::Bytes(link.predecessor_scope_id.as_bytes().to_vec()),
-        ),
-        (
-            CanonicalValue::Text("predecessor_state_hash".into()),
-            CanonicalValue::Bytes(link.predecessor_state_hash.as_bytes().to_vec()),
-        ),
-        (
-            CanonicalValue::Text("predecessor_document_id".into()),
-            CanonicalValue::Bytes(link.predecessor_document_id.as_bytes().to_vec()),
-        ),
-    ])
+    // "kind" (4), "predecessor_heads" (17), "checkpoint_restore" (18, optional),
+    // "predecessor_scope_id" (20), "predecessor_state_hash" (22),
+    // "predecessor_document_id" (23).
+    let mut entries = Vec::with_capacity(if restore.is_some() { 6 } else { 5 });
+    entries.push((
+        CanonicalValue::Text("kind".into()),
+        CanonicalValue::Text(LINEAGE_EXTENSION_KIND.into()),
+    ));
+    entries.push((
+        CanonicalValue::Text("predecessor_heads".into()),
+        CanonicalValue::Array(heads),
+    ));
+    if let Some(restore_ext) = restore {
+        entries.push((
+            CanonicalValue::Text("checkpoint_restore".into()),
+            encode_checkpoint_restore_extension(restore_ext),
+        ));
+    }
+    entries.push((
+        CanonicalValue::Text("predecessor_scope_id".into()),
+        CanonicalValue::Bytes(link.predecessor_scope_id.as_bytes().to_vec()),
+    ));
+    entries.push((
+        CanonicalValue::Text("predecessor_state_hash".into()),
+        CanonicalValue::Bytes(link.predecessor_state_hash.as_bytes().to_vec()),
+    ));
+    entries.push((
+        CanonicalValue::Text("predecessor_document_id".into()),
+        CanonicalValue::Bytes(link.predecessor_document_id.as_bytes().to_vec()),
+    ));
+    CanonicalValue::Map(entries)
 }
 
 /// Decodes a `PredecessorLink` from a `ChangeMetadata.extension` value when its `"kind"` equals
@@ -139,10 +396,21 @@ pub fn decode_lineage_extension(value: &CanonicalValue) -> Result<Option<Predece
             ));
         }
     }
-    if fields.len() != 5 {
+    let has_checkpoint_restore = fields.contains_key("checkpoint_restore");
+    let expected_len = if has_checkpoint_restore { 6 } else { 5 };
+    if fields.len() != expected_len {
         return Err(CollabError::Structural(
-            "successor lineage extension must have exactly five fields".into(),
+            "successor lineage extension must have exactly five fields (plus optional checkpoint_restore)"
+                .into(),
         ));
+    }
+    if has_checkpoint_restore {
+        // Validate the embedded arcanine.checkpoint-restore.v1 map strictly.
+        if decode_checkpoint_restore_extension(value)?.is_none() {
+            return Err(CollabError::Structural(
+                "checkpoint_restore in successor lineage extension is malformed".into(),
+            ));
+        }
     }
     let get = |name: &'static str| -> Result<&CanonicalValue> {
         fields.get(name).copied().ok_or_else(|| {
@@ -1078,17 +1346,26 @@ fn validate_component_field_shape(value: &CanonicalValue, what: &str) -> Result<
     };
     match kind.as_str() {
         "owned_resource" => {
-            expect_exact_keys(
-                &map,
-                &[
-                    "kind",
-                    "primitive",
-                    "required",
-                    "state_class",
-                    "text_policy",
-                ],
-                what,
-            )?;
+            let required_keys = [
+                "kind",
+                "primitive",
+                "required",
+                "state_class",
+                "text_policy",
+            ];
+            for req in required_keys {
+                if !map.contains_key(req) {
+                    return Err(structural(format!("{what} missing required key {req}")));
+                }
+            }
+            for &key in map.keys() {
+                if !required_keys.contains(&key)
+                    && key != "allowed_marks"
+                    && key != "allowed_inlines"
+                {
+                    return Err(structural(format!("{what} has unknown key {key}")));
+                }
+            }
             if map["state_class"] != &CanonicalValue::Text("replicated".into())
                 || map["primitive"] != &CanonicalValue::Text("RText".into())
                 || !matches!(map["required"], CanonicalValue::Bool(_))
@@ -1097,32 +1374,108 @@ fn validate_component_field_shape(value: &CanonicalValue, what: &str) -> Result<
                     "{what} has invalid owned_resource shape"
                 )));
             }
-            match map["text_policy"] {
-                CanonicalValue::Text(p) if p == "rich" || p == "plain" => Ok(()),
-                _ => Err(structural(format!(
-                    "{what}.text_policy must be rich or plain"
-                ))),
+            let is_plain = match map["text_policy"] {
+                CanonicalValue::Text(p) if p == "rich" => false,
+                CanonicalValue::Text(p) if p == "plain" => true,
+                _ => {
+                    return Err(structural(format!(
+                        "{what}.text_policy must be rich or plain"
+                    )))
+                }
+            };
+            if let Some(marks_val) = map.get("allowed_marks") {
+                if is_plain {
+                    return Err(structural(format!(
+                        "{what}.allowed_marks is forbidden on text_policy plain"
+                    )));
+                }
+                let CanonicalValue::Array(marks) = marks_val else {
+                    return Err(structural(format!("{what}.allowed_marks must be an array")));
+                };
+                let mut keys = Vec::with_capacity(marks.len());
+                for item in marks {
+                    let CanonicalValue::Text(k) = item else {
+                        return Err(structural(format!(
+                            "{what}.allowed_marks entries must be text"
+                        )));
+                    };
+                    keys.push(k.as_str());
+                }
+                collab_types::MarkMask::from_mark_keys(keys).map_err(|_| {
+                    structural(format!(
+                        "{what}.allowed_marks has invalid or duplicate mark key"
+                    ))
+                })?;
             }
+            if let Some(inlines_val) = map.get("allowed_inlines") {
+                if is_plain {
+                    return Err(structural(format!(
+                        "{what}.allowed_inlines is forbidden on text_policy plain"
+                    )));
+                }
+                let CanonicalValue::Array(inlines) = inlines_val else {
+                    return Err(structural(format!(
+                        "{what}.allowed_inlines must be an array"
+                    )));
+                };
+                let mut kinds = Vec::with_capacity(inlines.len());
+                for item in inlines {
+                    let CanonicalValue::Text(k) = item else {
+                        return Err(structural(format!(
+                            "{what}.allowed_inlines entries must be text"
+                        )));
+                    };
+                    kinds.push(k.as_str());
+                }
+                collab_types::InlineMask::from_inline_kinds(kinds).map_err(|_| {
+                    structural(format!(
+                        "{what}.allowed_inlines has invalid or duplicate inline kind"
+                    ))
+                })?;
+            }
+            Ok(())
         }
         "profile_state" => {
-            expect_exact_keys(
-                &map,
-                &[
-                    "immutable",
-                    "kind",
-                    "required",
-                    "state_class",
-                    "value_schema",
-                ],
-                what,
-            )?;
-            if map["state_class"] != &CanonicalValue::Text("replicated".into())
-                || !matches!(map["required"], CanonicalValue::Bool(_))
-                || !matches!(map["immutable"], CanonicalValue::Bool(_))
-            {
+            let required_keys = [
+                "immutable",
+                "kind",
+                "required",
+                "state_class",
+                "value_schema",
+            ];
+            for req in required_keys {
+                if !map.contains_key(req) {
+                    return Err(structural(format!("{what} missing required key {req}")));
+                }
+            }
+            for &key in map.keys() {
+                if !required_keys.contains(&key) && key != "unique_among_siblings" {
+                    return Err(structural(format!("{what} has unknown key {key}")));
+                }
+            }
+            let (CanonicalValue::Bool(required), CanonicalValue::Bool(immutable)) =
+                (map["required"], map["immutable"])
+            else {
                 return Err(structural(format!(
                     "{what} has invalid profile_state shape"
                 )));
+            };
+            if map["state_class"] != &CanonicalValue::Text("replicated".into()) {
+                return Err(structural(format!(
+                    "{what} has invalid profile_state shape"
+                )));
+            }
+            if let Some(unique_val) = map.get("unique_among_siblings") {
+                let CanonicalValue::Bool(unique) = unique_val else {
+                    return Err(structural(format!(
+                        "{what}.unique_among_siblings must be bool"
+                    )));
+                };
+                if *unique && !(*required && *immutable) {
+                    return Err(structural(format!(
+                        "{what}.unique_among_siblings requires required=true and immutable=true"
+                    )));
+                }
             }
             validate_value_schema_shape(map["value_schema"], 1, &format!("{what}.value_schema"))
         }
@@ -1260,24 +1613,32 @@ pub(crate) fn validate_component_definition_v1_shape(value: &CanonicalValue) -> 
         validate_field_name(sname)?;
         let smap = canonical_text_map(sval, &format!("component-definition-v1.slots.{sname}"))?;
         let has_family = smap.contains_key("slot_family");
-        let expected_slot_keys: &[&str] = if has_family {
-            &["allowed_definitions", "max", "min", "slot_family"]
-        } else {
-            &["allowed_definitions", "max", "min"]
-        };
-        expect_exact_keys(
-            &smap,
-            expected_slot_keys,
-            &format!("component-definition-v1.slots.{sname}"),
-        )?;
+        let has_caps = smap.contains_key("allowed_capabilities");
+        for req in ["allowed_definitions", "max", "min"] {
+            if !smap.contains_key(req) {
+                return Err(structural(format!(
+                    "component-definition-v1.slots.{sname} missing required key {req}"
+                )));
+            }
+        }
+        for &k in smap.keys() {
+            if !matches!(
+                k,
+                "allowed_definitions" | "allowed_capabilities" | "max" | "min" | "slot_family"
+            ) {
+                return Err(structural(format!(
+                    "component-definition-v1.slots.{sname} has unknown key {k}"
+                )));
+            }
+        }
         let CanonicalValue::Array(allowed) = smap["allowed_definitions"] else {
             return Err(structural(
                 "component-definition-v1 slot allowed_definitions must be an array",
             ));
         };
-        if allowed.is_empty() {
+        if allowed.len() > 64 {
             return Err(structural(
-                "component-definition-v1 slot allowed_definitions must be non-empty",
+                "component-definition-v1 slot allowed_definitions exceeds 64 entries",
             ));
         }
         for (i, adef) in allowed.iter().enumerate() {
@@ -1285,6 +1646,39 @@ pub(crate) fn validate_component_definition_v1_shape(value: &CanonicalValue) -> 
                 adef,
                 &format!("component-definition-v1.slots.{sname}.allowed_definitions[{i}]"),
             )?;
+        }
+        let mut cap_count = 0usize;
+        if has_caps {
+            let CanonicalValue::Array(caps) = smap["allowed_capabilities"] else {
+                return Err(structural(
+                    "component-definition-v1 slot allowed_capabilities must be an array",
+                ));
+            };
+            if caps.is_empty() || caps.len() > 64 {
+                return Err(structural(
+                    "component-definition-v1 slot allowed_capabilities must contain 1 to 64 entries",
+                ));
+            }
+            let mut seen_caps = BTreeSet::new();
+            for cap in caps {
+                let CanonicalValue::Text(c) = cap else {
+                    return Err(structural(
+                        "component-definition-v1 slot allowed_capabilities entries must be text",
+                    ));
+                };
+                validate_type_id(c)?;
+                if !seen_caps.insert(c.as_str()) {
+                    return Err(structural(
+                        "component-definition-v1 slot allowed_capabilities entries must be unique",
+                    ));
+                }
+            }
+            cap_count = caps.len();
+        }
+        if allowed.is_empty() && cap_count == 0 {
+            return Err(structural(
+                "component-definition-v1 slot requires non-empty allowed_definitions or allowed_capabilities",
+            ));
         }
         match smap["min"] {
             CanonicalValue::Int(v) if u64::try_from(*v).is_ok() => {}
@@ -1378,10 +1772,24 @@ pub(crate) fn validate_component_definition_v1_shape(value: &CanonicalValue) -> 
             "component-definition-v1.capabilities must be an array",
         ));
     };
-    if caps.iter().any(|c| !matches!(c, CanonicalValue::Text(_))) {
+    if caps.len() > 64 {
         return Err(structural(
-            "component-definition-v1 capabilities entries must be text",
+            "component-definition-v1.capabilities exceeds 64 entries",
         ));
+    }
+    let mut seen_def_caps = BTreeSet::new();
+    for cap in caps {
+        let CanonicalValue::Text(c) = cap else {
+            return Err(structural(
+                "component-definition-v1 capabilities entries must be text",
+            ));
+        };
+        validate_type_id(c)?;
+        if !seen_def_caps.insert(c.as_str()) {
+            return Err(structural(
+                "component-definition-v1 capabilities entries must be unique",
+            ));
+        }
     }
 
     if map["migration_policy"] != &CanonicalValue::Text("explicit_only".into()) {
@@ -2062,4 +2470,99 @@ fn skipped_item_from_cbor(value: CborValue) -> Result<ReapplySkippedItem> {
         reason,
         detail,
     })
+}
+
+#[cfg(test)]
+mod checkpoint_restore_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn checkpoint_restore_extension_and_lineage_coexistence_round_trip_and_fail_closed() {
+        let pred = PredecessorLink {
+            predecessor_document_id: DocumentId::from_bytes([1; 16]),
+            predecessor_scope_id: ScopeId::from_bytes([2; 16]),
+            predecessor_state_hash: KernelStateHash::from_bytes([3; 32]),
+            predecessor_heads: BTreeSet::from([ChangeId::from_bytes([4; 32])]),
+        };
+        let restore = CheckpointRestoreExtension {
+            checkpoint_id: [0x9a; 16],
+            restored_state_hash: KernelStateHash::from_bytes([3; 32]),
+        };
+
+        // 1. Standard ADR-0026 lineage extension (`None`) is byte-identical to `encode_lineage_extension`.
+        let plain = encode_lineage_extension(&pred);
+        let with_none = encode_lineage_extension_with_checkpoint_restore(&pred, None);
+        assert_eq!(plain, with_none);
+        assert_eq!(
+            decode_lineage_extension(&plain).unwrap(),
+            Some(pred.clone())
+        );
+        assert_eq!(decode_checkpoint_restore_extension(&plain).unwrap(), None);
+
+        // 2. Standalone checkpoint-restore extension encodes/decodes canonically.
+        let standalone = encode_checkpoint_restore_extension(&restore);
+        assert_eq!(
+            decode_checkpoint_restore_extension(&standalone).unwrap(),
+            Some(restore)
+        );
+
+        // 3. Combined successor-seed lineage + nested checkpoint_restore preserves BOTH!
+        let combined = encode_lineage_extension_with_checkpoint_restore(&pred, Some(&restore));
+        assert_eq!(decode_lineage_extension(&combined).unwrap(), Some(pred));
+        assert_eq!(
+            decode_checkpoint_restore_extension(&combined).unwrap(),
+            Some(restore)
+        );
+
+        // 4. Fail closed on wrong kind, missing fields, or wrong byte lengths.
+        let bad_len = CanonicalValue::Map(vec![
+            (
+                CanonicalValue::Text("kind".into()),
+                CanonicalValue::Text(CHECKPOINT_RESTORE_EXTENSION_KIND.into()),
+            ),
+            (
+                CanonicalValue::Text("checkpoint_id".into()),
+                CanonicalValue::Bytes(vec![0x9a; 15]),
+            ),
+            (
+                CanonicalValue::Text("restored_state_hash".into()),
+                CanonicalValue::Bytes(vec![3; 32]),
+            ),
+        ]);
+        assert!(decode_checkpoint_restore_extension(&bad_len).is_err());
+
+        let bad_kind = CanonicalValue::Map(vec![
+            (
+                CanonicalValue::Text("kind".into()),
+                CanonicalValue::Text("arcanine.other.v1".into()),
+            ),
+            (
+                CanonicalValue::Text("checkpoint_id".into()),
+                CanonicalValue::Bytes(vec![0x9a; 16]),
+            ),
+            (
+                CanonicalValue::Text("restored_state_hash".into()),
+                CanonicalValue::Bytes(vec![3; 32]),
+            ),
+        ]);
+        assert_eq!(
+            decode_checkpoint_restore_extension(&bad_kind).unwrap(),
+            None
+        );
+
+        // Nested invalid checkpoint_restore inside successor-seed fails BOTH decoders!
+        let mut forged = match combined {
+            CanonicalValue::Map(entries) => entries,
+            _ => panic!("expected map"),
+        };
+        for (k, v) in &mut forged {
+            if k == &CanonicalValue::Text("checkpoint_restore".into()) {
+                *v = bad_len.clone();
+            }
+        }
+        let forged_val = CanonicalValue::Map(forged);
+        assert!(decode_lineage_extension(&forged_val).is_err());
+        assert!(decode_checkpoint_restore_extension(&forged_val).is_err());
+    }
 }

@@ -1548,7 +1548,12 @@ private struct IrrumpeGalleryBlockView: View {
                     .background(.quaternary, in: Capsule())
             }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 10)], spacing: 10) {
+            let columnCount = min(max(items.count, 1), 3)
+            let gridColumns = Array(
+                repeating: GridItem(.flexible(minimum: 150), spacing: 10, alignment: .top),
+                count: columnCount
+            )
+            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 10) {
                 ForEach(items) { item in
                     VStack(alignment: .leading, spacing: 6) {
                         ZStack {
@@ -1568,15 +1573,18 @@ private struct IrrumpeGalleryBlockView: View {
                         Text(item.caption)
                             .font(.caption.weight(.semibold))
                             .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                         if !item.subtitle.isEmpty {
                             Text(item.subtitle)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
+                        Spacer(minLength: 0)
                     }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(.background, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10)

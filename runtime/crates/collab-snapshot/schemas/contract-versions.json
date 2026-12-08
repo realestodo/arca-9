@@ -42,7 +42,8 @@
             128,
             129,
             130,
-            131
+            131,
+            132
           ]
         }
       }
@@ -110,7 +111,19 @@
             "component-registry-attestation",
             "thin-client-sessions",
             "catch-up-synchronization",
-            "sealed-documents-and-successors"
+            "sealed-documents-and-successors",
+            "conditional-writes",
+            "bulk-reads-and-streaming",
+            "chunked-large-writes",
+            "undo-marks-and-diagnostics",
+            "budget-telemetry-and-successor-id-map",
+            "actor-reuse-and-service-writer",
+            "change-feed",
+            "checkpoints-and-restore",
+            "multi-document-feed",
+            "idempotent-client-operations",
+            "seal-preconditions",
+            "attribution-origin-and-acting-for"
           ],
           "frame_tags": [
             1,
@@ -137,7 +150,30 @@
             22,
             23,
             24,
-            25
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            48
           ],
           "negotiates_artifact_versions": true,
           "executable_tuple": {
@@ -190,7 +226,7 @@
       "version_type": "u16-major-minor",
       "write": {
         "major": 1,
-        "minor": 2
+        "minor": 3
       },
       "read": [
         {
@@ -204,10 +240,14 @@
         {
           "major": 1,
           "minor": 2
+        },
+        {
+          "major": 1,
+          "minor": 3
         }
       ],
       "versions": {
-        "1.2": {
+        "1.3": {
           "lifecycle": "accepted",
           "exposure": "stable",
           "schema": "schemas/native-abi-v1.json",
@@ -222,7 +262,8 @@
             "generic-host-commands",
             "generic-reads",
             "projection-revisions-v1",
-            "session-undo-redo"
+            "session-undo-redo",
+            "native-abi-v1-3"
           ],
           "host_command": {
             "schema": "wire-protocol.cddl#host-command",
@@ -246,7 +287,9 @@
               15,
               16,
               17,
-              18
+              18,
+              19,
+              20
             ],
             "created_kinds": [
               0,
@@ -298,28 +341,76 @@
       "artifact": "sync-protocol-frame@4",
       "meaning": "Rooms seal a scope at its durable frontier and seed an empty successor scope (SealRequest, tag 21), report durable predecessor and seal lineage by query or live fan-out (LineageRequest/ScopeLineage, tags 22 and 23), translate refused changes or host commands into a canonical successor-reapply-plan (PlanReapplyRequest/PlanReapplyResponse, tags 24 and 25), and execute a canonical successor-reapply-plan on thin sessions (CommandRequest kind 4)"
     },
+    "conditional-writes": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Commit/acceptance-time compare-and-swap preconditions that never enter change-body@2: host-command tag 20 (host-conditional-transaction with host-precondition tags 0..7) over thin CommandRequest, WASM, and native-abi 1.2, plus optional embedded ConditionalChangeBatch (tag 26) (ADR-0029)"
+    },
+    "bulk-reads-and-streaming": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Single-request SubtreeRead (tag 10), DocumentRead (tag 11), and non-nesting ReadBatch (tag 12, 1..=256 queries), with snapshot-anchored chunked ReadStreamStart/ReadStreamChunk streaming (tags 31 and 32) whenever canonical view bytes exceed effective_peer_max (ADR-0029)"
+    },
+    "chunked-large-writes": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Atomic staged multi-change chunking without raising change-body@2 ceilings: streamed thin BulkCommandStart/Chunk/Commit (tags 33 to 35), embedded ChangeGroupStart/Chunk/Commit (tags 36 to 38), automatic UTF-8 splitting for InsertText > 256 KiB, and advisory arcanine.atomic-group.v1 ChangeMetadata.extension grouping (ADR-0029)"
+    },
+    "undo-marks-and-diagnostics": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Monotonic session undo marks and stack depths via CommandRequest kinds 5 (CreateUndoMark) and 6 (UndoToMark) answered by UndoMarkResponse (tag 42), structured sanitized refusal diagnostics, and read-query tag 13 PlacementDiagnostics (ADR-0029)"
+    },
+    "budget-telemetry-and-successor-id-map": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Runtime and room budget telemetry via ReadRequest kind 2 (BudgetReport -> budget-report-view) and durable canonical SuccessorIdMap delivery via the optional 3rd ScopeLineage element and SuccessorIdMapRequest/SuccessorIdMapResponse (tags 43 and 44) (ADR-0029)"
+    },
+    "actor-reuse-and-service-writer": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Backward-compatible optional 3rd ClientOpen options map supporting per-(ticket.sub, device_id) lowest-unused-slot thin ActorId reuse and opt-in room-managed stateless ServiceWriter actors, paired with lifted VersionSummary actor-list decode limits up to 262,144 actors (ADR-0029)"
+    },
+    "change-feed": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Per-scope cursor-indexed protocol change feed over FeedSubscribe, FeedBatch, FeedCursorExpired, and FeedUnsubscribe (tags 27 to 30) supporting Changes and MetadataOnly modes, race-free replay-to-live handoff, and pruning-watermark handling (ADR-0030)"
+    },
+    "checkpoints-and-restore": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Host-named pinned snapshots (CheckpointRequest/CheckpointResponse, tags 39 and 40), off-room as-of reads via ReadRequest kind 3 (tags 18, 19, 31, and 32), and checkpoint-seeded restore sealing via SealFromCheckpointRequest (tag 41) reusing ADR-0026 clean-genesis seeding, SuccessorIdMap delivery, and PolicyRefused reapply gating (ADR-0030)"
+    },
+    "multi-document-feed": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Tenant-wide and document-set ordered change and lineage feed over MultiFeedSubscribe, MultiFeedBatch, MultiFeedCursorExpired, and MultiFeedUnsubscribe (tags 45 to 48) with persistent log identity verification (FeedLogMismatch), read-position alignment, idempotent client_operation_id deduplication, and structured attribution"
+    },
+    "idempotent-client-operations": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Optional client_operation_id on ChangeBatch (tag 5), ConditionalChangeBatch (tag 26), and ChangeGroupStart (tag 36) persisted atomically so retries return the original Ack without re-applying"
+    },
+    "seal-preconditions": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Optional expected_state_hash and expected_cursor compare-and-swap preconditions on SealRequest (tag 21) and SealFromCheckpointRequest (tag 41), plus predecessor-lineage checkpoint resolution"
+    },
+    "attribution-origin-and-acting-for": {
+      "artifact": "sync-protocol-frame@4",
+      "meaning": "Ticket-validated origin and acting_for attribution stamped on embedded and thin writes and surfaced on FeedEntry and MultiFeedEvent"
+    },
     "exact-width-c-abi-v1": {
-      "artifact": "native-abi@1.2",
+      "artifact": "native-abi@1.3",
       "meaning": "All C ABI signatures and structs use architecture-independent fixed-width integers, u8 booleans, and u32 status inputs/outputs"
     },
     "move-only-buffer-ownership": {
-      "artifact": "native-abi@1.2",
+      "artifact": "native-abi@1.3",
       "meaning": "ArcaByteBuffer hides allocator capacity behind an opaque ArcaBufferOwner and zeroes caller structs idempotently on pointer-based free"
     },
     "runtime-handle-poisoning": {
-      "artifact": "native-abi@1.2",
+      "artifact": "native-abi@1.3",
       "meaning": "Runtime handles enforce non-blocking shared read and exclusive write access (ARCA_STATUS_HANDLE_BUSY) and permanently poison on caught panics (ARCA_STATUS_HANDLE_POISONED)"
     },
     "abi-capability-negotiation": {
-      "artifact": "native-abi@1.2",
+      "artifact": "native-abi@1.3",
       "meaning": "Callers can query ArcaAbiVersion, supported artifact version bitmasks, and ARCA_CAP_* flags at runtime"
     },
     "generic-host-commands": {
-      "artifact": "native-abi@1.2",
-      "meaning": "Writes arrive as canonical CBOR host commands (ADR-0022 decision 5): one closed grammar of generic commands and atomic batches, commit and step results list the created identities, and the executed state profiles and the keys of the effective registry are readable (ARCA_CAP_GENERIC_HOST_COMMANDS)"
+      "artifact": "native-abi@1.3",
+      "meaning": "Writes arrive as canonical CBOR host commands (ADR-0022 decision 5; ADR-0027; ADR-0029): one closed grammar of generic step commands, atomic batches (tag 14), and conditional atomic transactions (tag 20), commit and step results list the created identities, and the executed state profiles and the keys of the effective registry are readable (ARCA_CAP_GENERIC_HOST_COMMANDS)"
     },
     "generic-reads": {
-      "artifact": "native-abi@1.2",
+      "artifact": "native-abi@1.3",
       "query_schema": "wire-protocol.cddl#read-query",
       "view_schemas": [
         "wire-protocol.cddl#component-view",
@@ -329,18 +420,27 @@
         "wire-protocol.cddl#comment-view",
         "wire-protocol.cddl#root-texts",
         "wire-protocol.cddl#reference-resolution-view",
-        "wire-protocol.cddl#effective-registry-view"
+        "wire-protocol.cddl#effective-registry-view",
+        "wire-protocol.cddl#scope-policy-view",
+        "wire-protocol.cddl#subtree-view",
+        "wire-protocol.cddl#document-view",
+        "wire-protocol.cddl#read-batch-view",
+        "wire-protocol.cddl#placement-diagnostics-view"
       ],
-      "query_tags": [1, 2, 3, 4, 5, 6, 7, 8],
-      "meaning": "Reads arrive as canonical CBOR read queries (roadmap step 2, RM6): one closed grammar of eight queries, each answered by the canonical CBOR of its view, a pure function of the canonical state (ARCA_CAP_GENERIC_READS)"
+      "query_tags": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+      "meaning": "Reads arrive as canonical CBOR read queries (roadmap step 2, RM6; ADR-0027; ADR-0029): one closed grammar of thirteen queries (including single-request subtree/document/batch reads and placement diagnostics), each answered by the canonical CBOR of its view, a pure function of the canonical state (ARCA_CAP_GENERIC_READS)"
     },
     "projection-revisions-v1": {
-      "artifact": "native-abi@1.2",
+      "artifact": "native-abi@1.3",
       "meaning": "Native ABI exposes instance-scoped ProjectionCursor queries, atomic cursor+snapshot recovery, revision-checked host-command transactions, atomic multi-change batches, and PatchBatchV1 classification (ARCA_CAP_PROJECTION_REVISIONS_V1)"
     },
     "session-undo-redo": {
-      "artifact": "native-abi@1.2",
+      "artifact": "native-abi@1.3",
       "meaning": "Native ABI exposes the runtime session undo stack (RM7a): arca_runtime_can_undo and arca_runtime_can_redo under a shared read lock, and arca_runtime_close_undo_group, arca_runtime_undo, and arca_runtime_redo under the exclusive write lock, each undo or redo committing one local change with an ArcaCommitResult or reporting performed = 0 when the stack is empty"
+    },
+    "native-abi-v1-3": {
+      "artifact": "native-abi@1.3",
+      "meaning": "Native ABI v1.3 (ADR-0019 Amendment 1, ARCA_CAP_NATIVE_ABI_V1_3) adds 21 additive entry points and 4 move-only result structs for zero-hash deferred commit/apply/undo/redo, chunked multi-change commits, atomic subtree tombstoning, monotonic UndoMark/undo_to_mark and stack depths with UndoMarkEvicted/UndoMarkStale subcodes (12/3, 12/4), budget report CBOR, SuccessorIdMap seeding, sanitized last_error_message diagnostics, and structural authoring privileges while preserving v1.0-1.2 binary compatibility"
     }
   },
   "supporting_profiles": {
@@ -393,7 +493,7 @@
       "authority": "adrs/0022-generic-component-contract.md",
       "file": "schemas/component-registry-official.json",
       "registry_format": 1,
-      "sha256": "82e4c0792f2bcf1c181210a839830d41eaf9591640ff1e7609bc756734d76099",
+      "sha256": "3f3afde04d930dfa24129a179327bced049ae96c8d6fc28372b5a03e9d1a9282",
       "meaning": "Official definition set O: the SHA-256 of this file is pinned and the build fails on a mismatch (ADR-0022 rule R-a)"
     },
     "component-definition-hash-profile": {
@@ -407,6 +507,20 @@
       "lifecycle": "supported",
       "authority": "adrs/0026-sealed-documents-and-successors.md",
       "encoding": "wire-protocol.cddl#successor-reapply-plan",
+      "runtime_support": true
+    },
+    "successor-id-map": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md",
+      "encoding": "wire-protocol.cddl#successor-id-map",
+      "runtime_support": true
+    },
+    "budget-report-view": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md",
+      "encoding": "wire-protocol.cddl#budget-report-view",
       "runtime_support": true
     }
   },

@@ -66,7 +66,7 @@ negotiation, delta and multi-chunk snapshot-plus-tail catch-up (tags `3, 4, 6,
 presence, `ADR-0026` sealed-scope/lineage/reapply-plan frames (tags `21..=25`),
 and the thin-client backend API (tags `14..=25` with room-assigned actors,
 isolated per-session undo/redo stacks, canonical reads, and `PatchPush`).
-`arcanine-relay` supports both single-room and `--multi-room`
+`arca9-relay` supports both single-room and `--multi-room`
 (`MultiRoomWebSocketRelay`) modes and exposes `--provider
 memory|filesystem|postgres`, snapshot cadence/retention, and catch-up threshold
 flags.
@@ -112,7 +112,7 @@ UTF-16 patch application (without per-batch full-text fallback replacement,
 `@Observable` per-block projections, and native `UndoManager` grouping.
 `apps/ArcaNineDemo` contains a native SwiftUI replay cockpit over the real Rust
 protocol debugger and a two-replica collaborative editor studio over
-`connectors/swiftui` and `arcanine-relay`. Component trees, text marks, inline
+`connectors/swiftui` and `arca9-relay`. Component trees, text marks, inline
 atoms, and complete comment threads (status and Kahn-ordered messages) are
 readable across `arca_runtime_read`, WASM `read`, and `ReadRequest`. Full
 multi-block virtualization and the native dataset/table/chart studio views in
@@ -147,7 +147,7 @@ state hashes.
 
 Current proof: `collab-ffi` (`58` exports, `native-abi` `1.2`, `13` structs) is
 the native C ABI base and `collab-wasm` the WebAssembly base (with full v1.2
-parity), while `collab-ws` / `arcanine-relay` expose the `sync-protocol-frame`
+parity), while `collab-ws` / `arca9-relay` expose the `sync-protocol-frame`
 v4 thin-client backend API alongside embedded replica sync, catch-up, and
 sealed-scope lineage/reapply continuation. `connectors/swiftui`
 (`swift-tools-version: 6.2`, `macOS 26.0 / iOS 26.0`) ships pure-Swift
@@ -160,5 +160,5 @@ and `connectors/react` ships both WASM-free `@arcanine/react/client` and
 embedded `@arcanine/react`. `tools/run_conformance_vectors.py` drives all three
 conformance vector suites (`29` F1 vectors, `54` `block-kernel-v4` items, and
 `49` `catalog-parity-v1` families / `618` permutations) across all six surfaces
-with identical digests, and live `arcanine-relay` suites exercise both thin and
+with identical digests, and live `arca9-relay` suites exercise both thin and
 embedded clients. WinUI 3 and release packaging metadata remain open.

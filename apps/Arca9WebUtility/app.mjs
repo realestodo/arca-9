@@ -373,34 +373,93 @@ function createStudioRuntime(relayUrl, onStatusMessage) {
   };
 }
 
+const CONVERGENCE_DEBOUNCE_MS = 120;
+
 /**
  * Isolated convergence pill subscribing directly to `storeA` and `storeB`
  * so the studio shell does not re-render on individual document mutations.
+ *
+ * Computes canonical `KernelStateHash` digests inside a debounced `useEffect`
+ * (immediate on initial mount/reset, 120ms debounce on subsequent edits) so
+ * active keystrokes trigger zero synchronous hashing during render.
  */
 function ConvergencePill({ storeA, storeB }) {
-  const snapA = useSyncExternalStore(
+  const revA = useSyncExternalStore(
     storeA.subscribe,
-    storeA.getSnapshot,
-    storeA.getSnapshot,
+    () => storeA.getSnapshot().revision,
+    () => storeA.getSnapshot().revision,
   );
-  const snapB = useSyncExternalStore(
+  const revB = useSyncExternalStore(
     storeB.subscribe,
-    storeB.getSnapshot,
-    storeB.getSnapshot,
+    () => storeB.getSnapshot().revision,
+    () => storeB.getSnapshot().revision,
   );
 
-  const converged = snapA.stateHashHex === snapB.stateHashHex;
-  const blockCount = collectComponents(storeA).size;
-  const shortHash = snapA.stateHashHex.slice(0, 12);
+  const [digest, setDigest] = useState(null);
+  const initializedPairRef = useRef({ storeA: null, storeB: null });
+
+  useEffect(() => {
+    let cancelled = false;
+    const computeDigest = () => {
+      if (cancelled || storeA.isDisposed() || storeB.isDisposed()) {
+        return;
+      }
+      const hashA = storeA.stateHashHex();
+      const hashB = storeB.stateHashHex();
+      const blockCount = collectComponents(storeA).size;
+      setDigest({
+        storeA,
+        storeB,
+        revA,
+        revB,
+        hashA,
+        hashB,
+        blockCount,
+      });
+    };
+
+    const isInitialForStores =
+      initializedPairRef.current.storeA !== storeA ||
+      initializedPairRef.current.storeB !== storeB;
+    if (isInitialForStores) {
+      initializedPairRef.current = { storeA, storeB };
+      computeDigest();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = setTimeout(computeDigest, CONVERGENCE_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [storeA, storeB, revA, revB]);
+
+  const isCurrent =
+    digest !== null &&
+    digest.storeA === storeA &&
+    digest.storeB === storeB &&
+    digest.revA === revA &&
+    digest.revB === revB;
+  const hashA = digest !== null && digest.storeA === storeA ? digest.hashA : "";
+  const hashB = digest !== null && digest.storeB === storeB ? digest.hashB : "";
+  const blockCount =
+    digest !== null && digest.storeA === storeA ? digest.blockCount : 0;
+  const converged = isCurrent && hashA.length > 0 && hashA === hashB;
+  const shortHash = hashA.length > 0 ? hashA.slice(0, 12) : "pending…";
 
   return createElement(
     "div",
     {
       className: `studio-pill ${converged ? "studio-pill--converged" : "studio-pill--syncing"}`,
       "data-studio-converged": converged ? "true" : "false",
-      "data-studio-hash": snapA.stateHashHex,
+      "data-studio-hash": hashA,
       "data-studio-block-count": String(blockCount),
-      title: `Replica A: ${snapA.stateHashHex}\nReplica B: ${snapB.stateHashHex}`,
+      title:
+        hashA.length > 0
+          ? `Replica A: ${hashA}\nReplica B: ${hashB}`
+          : "Computing canonical convergence digest…",
     },
     createElement("span", { className: "studio-pill__dot" }),
     createElement(
@@ -1076,8 +1135,8 @@ function StudioApp({ initialRelayUrl }) {
     window.__ARCA_DEMO__ = {
       getStateHashes() {
         return {
-          replicaA: runtime.storeA.getSnapshot().stateHashHex,
-          replicaB: runtime.storeB.getSnapshot().stateHashHex,
+          replicaA: runtime.storeA.stateHashHex(),
+          replicaB: runtime.storeB.stateHashHex(),
         };
       },
       getBlockCount() {
@@ -1085,8 +1144,8 @@ function StudioApp({ initialRelayUrl }) {
       },
       isConverged() {
         return (
-          runtime.storeA.getSnapshot().stateHashHex ===
-          runtime.storeB.getSnapshot().stateHashHex
+          runtime.storeA.stateHashHex() ===
+          runtime.storeB.stateHashHex()
         );
       },
       getOfficialTypesPresent() {

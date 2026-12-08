@@ -24,6 +24,7 @@ import {
   readBlockPrimaryOwnedTextId,
   type ArcaBlockActions,
   type ArcaBlockNodeSnapshot,
+  type ArcaEditorShortcutOptions,
 } from "./types";
 
 /**
@@ -81,6 +82,10 @@ export interface ArcaBlockRenderContext {
   readonly actions: ArcaBlockActions;
   readonly isEditable: boolean;
   readonly canEditInline: boolean;
+  /** URL schemes allowed for rendered `core.link` marks; `undefined` means `DEFAULT_ARCA_LINK_SCHEMES`. */
+  readonly linkSchemes?: readonly string[];
+  /** Per-view input shortcut configuration (`markdown`, `horizontalRule`, `slashTrigger`, `mentionTrigger`). */
+  readonly shortcuts?: ArcaEditorShortcutOptions;
   readonly editorController?: ArcaEditorController | null;
   readonly focusedTextId: string | null;
   readonly setFocusedTextId: (textId: string | null) => void;
@@ -329,7 +334,14 @@ export interface CreateArcaBlockRenderContextInput {
   readonly setFocusedTextId: (textId: string | null) => void;
   readonly onBlurText?: (textId: string) => void;
   readonly renderBlock?: (childId: string) => ReactNode;
+  readonly linkSchemes?: readonly string[];
+  readonly shortcuts?: ArcaEditorShortcutOptions;
   readonly visited?: ReadonlySet<string>;
+  /**
+   * The resolved read-only flag of THIS block. When omitted it is read from `dataSource.isBlockReadOnly`. `ArcaBlockNode`
+   * passes the value it subscribed to so that a change re-renders the block.
+   */
+  readonly blockReadOnly?: boolean;
 }
 
 /**
@@ -349,6 +361,9 @@ export function createArcaBlockRenderContext(
   const unstyled = input.unstyled ?? false;
   const visited = new Set<string>(input.visited);
   visited.add(normalizedId);
+  const blockReadOnly =
+    input.blockReadOnly ?? input.dataSource.isBlockReadOnly?.(normalizedId) ?? false;
+  const isEditable = input.isEditable && !blockReadOnly;
 
   const renderBlock =
     input.renderBlock ??
@@ -361,6 +376,7 @@ export function createArcaBlockRenderContext(
         ...input,
         blockId: normalizedChild,
         block: undefined,
+        blockReadOnly: undefined,
         theme,
         unstyled,
         visited,
@@ -418,8 +434,10 @@ export function createArcaBlockRenderContext(
     unstyled,
     localState: input.localState,
     actions: input.actions,
-    isEditable: input.isEditable,
-    canEditInline: input.isEditable && input.dataSource.canEditInline,
+    isEditable,
+    canEditInline: isEditable && input.dataSource.canEditInline,
+    linkSchemes: input.linkSchemes,
+    shortcuts: input.shortcuts,
     editorController: input.editorController ?? null,
     focusedTextId: input.focusedTextId,
     setFocusedTextId: input.setFocusedTextId,

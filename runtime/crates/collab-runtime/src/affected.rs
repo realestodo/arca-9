@@ -132,6 +132,9 @@ impl ComponentBefore {
                         self.registry = Some(registry_hashes(kernel));
                     }
                 }
+                Operation::ScopePolicySet(_) => {
+                    self.placement = true;
+                }
             }
         }
     }
@@ -269,7 +272,9 @@ impl AffectedKeys {
                 Operation::CommentSetStatus(op) => {
                     self.comments.insert(op.comment_id);
                 }
-                Operation::ComponentPlacement(_) => self.placement = true,
+                Operation::ComponentPlacement(_) | Operation::ScopePolicySet(_) => {
+                    self.placement = true
+                }
                 Operation::MergeBarrier
                 | Operation::RootTextCreate
                 | Operation::ComponentCreate(_)

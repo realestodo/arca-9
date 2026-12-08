@@ -7,11 +7,15 @@
 //! (`histories::merged`) before encoding its canonical state, snapshot blob, read queries/views
 //! (`ReadQuery` tags `1..=8`), and derived table/chart projections.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use collab_history::{encode_read_query, ReadQuery};
 use collab_types::inline_catalog::InlineKind;
 use collab_types::{
-    CanonicalValue, CommentStatus, DatasetCellValue, DatasetFieldType, MarkBoundaryMode, MarkValue,
-    PlacementTarget,
+    AuthoringPrivileges, CanonicalValue, CommentStatus, DatasetCellValue, DatasetFieldType,
+    DefinitionKey, MarkBoundaryMode, MarkValue, PlacementTarget, ProtectedAction,
+    ProtectedDefinitionRule, ScopePolicyV1, ScopeRootLeading, ScopeRootLeadingEntry,
+    ScopeRootPolicy, TextPolicyOverride,
 };
 use serde_json::{json, Value};
 
@@ -168,6 +172,7 @@ enum ReadSpec {
     RootTexts(&'static str),
     ResolveReference(&'static str, Label, &'static str),
     EffectiveRegistry(&'static str),
+    ScopePolicy(&'static str),
 }
 
 impl ReadSpec {
@@ -182,7 +187,8 @@ impl ReadSpec {
             | Self::Comment(id, _)
             | Self::RootTexts(id)
             | Self::ResolveReference(id, _, _)
-            | Self::EffectiveRegistry(id) => id,
+            | Self::EffectiveRegistry(id)
+            | Self::ScopePolicy(id) => id,
         }
     }
 
@@ -211,6 +217,7 @@ impl ReadSpec {
                 field: (*field).to_owned(),
             },
             Self::EffectiveRegistry(_) => ReadQuery::EffectiveRegistry,
+            Self::ScopePolicy(_) => ReadQuery::ScopePolicy,
         })
     }
 }
@@ -296,6 +303,83 @@ fn irrumpe_gallery_manifest() -> Result<CanonicalValue, String> {
             ]);
         } else if k == &CanonicalValue::Text("slots".into()) {
             *v = obj(vec![("items", slot_spec(&[("core.image", 1)], Some(12)))]);
+        }
+    }
+    Ok(manifest)
+}
+
+fn wave1_section_manifest() -> Result<CanonicalValue, String> {
+    let mut manifest = derived_definition(("core.callout", 1), "com.example.section", 1, None)?;
+    let CanonicalValue::Map(entries) = &mut manifest else {
+        return Err("section manifest must be a map".into());
+    };
+    let section_key_field = obj(vec![
+        ("kind", txt("profile_state")),
+        ("state_class", txt("replicated")),
+        ("required", boolean(true)),
+        ("immutable", boolean(true)),
+        ("unique_among_siblings", boolean(true)),
+        (
+            "value_schema",
+            obj(vec![("type", txt("text")), ("max_bytes", int(64))]),
+        ),
+    ]);
+    let title_field = obj(vec![
+        ("kind", txt("owned_resource")),
+        ("state_class", txt("replicated")),
+        ("required", boolean(true)),
+        ("primitive", txt("RText")),
+        ("text_policy", txt("rich")),
+        (
+            "allowed_marks",
+            CanonicalValue::Array(vec![txt("core.bold")]),
+        ),
+        ("allowed_inlines", CanonicalValue::Array(vec![])),
+    ]);
+    let content_slot = obj(vec![
+        ("allowed_definitions", CanonicalValue::Array(vec![])),
+        (
+            "allowed_capabilities",
+            CanonicalValue::Array(vec![txt("core.flow-block")]),
+        ),
+        ("max", CanonicalValue::Null),
+        ("min", int(0)),
+    ]);
+    for (k, v) in entries.iter_mut() {
+        if k == &CanonicalValue::Text("capabilities".into()) {
+            *v = CanonicalValue::Array(vec![txt("core.container")]);
+        } else if k == &CanonicalValue::Text("fields".into()) {
+            *v = obj(vec![
+                ("section_key", section_key_field.clone()),
+                ("title", title_field.clone()),
+            ]);
+        } else if k == &CanonicalValue::Text("slots".into()) {
+            *v = obj(vec![("content", content_slot.clone())]);
+        }
+    }
+    Ok(manifest)
+}
+
+fn wave1_flow_card_manifest() -> Result<CanonicalValue, String> {
+    let mut manifest = derived_definition(("core.paragraph", 1), "com.example.flow-card", 1, None)?;
+    let CanonicalValue::Map(entries) = &mut manifest else {
+        return Err("flow-card manifest must be a map".into());
+    };
+    let title_field = obj(vec![
+        ("kind", txt("owned_resource")),
+        ("state_class", txt("replicated")),
+        ("required", boolean(true)),
+        ("primitive", txt("RText")),
+        ("text_policy", txt("rich")),
+        (
+            "allowed_marks",
+            CanonicalValue::Array(vec![txt("core.italic")]),
+        ),
+        ("allowed_inlines", CanonicalValue::Array(vec![])),
+    ]);
+    for (k, v) in entries.iter_mut() {
+        if k == &CanonicalValue::Text("fields".into()) {
+            *v = obj(vec![("title", title_field.clone())]);
         }
     }
     Ok(manifest)
@@ -3839,6 +3923,367 @@ fn cross_cutting_families() -> Result<Vec<FamilySpec>, String> {
             chart_projections: vec![],
             chart_projection_errors: vec![],
         },
+        {
+            // Family 50: Wave 1 ADR-0027 scope policy (op 132), Addition B leading area,
+            // unique_among_siblings concurrent collision (DuplicateSiblingKey = 5), custom
+            // allowed_marks/allowed_inlines, empty allowed_definitions + allowed_capabilities,
+            // protected_definitions + standard editor editing flow content inside section,
+            // and ReadQuery::ScopePolicy (tag 9, non-null).
+            let section_manifest = wave1_section_manifest()?;
+            let section_policy = ScopePolicyV1 {
+                scope_root: Some(ScopeRootPolicy {
+                    allowed_definitions: vec![DefinitionKey {
+                        type_id: "com.example.section".into(),
+                        schema_version: 1,
+                    }],
+                    allowed_capabilities: vec![],
+                    max: Some(8),
+                    leading: Some(ScopeRootLeading {
+                        entries: vec![
+                            ScopeRootLeadingEntry {
+                                definition: DefinitionKey {
+                                    type_id: "core.heading".into(),
+                                    schema_version: 1,
+                                },
+                                field_equals: BTreeMap::from([(
+                                    "level".into(),
+                                    CanonicalValue::Int(1),
+                                )]),
+                                empty_texts: BTreeSet::new(),
+                            },
+                            ScopeRootLeadingEntry {
+                                definition: DefinitionKey {
+                                    type_id: "core.paragraph".into(),
+                                    schema_version: 1,
+                                },
+                                field_equals: BTreeMap::new(),
+                                empty_texts: BTreeSet::from(["text".into()]),
+                            },
+                        ],
+                        max: 2,
+                    }),
+                }),
+                protected_definitions: vec![ProtectedDefinitionRule {
+                    definition: DefinitionKey {
+                        type_id: "com.example.section".into(),
+                        schema_version: 1,
+                    },
+                    protected_actions: BTreeSet::from([
+                        ProtectedAction::Create,
+                        ProtectedAction::Attach,
+                        ProtectedAction::Move,
+                        ProtectedAction::Detach,
+                        ProtectedAction::Tombstone,
+                        ProtectedAction::Restore,
+                    ]),
+                    protected_fields: BTreeSet::from(["section_key".into()]),
+                }],
+                text_policy_overrides: vec![TextPolicyOverride {
+                    definition: DefinitionKey {
+                        type_id: "core.heading".into(),
+                        schema_version: 1,
+                    },
+                    field: "text".into(),
+                    allowed_marks: Some(BTreeSet::from(["core.bold".into()])),
+                    allowed_inlines: Some(BTreeSet::new()),
+                }],
+            };
+            FamilySpec {
+                id: "cross-wave1-scope-policy-and-uniqueness-v1",
+                category: "cross-cutting",
+                subject: "scope-policy-leading-uniqueness",
+                history: History {
+                    case: "cross-wave1-scope-policy-and-uniqueness-v1",
+                    document: doc_id(50),
+                    scope: scope_id(50),
+                    steps: vec![
+                        Step {
+                            label: "setup",
+                            actor: actor_id(0x01),
+                            observes: vec![],
+                            sequence: 1,
+                            depends_on: vec![],
+                            acts: vec![
+                                Act::SetAuthoringPrivileges(AuthoringPrivileges::structural()),
+                                Act::Append(vec![section_manifest.clone()]),
+                                Act::SetScopePolicy(section_policy),
+                                create_official("h1", "core.heading", vec![("level", int(1))]),
+                                attach_root("h1", Beside::Start, Beside::End),
+                                Act::Insert {
+                                    component: "h1",
+                                    scalar_index: 0,
+                                    text: "Document Title",
+                                },
+                                Act::Mark {
+                                    component: "h1",
+                                    start: 0,
+                                    end: 8,
+                                    key: "core.bold",
+                                    value: Some(boolean(true)),
+                                    mode: MarkBoundaryMode::Fixed,
+                                },
+                                create_official("lead_p", "core.paragraph", vec![]),
+                                attach_root("lead_p", Beside::Component("h1"), Beside::End),
+                            ],
+                        },
+                        Step {
+                            label: "branch-a",
+                            actor: actor_id(0x02),
+                            observes: vec!["setup"],
+                            sequence: 1,
+                            depends_on: vec!["setup"],
+                            acts: vec![
+                                Act::SetAuthoringPrivileges(AuthoringPrivileges::structural()),
+                                Act::CreateGeneric {
+                                    label: "sec_a",
+                                    definition: Definition::Custom(section_manifest.clone()),
+                                    fields: vec![("section_key", txt("intro"))],
+                                    references: vec![],
+                                },
+                                attach_root("sec_a", Beside::Component("lead_p"), Beside::End),
+                                Act::Insert {
+                                    component: "sec_a",
+                                    scalar_index: 0,
+                                    text: "Intro A",
+                                },
+                                Act::Mark {
+                                    component: "sec_a",
+                                    start: 0,
+                                    end: 5,
+                                    key: "core.bold",
+                                    value: Some(boolean(true)),
+                                    mode: MarkBoundaryMode::Fixed,
+                                },
+                                create_official("p_a", "core.paragraph", vec![]),
+                                attach_slot("p_a", "sec_a", "content", Beside::Start, Beside::End),
+                                Act::Insert {
+                                    component: "p_a",
+                                    scalar_index: 0,
+                                    text: "Inside section",
+                                },
+                            ],
+                        },
+                        Step {
+                            label: "branch-b",
+                            actor: actor_id(0x03),
+                            observes: vec!["setup"],
+                            sequence: 1,
+                            depends_on: vec!["setup"],
+                            acts: vec![
+                                Act::SetAuthoringPrivileges(AuthoringPrivileges::structural()),
+                                Act::CreateGeneric {
+                                    label: "sec_outro",
+                                    definition: Definition::Custom(section_manifest.clone()),
+                                    fields: vec![("section_key", txt("outro"))],
+                                    references: vec![],
+                                },
+                                attach_root("sec_outro", Beside::Component("lead_p"), Beside::End),
+                                Act::CreateGeneric {
+                                    label: "sec_b",
+                                    definition: Definition::Custom(section_manifest),
+                                    fields: vec![("section_key", txt("intro"))],
+                                    references: vec![],
+                                },
+                                attach_root("sec_b", Beside::Component("sec_outro"), Beside::End),
+                            ],
+                        },
+                        Step {
+                            label: "edit-body",
+                            actor: actor_id(0x02),
+                            observes: vec!["branch-b"],
+                            sequence: 2,
+                            depends_on: vec!["branch-a", "branch-b"],
+                            acts: vec![
+                                Act::SetAuthoringPrivileges(AuthoringPrivileges::standard()),
+                                Act::Insert {
+                                    component: "p_a",
+                                    scalar_index: 14,
+                                    text: "!",
+                                },
+                            ],
+                        },
+                    ],
+                },
+                reads: vec![
+                    ReadSpec::ScopePolicy("scope-policy"),
+                    ReadSpec::RootChildren("root"),
+                    ReadSpec::Component("sec-a", "sec_a"),
+                    ReadSpec::Component("sec-b", "sec_b"),
+                    ReadSpec::Component("sec-outro", "sec_outro"),
+                    ReadSpec::SlotChildren("sec-a-content", "sec_a", "content"),
+                    ReadSpec::Text("h1-text", "h1"),
+                    ReadSpec::Text("sec-a-title", "sec_a"),
+                    ReadSpec::Text("p-a-text", "p_a"),
+                    ReadSpec::EffectiveRegistry("effective-registry"),
+                ],
+                table_projections: vec![],
+                chart_projections: vec![],
+                chart_projection_errors: vec![],
+            }
+        },
+        {
+            // Family 51: Wave 1 ADR-0028 capability-based slot admission inside official
+            // containers (`core.callout@1.content` and `core.blockquote@1.content` admitting
+            // custom `com.example.flow-card@1` carrying `core.flow-block`), custom
+            // `allowed_marks` (`core.italic`), ADR-0023 Amendment 1 media fields (`alt`,
+            // `asset_ref`, `width: "50%"` and `"640"` and `"75%"`), and null `ReadQuery::ScopePolicy`.
+            let card_manifest = wave1_flow_card_manifest()?;
+            FamilySpec {
+                id: "cross-wave1-capabilities-and-media-v1",
+                category: "cross-cutting",
+                subject: "capabilities-and-media",
+                history: History {
+                    case: "cross-wave1-capabilities-and-media-v1",
+                    document: doc_id(51),
+                    scope: scope_id(51),
+                    steps: vec![
+                        Step {
+                            label: "setup",
+                            actor: actor_id(0x01),
+                            observes: vec![],
+                            sequence: 1,
+                            depends_on: vec![],
+                            acts: vec![
+                                Act::Append(vec![card_manifest.clone()]),
+                                create_official("callout", "core.callout", vec![]),
+                                create_official("quote", "core.blockquote", vec![]),
+                                attach_root("callout", Beside::Start, Beside::End),
+                                attach_root("quote", Beside::Component("callout"), Beside::End),
+                            ],
+                        },
+                        Step {
+                            label: "branch-a",
+                            actor: actor_id(0x02),
+                            observes: vec!["setup"],
+                            sequence: 1,
+                            depends_on: vec!["setup"],
+                            acts: vec![
+                                Act::CreateGeneric {
+                                    label: "card_a",
+                                    definition: Definition::Custom(card_manifest.clone()),
+                                    fields: vec![],
+                                    references: vec![],
+                                },
+                                attach_slot(
+                                    "card_a",
+                                    "callout",
+                                    "content",
+                                    Beside::Start,
+                                    Beside::End,
+                                ),
+                                Act::Insert {
+                                    component: "card_a",
+                                    scalar_index: 0,
+                                    text: "Flow Card",
+                                },
+                                Act::Mark {
+                                    component: "card_a",
+                                    start: 0,
+                                    end: 4,
+                                    key: "core.italic",
+                                    value: Some(boolean(true)),
+                                    mode: MarkBoundaryMode::Fixed,
+                                },
+                                create_official(
+                                    "img",
+                                    "core.image",
+                                    vec![
+                                        ("url", txt("https://example.com/hero.png")),
+                                        ("alt", txt("Hero diagram")),
+                                        ("asset_ref", txt("asset://hero-1")),
+                                        ("width", txt("50%")),
+                                    ],
+                                ),
+                                attach_slot(
+                                    "img",
+                                    "callout",
+                                    "content",
+                                    Beside::Component("card_a"),
+                                    Beside::End,
+                                ),
+                                create_official(
+                                    "vid",
+                                    "core.video",
+                                    vec![
+                                        ("url", txt("https://example.com/clip.mp4")),
+                                        ("alt", txt("Demo video")),
+                                        ("asset_ref", txt("asset://clip-2")),
+                                        ("width", txt("640")),
+                                    ],
+                                ),
+                                attach_slot("vid", "quote", "content", Beside::Start, Beside::End),
+                            ],
+                        },
+                        Step {
+                            label: "branch-b",
+                            actor: actor_id(0x03),
+                            observes: vec!["setup"],
+                            sequence: 1,
+                            depends_on: vec!["setup"],
+                            acts: vec![
+                                Act::CreateGeneric {
+                                    label: "card_b",
+                                    definition: Definition::Custom(card_manifest),
+                                    fields: vec![],
+                                    references: vec![],
+                                },
+                                attach_slot(
+                                    "card_b",
+                                    "quote",
+                                    "content",
+                                    Beside::Start,
+                                    Beside::End,
+                                ),
+                                create_official(
+                                    "aud",
+                                    "core.audio",
+                                    vec![
+                                        ("url", txt("https://example.com/track.mp3")),
+                                        ("alt", txt("Podcast episode")),
+                                        ("asset_ref", txt("asset://track-3")),
+                                    ],
+                                ),
+                                attach_slot(
+                                    "aud",
+                                    "quote",
+                                    "content",
+                                    Beside::Component("card_b"),
+                                    Beside::End,
+                                ),
+                                create_official(
+                                    "fil",
+                                    "core.file",
+                                    vec![
+                                        ("url", txt("https://example.com/spec.pdf")),
+                                        ("name", txt("spec.pdf")),
+                                        ("alt", txt("Design spec PDF")),
+                                        ("asset_ref", txt("asset://spec-4")),
+                                        ("width", txt("75%")),
+                                    ],
+                                ),
+                                attach_root("fil", Beside::Component("quote"), Beside::End),
+                            ],
+                        },
+                    ],
+                },
+                reads: vec![
+                    ReadSpec::ScopePolicy("scope-policy"),
+                    ReadSpec::RootChildren("root"),
+                    ReadSpec::SlotChildren("callout-content", "callout", "content"),
+                    ReadSpec::SlotChildren("quote-content", "quote", "content"),
+                    ReadSpec::Component("card-a", "card_a"),
+                    ReadSpec::Text("card-a-title", "card_a"),
+                    ReadSpec::Component("img", "img"),
+                    ReadSpec::Component("vid", "vid"),
+                    ReadSpec::Component("aud", "aud"),
+                    ReadSpec::Component("fil", "fil"),
+                    ReadSpec::EffectiveRegistry("effective-registry"),
+                ],
+                table_projections: vec![],
+                chart_projections: vec![],
+                chart_projection_errors: vec![],
+            }
+        },
     ])
 }
 
@@ -3849,9 +4294,9 @@ fn all_families() -> Result<Vec<FamilySpec>, String> {
     families.extend(block_style_families());
     families.extend(cross_cutting_families()?);
     families.sort_by(|a, b| a.id.cmp(b.id));
-    if families.len() != 49 {
+    if families.len() != 51 {
         return Err(format!(
-            "expected exactly 49 catalog parity families, got {}",
+            "expected exactly 51 catalog parity families, got {}",
             families.len()
         ));
     }
@@ -3859,7 +4304,7 @@ fn all_families() -> Result<Vec<FamilySpec>, String> {
 }
 
 /// Builds the complete `tests/conformance/vectors/catalog-parity-v1-goldens.json` text from
-/// the 49 explicit multi-actor histories, verifying `N!` permutation convergence for every family.
+/// the 51 explicit multi-actor histories, verifying `N!` permutation convergence for every family.
 pub fn catalog_parity_output() -> Result<String, String> {
     let specs = all_families()?;
     let mut rendered_families: Vec<Value> = Vec::with_capacity(specs.len());
@@ -3998,7 +4443,7 @@ pub fn catalog_parity_output() -> Result<String, String> {
 
     let root = json!({
         "format_version": 1,
-        "description": "Predefined block catalog conformance vectors at Plate.js parity (ADR-0023 §7 and ADR-0024 Decisions 1–5): 49 multi-actor concurrent families covering all 24 official definitions, 4 inline kinds, 14 marks, 4 block styles, and 3 cross-cutting scenarios, verified across every N! delivery permutation.",
+        "description": "Predefined block catalog conformance vectors at Plate.js parity plus Wave 1 contract extensions (ADR-0023 §7 & Amd. 1, ADR-0024 Decisions 1–5, ADR-0027, ADR-0028): 51 multi-actor concurrent families covering all 24 official definitions, 4 inline kinds, 14 marks, 4 block styles, and 5 cross-cutting scenarios, verified across every N! delivery permutation.",
         "families": rendered_families,
     });
     pretty(&root)

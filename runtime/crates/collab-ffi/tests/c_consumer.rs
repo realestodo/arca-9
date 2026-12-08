@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,9 +13,67 @@ fn find_built_library() -> (PathBuf, PathBuf) {
     let v = arca_abi_version();
     assert_eq!(v.major, 1);
 
+    if let Some(value) = env::var_os("ARCA9_FFI_TEST_LIBRARY") {
+        let path = PathBuf::from(value);
+        let valid_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                [".dylib", ".so", ".a"].iter().any(|suffix| {
+                    name.strip_suffix(suffix).is_some_and(|stem| {
+                        stem == "libcollab_ffi" || stem.starts_with("libcollab_ffi-")
+                    })
+                })
+            });
+        assert!(
+            path.is_absolute() && path.is_file() && valid_name,
+            "ARCA9_FFI_TEST_LIBRARY must be an absolute path to a libcollab_ffi library file: {}",
+            path.display()
+        );
+        let mut bytes = [0_u8; 8];
+        fs::File::open(&path)
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .expect("read ARCA9_FFI_TEST_LIBRARY header");
+        let valid_type = if path.extension().is_some_and(|ext| ext == "a") {
+            bytes.starts_with(b"!<arch>\n")
+        } else if path.extension().is_some_and(|ext| ext == "so") {
+            bytes.starts_with(b"\x7fELF")
+        } else {
+            bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+                || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+                || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+                || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
+        };
+        assert!(
+            valid_type,
+            "invalid native library type: {}",
+            path.display()
+        );
+        return (path.parent().expect("library parent").to_path_buf(), path);
+    }
+
     let current_exe = env::current_exe().expect("current_exe");
-    let deps_dir = current_exe.parent().expect("deps dir");
-    let profile_dir = deps_dir.parent().expect("profile dir");
+    let executable_dir = current_exe.parent().expect("executable dir");
+    let build_profile = current_exe
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+        .and_then(|build| {
+            let profile = build.parent()?;
+            let in_out_tree = executable_dir
+                .strip_prefix(build)
+                .ok()?
+                .components()
+                .any(|component| component.as_os_str() == "out");
+            (in_out_tree && profile.join("deps").is_dir()).then_some(profile)
+        });
+    let (deps_dir, profile_dir) = if let Some(profile) = build_profile {
+        (profile.join("deps"), profile.to_path_buf())
+    } else {
+        (
+            executable_dir.to_path_buf(),
+            executable_dir.parent().expect("profile dir").to_path_buf(),
+        )
+    };
 
     let dynamic_candidates = [
         deps_dir.join("libcollab_ffi.dylib"),
@@ -43,7 +102,7 @@ fn find_built_library() -> (PathBuf, PathBuf) {
     }
 
     // Fallback: search `deps_dir` for hashed `libcollab_ffi-*.dylib` / `.a`.
-    for entry in fs::read_dir(deps_dir).expect("read deps_dir").flatten() {
+    for entry in fs::read_dir(&deps_dir).expect("read deps_dir").flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -166,6 +225,8 @@ fn compile_and_run_consumer(
 
     // Every expected hash the C consumer checks comes from a golden file, never from the C source (RM4.4 run 6).
     let run_out = Command::new(out_bin)
+        .env("DYLD_LIBRARY_PATH", lib_dir)
+        .env("LD_LIBRARY_PATH", lib_dir)
         .envs(golden_expectations())
         .output()
         .unwrap_or_else(|err| panic!("failed to run {}: {err}", out_bin.display()));
@@ -265,6 +326,35 @@ fn c11_and_cpp17_consumers_compile_link_and_pass_against_native_abi_v1() {
         "arca_commit_result_free",
         "arca_apply_result_free",
         "arca_snapshot_artifact_free",
+        "arca_runtime_set_authoring_privileges",
+        "arca_runtime_has_structural_privilege",
+        "arca_runtime_last_error_message",
+        "arca_runtime_budget_report",
+        "arca_runtime_tombstone_subtree_deferred_hash",
+        "arca_runtime_undo_depth",
+        "arca_runtime_redo_depth",
+        "arca_runtime_undo_mark",
+        "arca_runtime_undo_to_mark_deferred_hash",
+        "arca_runtime_commit_transaction_deferred_hash",
+        "arca_runtime_transact_host_command_deferred_hash",
+        "arca_runtime_apply_changes_deferred_hash",
+        "arca_runtime_undo_deferred_hash",
+        "arca_runtime_redo_deferred_hash",
+        "arca_runtime_commit_transaction_chunked_deferred_hash",
+        "arca_runtime_transact_host_command_chunked_deferred_hash",
+        "arca_runtime_seed_successor_with_id_map",
+        "arca_deferred_commit_result_free",
+        "arca_deferred_apply_result_free",
+        "arca_chunked_commit_result_free",
+        "arca_undo_to_mark_result_free",
+        "arca_runtime_set_principal_id",
+        "arca_runtime_principal_id",
+        "arca_runtime_set_origin",
+        "arca_runtime_origin",
+        "arca_runtime_set_acting_for",
+        "arca_runtime_acting_for",
+        "arca_runtime_tombstone_subtree_chunked_deferred_hash",
+        "arca_runtime_exact_budget_report",
     ];
     let expected: BTreeSet<String> = expected_symbols.iter().map(|s| s.to_string()).collect();
     assert_eq!(
@@ -889,6 +979,14 @@ fn c11_and_cpp17_consumers_replay_catalog_parity_families_under_asan_ubsan() {
         let envs = catalog_family_env(family);
         for (label, bin) in [("c11", &c11_bin), ("c++17", &cpp17_bin)] {
             let run_out = Command::new(bin)
+                .env(
+                    "DYLD_LIBRARY_PATH",
+                    lib_path.parent().expect("library parent"),
+                )
+                .env(
+                    "LD_LIBRARY_PATH",
+                    lib_path.parent().expect("library parent"),
+                )
                 .envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .output()
                 .unwrap_or_else(|err| panic!("failed to run {}: {err}", bin.display()));

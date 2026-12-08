@@ -9,6 +9,7 @@ mod dataset;
 mod generic;
 mod layered;
 mod placement;
+mod slot_children;
 pub use dataset::{
     dataset_cell_key, parse_dataset_cell_key, DatasetView, DerivedView, DerivedViewKind,
     DATASET_CELLS, DATASET_COLUMNS,
@@ -29,10 +30,12 @@ use collab_history::{
     canonical_value_from_cbor, canonical_value_to_cbor, placement_target_from_cbor,
     placement_target_to_cbor,
 };
+use collab_types::inline_catalog::InlineKind;
 use collab_types::{
     ActorId, BlockRef, CanonicalValue, ChangeId, ComponentId, ComponentKernelError as Error,
-    ComponentLifecycleState, OperationId, PlacementAction, PlacementConflictReason,
-    PlacementDiagnostic, PlacementTarget, ReferenceResolutionState, Result, ScopeId, TextId,
+    ComponentLifecycleState, InlineMask, MarkMask, OperationId, PlacementAction,
+    PlacementConflictReason, PlacementDiagnostic, PlacementTarget, ReferenceResolutionState,
+    Result, ScopeId, ScopePolicyState, ScopePolicyV1, TextId,
 };
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
@@ -174,11 +177,7 @@ const OFFICIAL_REGISTRY: &[u8] = include_bytes!(concat!(
     "/component-registry-official.json"
 ));
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ComponentDefinitionKey {
-    pub type_id: String,
-    pub schema_version: u32,
-}
+pub use collab_types::DefinitionKey as ComponentDefinitionKey;
 
 /// The wire grammar of a state-profile identifier (ADR-0022 decision 6, planner ruling of
 /// RM4.4 run 7): an identifier of the type-id grammar. The closed set of executed profiles is
@@ -235,17 +234,48 @@ pub struct SlotFamilyRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentSlotSpec {
     pub allowed_definitions: Vec<ComponentDefinitionKey>,
+    pub allowed_capabilities: BTreeSet<String>,
     pub min: u64,
     pub max: Option<u64>,
     pub family: Option<SlotFamilyRule>,
 }
 
-/// The text policy of an owned RText (ADR-0022 decision 4). `plain` rejects formatting marks and
-/// inline atoms.
+/// The text policy of an owned RText (ADR-0022 decision 4, amended by ADR-0027). `Plain` rejects
+/// all marks and inline atoms; `Rich` permits formatting marks matching `marks` and inline atoms
+/// matching `inlines`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextPolicy {
-    Rich,
     Plain,
+    Rich {
+        marks: MarkMask,
+        inlines: InlineMask,
+    },
+}
+
+impl TextPolicy {
+    /// Unrestricted rich text allowing all 14 active formatting marks and all 4 inline kinds.
+    pub const fn rich_all() -> Self {
+        Self::Rich {
+            marks: MarkMask::ALL,
+            inlines: InlineMask::ALL,
+        }
+    }
+
+    /// Whether `key` is permitted by this text policy.
+    pub fn allows_mark(self, key: &str) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::Rich { marks, .. } => marks.contains_mark_key(key),
+        }
+    }
+
+    /// Whether `kind` is permitted by this text policy.
+    pub fn allows_inline(self, kind: InlineKind) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::Rich { inlines, .. } => inlines.contains_inline_kind(kind),
+        }
+    }
 }
 
 /// The closed field kinds of ADR-0022 decision 4. Value schemas stay as validated JSON so that the
@@ -254,6 +284,7 @@ pub enum TextPolicy {
 pub enum ComponentFieldKind {
     ProfileState {
         immutable: bool,
+        unique_among_siblings: bool,
         value_schema: Json,
     },
     ProfileMap {
@@ -297,6 +328,8 @@ pub struct ComponentDefinition {
     slots: BTreeMap<String, ComponentSlotSpec>,
     /// The fields of the definition (ADR-0022 decision 4).
     fields: BTreeMap<String, ComponentFieldSpec>,
+    /// The declared capability identifiers of the definition (ADR-0028).
+    capabilities: BTreeSet<String>,
     /// Whether the component may be placed directly in the scope root (ADR-0022 decision 8.2,
     /// row 1; the manifest key defaults to true).
     root_placeable: bool,
@@ -326,6 +359,57 @@ fn official_definitions() -> Result<&'static Vec<Json>> {
     official_json()["definitions"]
         .as_array()
         .ok_or_else(|| Error::InvalidDefinition.into())
+}
+
+/// Closed set of official `core.*` capability identifiers declared in O
+/// (ADR-0028 + Wave A Decision D5). Any capability identifier starting with
+/// `"core."` outside this closed set is reserved and refused during Tier 1
+/// manifest admission (`parse_capabilities` and `parse_slots_from_json`).
+pub const OFFICIAL_CORE_CAPABILITIES: [&str; 10] = [
+    "core.chart-projection",
+    "core.comments",
+    "core.container",
+    "core.dataset-view",
+    "core.flow-block",
+    "core.shared-views",
+    "core.structured-data",
+    "core.table-projection",
+    "core.text-input",
+    "core.text-marks",
+];
+
+/// Returns the closed official `core.*` capability set derived directly from
+/// the build-validated official registry, asserted equal to
+/// [`OFFICIAL_CORE_CAPABILITIES`] so the constant and JSON can never drift.
+fn official_core_capabilities() -> &'static BTreeSet<&'static str> {
+    static CAPS: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    CAPS.get_or_init(|| {
+        let derived: BTreeSet<&'static str> = official_definitions()
+            .expect("build-validated official registry")
+            .iter()
+            .flat_map(|manifest| {
+                manifest["capabilities"]
+                    .as_array()
+                    .expect("official definition capabilities array")
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .filter(|cap| cap.starts_with("core."))
+            })
+            .collect();
+        let expected: BTreeSet<&'static str> = OFFICIAL_CORE_CAPABILITIES.iter().copied().collect();
+        assert_eq!(
+            derived, expected,
+            "OFFICIAL_CORE_CAPABILITIES drifted from schemas/component-registry-official.json"
+        );
+        derived
+    })
+}
+
+/// Validates a capability identifier for Tier 1 manifest admission:
+/// must satisfy the `type_id` identifier grammar, and any `core.*` identifier
+/// must belong to the closed official `core.*` capability set declared in O.
+fn valid_capability_identifier(name: &str) -> bool {
+    identifier(name) && (!name.starts_with("core.") || official_core_capabilities().contains(name))
 }
 
 const MAX_VALUE_SCHEMA_DEPTH: usize = 32;
@@ -594,7 +678,8 @@ fn parse_slots_from_json(value: &Json) -> Result<BTreeMap<String, ComponentSlotS
         }
         let slot_map = slot_val.as_object().ok_or(Error::InvalidDefinition)?;
         let has_family = slot_map.contains_key("slot_family");
-        if slot_map.len() != 3 + usize::from(has_family) {
+        let has_capabilities = slot_map.contains_key("allowed_capabilities");
+        if slot_map.len() != 3 + usize::from(has_family) + usize::from(has_capabilities) {
             return Err(Error::InvalidDefinition.into());
         }
         let min = slot_map
@@ -620,9 +705,6 @@ fn parse_slots_from_json(value: &Json) -> Result<BTreeMap<String, ComponentSlotS
             .get("allowed_definitions")
             .and_then(Json::as_array)
             .ok_or(Error::InvalidDefinition)?;
-        if allowed_raw.is_empty() {
-            return Err(Error::InvalidDefinition.into());
-        }
         limit("slot allowed definitions", allowed_raw.len(), 64)?;
         let mut seen = BTreeSet::new();
         let mut allowed_definitions = Vec::with_capacity(allowed_raw.len());
@@ -635,6 +717,26 @@ fn parse_slots_from_json(value: &Json) -> Result<BTreeMap<String, ComponentSlotS
                 return Err(Error::InvalidDefinition.into());
             }
             allowed_definitions.push(key);
+        }
+        let mut allowed_capabilities = BTreeSet::new();
+        if let Some(caps_val) = slot_map.get("allowed_capabilities") {
+            let caps_raw = caps_val.as_array().ok_or(Error::InvalidDefinition)?;
+            if caps_raw.is_empty() {
+                return Err(Error::InvalidDefinition.into());
+            }
+            limit("slot allowed capabilities", caps_raw.len(), 64)?;
+            for cap in caps_raw {
+                let name = cap
+                    .as_str()
+                    .filter(|value| valid_capability_identifier(value))
+                    .ok_or(Error::InvalidDefinition)?;
+                if !allowed_capabilities.insert(name.to_owned()) {
+                    return Err(Error::InvalidDefinition.into());
+                }
+            }
+        }
+        if allowed_definitions.is_empty() && allowed_capabilities.is_empty() {
+            return Err(Error::InvalidDefinition.into());
         }
         // ADR-0023 decision 2: the closed family rule. The entry is named by its prefix, and rule
         // F1 gives a family min 0 and max null.
@@ -676,6 +778,7 @@ fn parse_slots_from_json(value: &Json) -> Result<BTreeMap<String, ComponentSlotS
             slot_name.clone(),
             ComponentSlotSpec {
                 allowed_definitions,
+                allowed_capabilities,
                 min,
                 max,
                 family,
@@ -754,47 +857,67 @@ fn parse_targets(value: &Json) -> Result<Vec<ComponentDefinitionKey>> {
 }
 
 /// One field of a definition of the three profiles. The closed grammar of ADR-0022 decisions 4
-/// and 6 (rules R-f step 1): the exact key set of each kind, and the closed value of each choice.
+/// and 6 (rules R-f step 1), amended by ADR-0027 (`unique_among_siblings`, `allowed_marks`,
+/// `allowed_inlines`): the exact key set of each kind, and the closed value of each choice.
 fn parse_field(value: &Json) -> Result<ComponentFieldSpec> {
-    let kind = value
+    let object = value.as_object().ok_or(Error::InvalidDefinition)?;
+    let kind = object
         .get("kind")
         .and_then(Json::as_str)
         .ok_or(Error::InvalidDefinition)?;
-    let expected: &[&str] = match kind {
-        "profile_state" => &[
-            "kind",
-            "state_class",
-            "required",
-            "immutable",
-            "value_schema",
-        ],
-        "profile_map" => &[
-            "kind",
-            "state_class",
-            "required",
-            "key_schema",
-            "value_schema",
-        ],
-        "owned_resource" => &[
-            "kind",
-            "state_class",
-            "required",
-            "primitive",
-            "text_policy",
-        ],
-        "reference" => &[
-            "kind",
-            "state_class",
-            "required",
-            "target_definitions",
-            "integrity",
-            "scope_policy",
-            "immutable",
-        ],
-        "local" => &["kind", "state_class", "required"],
+    let (required_keys, optional_keys): (&[&str], &[&str]) = match kind {
+        "profile_state" => (
+            &[
+                "kind",
+                "state_class",
+                "required",
+                "immutable",
+                "value_schema",
+            ],
+            &["unique_among_siblings"],
+        ),
+        "profile_map" => (
+            &[
+                "kind",
+                "state_class",
+                "required",
+                "key_schema",
+                "value_schema",
+            ],
+            &[],
+        ),
+        "owned_resource" => (
+            &[
+                "kind",
+                "state_class",
+                "required",
+                "primitive",
+                "text_policy",
+            ],
+            &["allowed_marks", "allowed_inlines"],
+        ),
+        "reference" => (
+            &[
+                "kind",
+                "state_class",
+                "required",
+                "target_definitions",
+                "integrity",
+                "scope_policy",
+                "immutable",
+            ],
+            &[],
+        ),
+        "local" => (&["kind", "state_class", "required"], &[]),
         _ => return Err(Error::InvalidDefinition.into()),
     };
-    let object = exact_object(value, expected)?;
+    if required_keys.iter().any(|k| !object.contains_key(*k))
+        || object
+            .keys()
+            .any(|k| !required_keys.contains(&k.as_str()) && !optional_keys.contains(&k.as_str()))
+    {
+        return Err(Error::InvalidDefinition.into());
+    }
     let required = object["required"]
         .as_bool()
         .ok_or(Error::InvalidDefinition)?;
@@ -813,9 +936,20 @@ fn parse_field(value: &Json) -> Result<ComponentFieldSpec> {
             let immutable = object["immutable"]
                 .as_bool()
                 .ok_or(Error::InvalidDefinition)?;
+            let unique_among_siblings = match object.get("unique_among_siblings") {
+                None => false,
+                Some(Json::Bool(flag)) => {
+                    if *flag && !(required && immutable) {
+                        return Err(Error::InvalidDefinition.into());
+                    }
+                    *flag
+                }
+                Some(_) => return Err(Error::InvalidDefinition.into()),
+            };
             validate_value_schema(&object["value_schema"], 1)?;
             ComponentFieldKind::ProfileState {
                 immutable,
+                unique_among_siblings,
                 value_schema: object["value_schema"].clone(),
             }
         }
@@ -836,8 +970,40 @@ fn parse_field(value: &Json) -> Result<ComponentFieldSpec> {
                 return Err(Error::InvalidDefinition.into());
             }
             let text_policy = match object["text_policy"].as_str() {
-                Some("rich") => TextPolicy::Rich,
-                Some("plain") => TextPolicy::Plain,
+                Some("plain") => {
+                    if object.contains_key("allowed_marks")
+                        || object.contains_key("allowed_inlines")
+                    {
+                        return Err(Error::InvalidDefinition.into());
+                    }
+                    TextPolicy::Plain
+                }
+                Some("rich") => {
+                    let marks = match object.get("allowed_marks") {
+                        None => MarkMask::ALL,
+                        Some(raw) => {
+                            let arr = raw.as_array().ok_or(Error::InvalidDefinition)?;
+                            let mut keys = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                keys.push(item.as_str().ok_or(Error::InvalidDefinition)?);
+                            }
+                            MarkMask::from_mark_keys(keys).map_err(|_| Error::InvalidDefinition)?
+                        }
+                    };
+                    let inlines = match object.get("allowed_inlines") {
+                        None => InlineMask::ALL,
+                        Some(raw) => {
+                            let arr = raw.as_array().ok_or(Error::InvalidDefinition)?;
+                            let mut kinds = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                kinds.push(item.as_str().ok_or(Error::InvalidDefinition)?);
+                            }
+                            InlineMask::from_inline_kinds(kinds)
+                                .map_err(|_| Error::InvalidDefinition)?
+                        }
+                    };
+                    TextPolicy::Rich { marks, inlines }
+                }
                 _ => return Err(Error::InvalidDefinition.into()),
             };
             ComponentFieldKind::OwnedResource { text_policy }
@@ -919,16 +1085,21 @@ fn parse_anchors(value: &Json) -> Result<()> {
     Ok(())
 }
 
-fn parse_capabilities(value: &Json) -> Result<()> {
+fn parse_capabilities(value: &Json) -> Result<BTreeSet<String>> {
     let capabilities = value.as_array().ok_or(Error::InvalidDefinition)?;
     limit("component capabilities", capabilities.len(), 64)?;
+    let mut parsed = BTreeSet::new();
     for capability in capabilities {
         match capability.as_str() {
-            Some(name) if identifier(name) => {}
+            Some(name) if valid_capability_identifier(name) => {
+                if !parsed.insert(name.to_owned()) {
+                    return Err(Error::InvalidDefinition.into());
+                }
+            }
             _ => return Err(Error::InvalidDefinition.into()),
         }
     }
-    Ok(())
+    Ok(parsed)
 }
 
 /// The shapes that rule R-f step 8 requires of each profile.
@@ -955,7 +1126,7 @@ fn check_profile_shape(
             let columns_ok = columns.required
                 && matches!(
                     &columns.kind,
-                    ComponentFieldKind::ProfileState { immutable: true, value_schema }
+                    ComponentFieldKind::ProfileState { immutable: true, value_schema, .. }
                         if *value_schema == expected_columns
                 );
             let expected_key = json!({"type": "text", "max_bytes": 266});
@@ -1030,6 +1201,16 @@ impl ComponentDefinition {
         Ok(value)
     }
 
+    /// Produces a sanitized structured refusal detail for an invalid component manifest without
+    /// altering [`Error::InvalidDefinition`]. Returns `None` when `value` satisfies all manifest
+    /// admission rules of [`Self::from_manifest`]. Never includes raw untrusted strings or user
+    /// values — only closed rule names and validated identifier tokens.
+    pub fn diagnose_manifest_refusal(
+        value: &CanonicalValue,
+    ) -> Option<collab_types::StructuredRefusalDetail> {
+        diagnose_manifest_refusal_inner(value)
+    }
+
     /// Admits a definition of one of the three profiles of ADR-0022 decision 5 (rules R-f
     /// steps 1, 2, 3, 7, and 8). The top-level key set is closed; `root_placeable` is optional.
     fn from_generic_json(
@@ -1071,7 +1252,7 @@ impl ComponentDefinition {
         let slots = parse_slots_from_json(&manifest["slots"])?;
         parse_commands(&manifest["commands"])?;
         parse_anchors(&manifest["anchors"])?;
-        parse_capabilities(&manifest["capabilities"])?;
+        let capabilities = parse_capabilities(&manifest["capabilities"])?;
         check_profile_shape(profile, &fields)?;
         limit(
             "manifest bytes",
@@ -1084,6 +1265,7 @@ impl ComponentDefinition {
             profile,
             slots,
             fields,
+            capabilities,
             root_placeable,
             manifest,
             hash,
@@ -1147,8 +1329,858 @@ impl ComponentDefinition {
     pub fn root_placeable(&self) -> bool {
         self.root_placeable
     }
+    /// The declared capability identifiers of this definition (ADR-0028).
+    pub fn capabilities(&self) -> &BTreeSet<String> {
+        &self.capabilities
+    }
     pub fn manifest(&self) -> Result<CanonicalValue> {
         canonical_value_from_cbor(json_to_cbor(&self.manifest)?)
+    }
+}
+
+fn manifest_refusal(
+    reason: &str,
+    type_id: Option<&str>,
+    field: Option<&str>,
+    slot: Option<&str>,
+) -> collab_types::StructuredRefusalDetail {
+    collab_types::StructuredRefusalDetail::manifest_refusal(
+        Error::InvalidDefinition.code(),
+        reason,
+        type_id,
+        field,
+        slot,
+    )
+}
+
+fn diagnose_manifest_fields_json(
+    value: &Json,
+    type_id: Option<&str>,
+) -> Option<collab_types::StructuredRefusalDetail> {
+    let Some(object) = value.as_object() else {
+        return Some(manifest_refusal("invalid_fields", type_id, None, None));
+    };
+    if let Err(err) = limit("component fields", object.len(), 256) {
+        return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+            &err,
+        ));
+    }
+    let mut owned = 0usize;
+    for (name, field_val) in object {
+        if !slot_identifier(name) {
+            // Never echo raw untrusted field names that fail the identifier grammar.
+            return Some(manifest_refusal("invalid_field_name", type_id, None, None));
+        }
+        let field = Some(name.as_str());
+        let Some(field_obj) = field_val.as_object() else {
+            return Some(manifest_refusal(
+                "invalid_field_definition",
+                type_id,
+                field,
+                None,
+            ));
+        };
+        let Some(kind) = field_obj.get("kind").and_then(Json::as_str) else {
+            return Some(manifest_refusal("invalid_field_kind", type_id, field, None));
+        };
+        let (required_keys, optional_keys): (&[&str], &[&str]) = match kind {
+            "profile_state" => (
+                &[
+                    "kind",
+                    "state_class",
+                    "required",
+                    "immutable",
+                    "value_schema",
+                ],
+                &["unique_among_siblings"],
+            ),
+            "profile_map" => (
+                &[
+                    "kind",
+                    "state_class",
+                    "required",
+                    "key_schema",
+                    "value_schema",
+                ],
+                &[],
+            ),
+            "owned_resource" => (
+                &[
+                    "kind",
+                    "state_class",
+                    "required",
+                    "primitive",
+                    "text_policy",
+                ],
+                &["allowed_marks", "allowed_inlines"],
+            ),
+            "reference" => (
+                &[
+                    "kind",
+                    "state_class",
+                    "required",
+                    "target_definitions",
+                    "integrity",
+                    "scope_policy",
+                    "immutable",
+                ],
+                &[],
+            ),
+            "local" => (&["kind", "state_class", "required"], &[]),
+            _ => {
+                return Some(manifest_refusal("invalid_field_kind", type_id, field, None));
+            }
+        };
+        if required_keys.iter().any(|k| !field_obj.contains_key(*k))
+            || field_obj.keys().any(|k| {
+                !required_keys.contains(&k.as_str()) && !optional_keys.contains(&k.as_str())
+            })
+        {
+            return Some(manifest_refusal(
+                "missing_or_unknown_field_key",
+                type_id,
+                field,
+                None,
+            ));
+        }
+        let Some(required) = field_obj["required"].as_bool() else {
+            return Some(manifest_refusal(
+                "invalid_field_required",
+                type_id,
+                field,
+                None,
+            ));
+        };
+        let Some(state_class) = field_obj["state_class"].as_str() else {
+            return Some(manifest_refusal(
+                "invalid_field_state_class",
+                type_id,
+                field,
+                None,
+            ));
+        };
+        if kind == "local" {
+            if !matches!(state_class, "derived" | "user_scoped" | "presence") {
+                return Some(manifest_refusal(
+                    "invalid_field_state_class",
+                    type_id,
+                    field,
+                    None,
+                ));
+            }
+        } else if state_class != "replicated" {
+            return Some(manifest_refusal(
+                "invalid_field_state_class",
+                type_id,
+                field,
+                None,
+            ));
+        }
+        match kind {
+            "profile_state" => {
+                let Some(immutable) = field_obj["immutable"].as_bool() else {
+                    return Some(manifest_refusal(
+                        "invalid_field_immutable",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                };
+                match field_obj.get("unique_among_siblings") {
+                    None => {}
+                    Some(Json::Bool(true)) if !(required && immutable) => {
+                        return Some(manifest_refusal(
+                            "unique_among_siblings_requires_required_immutable",
+                            type_id,
+                            field,
+                            None,
+                        ));
+                    }
+                    Some(Json::Bool(_)) => {}
+                    Some(_) => {
+                        return Some(manifest_refusal(
+                            "invalid_unique_among_siblings",
+                            type_id,
+                            field,
+                            None,
+                        ));
+                    }
+                }
+                if validate_value_schema(&field_obj["value_schema"], 1).is_err() {
+                    return Some(manifest_refusal(
+                        "invalid_value_schema",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+            }
+            "profile_map" => {
+                if required {
+                    return Some(manifest_refusal(
+                        "profile_map_must_be_optional",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+                if validate_key_schema(&field_obj["key_schema"]).is_err() {
+                    return Some(manifest_refusal("invalid_key_schema", type_id, field, None));
+                }
+                if validate_value_schema(&field_obj["value_schema"], 1).is_err() {
+                    return Some(manifest_refusal(
+                        "invalid_value_schema",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+            }
+            "owned_resource" => {
+                owned += 1;
+                if field_obj["primitive"].as_str() != Some("RText") {
+                    return Some(manifest_refusal(
+                        "invalid_owned_resource_primitive",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+                match field_obj["text_policy"].as_str() {
+                    Some("plain") => {
+                        if field_obj.contains_key("allowed_marks")
+                            || field_obj.contains_key("allowed_inlines")
+                        {
+                            return Some(manifest_refusal(
+                                "plain_text_forbids_allowed_marks_or_inlines",
+                                type_id,
+                                field,
+                                None,
+                            ));
+                        }
+                    }
+                    Some("rich") => {
+                        if let Some(raw) = field_obj.get("allowed_marks") {
+                            let Some(arr) = raw.as_array() else {
+                                return Some(manifest_refusal(
+                                    "invalid_allowed_marks",
+                                    type_id,
+                                    field,
+                                    None,
+                                ));
+                            };
+                            let mut seen = BTreeSet::new();
+                            for item in arr {
+                                let Some(mark_key) = item.as_str() else {
+                                    return Some(manifest_refusal(
+                                        "invalid_allowed_marks",
+                                        type_id,
+                                        field,
+                                        None,
+                                    ));
+                                };
+                                if MarkMask::bit_for_mark_key(mark_key).is_none() {
+                                    return Some(manifest_refusal(
+                                        "unknown_mark_key",
+                                        type_id,
+                                        field,
+                                        None,
+                                    ));
+                                }
+                                if !seen.insert(mark_key) {
+                                    return Some(manifest_refusal(
+                                        "duplicate_mark_key",
+                                        type_id,
+                                        field,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(raw) = field_obj.get("allowed_inlines") {
+                            let Some(arr) = raw.as_array() else {
+                                return Some(manifest_refusal(
+                                    "invalid_allowed_inlines",
+                                    type_id,
+                                    field,
+                                    None,
+                                ));
+                            };
+                            let mut seen = BTreeSet::new();
+                            for item in arr {
+                                let Some(inline_kind) = item.as_str() else {
+                                    return Some(manifest_refusal(
+                                        "invalid_allowed_inlines",
+                                        type_id,
+                                        field,
+                                        None,
+                                    ));
+                                };
+                                if InlineKind::from_id(inline_kind).is_none() {
+                                    return Some(manifest_refusal(
+                                        "unknown_inline_kind",
+                                        type_id,
+                                        field,
+                                        None,
+                                    ));
+                                }
+                                if !seen.insert(inline_kind) {
+                                    return Some(manifest_refusal(
+                                        "duplicate_inline_kind",
+                                        type_id,
+                                        field,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        return Some(manifest_refusal(
+                            "invalid_text_policy",
+                            type_id,
+                            field,
+                            None,
+                        ));
+                    }
+                }
+            }
+            "reference" => {
+                if !matches!(
+                    field_obj["integrity"].as_str(),
+                    Some("strong_local" | "soft_loadable")
+                ) {
+                    return Some(manifest_refusal(
+                        "invalid_reference_integrity",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+                if !matches!(
+                    field_obj["scope_policy"].as_str(),
+                    Some("same_scope" | "same_document")
+                ) {
+                    return Some(manifest_refusal(
+                        "invalid_reference_scope_policy",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+                let Some(targets) = field_obj["target_definitions"].as_array() else {
+                    return Some(manifest_refusal(
+                        "invalid_reference_targets",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                };
+                if targets.is_empty() {
+                    return Some(manifest_refusal(
+                        "invalid_reference_targets",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+                if let Err(err) = limit("reference target definitions", targets.len(), 64) {
+                    return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+                        &err,
+                    ));
+                }
+                let mut seen_targets = BTreeSet::new();
+                for target in targets {
+                    if exact_object(target, &["type_id", "schema_version"]).is_err() {
+                        return Some(manifest_refusal(
+                            "invalid_reference_targets",
+                            type_id,
+                            field,
+                            None,
+                        ));
+                    }
+                    let Ok(key) = key_from_json(target) else {
+                        return Some(manifest_refusal(
+                            "invalid_reference_targets",
+                            type_id,
+                            field,
+                            None,
+                        ));
+                    };
+                    if !seen_targets.insert(key) {
+                        return Some(manifest_refusal(
+                            "duplicate_reference_target",
+                            type_id,
+                            field,
+                            None,
+                        ));
+                    }
+                }
+                if !field_obj["immutable"].is_boolean() {
+                    return Some(manifest_refusal(
+                        "invalid_field_immutable",
+                        type_id,
+                        field,
+                        None,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Err(err) = limit("owned resources per component", owned, 64) {
+        return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+            &err,
+        ));
+    }
+    None
+}
+
+fn diagnose_manifest_slots_json(
+    value: &Json,
+    type_id: Option<&str>,
+) -> Option<collab_types::StructuredRefusalDetail> {
+    let Some(slots_obj) = value.as_object() else {
+        return Some(manifest_refusal("invalid_slots", type_id, None, None));
+    };
+    if let Err(err) = limit("component slots", slots_obj.len(), 32) {
+        return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+            &err,
+        ));
+    }
+    for (slot_name, slot_val) in slots_obj {
+        if !slot_identifier(slot_name) {
+            return Some(manifest_refusal("invalid_slot_name", type_id, None, None));
+        }
+        let slot = Some(slot_name.as_str());
+        let Some(slot_map) = slot_val.as_object() else {
+            return Some(manifest_refusal(
+                "invalid_slot_definition",
+                type_id,
+                None,
+                slot,
+            ));
+        };
+        const REQUIRED_SLOT_KEYS: [&str; 3] = ["min", "max", "allowed_definitions"];
+        const OPTIONAL_SLOT_KEYS: [&str; 2] = ["slot_family", "allowed_capabilities"];
+        if REQUIRED_SLOT_KEYS
+            .iter()
+            .any(|k| !slot_map.contains_key(*k))
+            || slot_map.keys().any(|k| {
+                !REQUIRED_SLOT_KEYS.contains(&k.as_str())
+                    && !OPTIONAL_SLOT_KEYS.contains(&k.as_str())
+            })
+        {
+            return Some(manifest_refusal(
+                "invalid_slot_definition",
+                type_id,
+                None,
+                slot,
+            ));
+        }
+        let Some(min) = slot_map
+            .get("min")
+            .and_then(Json::as_u64)
+            .filter(|v| *v <= MAX_LIVE_COMPONENTS as u64)
+        else {
+            return Some(manifest_refusal("invalid_slot_bounds", type_id, None, slot));
+        };
+        let max = match slot_map.get("max") {
+            Some(Json::Null) => None,
+            Some(raw_max) => {
+                let Some(m) = raw_max
+                    .as_u64()
+                    .filter(|v| *v <= MAX_LIVE_COMPONENTS as u64)
+                else {
+                    return Some(manifest_refusal("invalid_slot_bounds", type_id, None, slot));
+                };
+                if min > m {
+                    return Some(manifest_refusal("invalid_slot_bounds", type_id, None, slot));
+                }
+                Some(m)
+            }
+            None => {
+                return Some(manifest_refusal("invalid_slot_bounds", type_id, None, slot));
+            }
+        };
+        let Some(allowed_raw) = slot_map.get("allowed_definitions").and_then(Json::as_array) else {
+            return Some(manifest_refusal(
+                "invalid_slot_allowed_definitions",
+                type_id,
+                None,
+                slot,
+            ));
+        };
+        if let Err(err) = limit("slot allowed definitions", allowed_raw.len(), 64) {
+            return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+                &err,
+            ));
+        }
+        let mut seen_defs = BTreeSet::new();
+        for target in allowed_raw {
+            if target.as_object().map(|v| v.len()) != Some(2) {
+                return Some(manifest_refusal(
+                    "invalid_slot_allowed_definitions",
+                    type_id,
+                    None,
+                    slot,
+                ));
+            }
+            let Ok(key) = key_from_json(target) else {
+                return Some(manifest_refusal(
+                    "invalid_slot_allowed_definitions",
+                    type_id,
+                    None,
+                    slot,
+                ));
+            };
+            if !seen_defs.insert(key) {
+                return Some(manifest_refusal(
+                    "duplicate_slot_allowed_definition",
+                    type_id,
+                    None,
+                    slot,
+                ));
+            }
+        }
+        let mut cap_count = 0usize;
+        if let Some(caps_val) = slot_map.get("allowed_capabilities") {
+            let Some(caps_raw) = caps_val.as_array() else {
+                return Some(manifest_refusal(
+                    "invalid_slot_allowed_capabilities",
+                    type_id,
+                    None,
+                    slot,
+                ));
+            };
+            if caps_raw.is_empty() {
+                let reason = if allowed_raw.is_empty() {
+                    "empty_slot_admission"
+                } else {
+                    "empty_slot_allowed_capabilities"
+                };
+                return Some(manifest_refusal(reason, type_id, None, slot));
+            }
+            if let Err(err) = limit("slot allowed capabilities", caps_raw.len(), 64) {
+                return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+                    &err,
+                ));
+            }
+            let mut seen_caps = BTreeSet::new();
+            for cap in caps_raw {
+                let Some(name) = cap.as_str() else {
+                    return Some(manifest_refusal(
+                        "invalid_capability_id",
+                        type_id,
+                        None,
+                        slot,
+                    ));
+                };
+                if !identifier(name) {
+                    return Some(manifest_refusal(
+                        "invalid_capability_id",
+                        type_id,
+                        None,
+                        slot,
+                    ));
+                }
+                if name.starts_with("core.") && !official_core_capabilities().contains(name) {
+                    return Some(manifest_refusal(
+                        "undeclared_core_capability",
+                        type_id,
+                        None,
+                        slot,
+                    ));
+                }
+                if !seen_caps.insert(name) {
+                    return Some(manifest_refusal(
+                        "duplicate_capability",
+                        type_id,
+                        None,
+                        slot,
+                    ));
+                }
+                cap_count += 1;
+            }
+        }
+        if allowed_raw.is_empty() && cap_count == 0 {
+            return Some(manifest_refusal(
+                "empty_slot_admission",
+                type_id,
+                None,
+                slot,
+            ));
+        }
+        if let Some(rule) = slot_map.get("slot_family") {
+            let family_ok = min == 0
+                && max.is_none()
+                && rule.as_object().is_some_and(|rule_obj| {
+                    rule_obj.len() == 3
+                        && rule_obj
+                            .get("prefix")
+                            .and_then(Json::as_str)
+                            .is_some_and(|p| {
+                                slot_identifier(p) && p == SLOT_FAMILY_PREFIX && p == *slot_name
+                            })
+                        && rule_obj
+                            .get("key_slot")
+                            .and_then(Json::as_str)
+                            .is_some_and(slot_identifier)
+                        && rule_obj.get("key_definition").is_some_and(|kd| {
+                            kd.as_object().map(|v| v.len()) == Some(2) && key_from_json(kd).is_ok()
+                        })
+                });
+            if !family_ok {
+                return Some(manifest_refusal("invalid_slot_family", type_id, None, slot));
+            }
+        }
+    }
+    None
+}
+
+fn diagnose_manifest_refusal_inner(
+    value: &CanonicalValue,
+) -> Option<collab_types::StructuredRefusalDetail> {
+    if let Err(err) = validate_value(value, 1, &mut 0) {
+        return Some(match err {
+            collab_types::CollabError::ComponentKernel(Error::LimitExceeded { .. }) => {
+                collab_types::StructuredRefusalDetail::from_collab_error(&err)
+            }
+            _ => manifest_refusal("invalid_manifest_value", None, None, None),
+        });
+    }
+    if !matches!(value, CanonicalValue::Map(_)) {
+        return Some(manifest_refusal("manifest_not_a_map", None, None, None));
+    }
+    let manifest = match canonical_value_to_cbor(value).and_then(json_from_cbor) {
+        Ok(json) => json,
+        Err(_) => {
+            return Some(manifest_refusal("invalid_manifest_value", None, None, None));
+        }
+    };
+    let Some(object) = manifest.as_object() else {
+        return Some(manifest_refusal("manifest_not_a_map", None, None, None));
+    };
+
+    // Match `from_json` ordering: `type_id`, `schema_version`, `state_profile`, then top-level keys.
+    let Some(raw_type_id) = object.get("type_id") else {
+        return Some(manifest_refusal(
+            "missing_or_unknown_manifest_key",
+            None,
+            None,
+            None,
+        ));
+    };
+    let Some(type_id_str) = raw_type_id.as_str().filter(|v| identifier(v)) else {
+        return Some(manifest_refusal("invalid_type_id", None, None, None));
+    };
+    let type_id = Some(type_id_str);
+
+    let Some(raw_schema_version) = object.get("schema_version") else {
+        return Some(manifest_refusal(
+            "missing_or_unknown_manifest_key",
+            type_id,
+            None,
+            None,
+        ));
+    };
+    if raw_schema_version
+        .as_u64()
+        .filter(|v| (1..=u32::MAX as u64).contains(v))
+        .is_none()
+    {
+        return Some(manifest_refusal(
+            "invalid_schema_version",
+            type_id,
+            None,
+            None,
+        ));
+    }
+
+    let Some(raw_profile) = object.get("state_profile") else {
+        return Some(manifest_refusal(
+            "missing_or_unknown_manifest_key",
+            type_id,
+            None,
+            None,
+        ));
+    };
+    let Some(profile_name) = raw_profile.as_str() else {
+        return Some(manifest_refusal(
+            "invalid_state_profile",
+            type_id,
+            None,
+            None,
+        ));
+    };
+    let profile = match profile_name {
+        "core.generic.v1" => ComponentProfile::Generic,
+        "core.dataset.v3" => ComponentProfile::DatasetV3,
+        "core.derived-view.v1" => ComponentProfile::DerivedView,
+        _ => {
+            return Some(collab_types::StructuredRefusalDetail::manifest_refusal(
+                Error::UnsupportedStateProfile.code(),
+                "unsupported_state_profile",
+                type_id,
+                None,
+                None,
+            ));
+        }
+    };
+
+    const REQUIRED_MANIFEST_KEYS: [&str; 10] = [
+        "manifest_format",
+        "type_id",
+        "schema_version",
+        "state_profile",
+        "fields",
+        "slots",
+        "commands",
+        "anchors",
+        "capabilities",
+        "migration_policy",
+    ];
+    if object
+        .keys()
+        .any(|k| !REQUIRED_MANIFEST_KEYS.contains(&k.as_str()) && k != "root_placeable")
+        || REQUIRED_MANIFEST_KEYS
+            .iter()
+            .any(|k| !object.contains_key(*k))
+    {
+        return Some(manifest_refusal(
+            "missing_or_unknown_manifest_key",
+            type_id,
+            None,
+            None,
+        ));
+    }
+    if manifest["manifest_format"] != 1 {
+        return Some(manifest_refusal(
+            "invalid_manifest_format",
+            type_id,
+            None,
+            None,
+        ));
+    }
+    if manifest["migration_policy"] != Json::String("explicit_only".into()) {
+        return Some(manifest_refusal(
+            "invalid_migration_policy",
+            type_id,
+            None,
+            None,
+        ));
+    }
+    if object
+        .get("root_placeable")
+        .is_some_and(|flag| !flag.is_boolean())
+    {
+        return Some(manifest_refusal(
+            "invalid_root_placeable",
+            type_id,
+            None,
+            None,
+        ));
+    }
+
+    if let Some(detail) = diagnose_manifest_fields_json(&manifest["fields"], type_id) {
+        return Some(detail);
+    }
+    if let Some(detail) = diagnose_manifest_slots_json(&manifest["slots"], type_id) {
+        return Some(detail);
+    }
+    if let Err(err) = parse_commands(&manifest["commands"]) {
+        return Some(match err {
+            collab_types::CollabError::ComponentKernel(Error::LimitExceeded { .. }) => {
+                collab_types::StructuredRefusalDetail::from_collab_error(&err)
+            }
+            _ => manifest_refusal("invalid_commands", type_id, None, None),
+        });
+    }
+    if parse_anchors(&manifest["anchors"]).is_err() {
+        return Some(manifest_refusal("invalid_anchors", type_id, None, None));
+    }
+    let Some(caps_raw) = manifest["capabilities"].as_array() else {
+        return Some(manifest_refusal(
+            "invalid_capabilities",
+            type_id,
+            None,
+            None,
+        ));
+    };
+    if let Err(err) = limit("component capabilities", caps_raw.len(), 64) {
+        return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+            &err,
+        ));
+    }
+    let mut seen_caps = BTreeSet::new();
+    for cap in caps_raw {
+        let Some(name) = cap.as_str() else {
+            return Some(manifest_refusal(
+                "invalid_capability_id",
+                type_id,
+                None,
+                None,
+            ));
+        };
+        if !identifier(name) {
+            return Some(manifest_refusal(
+                "invalid_capability_id",
+                type_id,
+                None,
+                None,
+            ));
+        }
+        if name.starts_with("core.") && !official_core_capabilities().contains(name) {
+            return Some(manifest_refusal(
+                "undeclared_core_capability",
+                type_id,
+                None,
+                None,
+            ));
+        }
+        if !seen_caps.insert(name) {
+            return Some(manifest_refusal(
+                "duplicate_capability",
+                type_id,
+                None,
+                None,
+            ));
+        }
+    }
+
+    let fields = match parse_fields(&manifest["fields"]) {
+        Ok(fields) => fields,
+        Err(err) => {
+            return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+                &err,
+            ));
+        }
+    };
+    if check_profile_shape(profile, &fields).is_err() {
+        return Some(manifest_refusal(
+            "invalid_profile_shape",
+            type_id,
+            None,
+            None,
+        ));
+    }
+    match json_to_cbor(&manifest)
+        .and_then(|cbor| limit("manifest bytes", encoded_size(&cbor), MAX_MANIFEST_BYTES))
+    {
+        Ok(()) => {}
+        Err(err) => {
+            return Some(collab_types::StructuredRefusalDetail::from_collab_error(
+                &err,
+            ));
+        }
+    }
+
+    // Fallback safety check: if `from_manifest` still fails for any reason, surface it.
+    match ComponentDefinition::from_manifest(value.clone()) {
+        Ok(_) => None,
+        Err(err) => Some(collab_types::StructuredRefusalDetail::from_collab_error(
+            &err,
+        )),
     }
 }
 
@@ -2012,11 +3044,29 @@ type AdmittedPlacement = (
     Vec<PlacementDiagnostic>,
 );
 
-/// The components of a kernel as the placement reducer reads them: the 129 that created each and
-/// its pinned definition (rule R-c).
+/// Whether a `PlacementAction` targets `PlacementTarget::ScopeRoot` (ADR-0027 SP2/SP4).
+pub fn is_scope_root_placement_action(action: &PlacementAction) -> bool {
+    matches!(
+        action,
+        PlacementAction::Attach {
+            target: PlacementTarget::ScopeRoot,
+            ..
+        } | PlacementAction::Move {
+            target: PlacementTarget::ScopeRoot,
+            ..
+        } | PlacementAction::Restore {
+            target: PlacementTarget::ScopeRoot,
+            ..
+        }
+    )
+}
+
+/// The components of a kernel as the placement reducer reads them: the 129 that created each,
+/// its pinned definition (rule R-c), its immutable profile fields, and the effective scope policy.
 struct KernelEnv<'a> {
     generic: &'a Layered<ComponentId, Arc<GenericComponent>>,
     registry: &'a ComponentRegistry,
+    scope_policy: Option<&'a ScopePolicyV1>,
 }
 
 impl PlacementEnv for KernelEnv<'_> {
@@ -2037,9 +3087,28 @@ impl PlacementEnv for KernelEnv<'_> {
             definition: &entry.definition,
         }))
     }
+
+    fn scope_policy(&self) -> Option<&ScopePolicyV1> {
+        self.scope_policy
+    }
+
+    fn immutable_field_value(&self, id: ComponentId, field: &str) -> Option<&CanonicalValue> {
+        let component = self.generic.get(&id)?;
+        let entry = self.registry.entries.get(&component.definition_hash)?;
+        let is_immutable = matches!(
+            entry.definition.fields().get(field).map(|spec| &spec.kind),
+            Some(ComponentFieldKind::ProfileState {
+                immutable: true,
+                ..
+            })
+        );
+        is_immutable
+            .then(|| component.visible_value(field))
+            .flatten()
+    }
 }
 
-/// Pinned identity/extension data and explicit placement log of the Block Kernel.
+/// Pinned identity/extension data, scope policy, and explicit placement log of the Block Kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentKernelMetadata {
     registry: ComponentRegistry,
@@ -2053,6 +3122,8 @@ pub struct ComponentKernelMetadata {
     /// The root texts of the scope and the operation 36 that created each of them (ADR-0022
     /// decision 2.3, RT1). A text of a document is a root text or an owned text and nothing else.
     root_texts: Layered<TextId, OperationId>,
+    /// Document scope policy entries admitted via operation 132 (ADR-0027).
+    scope_policy: ScopePolicyState,
     admitted_placement: Option<AdmittedPlacement>,
     /// The placement log and its incremental reduction (RM4.6 P2).
     placement: Arc<placement::PlacementReducer>,
@@ -2065,21 +3136,23 @@ pub struct ComponentKernelMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Window {
     registry: ComponentRegistry,
+    scope_policy: ScopePolicyState,
+    policy_effective_changed: bool,
     /// The entries inserted into the reducer since the stage began, oldest first.
     placed: Vec<OperationId>,
 }
 
 /// The entries that one transaction wrote over a kernel (RM4.6 P3), kept apart from the kernel so
 /// that an open transaction holds no handle on the stores it reads: the layers of the three stores,
-/// the registry when an operation 131 changed it, and a private copy of the placement reducer when
-/// an operation 128 ran (a transaction that places forks the reducer once, because reads outside the
-/// transaction must not see its entries).
+/// the registry when an operation 131 changed it, the scope policy when an operation 132 changed
+/// it, and a private copy of the placement reducer when an operation 128 or 132 ran.
 #[derive(Debug, Clone, Default)]
 pub struct KernelLayers {
     generic: BTreeMap<ComponentId, Arc<GenericComponent>>,
     owned_texts: BTreeMap<TextId, generic::OwnedTextBinding>,
     root_texts: BTreeMap<TextId, OperationId>,
     registry: Option<ComponentRegistry>,
+    scope_policy: Option<ScopePolicyState>,
     placement: Option<Arc<placement::PlacementReducer>>,
 }
 
@@ -2094,6 +3167,7 @@ impl KernelLayers {
 #[must_use = "a mounted layer set must be unmounted"]
 pub struct Mounted {
     base_registry: ComponentRegistry,
+    base_scope_policy: Option<ScopePolicyState>,
     base_placement: Option<Arc<placement::PlacementReducer>>,
 }
 
@@ -2204,6 +3278,7 @@ impl ComponentKernelMetadata {
             generic: Layered::default(),
             owned_texts: Layered::default(),
             root_texts: Layered::default(),
+            scope_policy: ScopePolicyState::new(),
             admitted_placement: None,
             placement: Arc::new(placement::PlacementReducer::new()),
             window: None,
@@ -2212,6 +3287,106 @@ impl ComponentKernelMetadata {
 
     pub fn registry(&self) -> &ComponentRegistry {
         &self.registry
+    }
+
+    /// The canonical document scope-policy state (ADR-0027).
+    pub fn scope_policy(&self) -> &ScopePolicyState {
+        &self.scope_policy
+    }
+
+    /// The effective document scope policy (`entries[0]`), if any (ADR-0027).
+    pub fn effective_scope_policy(&self) -> Option<&ScopePolicyV1> {
+        self.scope_policy.effective()
+    }
+
+    /// Applies operation 132 (`Operation::ScopePolicySet`) using pure causal-past genesis
+    /// admission (ADR-0027 SP1–SP3). When a concurrent operation 132 establishes a new effective
+    /// policy (smaller `OperationId`) while placements are already present, re-reduces the
+    /// placement reducer deterministically so every delivery permutation converges bit-for-bit.
+    pub fn set_scope_policy<C: CausalContext>(
+        &mut self,
+        operation_id: OperationId,
+        policy: ScopePolicyV1,
+        causal: &C,
+    ) -> Result<bool> {
+        policy.validate()?;
+        if !policy.is_canonical_order() {
+            return Err(collab_types::CollabError::Structural(
+                "scope-policy-v1 lists must be in strictly ascending canonical order".into(),
+            ));
+        }
+        // ADR-0027 SP2: no prior op 132 may exist in the causal past (or earlier in same change).
+        if self
+            .scope_policy
+            .entries
+            .iter()
+            .any(|entry| causal.operation_happens_before(entry.operation_id, operation_id))
+        {
+            return Err(collab_types::CollabError::Structural(
+                "operation 132 refused: prior operation 132 exists in causal past (ADR-0027 SP2)"
+                    .into(),
+            ));
+        }
+        // ADR-0027 SP2: no ScopeRoot placement (128 targeting [0]) may exist in the causal past.
+        if self.placement.log().values().any(|entry| {
+            is_scope_root_placement_action(&entry.action)
+                && causal.operation_happens_before(entry.operation_id, operation_id)
+        }) {
+            return Err(collab_types::CollabError::Structural(
+                "operation 132 refused: ScopeRoot placement exists in causal past (ADR-0027 SP2)"
+                    .into(),
+            ));
+        }
+        let previous_effective_op = self
+            .scope_policy
+            .effective_entry()
+            .map(|entry| entry.operation_id);
+        self.scope_policy.insert(operation_id, policy)?;
+        let new_effective_op = self
+            .scope_policy
+            .effective_entry()
+            .map(|entry| entry.operation_id);
+        let effective_changed = previous_effective_op != new_effective_op;
+        if effective_changed && self.placement.is_reduced() && !self.placement.log().is_empty() {
+            let Self {
+                registry,
+                generic,
+                scope_policy,
+                placement,
+                window,
+                ..
+            } = self;
+            if let Some(window) = window {
+                window.policy_effective_changed = true;
+            }
+            let env = KernelEnv {
+                generic,
+                registry,
+                scope_policy: scope_policy.effective(),
+            };
+            let mut precedes =
+                |a: OperationId, b: OperationId| Ok(causal.operation_happens_before(a, b));
+            Arc::make_mut(placement).rereduce(&env, &mut precedes)?;
+        }
+        Ok(effective_changed)
+    }
+
+    /// The placement diagnostics of the maintained reduction, or `None` when not reduced.
+    pub fn placement_diagnostics(&self) -> Option<&[PlacementDiagnostic]> {
+        self.placement
+            .is_reduced()
+            .then(|| self.placement.diagnostics())
+    }
+
+    /// Returns `(owner_component_id, field_name)` if `text_id` is an owned RText of a component.
+    pub fn owned_text_field(&self, text_id: TextId) -> Option<(ComponentId, String)> {
+        let owner_id = self.owned_text_owner(text_id)?;
+        let component = self.generic.get(&owner_id)?;
+        let field = component
+            .owned_resources()
+            .iter()
+            .find_map(|(name, &tid)| (tid == text_id).then(|| name.clone()))?;
+        Some((owner_id, field))
     }
 
     /// Applies operation 131 (rules R-f, R-p, R-h, R-e). The registry changes only when every
@@ -2253,11 +3428,16 @@ impl ComponentKernelMetadata {
         let Self {
             registry,
             generic,
+            scope_policy,
             placement,
             window,
             ..
         } = self;
-        let env = KernelEnv { generic, registry };
+        let env = KernelEnv {
+            generic,
+            registry,
+            scope_policy: scope_policy.effective(),
+        };
         let mut precedes =
             |a: OperationId, b: OperationId| Ok(causal.operation_happens_before(a, b));
         let report = Arc::make_mut(placement).insert(entry, &env, &mut precedes)?;
@@ -2280,10 +3460,15 @@ impl ComponentKernelMetadata {
         let Self {
             registry,
             generic,
+            scope_policy,
             placement,
             ..
         } = self;
-        let env = KernelEnv { generic, registry };
+        let env = KernelEnv {
+            generic,
+            registry,
+            scope_policy: scope_policy.effective(),
+        };
         let mut precedes =
             |a: OperationId, b: OperationId| Ok(causal.operation_happens_before(a, b));
         Arc::make_mut(placement)
@@ -2377,6 +3562,72 @@ impl ComponentKernelMetadata {
             .then(|| self.placement.children(target))
     }
 
+    /// Number of children attached in `target` in the maintained reduction. O(1).
+    pub fn placement_children_len(&self, target: &PlacementTarget) -> Option<usize> {
+        self.placement
+            .is_reduced()
+            .then(|| self.placement.children_len(target))
+    }
+
+    /// 0-based sibling index of `component_id` inside `target`, or `None` if unreduced or absent.
+    /// O(log n).
+    pub fn placement_child_index(
+        &self,
+        target: &PlacementTarget,
+        component_id: ComponentId,
+    ) -> Option<usize> {
+        self.placement
+            .is_reduced()
+            .then(|| self.placement.child_index(target, component_id))
+            .flatten()
+    }
+
+    /// The child at 0-based `index` inside `target`, or `None` if unreduced or out of bounds.
+    /// O(log n).
+    pub fn placement_child_at(
+        &self,
+        target: &PlacementTarget,
+        index: usize,
+    ) -> Option<ComponentId> {
+        self.placement
+            .is_reduced()
+            .then(|| self.placement.child_at(target, index))
+            .flatten()
+    }
+
+    /// Whether `component_id` is currently attached inside `target` in the maintained reduction.
+    /// O(1).
+    pub fn placement_attached_in(
+        &self,
+        component_id: ComponentId,
+        target: &PlacementTarget,
+    ) -> Option<bool> {
+        self.placement
+            .is_reduced()
+            .then(|| self.placement.attached_in(component_id, target))
+    }
+
+    /// Iterates over the children of `target` in exact sibling order without materializing a
+    /// contiguous slice cache. Yields nothing if the reducer is unreduced or the slot is empty.
+    pub fn placement_children_iter(
+        &self,
+        target: &PlacementTarget,
+    ) -> impl Iterator<Item = ComponentId> + '_ {
+        if self.placement.is_reduced() {
+            self.placement.children_iter(target)
+        } else {
+            slot_children::SlotChildrenIter::empty()
+        }
+    }
+
+    /// Materializes the children of `target` into a fresh `Vec<ComponentId>` in exact sibling
+    /// order without populating the slot's lazy slice cache.
+    pub fn placement_children_vec(&self, target: &PlacementTarget) -> Option<Vec<ComponentId>> {
+        self.placement
+            .is_reduced()
+            .then(|| self.placement.children_vec(target))
+    }
+
     /// The slots of `parent` that have an entry in the maintained reduction, in slot-name order,
     /// or `None` for a kernel that holds no reduction.
     pub fn placement_slots_of(&self, parent: ComponentId) -> Option<Vec<PlacementTarget>> {
@@ -2386,33 +3637,24 @@ impl ComponentKernelMetadata {
     }
 
     /// Why an entry that followed every entry held would be skipped, or `None` when it would
-    /// apply. It runs the rules of the reducer on a copy of the current state, so local
-    /// validation never disagrees with the reducer. A component created earlier is in the causal
-    /// past of a local entry, so the placement's own causality is "every known component
-    /// precedes it".
+    /// apply. Runs the read-only validation of the reducer directly against the current state with
+    /// zero state clones, even when another owner (e.g. a snapshot handle) shares the reducer.
     pub fn placement_would_skip(
-        &mut self,
+        &self,
         component_id: ComponentId,
         action: &PlacementAction,
     ) -> Result<Option<PlacementConflictReason>> {
         if !self.placement.is_reduced() {
             return Err(Error::InvalidPlacement.into());
         }
-        let Self {
-            registry,
-            generic,
-            placement,
-            ..
-        } = self;
-        let env = KernelEnv { generic, registry };
+        let env = KernelEnv {
+            generic: &self.generic,
+            registry: &self.registry,
+            scope_policy: self.scope_policy.effective(),
+        };
         let mut precedes = |_: OperationId, _: OperationId| Ok(true);
-        // The reducer is applied and undone in place when this kernel is its only owner (RM4.6
-        // P3); a reducer that a snapshot handle still holds is not written, and its state is
-        // copied for the dry run instead.
-        match Arc::get_mut(placement) {
-            Some(reducer) => reducer.would_skip(component_id, action, &env, &mut precedes),
-            None => placement.would_skip_shared(component_id, action, &env, &mut precedes),
-        }
+        self.placement
+            .would_skip(component_id, action, &env, &mut precedes)
     }
 
     // ---- staged changes (RM4.6 P3, BK5) ----------------------------------------------------------
@@ -2429,6 +3671,8 @@ impl ComponentKernelMetadata {
         debug_assert!(self.layers_are_flat(), "a stage starts from flat stores");
         self.window = Some(Window {
             registry: self.registry.clone(),
+            scope_policy: self.scope_policy.clone(),
+            policy_effective_changed: false,
             placed: Vec::new(),
         });
     }
@@ -2461,18 +3705,25 @@ impl ComponentKernelMetadata {
     /// to what it was and the layers are dropped. The stores are exactly as they were before the
     /// stage began.
     pub fn abort_window<C: CausalContext>(&mut self, causal: &C) -> Result<()> {
+        self.abort_placement_delta();
         let Some(window) = self.window.take() else {
             return Ok(());
         };
+        self.scope_policy = window.scope_policy;
         let mut result = Ok(());
-        if !window.placed.is_empty() {
+        if !window.placed.is_empty() || window.policy_effective_changed {
             let Self {
                 registry,
                 generic,
+                scope_policy,
                 placement,
                 ..
             } = self;
-            let env = KernelEnv { generic, registry };
+            let env = KernelEnv {
+                generic,
+                registry,
+                scope_policy: scope_policy.effective(),
+            };
             let mut precedes =
                 |a: OperationId, b: OperationId| Ok(causal.operation_happens_before(a, b));
             let reducer = Arc::make_mut(placement);
@@ -2480,6 +3731,11 @@ impl ComponentKernelMetadata {
                 if let Err(error) = reducer.remove(*operation, &env, &mut precedes) {
                     result = Err(error);
                     break;
+                }
+            }
+            if result.is_ok() && window.policy_effective_changed {
+                if let Err(error) = reducer.rereduce(&env, &mut precedes) {
+                    result = Err(error);
                 }
             }
         }
@@ -2513,12 +3769,18 @@ impl ComponentKernelMetadata {
         if let Some(registry) = layers.registry.take() {
             self.registry = registry;
         }
+        let base_scope_policy = layers
+            .scope_policy
+            .take()
+            .map(|staged| std::mem::replace(&mut self.scope_policy, staged))
+            .or_else(|| Some(self.scope_policy.clone()));
         let base_placement = layers
             .placement
             .take()
             .map(|fork| std::mem::replace(&mut self.placement, fork));
         Mounted {
             base_registry,
+            base_scope_policy,
             base_placement,
         }
     }
@@ -2531,19 +3793,27 @@ impl ComponentKernelMetadata {
         if !self.registry.same_allocation(&mounted.base_registry) {
             layers.registry = Some(std::mem::replace(&mut self.registry, mounted.base_registry));
         }
+        if let Some(base_policy) = mounted.base_scope_policy {
+            if self.scope_policy != base_policy {
+                layers.scope_policy = Some(std::mem::replace(&mut self.scope_policy, base_policy));
+            }
+        }
         if let Some(base) = mounted.base_placement {
             layers.placement = Some(std::mem::replace(&mut self.placement, base));
         }
     }
 
     /// Installs what a transaction wrote (its commit): the layers move into the bases of the stores,
-    /// the registry and the reducer replace the base ones when the transaction changed them.
+    /// the registry, scope policy, and reducer replace the base ones when the transaction changed them.
     pub fn absorb(&mut self, layers: KernelLayers) {
         self.generic.absorb(layers.generic);
         self.owned_texts.absorb(layers.owned_texts);
         self.root_texts.absorb(layers.root_texts);
         if let Some(registry) = layers.registry {
             self.registry = registry;
+        }
+        if let Some(scope_policy) = layers.scope_policy {
+            self.scope_policy = scope_policy;
         }
         if let Some(placement) = layers.placement {
             self.placement = placement;
@@ -2560,6 +3830,13 @@ impl ComponentKernelMetadata {
     /// Starts recording the components and slots that the next placement inserts touch.
     pub fn begin_placement_delta(&mut self) {
         Arc::make_mut(&mut self.placement).begin_delta();
+    }
+
+    /// Discards any active placement delta tracker without computing a delta.
+    pub fn abort_placement_delta(&mut self) {
+        if self.placement.has_active_delta() {
+            Arc::make_mut(&mut self.placement).abort_delta();
+        }
     }
 
     /// Stops recording and returns what the inserts touched, with the state before and after
@@ -2704,7 +3981,52 @@ impl ComponentKernelMetadata {
         // the creator of the text.
         self.check_text_creation_precedes_uses(&causality, texts)?;
         // The causal rules of comment threads (ADR-0024 rules K5 and K7, ADR-0022 rule O1a).
-        self.check_comment_threads(&causality, comments, true)
+        self.check_comment_threads(&causality, comments, true)?;
+        // ADR-0027 SP4: scope-policy entries are covered by the clock, pairwise concurrent, and
+        // never causally preceded by a ScopeRoot placement.
+        self.check_scope_policy_against_causality(&causality)
+    }
+
+    fn check_scope_policy_against_causality(&self, causality: &StateCausality<'_>) -> Result<()> {
+        if self.scope_policy.is_empty() {
+            return Ok(());
+        }
+        let Some(clock) = causality.clock else {
+            return Ok(());
+        };
+        let op_identity = || collab_types::CollabError::InvalidSnapshot {
+            invariant: collab_types::SnapshotInvariant::OperationIdentity,
+        };
+        for entry in &self.scope_policy.entries {
+            if !clock.contains_key(&(
+                entry.operation_id.actor_id,
+                entry.operation_id.actor_sequence,
+            )) {
+                return Err(op_identity());
+            }
+        }
+        for i in 0..self.scope_policy.entries.len() {
+            let left = self.scope_policy.entries[i].operation_id;
+            for right_entry in &self.scope_policy.entries[i + 1..] {
+                let right = right_entry.operation_id;
+                if causality.operation_happens_before(left, right)?
+                    || causality.operation_happens_before(right, left)?
+                {
+                    return Err(op_identity());
+                }
+            }
+        }
+        for placement in self.placement.log().values() {
+            if !is_scope_root_placement_action(&placement.action) {
+                continue;
+            }
+            for entry in &self.scope_policy.entries {
+                if causality.operation_happens_before(placement.operation_id, entry.operation_id)? {
+                    return Err(op_identity());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The placement reduction of the log: built from the raw records in a linear extension of
@@ -2741,6 +4063,7 @@ impl ComponentKernelMetadata {
         let env = KernelEnv {
             generic: &self.generic,
             registry: &self.registry,
+            scope_policy: self.scope_policy.effective(),
         };
         let mut rank = |operation: OperationId| causality.rank(operation);
         let mut precedes =
@@ -3010,6 +4333,12 @@ impl ComponentKernelMetadata {
                 diagnostics_cbor,
             ]),
         );
+        if !self.scope_policy.is_empty() {
+            fields.insert(
+                "scope_policy".into(),
+                collab_history::scope_policy_state_to_cbor(&self.scope_policy)?,
+            );
+        }
         let encoded = canonical_map(
             fields
                 .into_iter()
@@ -3069,6 +4398,14 @@ impl ComponentKernelMetadata {
                 return Err(Error::OwnershipConflict.into());
             }
         }
+        let scope_policy = if fields.contains_key("scope_policy") {
+            collab_history::scope_policy_state_from_cbor(super::take_field(
+                fields,
+                "scope_policy",
+            )?)?
+        } else {
+            ScopePolicyState::new()
+        };
         let mut explicit_placement_log = BTreeMap::new();
         let [raw_log, raw_states, raw_diagnostics] = super::expect_fixed_array(
             super::take_field(fields, "component_placement")?,
@@ -3130,6 +4467,7 @@ impl ComponentKernelMetadata {
             generic: Layered::new(generic),
             owned_texts: Layered::new(owned_texts),
             root_texts: Layered::new(root_texts),
+            scope_policy,
             admitted_placement,
             placement: Arc::new(placement::PlacementReducer::from_raw(
                 explicit_placement_log,
@@ -3585,6 +4923,7 @@ fn encode_packed_placement_diagnostics(diagnostics: &[PlacementDiagnostic]) -> R
             PlacementConflictReason::SlotConstraintViolation => 2,
             PlacementConflictReason::InvalidAnchorOrder => 3,
             PlacementConflictReason::InvalidLifecycleTransition => 4,
+            PlacementConflictReason::DuplicateSiblingKey => 5,
         });
     }
 
@@ -3798,6 +5137,7 @@ fn decode_packed_placement_diagnostics(raw: CborValue) -> Result<Vec<PlacementDi
             2 => PlacementConflictReason::SlotConstraintViolation,
             3 => PlacementConflictReason::InvalidAnchorOrder,
             4 => PlacementConflictReason::InvalidLifecycleTransition,
+            5 => PlacementConflictReason::DuplicateSiblingKey,
             _ => return Err(Error::InvalidPlacement.into()),
         };
         diagnostics.push(PlacementDiagnostic {
@@ -5459,7 +6799,7 @@ mod r2b_text_block_registry_tests {
         ComponentFieldSpec {
             required: true,
             kind: ComponentFieldKind::OwnedResource {
-                text_policy: TextPolicy::Rich,
+                text_policy: TextPolicy::rich_all(),
             },
         }
     }
@@ -5485,6 +6825,7 @@ mod r2b_text_block_registry_tests {
                 required: true,
                 kind: ComponentFieldKind::ProfileState {
                     immutable: false,
+                    unique_among_siblings: false,
                     value_schema: json!({"type": "int", "min": 1, "max": 6}),
                 },
             }
@@ -5581,6 +6922,7 @@ mod r2c_dataset_registry_tests {
             required: true,
             kind: ComponentFieldKind::ProfileState {
                 immutable,
+                unique_among_siblings: false,
                 value_schema,
             },
         }
@@ -5914,6 +7256,47 @@ mod staged_change_tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn an_aborted_stage_clears_active_placement_delta_tracker() {
+        let mut kernel = ComponentKernelMetadata::default();
+        let first = paragraph(&mut kernel, op(1, 0));
+        attach(&mut kernel, first, op(1, 1));
+        kernel.flatten_layers();
+
+        // (a) Early error path: begin_placement_delta() called inside a window before any
+        // placement operation lands, then abort_window() runs without take_placement_delta().
+        kernel.begin_window();
+        kernel.begin_placement_delta();
+        kernel.abort_window(&NoCausalContext).unwrap();
+
+        // Subsequent untracked placement must not observe a stale tracker left behind by the
+        // aborted window.
+        let second = paragraph(&mut kernel, op(2, 0));
+        attach(&mut kernel, second, op(2, 1));
+        assert_eq!(
+            kernel.take_placement_delta(),
+            PlacementDelta::default(),
+            "abort_window must clear an active placement delta tracker even with zero placed ops"
+        );
+        kernel.flatten_layers();
+
+        // (b) Placement ops landed inside the window while delta tracking was active, then
+        // abort_window() runs without calling take_placement_delta().
+        kernel.begin_window();
+        kernel.begin_placement_delta();
+        let third = paragraph(&mut kernel, op(3, 0));
+        attach(&mut kernel, third, op(3, 1));
+        kernel.abort_window(&NoCausalContext).unwrap();
+
+        let fourth = paragraph(&mut kernel, op(4, 0));
+        attach(&mut kernel, fourth, op(4, 1));
+        assert_eq!(
+            kernel.take_placement_delta(),
+            PlacementDelta::default(),
+            "abort_window must clear an active placement delta tracker after rolling back ops"
         );
     }
 }
@@ -6962,13 +8345,13 @@ mod packed_placement_tests {
             "unknown ref_tag",
         );
 
-        // unknown diagnostic reason (5)
+        // unknown diagnostic reason (6; 5 is DuplicateSiblingKey per ADR-0027)
         let mut bad_reason = Vec::new();
         encode_uvarint(0, &mut bad_reason);
         encode_uvarint(3, &mut bad_reason);
         encode_uvarint(2, &mut bad_reason);
         bad_reason.extend_from_slice(fx.comp_p1.as_bytes());
-        bad_reason.push(5);
+        bad_reason.push(6);
         assert_invalid_placement(
             mutate_placement(&fx.encoded_state, |p| {
                 p[2] = CborValue::Array(vec![
@@ -7147,5 +8530,1184 @@ mod packed_placement_tests {
             state.resolve_reference(&registry, comp_id, "source"),
             Some(ReferenceResolutionState::Inaccessible)
         );
+    }
+}
+
+#[cfg(test)]
+mod wave1_tests {
+    use super::*;
+    use crate::{Snapshot, SnapshotMaterializedRefs, TextEntry};
+    use collab_codec::{decode_canonical, CborValue};
+    use collab_history::{ChangeGraph, Version};
+    use collab_text::{CausalContext, ProductionTextState};
+    use collab_types::inline_catalog::InlineKind;
+    use collab_types::{
+        ActorId, AnchorAssociation, AtomRef, CanonicalValue, ChangeId, CollabError,
+        ComponentCreate, ComponentKernelError, DocumentId, MarkBoundaryMode, MarkValue,
+        OperationId, PlacementAction, PlacementConflictReason, PlacementTarget, ScopeId,
+        ScopePolicyEntry, ScopePolicyState, ScopePolicyV1, ScopeRootPolicy, SnapshotInvariant,
+        TextAnchor, TextId, TextInsertInline, TextInsertRun, TextMarkSpan,
+    };
+    use serde_json::json;
+
+    struct LinearOrder;
+    impl CausalContext for LinearOrder {
+        fn operation_happens_before(&self, a: OperationId, b: OperationId) -> bool {
+            a.actor_id == b.actor_id
+                && (a.actor_sequence, a.operation_index) < (b.actor_sequence, b.operation_index)
+        }
+    }
+
+    fn json_to_canonical(value: serde_json::Value) -> CanonicalValue {
+        match value {
+            serde_json::Value::Null => CanonicalValue::Null,
+            serde_json::Value::Bool(b) => CanonicalValue::Bool(b),
+            serde_json::Value::Number(n) => CanonicalValue::Int(n.as_i64().unwrap() as i128),
+            serde_json::Value::String(s) => CanonicalValue::Text(s),
+            serde_json::Value::Array(items) => {
+                CanonicalValue::Array(items.into_iter().map(json_to_canonical).collect())
+            }
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<(CanonicalValue, CanonicalValue)> = map
+                    .into_iter()
+                    .map(|(k, v)| (CanonicalValue::Text(k), json_to_canonical(v)))
+                    .collect();
+                entries.sort_by(|(a, _), (b, _)| {
+                    let (CanonicalValue::Text(ak), CanonicalValue::Text(bk)) = (a, b) else {
+                        unreachable!()
+                    };
+                    ak.len().cmp(&bk.len()).then_with(|| ak.cmp(bk))
+                });
+                CanonicalValue::Map(entries)
+            }
+        }
+    }
+
+    fn parse_def(value: serde_json::Value) -> Result<ComponentDefinition> {
+        ComponentDefinition::from_manifest(json_to_canonical(value))
+    }
+
+    #[test]
+    fn manifest_accepts_wave1_capabilities_unique_and_text_subsets_and_rejects_invalid_forms() {
+        // Capability-only slot (empty allowed_definitions + non-empty allowed_capabilities) is valid.
+        let cap_only = parse_def(json!({
+            "manifest_format": 1,
+            "type_id": "com.example.container",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": ["core.flow-block"],
+            "fields": {},
+            "slots": {
+                "body": {
+                    "allowed_definitions": [],
+                    "allowed_capabilities": ["core.flow-block"],
+                    "min": 0,
+                    "max": null
+                }
+            },
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        }))
+        .unwrap();
+        assert!(cap_only.capabilities().contains("core.flow-block"));
+        assert!(cap_only.slots()["body"].allowed_definitions.is_empty());
+        assert!(cap_only.slots()["body"]
+            .allowed_capabilities
+            .contains("core.flow-block"));
+
+        // Both allowed_definitions and allowed_capabilities empty -> InvalidDefinition.
+        assert_eq!(
+            parse_def(json!({
+                "manifest_format": 1,
+                "type_id": "com.example.empty-slot",
+                "schema_version": 1,
+                "state_profile": "core.generic.v1",
+                "capabilities": [],
+                "fields": {},
+                "slots": {
+                    "body": {
+                        "allowed_definitions": [],
+                        "min": 0,
+                        "max": null
+                    }
+                },
+                "commands": [],
+                "anchors": [],
+                "migration_policy": "explicit_only"
+            }))
+            .unwrap_err(),
+            CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition)
+        );
+
+        // unique_among_siblings valid when required && immutable, invalid otherwise.
+        let unique_ok = parse_def(json!({
+            "manifest_format": 1,
+            "type_id": "com.example.section",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": [],
+            "fields": {
+                "section_key": {
+                    "kind": "profile_state",
+                    "state_class": "replicated",
+                    "value_schema": { "type": "text", "max_bytes": 64 },
+                    "required": true,
+                    "immutable": true,
+                    "unique_among_siblings": true
+                }
+            },
+            "slots": {},
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        }))
+        .unwrap();
+        let key_spec = &unique_ok.fields()["section_key"];
+        assert!(key_spec.required);
+        assert!(matches!(
+            key_spec.kind,
+            ComponentFieldKind::ProfileState {
+                immutable: true,
+                unique_among_siblings: true,
+                ..
+            }
+        ));
+
+        for (required, immutable) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(
+                parse_def(json!({
+                    "manifest_format": 1,
+                    "type_id": "com.example.bad-unique",
+                    "schema_version": 1,
+                    "state_profile": "core.generic.v1",
+                    "capabilities": [],
+                    "fields": {
+                        "k": {
+                            "kind": "profile_state",
+                            "state_class": "replicated",
+                            "value_schema": { "type": "text", "max_bytes": 64 },
+                            "required": required,
+                            "immutable": immutable,
+                            "unique_among_siblings": true
+                        }
+                    },
+                    "slots": {},
+                    "commands": [],
+                    "anchors": [],
+                    "migration_policy": "explicit_only"
+                }))
+                .unwrap_err(),
+                CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition),
+                "unique_among_siblings must fail for required={required} immutable={immutable}"
+            );
+        }
+
+        // allowed_marks / allowed_inlines valid on rich, forbidden on plain.
+        let rich_subset = parse_def(json!({
+            "manifest_format": 1,
+            "type_id": "com.example.note",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": [],
+            "fields": {
+                "content": {
+                    "kind": "owned_resource",
+                    "state_class": "replicated",
+                    "required": true,
+                    "primitive": "RText",
+                    "text_policy": "rich",
+                    "allowed_marks": ["core.bold"],
+                    "allowed_inlines": ["core.mention"]
+                }
+            },
+            "slots": {},
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        }))
+        .unwrap();
+        let ComponentFieldKind::OwnedResource { text_policy } =
+            rich_subset.fields()["content"].kind
+        else {
+            panic!("expected owned_resource");
+        };
+        assert!(text_policy.allows_mark("core.bold"));
+        assert!(!text_policy.allows_mark("core.italic"));
+        assert!(text_policy.allows_inline(InlineKind::Mention));
+        assert!(!text_policy.allows_inline(InlineKind::Date));
+
+        for bad_plain in [
+            json!({
+                "manifest_format": 1,
+                "type_id": "com.example.plain-marks",
+                "schema_version": 1,
+                "state_profile": "core.generic.v1",
+                "capabilities": [],
+                "fields": {
+                    "content": {
+                        "kind": "owned_resource",
+                        "state_class": "replicated",
+                        "required": true,
+                        "primitive": "RText",
+                        "text_policy": "plain",
+                        "allowed_marks": ["core.bold"]
+                    }
+                },
+                "slots": {},
+                "commands": [],
+                "anchors": [],
+                "migration_policy": "explicit_only"
+            }),
+            json!({
+                "manifest_format": 1,
+                "type_id": "com.example.plain-inlines",
+                "schema_version": 1,
+                "state_profile": "core.generic.v1",
+                "capabilities": [],
+                "fields": {
+                    "content": {
+                        "kind": "owned_resource",
+                        "state_class": "replicated",
+                        "required": true,
+                        "primitive": "RText",
+                        "text_policy": "plain",
+                        "allowed_inlines": ["core.mention"]
+                    }
+                },
+                "slots": {},
+                "commands": [],
+                "anchors": [],
+                "migration_policy": "explicit_only"
+            }),
+        ] {
+            assert_eq!(
+                parse_def(bad_plain).unwrap_err(),
+                CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition)
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_reserves_undeclared_core_capabilities_and_allows_official_and_vendor_caps() {
+        // Custom definitions declaring undeclared `core.*` capabilities must be refused.
+        let bad_def_cap = json!({
+            "manifest_format": 1,
+            "type_id": "com.example.evil-cap-block",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": ["core.evil-cap"],
+            "fields": {},
+            "slots": {},
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        });
+        assert_eq!(
+            parse_def(bad_def_cap).unwrap_err(),
+            CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition),
+            "undeclared core.* capability in capabilities must be refused"
+        );
+
+        // Custom definitions referencing undeclared `core.*` capabilities in slot `allowed_capabilities` must be refused.
+        let bad_slot_cap = json!({
+            "manifest_format": 1,
+            "type_id": "com.example.evil-slot-cap-container",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": [],
+            "fields": {},
+            "slots": {
+                "body": {
+                    "allowed_definitions": [],
+                    "allowed_capabilities": ["core.evil-cap"],
+                    "min": 0,
+                    "max": null
+                }
+            },
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        });
+        assert_eq!(
+            parse_def(bad_slot_cap).unwrap_err(),
+            CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition),
+            "undeclared core.* capability in slot allowed_capabilities must be refused"
+        );
+
+        // Custom definitions declaring official `core.*` capabilities and vendor capabilities must be accepted.
+        let all_official_core_caps = [
+            "core.chart-projection",
+            "core.comments",
+            "core.container",
+            "core.dataset-view",
+            "core.flow-block",
+            "core.shared-views",
+            "core.structured-data",
+            "core.table-projection",
+            "core.text-input",
+            "core.text-marks",
+        ];
+        let mut allowed_caps: Vec<&str> = all_official_core_caps.to_vec();
+        allowed_caps.push("com.vendor.cap");
+        let valid_def = parse_def(json!({
+            "manifest_format": 1,
+            "type_id": "com.vendor.custom-container",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": allowed_caps,
+            "fields": {},
+            "slots": {
+                "body": {
+                    "allowed_definitions": [],
+                    "allowed_capabilities": ["core.flow-block", "core.container", "com.vendor.cap"],
+                    "min": 0,
+                    "max": null
+                }
+            },
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        }))
+        .expect("official core.* and vendor capabilities must be accepted");
+        assert!(valid_def.capabilities().contains("core.flow-block"));
+        assert!(valid_def.capabilities().contains("core.container"));
+        assert!(valid_def.capabilities().contains("com.vendor.cap"));
+        assert!(valid_def.slots()["body"]
+            .allowed_capabilities
+            .contains("core.flow-block"));
+        assert!(valid_def.slots()["body"]
+            .allowed_capabilities
+            .contains("com.vendor.cap"));
+    }
+
+    #[test]
+    fn snapshot_admission_enforces_rich_mark_and_inline_subsets_and_unified_plain() {
+        let actor = ActorId::from_bytes([0x11; 16]);
+        let scope = ScopeId::from_bytes([0x22; 16]);
+        let def_op = OperationId::new(actor, 1, 0).unwrap();
+        let create_op = OperationId::new(actor, 2, 0).unwrap();
+        let text_op = OperationId::new(actor, 3, 0).unwrap();
+        let mark_or_inline_op = OperationId::new(actor, 4, 0).unwrap();
+
+        let def_val = json_to_canonical(json!({
+            "manifest_format": 1,
+            "type_id": "com.example.strict-note",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": [],
+            "fields": {
+                "content": {
+                    "kind": "owned_resource",
+                    "state_class": "replicated",
+                    "required": true,
+                    "primitive": "RText",
+                    "text_policy": "rich",
+                    "allowed_marks": ["core.bold"],
+                    "allowed_inlines": ["core.mention"]
+                },
+                "plain_title": {
+                    "kind": "owned_resource",
+                    "state_class": "replicated",
+                    "required": true,
+                    "primitive": "RText",
+                    "text_policy": "plain"
+                }
+            },
+            "slots": {},
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        }));
+        let def = ComponentDefinition::from_manifest(def_val.clone()).unwrap();
+        let def_key = def.key().clone();
+        let def_hash = def.hash();
+
+        let mut kernel = ComponentKernelMetadata::new(ComponentRegistry::official());
+        kernel
+            .append_registry_definitions(&[def_val], def_op, &LinearOrder)
+            .unwrap();
+        let created = kernel
+            .create_generic(
+                &ComponentCreate {
+                    definition: collab_types::PinnedDefinitionKey {
+                        type_id: def_key.type_id.clone(),
+                        schema_version: def_key.schema_version,
+                        definition_hash: def_hash,
+                    },
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                },
+                create_op,
+                scope,
+                &LinearOrder,
+            )
+            .unwrap();
+        let rich_text_id: TextId = created
+            .owned_texts
+            .iter()
+            .find(|(f, _)| f == "content")
+            .unwrap()
+            .1;
+        let plain_text_id: TextId = created
+            .owned_texts
+            .iter()
+            .find(|(f, _)| f == "plain_title")
+            .unwrap()
+            .1;
+
+        let mut clock = BTreeMap::new();
+        let mut deps = BTreeMap::new();
+        let mut prev: Option<ChangeId> = None;
+        for seq in 1..=4u64 {
+            let cid = ChangeId::from_bytes([seq as u8; 32]);
+            clock.insert((actor, seq), cid);
+            deps.insert(cid, prev.into_iter().collect());
+            prev = Some(cid);
+        }
+        let graph = ChangeGraph::from_snapshot_coverage_with_dependencies(
+            Version {
+                actor_max: BTreeMap::from([(actor, 4)]),
+                heads: BTreeSet::from([ChangeId::from_bytes([4; 32])]),
+            },
+            clock,
+            deps,
+            std::iter::empty(),
+        )
+        .unwrap();
+        let doc = DocumentId::from_bytes([0x21; 16]);
+        let empty_comments = BTreeMap::new();
+        let make_snap = |texts: &BTreeMap<TextId, TextEntry>| {
+            Snapshot::from_parts(
+                doc,
+                scope,
+                &graph,
+                SnapshotMaterializedRefs {
+                    texts,
+                    comments: &empty_comments,
+                },
+                kernel.clone(),
+            )
+        };
+
+        let mk_span = |text_id: TextId, key: &str| TextMarkSpan {
+            text_id,
+            start: TextAnchor {
+                text_id,
+                left: AtomRef::Start,
+                right: AtomRef::End,
+                association: AnchorAssociation::AfterConcurrent,
+            },
+            end: TextAnchor {
+                text_id,
+                left: AtomRef::Start,
+                right: AtomRef::End,
+                association: AnchorAssociation::BeforeConcurrent,
+            },
+            key: key.into(),
+            value: MarkValue::Set(CanonicalValue::Bool(true)),
+            boundary_mode: MarkBoundaryMode::Expanding,
+            explicit_start_association: None,
+            explicit_end_association: None,
+        };
+
+        // 1. Disallowed mark ("core.italic") on rich subset text is refused at snapshot admission.
+        let mut rtext_bad_mark = ProductionTextState::new(rich_text_id);
+        rtext_bad_mark
+            .apply_insert_run(
+                text_op,
+                &TextInsertRun {
+                    text_id: rich_text_id,
+                    left_origin: AtomRef::Start,
+                    right_origin: AtomRef::End,
+                    utf8: "hello".into(),
+                },
+                &LinearOrder,
+            )
+            .unwrap();
+        rtext_bad_mark
+            .apply_mark_span(
+                mark_or_inline_op,
+                mk_span(rich_text_id, "core.italic"),
+                &LinearOrder,
+            )
+            .unwrap();
+        let mut texts: BTreeMap<TextId, TextEntry> = BTreeMap::from([
+            (rich_text_id, Arc::new(rtext_bad_mark)),
+            (
+                plain_text_id,
+                Arc::new(ProductionTextState::new(plain_text_id)),
+            ),
+        ]);
+        let bad_mark_snap = make_snap(&texts);
+        let bad_mark_blob = bad_mark_snap.snapshot_blob_bytes().unwrap();
+        assert_eq!(
+            bad_mark_snap.validate().unwrap_err(),
+            CollabError::InvalidSnapshot {
+                invariant: SnapshotInvariant::TextOwnership
+            }
+        );
+        assert_eq!(
+            Snapshot::decode_canonical(&bad_mark_blob).unwrap_err(),
+            CollabError::InvalidSnapshot {
+                invariant: SnapshotInvariant::TextOwnership
+            }
+        );
+
+        // 2. Disallowed inline (Date) on rich subset text is refused at snapshot admission.
+        let mut rtext_bad_inline = ProductionTextState::new(rich_text_id);
+        rtext_bad_inline
+            .apply_insert_inline(
+                mark_or_inline_op,
+                &TextInsertInline {
+                    text_id: rich_text_id,
+                    left_origin: AtomRef::Start,
+                    right_origin: AtomRef::End,
+                    kind: InlineKind::Date,
+                    value: CanonicalValue::Map(vec![(
+                        CanonicalValue::Text("value".into()),
+                        CanonicalValue::Text("2026-01-01".into()),
+                    )]),
+                },
+                &LinearOrder,
+            )
+            .unwrap();
+        texts.insert(rich_text_id, Arc::new(rtext_bad_inline));
+        let bad_inline_snap = make_snap(&texts);
+        let bad_inline_blob = bad_inline_snap.snapshot_blob_bytes().unwrap();
+        assert_eq!(
+            bad_inline_snap.validate().unwrap_err(),
+            CollabError::InvalidSnapshot {
+                invariant: SnapshotInvariant::TextOwnership
+            }
+        );
+        assert_eq!(
+            Snapshot::decode_canonical(&bad_inline_blob).unwrap_err(),
+            CollabError::InvalidSnapshot {
+                invariant: SnapshotInvariant::TextOwnership
+            }
+        );
+
+        // 3. Plain owned text rejects marks consistently (including suggestion keys via TextPolicy::Plain).
+        assert!(!TextPolicy::Plain.allows_mark("core.bold"));
+        assert!(!TextPolicy::Plain.allows_mark("core.suggestion:0123456789abcdef0123456789abcdef"));
+        assert!(!TextPolicy::Plain.allows_inline(InlineKind::Mention));
+        let mut plain_marked = ProductionTextState::new(plain_text_id);
+        plain_marked
+            .apply_insert_run(
+                text_op,
+                &TextInsertRun {
+                    text_id: plain_text_id,
+                    left_origin: AtomRef::Start,
+                    right_origin: AtomRef::End,
+                    utf8: "title".into(),
+                },
+                &LinearOrder,
+            )
+            .unwrap();
+        plain_marked
+            .apply_mark_span(
+                mark_or_inline_op,
+                mk_span(plain_text_id, "core.bold"),
+                &LinearOrder,
+            )
+            .unwrap();
+        texts.insert(
+            rich_text_id,
+            Arc::new(ProductionTextState::new(rich_text_id)),
+        );
+        texts.insert(plain_text_id, Arc::new(plain_marked));
+        let plain_snap = make_snap(&texts);
+        let plain_blob = plain_snap.snapshot_blob_bytes().unwrap();
+        assert_eq!(
+            plain_snap.validate().unwrap_err(),
+            CollabError::InvalidSnapshot {
+                invariant: SnapshotInvariant::TextOwnership
+            }
+        );
+        assert_eq!(
+            Snapshot::decode_canonical(&plain_blob).unwrap_err(),
+            CollabError::InvalidSnapshot {
+                invariant: SnapshotInvariant::TextOwnership
+            }
+        );
+
+        // 4. Allowed mark ("core.bold") + allowed inline (Mention) on rich + clean plain is admitted!
+        let mut rtext_ok = ProductionTextState::new(rich_text_id);
+        rtext_ok
+            .apply_insert_inline(
+                text_op,
+                &TextInsertInline {
+                    text_id: rich_text_id,
+                    left_origin: AtomRef::Start,
+                    right_origin: AtomRef::End,
+                    kind: InlineKind::Mention,
+                    value: CanonicalValue::Map(vec![(
+                        CanonicalValue::Text("ref".into()),
+                        CanonicalValue::Text("user:1".into()),
+                    )]),
+                },
+                &LinearOrder,
+            )
+            .unwrap();
+        rtext_ok
+            .apply_mark_span(
+                mark_or_inline_op,
+                mk_span(rich_text_id, "core.bold"),
+                &LinearOrder,
+            )
+            .unwrap();
+        texts.insert(rich_text_id, Arc::new(rtext_ok));
+        texts.insert(
+            plain_text_id,
+            Arc::new(ProductionTextState::new(plain_text_id)),
+        );
+        let ok_snap = make_snap(&texts);
+        let ok_blob = ok_snap.snapshot_blob_bytes().unwrap();
+        ok_snap
+            .validate()
+            .expect("allowed mark and inline must validate");
+        Snapshot::decode_canonical(&ok_blob).expect("allowed mark and inline must decode");
+    }
+
+    #[test]
+    fn scope_policy_omitted_when_empty_round_trips_and_enforces_sp4_and_duplicate_sibling_key() {
+        let doc = DocumentId::from_bytes([1; 16]);
+        let scope = ScopeId::from_bytes([2; 16]);
+        let actor_a = ActorId::from_bytes([0x0a; 16]);
+        let actor_b = ActorId::from_bytes([0x0b; 16]);
+
+        // 1. Empty scope_policy omits the "scope_policy" key from canonical_state.
+        let empty_graph = ChangeGraph::default();
+        let empty_texts = BTreeMap::new();
+        let empty_comments = BTreeMap::new();
+        let empty = Snapshot::from_parts(
+            doc,
+            scope,
+            &empty_graph,
+            SnapshotMaterializedRefs {
+                texts: &empty_texts,
+                comments: &empty_comments,
+            },
+            ComponentKernelMetadata::new(ComponentRegistry::official()),
+        );
+        let state_bytes = empty.canonical_state_bytes().unwrap();
+        let CborValue::Map(entries) = decode_canonical(&state_bytes).unwrap() else {
+            panic!("canonical_state must be a map");
+        };
+        assert!(
+            entries
+                .iter()
+                .all(|(k, _)| k != &CborValue::Text("scope_policy".into())),
+            "empty scope_policy must be omitted from canonical_state"
+        );
+
+        // 2. Non-empty scope_policy + DuplicateSiblingKey packed diagnostic survive Snapshot round-trip.
+        let op_policy_a = OperationId::new(actor_a, 1, 0).unwrap();
+        let op_def = OperationId::new(actor_a, 2, 0).unwrap();
+        let op_create_1 = OperationId::new(actor_a, 3, 0).unwrap();
+        let op_attach_1 = OperationId::new(actor_a, 3, 1).unwrap();
+        let op_create_2 = OperationId::new(actor_b, 1, 0).unwrap();
+        let op_attach_2 = OperationId::new(actor_b, 1, 1).unwrap();
+
+        let cid_a1 = ChangeId::from_bytes([0x11; 32]);
+        let cid_a2 = ChangeId::from_bytes([0x12; 32]);
+        let cid_a3 = ChangeId::from_bytes([0x13; 32]);
+        let cid_b1 = ChangeId::from_bytes([0x21; 32]);
+        let actor_clock = BTreeMap::from([
+            ((actor_a, 1), cid_a1),
+            ((actor_a, 2), cid_a2),
+            ((actor_a, 3), cid_a3),
+            ((actor_b, 1), cid_b1),
+        ]);
+        let actor_deps = BTreeMap::from([
+            (cid_a1, BTreeSet::new()),
+            (cid_a2, BTreeSet::from([cid_a1])),
+            (cid_a3, BTreeSet::from([cid_a2])),
+            (cid_b1, BTreeSet::from([cid_a2])),
+        ]);
+        let graph = ChangeGraph::from_snapshot_coverage_with_dependencies(
+            Version {
+                actor_max: BTreeMap::from([(actor_a, 3), (actor_b, 1)]),
+                heads: BTreeSet::from([cid_a3, cid_b1]),
+            },
+            actor_clock.clone(),
+            actor_deps.clone(),
+            std::iter::empty(),
+        )
+        .unwrap();
+
+        struct GraphCtx;
+        impl CausalContext for GraphCtx {
+            fn operation_happens_before(&self, a: OperationId, b: OperationId) -> bool {
+                if a.actor_id == b.actor_id {
+                    return (a.actor_sequence, a.operation_index)
+                        < (b.actor_sequence, b.operation_index);
+                }
+                a.actor_id == ActorId::from_bytes([0x0a; 16])
+                    && a.actor_sequence <= 2
+                    && b.actor_id == ActorId::from_bytes([0x0b; 16])
+            }
+        }
+
+        let section_def_val = json_to_canonical(json!({
+            "manifest_format": 1,
+            "type_id": "com.irrumpe.section",
+            "schema_version": 1,
+            "state_profile": "core.generic.v1",
+            "capabilities": [],
+            "fields": {
+                "section_key": {
+                    "kind": "profile_state",
+                    "state_class": "replicated",
+                    "value_schema": { "type": "text", "max_bytes": 64 },
+                    "required": true,
+                    "immutable": true,
+                    "unique_among_siblings": true
+                }
+            },
+            "slots": {},
+            "commands": [],
+            "anchors": [],
+            "migration_policy": "explicit_only"
+        }));
+        let section_def = ComponentDefinition::from_manifest(section_def_val.clone()).unwrap();
+        let section_pinned = collab_types::PinnedDefinitionKey {
+            type_id: section_def.key().type_id.clone(),
+            schema_version: section_def.key().schema_version,
+            definition_hash: section_def.hash(),
+        };
+
+        let policy = ScopePolicyV1 {
+            scope_root: Some(ScopeRootPolicy {
+                allowed_definitions: vec![section_def.key().clone()],
+                allowed_capabilities: Vec::new(),
+                max: Some(16),
+                leading: None,
+            }),
+            protected_definitions: Vec::new(),
+            text_policy_overrides: Vec::new(),
+        };
+
+        let mut kernel = ComponentKernelMetadata::new(ComponentRegistry::official());
+        kernel
+            .set_scope_policy(op_policy_a, policy.clone(), &GraphCtx)
+            .unwrap();
+        kernel
+            .append_registry_definitions(&[section_def_val], op_def, &GraphCtx)
+            .unwrap();
+        let comp_1 = kernel
+            .create_generic(
+                &ComponentCreate {
+                    definition: section_pinned.clone(),
+                    initial_fields: BTreeMap::from([(
+                        "section_key".into(),
+                        CanonicalValue::Text("intro".into()),
+                    )]),
+                    references: BTreeMap::new(),
+                },
+                op_create_1,
+                scope,
+                &GraphCtx,
+            )
+            .unwrap()
+            .component_id;
+        kernel
+            .insert_placement(
+                PlacementLogEntry {
+                    operation_id: op_attach_1,
+                    component_id: comp_1,
+                    action: PlacementAction::Attach {
+                        target: PlacementTarget::ScopeRoot,
+                        before: collab_types::BlockRef::Start,
+                        after: collab_types::BlockRef::End,
+                    },
+                },
+                &GraphCtx,
+            )
+            .unwrap();
+        let comp_2 = kernel
+            .create_generic(
+                &ComponentCreate {
+                    definition: section_pinned,
+                    initial_fields: BTreeMap::from([(
+                        "section_key".into(),
+                        CanonicalValue::Text("intro".into()),
+                    )]),
+                    references: BTreeMap::new(),
+                },
+                op_create_2,
+                scope,
+                &GraphCtx,
+            )
+            .unwrap()
+            .component_id;
+        kernel
+            .insert_placement(
+                PlacementLogEntry {
+                    operation_id: op_attach_2,
+                    component_id: comp_2,
+                    action: PlacementAction::Attach {
+                        target: PlacementTarget::ScopeRoot,
+                        before: collab_types::BlockRef::Start,
+                        after: collab_types::BlockRef::End,
+                    },
+                },
+                &GraphCtx,
+            )
+            .unwrap();
+
+        let expected_diag = [collab_types::PlacementDiagnostic {
+            operation_id: op_attach_2,
+            component_id: comp_2,
+            reason: PlacementConflictReason::DuplicateSiblingKey,
+        }];
+        assert_eq!(
+            kernel.placement_diagnostics(),
+            Some(expected_diag.as_slice())
+        );
+
+        let snap = Snapshot::from_parts(
+            doc,
+            scope,
+            &graph,
+            SnapshotMaterializedRefs {
+                texts: &empty_texts,
+                comments: &empty_comments,
+            },
+            kernel,
+        );
+        let blob = snap.snapshot_blob_bytes().unwrap();
+        let decoded = Snapshot::decode_canonical(&blob).unwrap().0;
+        assert_eq!(decoded.scope_policy().effective(), Some(&policy));
+        assert_eq!(
+            decoded.component_kernel.placement_diagnostics(),
+            Some(expected_diag.as_slice())
+        );
+        decoded.clone().validate().unwrap();
+
+        // 3. SP4: causally ordered pair of scope_policy entries is refused by validate().
+        let mut bad_causal_pair = decoded.clone();
+        bad_causal_pair.component_kernel.scope_policy =
+            ScopePolicyState::from_sorted_entries(vec![
+                ScopePolicyEntry {
+                    operation_id: op_policy_a,
+                    policy: policy.clone(),
+                },
+                ScopePolicyEntry {
+                    operation_id: op_def, // actor_a seq 2, causally after op_policy_a (seq 1)!
+                    policy: policy.clone(),
+                },
+            ])
+            .unwrap();
+        assert!(bad_causal_pair.validate().is_err());
+
+        // 4. SP4: uncovered OperationId in scope_policy is refused by validate().
+        let mut bad_uncovered = decoded.clone();
+        bad_uncovered.component_kernel.scope_policy =
+            ScopePolicyState::from_sorted_entries(vec![ScopePolicyEntry {
+                operation_id: OperationId::new(ActorId::from_bytes([0xff; 16]), 1, 0).unwrap(),
+                policy: policy.clone(),
+            }])
+            .unwrap();
+        assert!(bad_uncovered.validate().is_err());
+
+        // 5. SP4: ScopeRoot placement causally preceding op 132 is refused by validate().
+        let mut bad_order_clock = actor_clock;
+        let mut bad_order_deps = actor_deps;
+        let cid_a4 = ChangeId::from_bytes([0x14; 32]);
+        bad_order_clock.insert((actor_a, 4), cid_a4);
+        bad_order_deps.insert(cid_a4, BTreeSet::from([cid_a3]));
+        let bad_graph = ChangeGraph::from_snapshot_coverage_with_dependencies(
+            Version {
+                actor_max: BTreeMap::from([(actor_a, 4), (actor_b, 1)]),
+                heads: BTreeSet::from([cid_a4, cid_b1]),
+            },
+            bad_order_clock,
+            bad_order_deps,
+            std::iter::empty(),
+        )
+        .unwrap();
+        let mut bad_kernel = decoded.component_kernel.clone();
+        bad_kernel.scope_policy = ScopePolicyState::from_sorted_entries(vec![ScopePolicyEntry {
+            operation_id: OperationId::new(actor_a, 4, 0).unwrap(),
+            policy,
+        }])
+        .unwrap();
+        let bad_order = Snapshot::from_parts(
+            doc,
+            scope,
+            &bad_graph,
+            SnapshotMaterializedRefs {
+                texts: &empty_texts,
+                comments: &empty_comments,
+            },
+            bad_kernel,
+        );
+        assert!(
+            bad_order.validate().is_err(),
+            "ScopeRoot placement causally preceding op 132 must be refused by SP4"
+        );
+    }
+
+    #[test]
+    fn item_15a_diagnose_manifest_refusal_reports_specific_sanitized_rules() {
+        let to_cv = |v: Json| canonical_value_from_cbor(json_to_cbor(&v).unwrap()).unwrap();
+        let base = || {
+            json!({
+                "manifest_format": 1,
+                "type_id": "com.example.section",
+                "schema_version": 1,
+                "state_profile": "core.generic.v1",
+                "fields": {},
+                "slots": {},
+                "commands": [],
+                "anchors": [],
+                "capabilities": ["core.flow-block"],
+                "migration_policy": "explicit_only"
+            })
+        };
+
+        // Valid manifest returns None.
+        assert_eq!(
+            ComponentDefinition::diagnose_manifest_refusal(&to_cv(base())),
+            None
+        );
+
+        // 1. unique_among_siblings on optional or mutable field.
+        for (required, immutable) in [(false, true), (true, false), (false, false)] {
+            let mut m = base();
+            m["fields"] = json!({
+                "section_key": {
+                    "kind": "profile_state",
+                    "state_class": "replicated",
+                    "required": required,
+                    "immutable": immutable,
+                    "unique_among_siblings": true,
+                    "value_schema": { "type": "text", "max_bytes": 64 }
+                }
+            });
+            let cv = to_cv(m);
+            assert_eq!(
+                ComponentDefinition::from_manifest(cv.clone()).unwrap_err(),
+                CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition)
+            );
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&cv).unwrap();
+            assert_eq!(detail.code, "InvalidComponentDefinition");
+            assert_eq!(
+                detail.message,
+                "reason=unique_among_siblings_requires_required_immutable; type_id=com.example.section; field=section_key;"
+            );
+        }
+
+        // 2. plain text with allowed_marks or allowed_inlines.
+        for key in ["allowed_marks", "allowed_inlines"] {
+            let mut m = base();
+            m["fields"] = json!({
+                "title": {
+                    "kind": "owned_resource",
+                    "state_class": "replicated",
+                    "required": true,
+                    "primitive": "RText",
+                    "text_policy": "plain",
+                    key: []
+                }
+            });
+            let cv = to_cv(m);
+            assert_eq!(
+                ComponentDefinition::from_manifest(cv.clone()).unwrap_err(),
+                CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition)
+            );
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&cv).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=plain_text_forbids_allowed_marks_or_inlines; type_id=com.example.section; field=title;"
+            );
+        }
+
+        // 3. unknown mark key (never echoes raw untrusted mark key string).
+        {
+            let mut m = base();
+            m["fields"] = json!({
+                "body": {
+                    "kind": "owned_resource",
+                    "state_class": "replicated",
+                    "required": true,
+                    "primitive": "RText",
+                    "text_policy": "rich",
+                    "allowed_marks": ["core.bold", "secret.evil-mark"]
+                }
+            });
+            let cv = to_cv(m);
+            assert_eq!(
+                ComponentDefinition::from_manifest(cv.clone()).unwrap_err(),
+                CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition)
+            );
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&cv).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=unknown_mark_key; type_id=com.example.section; field=body;"
+            );
+            assert!(!detail.message.contains("secret.evil-mark"));
+        }
+
+        // 4. unknown inline kind (never echoes raw untrusted inline string).
+        {
+            let mut m = base();
+            m["fields"] = json!({
+                "body": {
+                    "kind": "owned_resource",
+                    "state_class": "replicated",
+                    "required": true,
+                    "primitive": "RText",
+                    "text_policy": "rich",
+                    "allowed_inlines": ["core.secret-inline"]
+                }
+            });
+            let cv = to_cv(m);
+            assert_eq!(
+                ComponentDefinition::from_manifest(cv.clone()).unwrap_err(),
+                CollabError::ComponentKernel(ComponentKernelError::InvalidDefinition)
+            );
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&cv).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=unknown_inline_kind; type_id=com.example.section; field=body;"
+            );
+            assert!(!detail.message.contains("core.secret-inline"));
+        }
+
+        // 5. undeclared core.* capability in capabilities and in slot allowed_capabilities.
+        {
+            let mut m = base();
+            m["capabilities"] = json!(["core.evil"]);
+            let cv = to_cv(m);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&cv).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=undeclared_core_capability; type_id=com.example.section;"
+            );
+            assert!(!detail.message.contains("core.evil"));
+        }
+        {
+            let mut m = base();
+            m["slots"] = json!({
+                "children": {
+                    "min": 0,
+                    "max": null,
+                    "allowed_definitions": [],
+                    "allowed_capabilities": ["core.evil"]
+                }
+            });
+            let cv = to_cv(m);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&cv).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=undeclared_core_capability; type_id=com.example.section; slot=children;"
+            );
+            assert!(!detail.message.contains("core.evil"));
+        }
+
+        // 6. empty slot admission.
+        {
+            let mut m = base();
+            m["slots"] = json!({
+                "children": {
+                    "min": 0,
+                    "max": null,
+                    "allowed_definitions": []
+                }
+            });
+            let cv = to_cv(m);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&cv).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=empty_slot_admission; type_id=com.example.section; slot=children;"
+            );
+        }
+
+        // 7. invalid type_id (never leaks raw untrusted string), invalid_schema_version,
+        // missing_or_unknown_manifest_key, invalid_value_schema, invalid_commands, invalid_anchors,
+        // invalid_profile_shape, invalid_capability_id.
+        {
+            let mut m = base();
+            m["type_id"] = json!("SECRET_INVALID_TYPE;foo=bar");
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(detail.message, "reason=invalid_type_id;");
+            assert!(!detail.message.contains("SECRET_INVALID_TYPE"));
+        }
+        {
+            let mut m = base();
+            m["schema_version"] = json!(0);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=invalid_schema_version; type_id=com.example.section;"
+            );
+        }
+        {
+            let mut m = base();
+            m["extra_unexpected"] = json!(true);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=missing_or_unknown_manifest_key; type_id=com.example.section;"
+            );
+        }
+        {
+            let mut m = base();
+            m["fields"] = json!({
+                "count": {
+                    "kind": "profile_state",
+                    "state_class": "replicated",
+                    "required": false,
+                    "immutable": false,
+                    "value_schema": { "type": "integer", "minimum": 0 }
+                }
+            });
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=invalid_value_schema; type_id=com.example.section; field=count;"
+            );
+        }
+        {
+            let mut m = base();
+            m["commands"] =
+                json!([{ "name": "bad", "runtime_command": "NotACommand", "atomic": true }]);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=invalid_commands; type_id=com.example.section;"
+            );
+        }
+        {
+            let mut m = base();
+            m["anchors"] = json!(["unknown_anchor"]);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=invalid_anchors; type_id=com.example.section;"
+            );
+        }
+        {
+            let mut m = base();
+            m["state_profile"] = json!("core.dataset.v3");
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=invalid_profile_shape; type_id=com.example.section;"
+            );
+        }
+        {
+            let mut m = base();
+            m["capabilities"] = json!(["INVALID_CAP_NAME"]);
+            let detail = ComponentDefinition::diagnose_manifest_refusal(&to_cv(m)).unwrap();
+            assert_eq!(
+                detail.message,
+                "reason=invalid_capability_id; type_id=com.example.section;"
+            );
+            assert!(!detail.message.contains("INVALID_CAP_NAME"));
+        }
     }
 }

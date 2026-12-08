@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Host commands (native-abi 1.0, RM4.5 R5; ADR-0022 decision 5): the closed grammar of generic
@@ -85,7 +86,212 @@ public enum ArcaCommentStatus: UInt64, Sendable, Equatable {
     case resolved = 1
 }
 
-/// One step command of the host-command grammar (tags 1 to 13 and 15 to 18).
+/// Closed set of ADR-0027 Tier 3 protected component actions.
+public enum ArcaProtectedAction: String, CaseIterable, Equatable, Hashable, Sendable {
+    case attach = "attach"
+    case create = "create"
+    case detach = "detach"
+    case move = "move"
+    case restore = "restore"
+    case setField = "set_field"
+    case tombstone = "tombstone"
+}
+
+/// Unpinned component definition key (`component-definition-key`: `{ type_id, schema_version }`).
+public struct ArcaComponentDefinitionKey: Equatable, Hashable, Sendable {
+    public let typeId: String
+    public let schemaVersion: UInt32
+
+    public init(typeId: String, schemaVersion: UInt32) {
+        self.typeId = typeId
+        self.schemaVersion = schemaVersion
+    }
+
+    internal static func precedes(_ lhs: ArcaComponentDefinitionKey, _ rhs: ArcaComponentDefinitionKey) -> Bool {
+        if lhs.typeId != rhs.typeId {
+            return lhs.typeId.utf8.lexicographicallyPrecedes(rhs.typeId.utf8)
+        }
+        return lhs.schemaVersion < rhs.schemaVersion
+    }
+}
+
+/// One ADR-0027 Addition B leading-area entry (`scope-root-leading-entry`).
+public struct ArcaScopeRootLeadingEntry: Equatable, Sendable {
+    public let definition: ArcaComponentDefinitionKey
+    public let fieldEquals: [(String, ArcaMarkValue)]
+    public let emptyTexts: [String]
+
+    public init(
+        definition: ArcaComponentDefinitionKey,
+        fieldEquals: [(String, ArcaMarkValue)] = [],
+        emptyTexts: [String] = []
+    ) {
+        self.definition = definition
+        self.fieldEquals = fieldEquals
+        self.emptyTexts = emptyTexts
+    }
+
+    public static func == (lhs: ArcaScopeRootLeadingEntry, rhs: ArcaScopeRootLeadingEntry) -> Bool {
+        guard lhs.definition == rhs.definition,
+              lhs.emptyTexts == rhs.emptyTexts,
+              lhs.fieldEquals.count == rhs.fieldEquals.count else {
+            return false
+        }
+        let sortedL = lhs.fieldEquals.sorted { $0.0.utf8.lexicographicallyPrecedes($1.0.utf8) }
+        let sortedR = rhs.fieldEquals.sorted { $0.0.utf8.lexicographicallyPrecedes($1.0.utf8) }
+        for (a, b) in zip(sortedL, sortedR) {
+            if a.0 != b.0 || a.1 != b.1 {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+/// ADR-0027 Addition B leading-area rule (`scope-root-leading`).
+public struct ArcaScopeRootLeading: Equatable, Sendable {
+    public let entries: [ArcaScopeRootLeadingEntry]
+    public let max: UInt32
+
+    public init(entries: [ArcaScopeRootLeadingEntry], max: UInt32) {
+        self.entries = entries
+        self.max = max
+    }
+}
+
+/// ADR-0027 scope-root placement policy (`scope-root-policy`).
+public struct ArcaScopeRootPolicy: Equatable, Sendable {
+    public let allowedDefinitions: [ArcaComponentDefinitionKey]
+    public let allowedCapabilities: [String]
+    public let max: UInt32?
+    public let leading: ArcaScopeRootLeading?
+
+    public init(
+        allowedDefinitions: [ArcaComponentDefinitionKey] = [],
+        allowedCapabilities: [String] = [],
+        max: UInt32? = nil,
+        leading: ArcaScopeRootLeading? = nil
+    ) {
+        self.allowedDefinitions = allowedDefinitions
+        self.allowedCapabilities = allowedCapabilities
+        self.max = max
+        self.leading = leading
+    }
+}
+
+/// ADR-0027 Tier 3 protected definition rule (`protected-definition-rule`).
+public struct ArcaProtectedDefinitionRule: Equatable, Sendable {
+    public let definition: ArcaComponentDefinitionKey
+    public let protectedActions: [ArcaProtectedAction]
+    public let protectedFields: [String]
+
+    public init(
+        definition: ArcaComponentDefinitionKey,
+        protectedActions: [ArcaProtectedAction] = [],
+        protectedFields: [String] = []
+    ) {
+        self.definition = definition
+        self.protectedActions = protectedActions
+        self.protectedFields = protectedFields
+    }
+}
+
+/// ADR-0027 Tier 4 per-field text policy override (`text-policy-override`).
+public struct ArcaTextPolicyOverride: Equatable, Sendable {
+    public let definition: ArcaComponentDefinitionKey
+    public let field: String
+    public let allowedMarks: [String]?
+    public let allowedInlines: [ArcaInlineKind]?
+
+    public init(
+        definition: ArcaComponentDefinitionKey,
+        field: String,
+        allowedMarks: [String]? = nil,
+        allowedInlines: [ArcaInlineKind]? = nil
+    ) {
+        self.definition = definition
+        self.field = field
+        self.allowedMarks = allowedMarks
+        self.allowedInlines = allowedInlines
+    }
+}
+
+/// Canonical `scope-policy-v1` document authoring policy (ADR-0027 SP1).
+public struct ArcaScopePolicyV1: Equatable, Sendable {
+    public let scopeRoot: ArcaScopeRootPolicy?
+    public let protectedDefinitions: [ArcaProtectedDefinitionRule]
+    public let textPolicyOverrides: [ArcaTextPolicyOverride]
+
+    public init(
+        scopeRoot: ArcaScopeRootPolicy? = nil,
+        protectedDefinitions: [ArcaProtectedDefinitionRule] = [],
+        textPolicyOverrides: [ArcaTextPolicyOverride] = []
+    ) {
+        self.scopeRoot = scopeRoot
+        self.protectedDefinitions = protectedDefinitions
+        self.textPolicyOverrides = textPolicyOverrides
+    }
+}
+
+/// Expected component lifecycle state in `ArcaHostPrecondition.componentLifecycle` (tag 4, ADR-0029 Item 4).
+public enum ArcaComponentLifecycleExpected: UInt64, Equatable, Sendable {
+    case attached = 0
+    case detached = 1
+    case tombstoned = 2
+}
+
+/// Commit-time / relay-acceptance precondition (`host-precondition` tags `0..=7`, ADR-0029 Item 4).
+public enum ArcaHostPrecondition: Equatable, Sendable {
+    /// Tag 0: frontier heads must equal the strictly ascending, unique 32-byte ChangeId set.
+    case frontierEquals([ArcaStateHash])
+    /// Tag 1: canonical `KernelStateHash` must equal `stateHash`.
+    case stateHashEquals(ArcaStateHash)
+    /// Tag 2: visible text of `textId` must equal `expectedText`.
+    case textEquals(textId: ArcaId, expectedText: String)
+    /// Tag 3: plain SHA-256 of canonical `text-view` CBOR bytes must equal `expectedSha256`.
+    case textHashEquals(textId: ArcaId, expectedSha256: ArcaStateHash)
+    /// Tag 4: component lifecycle must equal `expected`.
+    case componentLifecycle(componentId: ArcaId, expected: ArcaComponentLifecycleExpected)
+    /// Tag 5: component field/map entry must equal `expected`.
+    case fieldValueEquals(componentId: ArcaId, field: String, key: String?, expected: ArcaFieldValue)
+    /// Tag 6: ordered attached children of `target` must equal `expectedChildren`.
+    case slotChildrenEquals(target: ArcaPlacementTarget, expectedChildren: [ArcaId])
+    /// Tag 7: plain SHA-256 of canonical `subtree-view` CBOR bytes must equal `expectedSubtreeSha256`.
+    case subtreeHashEquals(
+        componentId: ArcaId,
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        maxDepth: UInt32? = nil,
+        expectedSubtreeSha256: ArcaStateHash
+    )
+
+    public static func == (lhs: ArcaHostPrecondition, rhs: ArcaHostPrecondition) -> Bool {
+        do {
+            let left = try ArcaHostCommandCodec.encodeHostPrecondition(lhs)
+            let right = try ArcaHostCommandCodec.encodeHostPrecondition(rhs)
+            return left == right
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Advisory `arcanine.atomic-group.v1` chunk metadata extracted from `ChangeBody@2` metadata key 255.
+public struct ArcaAtomicGroupExtension: Equatable, Sendable {
+    public let actorId: ArcaId
+    public let groupId: ArcaId
+    public let index: UInt32
+    public let count: UInt32
+
+    public init(actorId: ArcaId, groupId: ArcaId, index: UInt32, count: UInt32) {
+        self.actorId = actorId
+        self.groupId = groupId
+        self.index = index
+        self.count = count
+    }
+}
+
+/// One step command of the host-command grammar (tags 1 to 13 and 15 to 19).
 public enum ArcaHostStepCommand: Equatable, Sendable {
     case insertText(textId: ArcaId, scalarIndex: UInt64, text: String)
     case deleteText(textId: ArcaId, startScalar: UInt64, endScalar: UInt64)
@@ -138,6 +344,8 @@ public enum ArcaHostStepCommand: Equatable, Sendable {
     /// Inserts one inline atom at the visible gap `scalarIndex` (tag 16, ADR-0024 decision 1): the
     /// payload of `insertText` with the text replaced by the kind and the value.
     case insertInline(textId: ArcaId, scalarIndex: UInt64, kind: ArcaInlineKind, value: ArcaMarkValue)
+    /// Sets the document scope policy at genesis (tag 19, ADR-0027).
+    case setScopePolicy(ArcaScopePolicyV1)
 
     public static func == (lhs: ArcaHostStepCommand, rhs: ArcaHostStepCommand) -> Bool {
         // The canonical encoding is the identity of a command: two commands are equal when they
@@ -152,10 +360,11 @@ public enum ArcaHostStepCommand: Equatable, Sendable {
     }
 }
 
-/// One decoded host command: a step command or an atomic batch.
+/// One decoded host command: a step command, an atomic batch, or a conditional atomic transaction.
 public enum ArcaHostCommand: Equatable, Sendable {
     case step(ArcaHostStepCommand)
     case transaction([ArcaHostStepCommand])
+    case conditionalTransaction(preconditions: [ArcaHostPrecondition], commands: [ArcaHostStepCommand])
 }
 
 /// The kind of an identity that a commit or a step created (`created-kind`).
@@ -212,8 +421,31 @@ public struct ArcaSnapshotCoverage: Equatable, Sendable {
 
 public enum ArcaHostCommandCodec {
     public static let transactionTag: UInt64 = 14
+    public static let conditionalTransactionTag: UInt64 = 20
+    public static let maxHostPreconditions: Int = 64
+    public static let maxScopePolicyListEntries: Int = 64
+    public static let maxScopePolicyMaxChildren: UInt32 = 65_536
+    public static let atomicGroupExtensionKind = "arcanine.atomic-group.v1"
 
-    private typealias Value = ArcaCborCodec.Value
+    /// The 14 active formatting mark keys in strictly ascending canonical wire order (ADR-0024 / ADR-0027).
+    public static let scopePolicyMarkCatalogKeys: Set<String> = [
+        "core.background-color",
+        "core.bold",
+        "core.code",
+        "core.color",
+        "core.font-family",
+        "core.font-size",
+        "core.highlight",
+        "core.italic",
+        "core.kbd",
+        "core.link",
+        "core.strikethrough",
+        "core.subscript",
+        "core.superscript",
+        "core.underline",
+    ]
+
+    internal typealias Value = ArcaCborCodec.Value
 
     // MARK: Encoding
 
@@ -228,6 +460,832 @@ public enum ArcaHostCommandCodec {
         }
         let members = try commands.map { try stepValue($0) }
         return ArcaCborCodec.encodeValue(.array([.uint(transactionTag), .array(members)]))
+    }
+
+    /// Encodes a conditional atomic host transaction (`host-command` tag `20`, ADR-0029 Item 4):
+    /// `[20, [preconditions, commands]]`.
+    public static func encodeConditionalTransaction(
+        preconditions: [ArcaHostPrecondition],
+        commands: [ArcaHostStepCommand]
+    ) throws -> Data {
+        guard !preconditions.isEmpty, preconditions.count <= maxHostPreconditions else {
+            throw ArcaError.invalidCbor("Structural: a conditional host transaction holds 1..=\(maxHostPreconditions) preconditions")
+        }
+        guard !commands.isEmpty else {
+            throw ArcaError.invalidCbor("Structural: a conditional host transaction holds at least one command")
+        }
+        let encodedPreconditions = try preconditions.map { try encodeHostPreconditionValue($0) }
+        let encodedCommands = try commands.map { try stepValue($0) }
+        return ArcaCborCodec.encodeValue(.array([
+            .uint(conditionalTransactionTag),
+            .array([.array(encodedPreconditions), .array(encodedCommands)]),
+        ]))
+    }
+
+    /// Computes plain SHA-256 digest of a canonical `text-view` CBOR payload (`TextHashEquals`).
+    public static func computeTextViewHash(_ textViewBytes: Data) -> ArcaStateHash {
+        let digest = Data(SHA256.hash(data: textViewBytes))
+        return try! ArcaStateHash(data: digest)
+    }
+
+    /// Computes plain SHA-256 digest of a canonical `subtree-view` CBOR payload (`SubtreeHashEquals`).
+    public static func computeSubtreeViewHash(_ subtreeViewBytes: Data) -> ArcaStateHash {
+        let digest = Data(SHA256.hash(data: subtreeViewBytes))
+        return try! ArcaStateHash(data: digest)
+    }
+
+    /// Encodes one `host-precondition` (tags `0..=7`) as canonical CBOR bytes.
+    public static func encodeHostPrecondition(_ precondition: ArcaHostPrecondition) throws -> Data {
+        ArcaCborCodec.encodeValue(try encodeHostPreconditionValue(precondition))
+    }
+
+    /// Decodes one `host-precondition` (tags `0..=7`) from canonical CBOR bytes.
+    public static func decodeHostPrecondition(_ data: Data) throws -> ArcaHostPrecondition {
+        try decodeHostPreconditionValue(try ArcaCborCodec.decodeRoot(data))
+    }
+
+    internal static func encodeHostPreconditionValue(_ precondition: ArcaHostPrecondition) throws -> Value {
+        switch precondition {
+        case .frontierEquals(let heads):
+            for (prev, next) in zip(heads, heads.dropFirst())
+                where !prev.bytes.lexicographicallyPrecedes(next.bytes) {
+                throw ArcaError.invalidCbor("Structural: frontier precondition heads must be strictly ascending")
+            }
+            return .array([.uint(0), .array(heads.map { .bytes($0.data) })])
+        case .stateHashEquals(let hash):
+            return .array([.uint(1), .bytes(hash.data)])
+        case .textEquals(let textId, let expectedText):
+            return .array([.uint(2), id(textId), .text(expectedText)])
+        case .textHashEquals(let textId, let expectedSha256):
+            return .array([.uint(3), id(textId), .bytes(expectedSha256.data)])
+        case .componentLifecycle(let componentId, let expected):
+            return .array([.uint(4), id(componentId), .uint(expected.rawValue)])
+        case .fieldValueEquals(let componentId, let field, let key, let expected):
+            let expectedVal: Value
+            switch expected {
+            case .clear:
+                expectedVal = .array([.uint(0)])
+            case .set(let inner):
+                expectedVal = .array([.uint(1), try canonical(inner)])
+            }
+            return .array([
+                .uint(5),
+                id(componentId),
+                try fieldName(field, "precondition field"),
+                key.map { Value.text($0) } ?? .null,
+                expectedVal,
+            ])
+        case .slotChildrenEquals(let target, let expectedChildren):
+            return .array([
+                .uint(6),
+                placementTargetValue(target),
+                .array(expectedChildren.map { id($0) }),
+            ])
+        case .subtreeHashEquals(let componentId, let includeTexts, let includeComments, let maxDepth, let expectedSubtreeSha256):
+            return .array([
+                .uint(7),
+                id(componentId),
+                .bool(includeTexts),
+                .bool(includeComments),
+                maxDepth.map { Value.uint(UInt64($0)) } ?? .null,
+                .bytes(expectedSubtreeSha256.data),
+            ])
+        }
+    }
+
+    internal static func decodeHostPreconditionValue(_ value: Value) throws -> ArcaHostPrecondition {
+        let items = try expectArray(value, nil, "host-precondition")
+        guard items.count >= 2 else {
+            throw ArcaError.invalidCbor("Structural: host-precondition must have at least 2 elements")
+        }
+        let tag = try expectUInt(items[0], "host-precondition tag")
+        switch (tag, items.count) {
+        case (0, 2):
+            let rawHeads = try expectArray(items[1], nil, "frontier precondition heads")
+            var heads: [ArcaStateHash] = []
+            heads.reserveCapacity(rawHeads.count)
+            for raw in rawHeads {
+                guard case .bytes(let b) = raw, b.count == 32 else {
+                    throw ArcaError.invalidCbor("Structural: precondition frontier change id must be 32 bytes")
+                }
+                let h = try ArcaStateHash(data: b)
+                if let prev = heads.last, !prev.bytes.lexicographicallyPrecedes(h.bytes) {
+                    throw ArcaError.invalidCbor("Structural: frontier precondition heads must be strictly ascending")
+                }
+                heads.append(h)
+            }
+            return .frontierEquals(heads)
+        case (1, 2):
+            guard case .bytes(let b) = items[1], b.count == 32 else {
+                throw ArcaError.invalidCbor("Structural: precondition state hash must be 32 bytes")
+            }
+            return .stateHashEquals(try ArcaStateHash(data: b))
+        case (2, 3):
+            return .textEquals(
+                textId: try expectId(items[1], "precondition text id"),
+                expectedText: try expectText(items[2], "precondition text expected")
+            )
+        case (3, 3):
+            guard case .bytes(let b) = items[2], b.count == 32 else {
+                throw ArcaError.invalidCbor("Structural: precondition text sha256 must be 32 bytes")
+            }
+            return .textHashEquals(
+                textId: try expectId(items[1], "precondition text id"),
+                expectedSha256: try ArcaStateHash(data: b)
+            )
+        case (4, 3):
+            let componentId = try expectId(items[1], "precondition lifecycle component")
+            let code = try expectUInt(items[2], "precondition lifecycle kind")
+            guard let expected = ArcaComponentLifecycleExpected(rawValue: code) else {
+                throw ArcaError.invalidCbor("Structural: precondition component-lifecycle must be 0, 1, or 2")
+            }
+            return .componentLifecycle(componentId: componentId, expected: expected)
+        case (5, 5):
+            let componentId = try expectId(items[1], "precondition field component")
+            let field = try expectText(items[2], "precondition field")
+            _ = try fieldName(field, "precondition field")
+            let key: String?
+            if case .null = items[3] {
+                key = nil
+            } else {
+                key = try expectText(items[3], "precondition field key")
+            }
+            let markVal = try expectArray(items[4], nil, "precondition field expected")
+            let expected: ArcaFieldValue
+            if markVal.count == 1, case .uint(0) = markVal[0] {
+                expected = .clear
+            } else if markVal.count == 2, case .uint(1) = markVal[0] {
+                expected = .set(raw(markVal[1]))
+            } else {
+                throw ArcaError.invalidCbor("Structural: precondition field value must be [0] or [1, value]")
+            }
+            return .fieldValueEquals(componentId: componentId, field: field, key: key, expected: expected)
+        case (6, 3):
+            let target = try placementTarget(items[1])
+            let rawChildren = try expectArray(items[2], nil, "precondition slot children")
+            let children = try rawChildren.map { try expectId($0, "precondition slot child") }
+            return .slotChildrenEquals(target: target, expectedChildren: children)
+        case (7, 6):
+            let componentId = try expectId(items[1], "precondition subtree component")
+            guard case .bool(let incTexts) = items[2] else {
+                throw ArcaError.invalidCbor("Structural: subtree precondition include-texts must be a bool")
+            }
+            guard case .bool(let incComments) = items[3] else {
+                throw ArcaError.invalidCbor("Structural: subtree precondition include-comments must be a bool")
+            }
+            let maxDepth: UInt32?
+            if case .null = items[4] {
+                maxDepth = nil
+            } else {
+                let rawDepth = try expectUInt(items[4], "precondition subtree max-depth")
+                guard let d = UInt32(exactly: rawDepth) else {
+                    throw ArcaError.invalidCbor("Structural: precondition subtree max-depth exceeds u32")
+                }
+                maxDepth = d
+            }
+            guard case .bytes(let b) = items[5], b.count == 32 else {
+                throw ArcaError.invalidCbor("Structural: precondition subtree sha256 must be 32 bytes")
+            }
+            return .subtreeHashEquals(
+                componentId: componentId,
+                includeTexts: incTexts,
+                includeComments: incComments,
+                maxDepth: maxDepth,
+                expectedSubtreeSha256: try ArcaStateHash(data: b)
+            )
+        default:
+            throw ArcaError.invalidCbor("Structural: a host precondition is one of the eight tagged forms (0..=7)")
+        }
+    }
+
+    /// Extracts advisory `arcanine.atomic-group.v1` chunk metadata from canonical `ChangeBody@2`
+    /// bytes (`ChangeMetadata` key `255`), returning `nil` if absent or for unrelated extensions.
+    public static func extractAtomicGroupExtension(_ changeBytes: Data) -> ArcaAtomicGroupExtension? {
+        let root: Value
+        do {
+            root = try ArcaCborCodec.decodeRoot(changeBytes)
+        } catch {
+            return nil
+        }
+        guard case .array(let items) = root,
+              items.count == 9,
+              case .bytes(let actorRaw) = items[3],
+              actorRaw.count == 16,
+              case .map(let metadataEntries) = items[7] else {
+            return nil
+        }
+        let actorId: ArcaId
+        do {
+            actorId = try ArcaId(data: actorRaw)
+        } catch {
+            return nil
+        }
+        guard let extValue = metadataEntries.first(where: {
+            if case .uint(255) = $0.0 { return true }
+            return false
+        })?.1,
+              case .map(let extMap) = extValue else {
+            return nil
+        }
+        var kind: String?
+        var groupRaw: Data?
+        var index: UInt32?
+        var count: UInt32?
+        for (k, v) in extMap {
+            guard case .text(let ks) = k else { continue }
+            switch ks {
+            case "kind":
+                if case .text(let s) = v { kind = s }
+            case "group_id":
+                if case .bytes(let b) = v { groupRaw = b }
+            case "index":
+                if case .uint(let u) = v, let u32 = UInt32(exactly: u) { index = u32 }
+            case "count":
+                if case .uint(let u) = v, let u32 = UInt32(exactly: u) { count = u32 }
+            default:
+                break
+            }
+        }
+        guard kind == atomicGroupExtensionKind,
+              let groupRaw, groupRaw.count == 16,
+              let index, let count, count >= 1, index < count else {
+            return nil
+        }
+        let groupId: ArcaId
+        do {
+            groupId = try ArcaId(data: groupRaw)
+        } catch {
+            return nil
+        }
+        return ArcaAtomicGroupExtension(actorId: actorId, groupId: groupId, index: index, count: count)
+    }
+
+    // MARK: Scope Policy v1 (ADR-0027, tag 19)
+
+    /// Builds a `setScopePolicy` host step command (tag `19`, ADR-0027).
+    public static func setScopePolicyStep(_ policy: ArcaScopePolicyV1) -> ArcaHostStepCommand {
+        .setScopePolicy(policy)
+    }
+
+    /// Encodes `ArcaScopePolicyV1` directly as canonical `scope-policy-v1` CBOR bytes.
+    public static func encodeScopePolicyV1(_ policy: ArcaScopePolicyV1) throws -> Data {
+        ArcaCborCodec.encodeValue(try scopePolicyV1ToCborValue(policy))
+    }
+
+    /// Strictly decodes canonical `scope-policy-v1` CBOR bytes.
+    public static func decodeScopePolicyV1(_ data: Data) throws -> ArcaScopePolicyV1 {
+        try decodeScopePolicyV1Value(try ArcaCborCodec.decodeRoot(data))
+    }
+
+    private static func validateScopeIdentifier(_ id: String, what: String) throws {
+        guard ArcaStateProfile.isIdentifier(id) else {
+            throw ArcaError.invalidCbor("Structural: invalid \(what): \(id)")
+        }
+    }
+
+    private static func validateScopeFieldName(_ name: String, what: String) throws {
+        let bytes = Array(name.utf8)
+        guard (1...64).contains(bytes.count),
+              let first = bytes.first,
+              (first >= 0x61 && first <= 0x7a),
+              bytes.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7a) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x5f }) else {
+            throw ArcaError.invalidCbor("Structural: invalid \(what): \(name)")
+        }
+    }
+
+    private static func validateDefinitionKey(_ key: ArcaComponentDefinitionKey, what: String) throws -> ArcaComponentDefinitionKey {
+        try validateScopeIdentifier(key.typeId, what: "\(what).type_id")
+        guard key.schemaVersion >= 1 else {
+            throw ArcaError.invalidCbor("Structural: \(what).schema_version must be >= 1")
+        }
+        return key
+    }
+
+    private static func definitionKeyToCbor(_ key: ArcaComponentDefinitionKey) -> Value {
+        .map([
+            (.text("type_id"), .text(key.typeId)),
+            (.text("schema_version"), .uint(UInt64(key.schemaVersion))),
+        ])
+    }
+
+    private static func decodeDefinitionKey(_ value: Value, what: String) throws -> ArcaComponentDefinitionKey {
+        let map = try expectTextMap(value, what: what)
+        for key in map.keys where key != "type_id" && key != "schema_version" {
+            throw ArcaError.invalidCbor("Structural: \(what) contains unknown key \(key)")
+        }
+        guard let typeVal = map["type_id"], let verVal = map["schema_version"] else {
+            throw ArcaError.invalidCbor("Structural: \(what) missing type_id or schema_version")
+        }
+        let typeId = try expectText(typeVal, "\(what).type_id")
+        let rawVer = try expectUInt(verVal, "\(what).schema_version")
+        guard let ver = UInt32(exactly: rawVer) else {
+            throw ArcaError.invalidCbor("Structural: \(what).schema_version exceeds u32")
+        }
+        return try validateDefinitionKey(ArcaComponentDefinitionKey(typeId: typeId, schemaVersion: ver), what: what)
+    }
+
+    private static func expectTextMap(_ value: Value, what: String) throws -> [String: Value] {
+        guard case .map(let entries) = value else {
+            throw ArcaError.invalidCbor("Structural: \(what) must be a map")
+        }
+        var out: [String: Value] = [:]
+        out.reserveCapacity(entries.count)
+        for (k, v) in entries {
+            let ks = try expectText(k, "\(what) key")
+            guard out[ks] == nil else {
+                throw ArcaError.invalidCbor("Structural: \(what) repeats key \(ks)")
+            }
+            out[ks] = v
+        }
+        return out
+    }
+
+    private static func decodeSortedUniqueStrings(
+        _ value: Value,
+        what: String,
+        requireNonEmpty: Bool
+    ) throws -> [String] {
+        let items = try expectArray(value, nil, what)
+        if requireNonEmpty && items.isEmpty {
+            throw ArcaError.invalidCbor("Structural: \(what) must be non-empty")
+        }
+        guard items.count <= maxScopePolicyListEntries else {
+            throw ArcaError.invalidCbor("Structural: \(what) exceeds \(maxScopePolicyListEntries) entries")
+        }
+        var out: [String] = []
+        out.reserveCapacity(items.count)
+        for item in items {
+            let s = try expectText(item, what)
+            if let prev = out.last, !prev.utf8.lexicographicallyPrecedes(s.utf8) {
+                throw ArcaError.invalidCbor("Structural: \(what) must be strictly ascending and unique")
+            }
+            out.append(s)
+        }
+        return out
+    }
+
+    internal static func scopePolicyV1ToCborValue(_ policy: ArcaScopePolicyV1) throws -> Value {
+        var topEntries: [(Value, Value)] = []
+
+        if let root = policy.scopeRoot {
+            guard root.allowedDefinitions.count <= maxScopePolicyListEntries else {
+                throw ArcaError.invalidCbor("Structural: scope_root.allowed_definitions exceeds \(maxScopePolicyListEntries) entries")
+            }
+            var sortedDefs = try root.allowedDefinitions.enumerated().map { idx, def in
+                try validateDefinitionKey(def, what: "scope_root.allowed_definitions[\(idx)]")
+            }
+            sortedDefs.sort { ArcaComponentDefinitionKey.precedes($0, $1) }
+            for (prev, next) in zip(sortedDefs, sortedDefs.dropFirst()) where prev == next {
+                throw ArcaError.invalidCbor("Structural: duplicate definition in scope_root.allowed_definitions")
+            }
+
+            var rootEntries: [(Value, Value)] = [
+                (.text("allowed_definitions"), .array(sortedDefs.map(definitionKeyToCbor))),
+            ]
+
+            if !root.allowedCapabilities.isEmpty {
+                guard root.allowedCapabilities.count <= maxScopePolicyListEntries else {
+                    throw ArcaError.invalidCbor("Structural: scope_root.allowed_capabilities exceeds \(maxScopePolicyListEntries) entries")
+                }
+                var sortedCaps = root.allowedCapabilities
+                for cap in sortedCaps {
+                    try validateScopeIdentifier(cap, what: "capability-id")
+                }
+                sortedCaps.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                for (prev, next) in zip(sortedCaps, sortedCaps.dropFirst()) where prev == next {
+                    throw ArcaError.invalidCbor("Structural: duplicate capability in scope_root.allowed_capabilities")
+                }
+                rootEntries.append((.text("allowed_capabilities"), .array(sortedCaps.map { .text($0) })))
+            }
+
+            if let maxVal = root.max {
+                guard maxVal <= maxScopePolicyMaxChildren else {
+                    throw ArcaError.invalidCbor("Structural: scope_root.max must be in 0..=\(maxScopePolicyMaxChildren)")
+                }
+                rootEntries.append((.text("max"), .uint(UInt64(maxVal))))
+            }
+
+            if let leading = root.leading {
+                guard !leading.entries.isEmpty, leading.entries.count <= maxScopePolicyListEntries else {
+                    throw ArcaError.invalidCbor("Structural: scope_root.leading.entries must have 1 to \(maxScopePolicyListEntries) entries")
+                }
+                guard leading.max >= 1, leading.max <= maxScopePolicyMaxChildren else {
+                    throw ArcaError.invalidCbor("Structural: scope_root.leading.max must be in 1..=\(maxScopePolicyMaxChildren)")
+                }
+                var seenEntries: Set<Data> = []
+                var encodedLeadingEntries: [Value] = []
+                for (idx, entry) in leading.entries.enumerated() {
+                    let def = try validateDefinitionKey(entry.definition, what: "scope_root.leading.entries[\(idx)].definition")
+                    guard entry.fieldEquals.count <= maxScopePolicyListEntries else {
+                        throw ArcaError.invalidCbor("Structural: scope_root.leading entry field_equals exceeds \(maxScopePolicyListEntries) entries")
+                    }
+                    var feNames: Set<String> = []
+                    var encodedFE: [(Value, Value)] = []
+                    for (fk, fv) in entry.fieldEquals {
+                        try validateScopeFieldName(fk, what: "scope_root.leading.field_equals")
+                        guard feNames.insert(fk).inserted else {
+                            throw ArcaError.invalidCbor("Structural: duplicate key in scope_root.leading.field_equals")
+                        }
+                        encodedFE.append((.text(fk), try canonical(fv)))
+                    }
+                    guard entry.emptyTexts.count <= maxScopePolicyListEntries else {
+                        throw ArcaError.invalidCbor("Structural: scope_root.leading entry empty_texts exceeds \(maxScopePolicyListEntries) entries")
+                    }
+                    var sortedET = entry.emptyTexts
+                    for et in sortedET {
+                        try validateScopeFieldName(et, what: "scope_root.leading.empty_texts")
+                        guard !feNames.contains(et) else {
+                            throw ArcaError.invalidCbor("Structural: scope_root.leading entry field cannot appear in both field_equals and empty_texts")
+                        }
+                    }
+                    sortedET.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                    for (prev, next) in zip(sortedET, sortedET.dropFirst()) where prev == next {
+                        throw ArcaError.invalidCbor("Structural: duplicate field in scope_root.leading.empty_texts")
+                    }
+                    var entryMap: [(Value, Value)] = [
+                        (.text("definition"), definitionKeyToCbor(def)),
+                    ]
+                    if !encodedFE.isEmpty {
+                        entryMap.append((.text("field_equals"), .map(encodedFE)))
+                    }
+                    if !sortedET.isEmpty {
+                        entryMap.append((.text("empty_texts"), .array(sortedET.map { .text($0) })))
+                    }
+                    let entryCbor: Value = .map(entryMap)
+                    let entryBytes = ArcaCborCodec.encodeValue(entryCbor)
+                    guard seenEntries.insert(entryBytes).inserted else {
+                        throw ArcaError.invalidCbor("Structural: duplicate entry in scope_root.leading.entries")
+                    }
+                    encodedLeadingEntries.append(entryCbor)
+                }
+                rootEntries.append((
+                    .text("leading"),
+                    .map([
+                        (.text("entries"), .array(encodedLeadingEntries)),
+                        (.text("max"), .uint(UInt64(leading.max))),
+                    ])
+                ))
+            }
+            topEntries.append((.text("scope_root"), .map(rootEntries)))
+        }
+
+        if !policy.protectedDefinitions.isEmpty {
+            guard policy.protectedDefinitions.count <= maxScopePolicyListEntries else {
+                throw ArcaError.invalidCbor("Structural: protected_definitions exceeds \(maxScopePolicyListEntries) entries")
+            }
+            var rules = try policy.protectedDefinitions.enumerated().map { idx, rule -> (ArcaComponentDefinitionKey, [String], [String]) in
+                let def = try validateDefinitionKey(rule.definition, what: "protected_definitions[\(idx)].definition")
+                var actions = rule.protectedActions.map(\.rawValue)
+                actions.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                for (prev, next) in zip(actions, actions.dropFirst()) where prev == next {
+                    throw ArcaError.invalidCbor("Structural: duplicate action in protected_actions")
+                }
+                guard rule.protectedFields.count <= maxScopePolicyListEntries else {
+                    throw ArcaError.invalidCbor("Structural: protected_fields exceeds \(maxScopePolicyListEntries) entries")
+                }
+                var fields = rule.protectedFields
+                for f in fields {
+                    try validateScopeFieldName(f, what: "protected_fields")
+                }
+                fields.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                for (prev, next) in zip(fields, fields.dropFirst()) where prev == next {
+                    throw ArcaError.invalidCbor("Structural: duplicate field in protected_fields")
+                }
+                guard !actions.isEmpty || !fields.isEmpty else {
+                    throw ArcaError.invalidCbor("Structural: protected definition rule must declare at least one action or field")
+                }
+                return (def, actions, fields)
+            }
+            rules.sort { ArcaComponentDefinitionKey.precedes($0.0, $1.0) }
+            for (prev, next) in zip(rules, rules.dropFirst()) where prev.0 == next.0 {
+                throw ArcaError.invalidCbor("Structural: duplicate definition in protected_definitions")
+            }
+            topEntries.append((
+                .text("protected_definitions"),
+                .array(rules.map { def, actions, fields in
+                    var rMap: [(Value, Value)] = [
+                        (.text("definition"), definitionKeyToCbor(def)),
+                        (.text("protected_actions"), .array(actions.map { .text($0) })),
+                    ]
+                    if !fields.isEmpty {
+                        rMap.append((.text("protected_fields"), .array(fields.map { .text($0) })))
+                    }
+                    return .map(rMap)
+                })
+            ))
+        }
+
+        if !policy.textPolicyOverrides.isEmpty {
+            guard policy.textPolicyOverrides.count <= maxScopePolicyListEntries else {
+                throw ArcaError.invalidCbor("Structural: text_policy_overrides exceeds \(maxScopePolicyListEntries) entries")
+            }
+            var overrides = try policy.textPolicyOverrides.enumerated().map { idx, ov -> (ArcaComponentDefinitionKey, String, [String]?, [String]?) in
+                let def = try validateDefinitionKey(ov.definition, what: "text_policy_overrides[\(idx)].definition")
+                try validateScopeFieldName(ov.field, what: "text_policy_overrides[\(idx)].field")
+                guard ov.allowedMarks != nil || ov.allowedInlines != nil else {
+                    throw ArcaError.invalidCbor("Structural: text policy override must specify allowed_marks or allowed_inlines")
+                }
+                var sortedMarks: [String]?
+                if let rawMarks = ov.allowedMarks {
+                    for m in rawMarks where !scopePolicyMarkCatalogKeys.contains(m) {
+                        throw ArcaError.invalidCbor("Structural: invalid mark key in text_policy_overrides: \(m)")
+                    }
+                    var copy = rawMarks
+                    copy.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                    for (prev, next) in zip(copy, copy.dropFirst()) where prev == next {
+                        throw ArcaError.invalidCbor("Structural: duplicate mark key in text_policy_overrides")
+                    }
+                    sortedMarks = copy
+                }
+                var sortedInlines: [String]?
+                if let rawInlines = ov.allowedInlines {
+                    var copy = rawInlines.map(\.rawValue)
+                    copy.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+                    for (prev, next) in zip(copy, copy.dropFirst()) where prev == next {
+                        throw ArcaError.invalidCbor("Structural: duplicate inline kind in text_policy_overrides")
+                    }
+                    sortedInlines = copy
+                }
+                return (def, ov.field, sortedMarks, sortedInlines)
+            }
+            overrides.sort { lhs, rhs in
+                if lhs.0 != rhs.0 {
+                    return ArcaComponentDefinitionKey.precedes(lhs.0, rhs.0)
+                }
+                return lhs.1.utf8.lexicographicallyPrecedes(rhs.1.utf8)
+            }
+            for (prev, next) in zip(overrides, overrides.dropFirst()) where prev.0 == next.0 && prev.1 == next.1 {
+                throw ArcaError.invalidCbor("Structural: duplicate target in text_policy_overrides")
+            }
+            topEntries.append((
+                .text("text_policy_overrides"),
+                .array(overrides.map { def, field, marks, inlines in
+                    var oMap: [(Value, Value)] = [
+                        (.text("definition"), definitionKeyToCbor(def)),
+                        (.text("field"), .text(field)),
+                    ]
+                    if let marks {
+                        oMap.append((.text("allowed_marks"), .array(marks.map { .text($0) })))
+                    }
+                    if let inlines {
+                        oMap.append((.text("allowed_inlines"), .array(inlines.map { .text($0) })))
+                    }
+                    return .map(oMap)
+                })
+            ))
+        }
+
+        guard !topEntries.isEmpty else {
+            throw ArcaError.invalidCbor("Structural: scope-policy-v1 must declare at least one rule")
+        }
+        return .map(topEntries)
+    }
+
+    internal static func decodeScopePolicyV1Value(_ value: Value) throws -> ArcaScopePolicyV1 {
+        let topMap = try expectTextMap(value, what: "scope-policy-v1")
+        guard !topMap.isEmpty else {
+            throw ArcaError.invalidCbor("Structural: scope-policy-v1 must not be empty")
+        }
+        var scopeRoot: ArcaScopeRootPolicy?
+        var protectedDefinitions: [ArcaProtectedDefinitionRule] = []
+        var textPolicyOverrides: [ArcaTextPolicyOverride] = []
+
+        for (key, val) in topMap {
+            switch key {
+            case "scope_root":
+                let rootMap = try expectTextMap(val, what: "scope-root-policy")
+                var allowedDefs: [ArcaComponentDefinitionKey]?
+                var allowedCaps: [String] = []
+                var maxVal: UInt32?
+                var leading: ArcaScopeRootLeading?
+                for (rk, rv) in rootMap {
+                    switch rk {
+                    case "allowed_definitions":
+                        let items = try expectArray(rv, nil, "scope_root.allowed_definitions")
+                        guard items.count <= maxScopePolicyListEntries else {
+                            throw ArcaError.invalidCbor("Structural: scope_root.allowed_definitions exceeds 64 entries")
+                        }
+                        var defs: [ArcaComponentDefinitionKey] = []
+                        for (i, item) in items.enumerated() {
+                            let dk = try decodeDefinitionKey(item, what: "scope_root.allowed_definitions[\(i)]")
+                            if let prev = defs.last, !ArcaComponentDefinitionKey.precedes(prev, dk) {
+                                throw ArcaError.invalidCbor("Structural: scope_root.allowed_definitions must be strictly ascending and unique")
+                            }
+                            defs.append(dk)
+                        }
+                        allowedDefs = defs
+                    case "allowed_capabilities":
+                        let caps = try decodeSortedUniqueStrings(rv, what: "scope_root.allowed_capabilities", requireNonEmpty: true)
+                        for cap in caps {
+                            try validateScopeIdentifier(cap, what: "capability-id")
+                        }
+                        allowedCaps = caps
+                    case "max":
+                        let m = try expectUInt(rv, "scope_root.max")
+                        guard m <= UInt64(maxScopePolicyMaxChildren) else {
+                            throw ArcaError.invalidCbor("Structural: scope_root.max exceeds \(maxScopePolicyMaxChildren)")
+                        }
+                        maxVal = UInt32(m)
+                    case "leading":
+                        let lmap = try expectTextMap(rv, what: "scope-root-leading")
+                        var lEntries: [ArcaScopeRootLeadingEntry]?
+                        var lMax: UInt32?
+                        for (lk, lv) in lmap {
+                            switch lk {
+                            case "entries":
+                                let items = try expectArray(lv, nil, "scope_root.leading.entries")
+                                guard !items.isEmpty, items.count <= maxScopePolicyListEntries else {
+                                    throw ArcaError.invalidCbor("Structural: scope_root.leading.entries must have 1 to 64 entries")
+                                }
+                                var seenEntryBytes: Set<Data> = []
+                                var parsed: [ArcaScopeRootLeadingEntry] = []
+                                for (i, item) in items.enumerated() {
+                                    let emap = try expectTextMap(item, what: "scope-root-leading-entry")
+                                    var def: ArcaComponentDefinitionKey?
+                                    var fieldEq: [(String, ArcaMarkValue)] = []
+                                    var feKeys: Set<String> = []
+                                    var emptyTexts: [String] = []
+                                    for (ek, ev) in emap {
+                                        switch ek {
+                                        case "definition":
+                                            def = try decodeDefinitionKey(ev, what: "scope_root.leading.entries[\(i)].definition")
+                                        case "field_equals":
+                                            let feMap = try expectTextMap(ev, what: "scope_root.leading.field_equals")
+                                            guard !feMap.isEmpty else {
+                                                throw ArcaError.invalidCbor("Structural: scope_root.leading.field_equals must be omitted when empty")
+                                            }
+                                            guard feMap.count <= maxScopePolicyListEntries else {
+                                                throw ArcaError.invalidCbor("Structural: scope_root.leading entry field_equals exceeds 64 entries")
+                                            }
+                                            for (fk, fv) in feMap {
+                                                try validateScopeFieldName(fk, what: "scope_root.leading.field_equals")
+                                                feKeys.insert(fk)
+                                                fieldEq.append((fk, raw(fv)))
+                                            }
+                                        case "empty_texts":
+                                            let names = try decodeSortedUniqueStrings(ev, what: "scope_root.leading.empty_texts", requireNonEmpty: true)
+                                            for name in names {
+                                                try validateScopeFieldName(name, what: "scope_root.leading.empty_texts")
+                                            }
+                                            emptyTexts = names
+                                        default:
+                                            throw ArcaError.invalidCbor("Structural: scope-root-leading-entry contains unknown key \(ek)")
+                                        }
+                                    }
+                                    guard let def else {
+                                        throw ArcaError.invalidCbor("Structural: scope-root-leading-entry missing definition")
+                                    }
+                                    for f in emptyTexts where feKeys.contains(f) {
+                                        throw ArcaError.invalidCbor("Structural: scope_root.leading entry field cannot appear in both field_equals and empty_texts")
+                                    }
+                                    let entryBytes = ArcaCborCodec.encodeValue(item)
+                                    guard seenEntryBytes.insert(entryBytes).inserted else {
+                                        throw ArcaError.invalidCbor("Structural: duplicate entry in scope_root.leading.entries")
+                                    }
+                                    parsed.append(ArcaScopeRootLeadingEntry(definition: def, fieldEquals: fieldEq, emptyTexts: emptyTexts))
+                                }
+                                lEntries = parsed
+                            case "max":
+                                let m = try expectUInt(lv, "scope_root.leading.max")
+                                guard m >= 1, m <= UInt64(maxScopePolicyMaxChildren) else {
+                                    throw ArcaError.invalidCbor("Structural: scope_root.leading.max must be in 1..=\(maxScopePolicyMaxChildren)")
+                                }
+                                lMax = UInt32(m)
+                            default:
+                                throw ArcaError.invalidCbor("Structural: scope-root-leading contains unknown key \(lk)")
+                            }
+                        }
+                        guard let lEntries, let lMax else {
+                            throw ArcaError.invalidCbor("Structural: scope-root-leading missing entries or max")
+                        }
+                        leading = ArcaScopeRootLeading(entries: lEntries, max: lMax)
+                    default:
+                        throw ArcaError.invalidCbor("Structural: scope-root-policy contains unknown key \(rk)")
+                    }
+                }
+                guard let allowedDefs else {
+                    throw ArcaError.invalidCbor("Structural: scope-root-policy missing allowed_definitions")
+                }
+                scopeRoot = ArcaScopeRootPolicy(
+                    allowedDefinitions: allowedDefs,
+                    allowedCapabilities: allowedCaps,
+                    max: maxVal,
+                    leading: leading
+                )
+            case "protected_definitions":
+                let items = try expectArray(val, nil, "protected_definitions")
+                guard !items.isEmpty, items.count <= maxScopePolicyListEntries else {
+                    throw ArcaError.invalidCbor("Structural: protected_definitions must have 1 to 64 entries")
+                }
+                for (i, item) in items.enumerated() {
+                    let rmap = try expectTextMap(item, what: "protected-definition-rule")
+                    var def: ArcaComponentDefinitionKey?
+                    var actions: [ArcaProtectedAction]?
+                    var fields: [String] = []
+                    for (rk, rv) in rmap {
+                        switch rk {
+                        case "definition":
+                            def = try decodeDefinitionKey(rv, what: "protected_definitions[\(i)].definition")
+                        case "protected_actions":
+                            let rawActions = try decodeSortedUniqueStrings(rv, what: "protected_actions", requireNonEmpty: false)
+                            var parsed: [ArcaProtectedAction] = []
+                            for a in rawActions {
+                                guard let act = ArcaProtectedAction(rawValue: a) else {
+                                    throw ArcaError.invalidCbor("Structural: unknown protected action: \(a)")
+                                }
+                                parsed.append(act)
+                            }
+                            actions = parsed
+                        case "protected_fields":
+                            let fs = try decodeSortedUniqueStrings(rv, what: "protected_fields", requireNonEmpty: true)
+                            for f in fs {
+                                try validateScopeFieldName(f, what: "protected_fields")
+                            }
+                            fields = fs
+                        default:
+                            throw ArcaError.invalidCbor("Structural: protected-definition-rule contains unknown key \(rk)")
+                        }
+                    }
+                    guard let def, let actions else {
+                        throw ArcaError.invalidCbor("Structural: protected-definition-rule missing definition or protected_actions")
+                    }
+                    guard !actions.isEmpty || !fields.isEmpty else {
+                        throw ArcaError.invalidCbor("Structural: protected definition rule must declare at least one action or field")
+                    }
+                    if let prev = protectedDefinitions.last, !ArcaComponentDefinitionKey.precedes(prev.definition, def) {
+                        throw ArcaError.invalidCbor("Structural: protected_definitions must be strictly ascending and unique by definition")
+                    }
+                    protectedDefinitions.append(ArcaProtectedDefinitionRule(definition: def, protectedActions: actions, protectedFields: fields))
+                }
+            case "text_policy_overrides":
+                let items = try expectArray(val, nil, "text_policy_overrides")
+                guard !items.isEmpty, items.count <= maxScopePolicyListEntries else {
+                    throw ArcaError.invalidCbor("Structural: text_policy_overrides must have 1 to 64 entries")
+                }
+                for (i, item) in items.enumerated() {
+                    let omap = try expectTextMap(item, what: "text-policy-override")
+                    var def: ArcaComponentDefinitionKey?
+                    var field: String?
+                    var allowedMarks: [String]?
+                    var allowedInlines: [ArcaInlineKind]?
+                    for (ok, ov) in omap {
+                        switch ok {
+                        case "definition":
+                            def = try decodeDefinitionKey(ov, what: "text_policy_overrides[\(i)].definition")
+                        case "field":
+                            let f = try expectText(ov, "text_policy_overrides[\(i)].field")
+                            try validateScopeFieldName(f, what: "text_policy_overrides[\(i)].field")
+                            field = f
+                        case "allowed_marks":
+                            let marks = try decodeSortedUniqueStrings(ov, what: "allowed_marks", requireNonEmpty: false)
+                            for m in marks where !scopePolicyMarkCatalogKeys.contains(m) {
+                                throw ArcaError.invalidCbor("Structural: invalid mark key in text_policy_overrides: \(m)")
+                            }
+                            allowedMarks = marks
+                        case "allowed_inlines":
+                            let inlines = try decodeSortedUniqueStrings(ov, what: "allowed_inlines", requireNonEmpty: false)
+                            var parsed: [ArcaInlineKind] = []
+                            for kindStr in inlines {
+                                guard let kind = ArcaInlineKind(rawValue: kindStr) else {
+                                    throw ArcaError.invalidCbor("Structural: invalid inline kind in text_policy_overrides: \(kindStr)")
+                                }
+                                parsed.append(kind)
+                            }
+                            allowedInlines = parsed
+                        default:
+                            throw ArcaError.invalidCbor("Structural: text-policy-override contains unknown key \(ok)")
+                        }
+                    }
+                    guard let def, let field else {
+                        throw ArcaError.invalidCbor("Structural: text-policy-override missing definition or field")
+                    }
+                    guard allowedMarks != nil || allowedInlines != nil else {
+                        throw ArcaError.invalidCbor("Structural: text policy override must specify allowed_marks or allowed_inlines")
+                    }
+                    if let prev = textPolicyOverrides.last {
+                        let ordered = prev.definition != def
+                            ? ArcaComponentDefinitionKey.precedes(prev.definition, def)
+                            : prev.field.utf8.lexicographicallyPrecedes(field.utf8)
+                        guard ordered else {
+                            throw ArcaError.invalidCbor("Structural: text_policy_overrides must be strictly ascending and unique")
+                        }
+                    }
+                    textPolicyOverrides.append(ArcaTextPolicyOverride(
+                        definition: def,
+                        field: field,
+                        allowedMarks: allowedMarks,
+                        allowedInlines: allowedInlines
+                    ))
+                }
+            default:
+                throw ArcaError.invalidCbor("Structural: scope-policy-v1 contains unknown key \(key)")
+            }
+        }
+        return ArcaScopePolicyV1(
+            scopeRoot: scopeRoot,
+            protectedDefinitions: protectedDefinitions,
+            textPolicyOverrides: textPolicyOverrides
+        )
     }
 
     private static func id(_ value: ArcaId) -> Value {
@@ -344,6 +1402,8 @@ public enum ArcaHostCommandCodec {
             return step(15, [])
         case .insertInline(let textId, let scalarIndex, let kind, let value):
             return step(16, [id(textId), .uint(scalarIndex), .text(kind.rawValue), try canonical(value)])
+        case .setScopePolicy(let policy):
+            return step(19, [try scopePolicyV1ToCborValue(policy)])
         }
     }
 
@@ -458,6 +1518,21 @@ public enum ArcaHostCommandCodec {
             }
             return .transaction(try members.map { try stepOf($0) })
         }
+        if tag == conditionalTransactionTag {
+            let pair = try expectArray(items[1], 2, "host conditional transaction")
+            let rawPreconditions = try expectArray(pair[0], nil, "host conditional transaction preconditions")
+            guard !rawPreconditions.isEmpty, rawPreconditions.count <= maxHostPreconditions else {
+                throw ArcaError.invalidCbor("Structural: a conditional host transaction holds 1..=\(maxHostPreconditions) preconditions")
+            }
+            let members = try expectArray(pair[1], nil, "host conditional transaction commands")
+            guard !members.isEmpty else {
+                throw ArcaError.invalidCbor("Structural: a conditional host transaction holds at least one command")
+            }
+            return .conditionalTransaction(
+                preconditions: try rawPreconditions.map { try decodeHostPreconditionValue($0) },
+                commands: try members.map { try stepOf($0) }
+            )
+        }
         return .step(try stepOf(root))
     }
 
@@ -532,6 +1607,9 @@ public enum ArcaHostCommandCodec {
         let tag = try expectUInt(items[0], "host command tag")
         guard tag != transactionTag else {
             throw ArcaError.invalidCbor("a host transaction is not a step command")
+        }
+        guard tag != conditionalTransactionTag else {
+            throw ArcaError.invalidCbor("a conditional host transaction is not a step command")
         }
         func payload(_ count: Int) throws -> [Value] {
             try expectArray(items[1], count, "host command payload")
@@ -680,6 +1758,9 @@ public enum ArcaHostCommandCodec {
                 throw ArcaError.invalidCbor("comment status must be 0 or 1")
             }
             return .setCommentStatus(commentId: try expectId(p[0], "comment id"), status: status)
+        case 19:
+            let p = try payload(1)
+            return .setScopePolicy(try decodeScopePolicyV1Value(p[0]))
         default:
             throw ArcaError.invalidCbor("unknown host command tag \(tag)")
         }

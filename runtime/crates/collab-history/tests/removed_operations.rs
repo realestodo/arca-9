@@ -1,14 +1,15 @@
 //! RM4.5 R3 (ADR-0022 decision 1): operations 96, 112, 113, 114, and 115 are removed without a
 //! reader. A change that carries one of those tags must fail as an unknown operation tag, whatever
-//! the payload that the retired reader used to accept. The thirteen supported codes (operation 36, the
-//! root text creation of RT1, joined the nine of RM4.5, and operation 35, the inline atom of
-//! ADR-0024 decision 1, joined them in RM4.7 T2) are the whole operation set of change-body 2.
+//! the payload that the retired reader used to accept. The fourteen supported codes (operation 36,
+//! the root text creation of RT1, joined the nine of RM4.5; operation 35, the inline atom of
+//! ADR-0024 decision 1, joined them in RM4.7 T2; and operation 132, the scope policy setter of
+//! ADR-0027, joined them in Wave 1) are the whole operation set of change-body 2.
 
 use collab_codec::{decode_canonical, encode, CborValue};
 use collab_history::ChangeBody;
 use collab_types::{CollabError, CHANGE_BODY_OPERATION_TAGS};
 
-const SUPPORTED: [u64; 13] = [0, 32, 33, 34, 35, 36, 80, 81, 82, 128, 129, 130, 131];
+const SUPPORTED: [u64; 14] = [0, 32, 33, 34, 35, 36, 80, 81, 82, 128, 129, 130, 131, 132];
 
 fn bytes16(byte: u8) -> CborValue {
     CborValue::Bytes(vec![byte; 16])

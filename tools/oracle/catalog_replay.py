@@ -5,14 +5,15 @@ snapshot_blob_hex or canonical_state_hex to build state -- this module replays e
 permutation of the changes with pending-dependency buffering, reduces:
   - the causal change graph (actor_clock, actor_max, heads),
   - appended component registry definitions (op 131),
+  - document scope policy genesis entries and effective policy selection (op 132, ADR-0027),
   - generic components, derived identities, owned texts, references, and causal register antichains (ops 129, 130),
-  - component placement log, lifecycle states, and conflict diagnostics via reducer.py (op 128),
+  - component placement log, lifecycle states, and conflict diagnostics via reducer.py (op 128, ADR-0027/ADR-0028),
   - root texts (op 36) and RText runs, SPEC-005 §6.1 head sides, coalesced deletions, marks, and inlines (ops 32..=35),
   - comment threads, replies, and status antichains (ops 80..=82),
 constructs the canonical state CborMap from scratch, encodes it canonically, and verifies:
   - exact byte equality with canonical_state_hex across every permutation,
   - kernel-state-hash and snapshot-blob-hash recomputation + snapshot admission,
-  - every ReadQuery (tags 1..=8) view via reads.py,
+  - every ReadQuery (tags 1..=9) view via reads.py,
   - every TableProjection v1, ChartProjection v1, and V2 chart projection error,
   - deterministic TOC heading-outline, ADR-0023 Decision 3 L1-L3 flat-list ordinal, plain-text
     policy, local-field omission, and slot-constraint / table F3-F4 / M1-M3 probes.
@@ -140,6 +141,7 @@ def _definition_meta(admitted: Dict[str, Any]) -> Dict[str, Any]:
         "profile": admitted["profile"],
         "fields": admitted["fields"],
         "slots": admitted["slots"],
+        "capabilities": list(admitted.get("capabilities", ())),
         "root_placeable": bool(admitted["root_placeable"]),
     }
 
@@ -160,14 +162,36 @@ def _build_reducer_component_meta(
             }
         slots_meta[slot_name] = {
             "allowed": [(t, int(v)) for t, v in slot_spec["allowed"]],
+            "allowed_capabilities": list(slot_spec.get("allowed_capabilities", ())),
             "min": int(slot_spec["min"]),
             "max": None if slot_spec["max"] is None else int(slot_spec["max"]),
             "family": family_meta,
         }
+    unique_fields: Dict[str, bytes] = {}
+    immutable_fields: Dict[str, bytes] = {}
+    immutable_field_names: Set[str] = set()
+    for fname, fspec in g._map_items(defn["fields"], "definition.fields"):
+        if g._schema_get(fspec, "kind") == "profile_state":
+            is_imm = g._schema_get(fspec, "immutable") is True
+            is_uniq = g._schema_get(fspec, "unique_among_siblings") is True
+            if is_imm:
+                immutable_field_names.add(fname)
+            if (is_imm or is_uniq) and fname in comp["durable"]:
+                reg = comp["durable"][fname]
+                if reg and reg[0][1][0] == 1:
+                    val_bytes = cbor.encode(reg[0][1][1])
+                    if is_imm:
+                        immutable_fields[fname] = val_bytes
+                    if is_uniq:
+                        unique_fields[fname] = val_bytes
     return {
         "created_by": _op_tuple(comp["created_by"]),
         "key": (comp["type_id"], int(comp["version"])),
         "slots": slots_meta,
+        "capabilities": set(defn.get("capabilities", ())),
+        "unique_fields": unique_fields,
+        "immutable_fields": immutable_fields,
+        "immutable_field_names": immutable_field_names,
         "root_placeable": bool(defn["root_placeable"]),
     }
 
@@ -201,8 +225,10 @@ def _replay_one_order(
     components: Dict[bytes, Dict[str, Any]] = {}
     root_texts: Dict[bytes, List[Any]] = {}
     texts: Dict[bytes, Dict[str, Any]] = {}
+    owned_text_specs: Dict[bytes, Any] = {}
     comments: Dict[bytes, List[Any]] = {}
     placement_log: Dict[Op, List[Any]] = {}
+    scope_policy_entries: Dict[Op, CborMap] = {}
 
     pending: List[Dict[str, Any]] = []
     saw_pending = False
@@ -277,6 +303,22 @@ def _replay_one_order(
                     if not any(_op_tuple(item) == cur_key for item in intro):
                         intro.append(op_id)
                         intro.sort(key=_op_tuple)
+            elif tag == 132:
+                # ADR-0027 SP1-SP3: pure causal-past genesis admission; concurrent genesis
+                # entries from distinct actors are all retained, sorted by OperationId.
+                g.admit_scope_policy(payload, "replay op 132")
+                for prev_key in scope_policy_entries:
+                    if hb(prev_key, cur_key):
+                        raise ValueError("op 132 violates SP2: prior op 132 exists in causal past")
+                for pl_key, pl_entry in placement_log.items():
+                    pl_action = pl_entry[2]
+                    if pl_action[0] in (0, 1, 4) and pl_action[1][0] == 0 and hb(pl_key, cur_key):
+                        raise ValueError("op 132 violates SP2: ScopeRoot placement exists in causal past")
+                if cur_key in scope_policy_entries:
+                    if cbor.encode(scope_policy_entries[cur_key]) != cbor.encode(payload):
+                        raise ValueError("conflicting op 132 payload for identical OperationId")
+                else:
+                    scope_policy_entries[cur_key] = payload
             elif tag == 129:
                 pinned_key, initial_fields, references = payload[0], payload[1], payload[2]
                 type_id, version, def_hash = str(pinned_key[0]), int(pinned_key[1]), bytes(pinned_key[2])
@@ -287,6 +329,7 @@ def _replay_one_order(
                     if g._schema_get(fspec, "kind") == "owned_resource":
                         tid = g.derive_owned_text_id(op_id, fname)
                         owned[fname] = [0, tid]
+                        owned_text_specs[tid] = fspec
                         ensure_text(tid)
                 refs: Dict[str, List[bytes]] = {}
                 for rname, rpair in references.items:
@@ -355,6 +398,9 @@ def _replay_one_order(
                     "head_side": head_side,
                 }
                 if tag == 35:
+                    spec = owned_text_specs.get(tid)
+                    if spec is not None:
+                        g._check_owned_text_inline_policy(spec, str(payload[3]), "replay op 35")
                     tstate["inlines"][cur_key] = [op_id, str(payload[3]), payload[4]]
             elif tag == 33:
                 tid = bytes(payload[0])
@@ -366,6 +412,9 @@ def _replay_one_order(
                     tstate["deletions"].append((run_key, start_s, count_s))
             elif tag == 34:
                 tid = bytes(payload[0])
+                spec = owned_text_specs.get(tid)
+                if spec is not None:
+                    g._check_owned_text_mark_policy(spec, str(payload[3]), "replay op 34")
                 tstate = ensure_text(tid)
                 tstate["marks"][cur_key] = [
                     op_id,
@@ -456,6 +505,16 @@ def _replay_one_order(
     ]
     component_registry_cbor = [bytes.fromhex(official["sha256"]), custom_entries_cbor, reg_diagnostics]
 
+    # Resolve effective scope_policy (ADR-0027 SP3: entries sorted ascending by OperationId; entries[0] wins).
+    effective_scope_policy: Optional[Dict[str, Any]] = None
+    scope_policy_cbor: Optional[List[Any]] = None
+    if scope_policy_entries:
+        sorted_sp_keys = sorted(scope_policy_entries)
+        effective_scope_policy = g.admit_scope_policy(
+            scope_policy_entries[sorted_sp_keys[0]], "effective scope_policy"
+        )
+        scope_policy_cbor = [[[_op_list(key), scope_policy_entries[key]] for key in sorted_sp_keys]]
+
     # Reduce placement log via independent batch reducer.
     hb_final = make_hb()
     sorted_log = [placement_log[key] for key in sorted(placement_log)]
@@ -468,7 +527,9 @@ def _replay_one_order(
         (_op_tuple(entry[0]), bytes(entry[1]), g._action_tuple(entry[2]))
         for entry in sorted_log
     ]
-    states_map, diagnostics = _reducer.reduce_log(reducer_entries, reducer_components, hb_final)
+    states_map, diagnostics = _reducer.reduce_log(
+        reducer_entries, reducer_components, hb_final, effective_scope_policy=effective_scope_policy
+    )
     placement_states_cbor = [
         [comp_id, _lifecycle_to_cbor(states_map[comp_id])]
         for comp_id in sorted(components)
@@ -537,22 +598,23 @@ def _replay_one_order(
             )
         )
 
-    state_map = _canon_map(
-        {
-            "canonical_state_epoch": g.CANONICAL_STATE_EPOCH,
-            "document_id": document_id,
-            "scope_id": scope_id,
-            "actor_max": [[actor, seq] for actor, seq in sorted(actor_max.items())],
-            "heads": heads,
-            "quarantined": [],
-            "texts": texts_cbor,
-            "comments": [comments[cid] for cid in sorted(comments)],
-            "component_registry": component_registry_cbor,
-            "components": components_cbor,
-            "root_owned_resources": [[0, tid, root_texts[tid]] for tid in sorted(root_texts)],
-            "component_placement": component_placement_cbor,
-        }
-    )
+    state_fields: Dict[str, Any] = {
+        "canonical_state_epoch": g.CANONICAL_STATE_EPOCH,
+        "document_id": document_id,
+        "scope_id": scope_id,
+        "actor_max": [[actor, seq] for actor, seq in sorted(actor_max.items())],
+        "heads": heads,
+        "quarantined": [],
+        "texts": texts_cbor,
+        "comments": [comments[cid] for cid in sorted(comments)],
+        "component_registry": component_registry_cbor,
+        "components": components_cbor,
+        "root_owned_resources": [[0, tid, root_texts[tid]] for tid in sorted(root_texts)],
+        "component_placement": component_placement_cbor,
+    }
+    if scope_policy_cbor is not None:
+        state_fields["scope_policy"] = scope_policy_cbor
+    state_map = _canon_map(state_fields)
     state_bytes = cbor.encode(state_map)
     summary = {
         "diagnostics": diagnostics,
@@ -560,6 +622,8 @@ def _replay_one_order(
         "components": components,
         "clock_change_of": clock_change_of,
         "deps_of": deps_of,
+        "scope_policy_entries": scope_policy_entries,
+        "effective_scope_policy": effective_scope_policy,
     }
     return state_bytes, summary, saw_pending
 
@@ -569,12 +633,14 @@ def replay_all_permutations(
     scope_id: bytes,
     change_blobs: Sequence[bytes],
     domains: Domains,
+    require_pending: bool = True,
 ) -> Tuple[bytes, Dict[str, Any], int]:
     """Replay every N! permutation of `change_blobs` and assert convergence and pending buffering."""
 
     cache_hasher = hashlib.sha256()
     cache_hasher.update(document_id)
     cache_hasher.update(scope_id)
+    cache_hasher.update(b"\x01" if require_pending else b"\x00")
     for blob in change_blobs:
         cache_hasher.update(len(blob).to_bytes(4, "big"))
         cache_hasher.update(blob)
@@ -613,7 +679,7 @@ def replay_all_permutations(
 
     if canonical_bytes is None or final_summary is None:
         raise ValueError("family has no changes")
-    if not any_pending:
+    if require_pending and not any_pending:
         raise ValueError("family never exercised out-of-order pending-dependency buffering")
     result = (canonical_bytes, final_summary, perm_count)
     _REPLAY_CACHE[cache_key] = result
@@ -959,3 +1025,85 @@ def run_family_probes(
             raise ValueError(f"cross-flat-list-ordinals-v1: L3 restart ordinal mismatch: {derived[4:6]!r}")
         if derived[6]["list_type"] != "task" or derived[6]["checked"] is not True:
             raise ValueError(f"cross-flat-list-ordinals-v1: task checked failed: {derived[6]!r}")
+    elif family_id == "cross-wave1-scope-policy-and-uniqueness-v1":
+        if _reducer.DUPLICATE_SIBLING_KEY not in reasons:
+            raise ValueError(
+                "cross-wave1-scope-policy-and-uniqueness-v1: expected DuplicateSiblingKey (5) diagnostic"
+            )
+        if summary.get("effective_scope_policy") is None:
+            raise ValueError("cross-wave1-scope-policy-and-uniqueness-v1: expected active scope_policy")
+        if _reads.answer(read_state, [9]) is None:
+            raise ValueError("cross-wave1-scope-policy-and-uniqueness-v1: ReadQuery [9] must be non-null")
+        root_children = read_state.children(("root",))
+        root_types = [read_state.components[cid]["type_id"] for cid in root_children]
+        if root_types != ["core.heading", "core.paragraph", "com.example.section", "com.example.section"]:
+            raise ValueError(
+                f"cross-wave1-scope-policy-and-uniqueness-v1: unexpected root child types {root_types!r}"
+            )
+        # Leading paragraph at index 1 must be empty.
+        lead_p_tid = read_state.components[root_children[1]]["owned"]["text"]
+        if read_state.models[lead_p_tid].visible_text() != "":
+            raise ValueError("cross-wave1-scope-policy-and-uniqueness-v1: leading paragraph must be empty")
+        # Attached sections at indices 2 and 3 must carry distinct keys {"intro", "outro"}.
+        attached_sections = {}
+        for cid in root_children[2:]:
+            dur = dict(g._map_items(read_state.components[cid]["durable"], "section.durable"))
+            ok, key_val = _reads._visible(dur["section_key"])
+            if not ok or not isinstance(key_val, str):
+                raise ValueError("cross-wave1-scope-policy-and-uniqueness-v1: attached section missing section_key")
+            attached_sections[key_val] = cid
+        if set(attached_sections) != {"intro", "outro"}:
+            raise ValueError(
+                f"cross-wave1-scope-policy-and-uniqueness-v1: expected section keys {{'intro', 'outro'}}, got {set(attached_sections)!r}"
+            )
+        sec_a = attached_sections["intro"]
+        sec_a_title_tid = read_state.components[sec_a]["owned"]["title"]
+        if read_state.models[sec_a_title_tid].mark_keys() != ["core.bold"]:
+            raise ValueError("cross-wave1-scope-policy-and-uniqueness-v1: expected core.bold mark on section title")
+        sec_a_kids = read_state.children(("slot", sec_a, "content"))
+        if len(sec_a_kids) != 1:
+            raise ValueError("cross-wave1-scope-policy-and-uniqueness-v1: expected 1 child in sec_a.content")
+        p_a_tid = read_state.components[sec_a_kids[0]]["owned"]["text"]
+        if read_state.models[p_a_tid].visible_text() != "Inside section!":
+            raise ValueError("cross-wave1-scope-policy-and-uniqueness-v1: unexpected sec_a paragraph text")
+        # Losing duplicate "intro" section must be detached.
+        detached_sections = [
+            cid for cid, env in read_state.components.items()
+            if env["type_id"] == "com.example.section" and read_state.lifecycle(cid)[0] == "detached"
+        ]
+        if len(detached_sections) != 1:
+            raise ValueError(
+                f"cross-wave1-scope-policy-and-uniqueness-v1: expected 1 detached duplicate section, got {len(detached_sections)}"
+            )
+    elif family_id == "cross-wave1-capabilities-and-media-v1":
+        if _reads.answer(read_state, [9]) is not None:
+            raise ValueError("cross-wave1-capabilities-and-media-v1: ReadQuery [9] must be null")
+        callout = next(cid for cid, e in read_state.components.items() if e["type_id"] == "core.callout")
+        quote = next(cid for cid, e in read_state.components.items() if e["type_id"] == "core.blockquote")
+        callout_kids = read_state.children(("slot", callout, "content"))
+        callout_types = [read_state.components[cid]["type_id"] for cid in callout_kids]
+        if callout_types != ["com.example.flow-card", "core.image"]:
+            raise ValueError(
+                f"cross-wave1-capabilities-and-media-v1: unexpected callout.content types {callout_types!r}"
+            )
+        img_durable = dict(g._map_items(read_state.components[callout_kids[1]]["durable"], "img.durable"))
+        if (
+            _reads._visible(img_durable["alt"]) != (True, "Hero diagram")
+            or _reads._visible(img_durable["asset_ref"]) != (True, "asset://hero-1")
+            or _reads._visible(img_durable["width"]) != (True, "50%")
+        ):
+            raise ValueError("cross-wave1-capabilities-and-media-v1: core.image Wave 1 fields mismatch")
+        quote_kids = read_state.children(("slot", quote, "content"))
+        quote_types = sorted(read_state.components[cid]["type_id"] for cid in quote_kids)
+        if quote_types != ["com.example.flow-card", "core.audio", "core.video"]:
+            raise ValueError(
+                f"cross-wave1-capabilities-and-media-v1: unexpected quote.content types {quote_types!r}"
+            )
+        fil = next(cid for cid, e in read_state.components.items() if e["type_id"] == "core.file")
+        fil_durable = dict(g._map_items(read_state.components[fil]["durable"], "fil.durable"))
+        if (
+            _reads._visible(fil_durable["alt"]) != (True, "Design spec PDF")
+            or _reads._visible(fil_durable["asset_ref"]) != (True, "asset://spec-4")
+            or _reads._visible(fil_durable["width"]) != (True, "75%")
+        ):
+            raise ValueError("cross-wave1-capabilities-and-media-v1: core.file Wave 1 fields mismatch")

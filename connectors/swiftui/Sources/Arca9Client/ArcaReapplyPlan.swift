@@ -43,14 +43,81 @@ public struct ArcaDocumentSeal: Equatable, Sendable {
     }
 }
 
+/// One contiguous visible text run span recorded in `successor-id-map.seed-text-runs` (ADR-0029 Addition A).
+public struct ArcaSeedTextRunSpan: Equatable, Sendable {
+    public let startScalar: UInt64
+    public let scalarLen: UInt64
+    public let operationId: ArcaOperationId
+
+    public init(startScalar: UInt64, scalarLen: UInt64, operationId: ArcaOperationId) {
+        self.startScalar = startScalar
+        self.scalarLen = scalarLen
+        self.operationId = operationId
+    }
+}
+
+/// Canonical `successor-id-map` v1 (`[1, components, texts, comments, seed-text-runs]`, ADR-0029 Addition A).
+public struct ArcaSuccessorIdMap: Equatable, Sendable {
+    public static let supportedVersion: UInt64 = 1
+
+    public let version: UInt64
+    public let components: [ArcaId: ArcaId]
+    public let texts: [ArcaId: ArcaId]
+    public let comments: [ArcaId: ArcaId]
+    public let seedTextRuns: [ArcaId: [ArcaSeedTextRunSpan]]
+
+    public init(
+        version: UInt64 = Self.supportedVersion,
+        components: [ArcaId: ArcaId] = [:],
+        texts: [ArcaId: ArcaId] = [:],
+        comments: [ArcaId: ArcaId] = [:],
+        seedTextRuns: [ArcaId: [ArcaSeedTextRunSpan]] = [:]
+    ) {
+        self.version = version
+        self.components = components
+        self.texts = texts
+        self.comments = comments
+        self.seedTextRuns = seedTextRuns
+    }
+}
+
+/// Result of seeding a successor scope with its deterministic `ArcaSuccessorIdMap` (`native-abi` `1.3`).
+public struct ArcaSeedSuccessorOutcome: Equatable, Sendable {
+    public let seedChangesCbor: Data
+    public let seedChanges: [Data]
+    public let successorIdMapBytes: Data
+    public let successorIdMap: ArcaSuccessorIdMap
+
+    public init(
+        seedChangesCbor: Data,
+        seedChanges: [Data],
+        successorIdMapBytes: Data,
+        successorIdMap: ArcaSuccessorIdMap
+    ) {
+        self.seedChangesCbor = seedChangesCbor
+        self.seedChanges = seedChanges
+        self.successorIdMapBytes = successorIdMapBytes
+        self.successorIdMap = successorIdMap
+    }
+}
+
 /// Lineage metadata of a scope (`ScopeLineage` frame payload).
 public struct ArcaScopeLineage: Equatable, Sendable {
     public let predecessor: ArcaPredecessorLink?
     public let seal: ArcaDocumentSeal?
+    public let successorIdMapBytes: Data?
+    public let successorIdMap: ArcaSuccessorIdMap?
 
-    public init(predecessor: ArcaPredecessorLink?, seal: ArcaDocumentSeal?) {
+    public init(
+        predecessor: ArcaPredecessorLink?,
+        seal: ArcaDocumentSeal?,
+        successorIdMapBytes: Data? = nil,
+        successorIdMap: ArcaSuccessorIdMap? = nil
+    ) {
         self.predecessor = predecessor
         self.seal = seal
+        self.successorIdMapBytes = successorIdMapBytes
+        self.successorIdMap = successorIdMap
     }
 }
 
@@ -381,7 +448,7 @@ public struct ArcaSuccessorReapplyPlan: Equatable, Sendable {
 public enum ArcaReapplyPlanCodec {
     public static let supportedPlanFormatVersion: UInt16 = 1
 
-    private typealias Value = ArcaCborCodec.Value
+    internal typealias Value = ArcaCborCodec.Value
 
     private static let maxTextAnchorBytesV1 = 1024
     private static let maxTypeIdBytes = 128
@@ -475,6 +542,152 @@ public enum ArcaReapplyPlanCodec {
             successorScopeId: scopeId,
             sealedStateHash: stateHash,
             sealedHeads: heads
+        )
+    }
+
+    // MARK: - Successor ID Map v1 (ADR-0029 Addition A)
+
+    public static func encodeSuccessorIdMap(_ map: ArcaSuccessorIdMap) throws -> Data {
+        ArcaCborCodec.encodeValue(try encodeSuccessorIdMapValue(map))
+    }
+
+    public static func decodeSuccessorIdMap(_ data: Data) throws -> ArcaSuccessorIdMap {
+        try decodeSuccessorIdMapValue(try ArcaCborCodec.decodeRoot(data))
+    }
+
+    private static func encodeIdPairList(_ dict: [ArcaId: ArcaId], what: String) -> Value {
+        let sorted = dict.sorted { $0.key.bytes.lexicographicallyPrecedes($1.key.bytes) }
+        return .array(sorted.map { pair in
+            .array([.bytes(pair.key.data), .bytes(pair.value.data)])
+        })
+    }
+
+    private static func decodeIdPairMap(_ value: Value, what: String) throws -> [ArcaId: ArcaId] {
+        let items = try expectArray(value, count: nil, what: what)
+        var out: [ArcaId: ArcaId] = [:]
+        out.reserveCapacity(items.count)
+        var prevOld: ArcaId?
+        for (i, item) in items.enumerated() {
+            let pair = try expectArray(item, count: 2, what: "\(what)[\(i)]")
+            let oldId = try expectId16(pair[0], what: "\(what)[\(i)].old")
+            let newId = try expectId16(pair[1], what: "\(what)[\(i)].new")
+            if let prevOld, !prevOld.bytes.lexicographicallyPrecedes(oldId.bytes) {
+                throw ArcaError.invalidCbor("Structural: \(what) must be strictly ascending by old id")
+            }
+            prevOld = oldId
+            out[oldId] = newId
+        }
+        return out
+    }
+
+    internal static func encodeSuccessorIdMapValue(_ map: ArcaSuccessorIdMap) throws -> Value {
+        guard map.version == ArcaSuccessorIdMap.supportedVersion else {
+            throw ArcaError.invalidCbor("Structural: successor-id-map version must be \(ArcaSuccessorIdMap.supportedVersion)")
+        }
+        let sortedRuns = map.seedTextRuns.sorted { $0.key.bytes.lexicographicallyPrecedes($1.key.bytes) }
+        let encodedRuns = try sortedRuns.map { textId, spans -> Value in
+            var prevEnd: UInt64?
+            let encodedSpans = try spans.map { span -> Value in
+                guard span.scalarLen >= 1 else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run scalar_len must be at least 1")
+                }
+                if let prevEnd, span.startScalar < prevEnd {
+                    throw ArcaError.invalidCbor("Structural: successor-id-map seed-text-runs spans must be ascending and non-overlapping")
+                }
+                let (end, overflow) = span.startScalar.addingReportingOverflow(span.scalarLen)
+                guard !overflow else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run span end overflows u64")
+                }
+                prevEnd = end
+                guard span.operationId.sequence >= 1 else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run actor_sequence must be at least 1")
+                }
+                guard span.operationId.index <= UInt64(UInt32.max) else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run operation_index exceeds u32")
+                }
+                return .array([
+                    .uint(span.startScalar),
+                    .uint(span.scalarLen),
+                    .array([
+                        .bytes(span.operationId.actor.data),
+                        .uint(span.operationId.sequence),
+                        .uint(span.operationId.index),
+                    ]),
+                ])
+            }
+            return .array([.bytes(textId.data), .array(encodedSpans)])
+        }
+        return .array([
+            .uint(ArcaSuccessorIdMap.supportedVersion),
+            encodeIdPairList(map.components, what: "successor-id-map.components"),
+            encodeIdPairList(map.texts, what: "successor-id-map.texts"),
+            encodeIdPairList(map.comments, what: "successor-id-map.comments"),
+            .array(encodedRuns),
+        ])
+    }
+
+    internal static func decodeSuccessorIdMapValue(_ value: Value) throws -> ArcaSuccessorIdMap {
+        let items = try expectArray(value, count: 5, what: "successor-id-map")
+        guard case .uint(let version) = items[0], version == ArcaSuccessorIdMap.supportedVersion else {
+            throw ArcaError.invalidCbor("Structural: successor-id-map version must be \(ArcaSuccessorIdMap.supportedVersion)")
+        }
+        let components = try decodeIdPairMap(items[1], what: "successor-id-map.components")
+        let texts = try decodeIdPairMap(items[2], what: "successor-id-map.texts")
+        let comments = try decodeIdPairMap(items[3], what: "successor-id-map.comments")
+        let rawRuns = try expectArray(items[4], count: nil, what: "successor-id-map.seed-text-runs")
+        var seedTextRuns: [ArcaId: [ArcaSeedTextRunSpan]] = [:]
+        seedTextRuns.reserveCapacity(rawRuns.count)
+        var prevRunText: ArcaId?
+        for (i, rawRun) in rawRuns.enumerated() {
+            let pair = try expectArray(rawRun, count: 2, what: "successor-seed-text-runs[\(i)]")
+            let textId = try expectId16(pair[0], what: "successor-seed-text-runs[\(i)].text-id")
+            if let prevRunText, !prevRunText.bytes.lexicographicallyPrecedes(textId.bytes) {
+                throw ArcaError.invalidCbor("Structural: successor-id-map seed-text-runs must be strictly ascending by text-id")
+            }
+            prevRunText = textId
+            let rawSpans = try expectArray(pair[1], count: nil, what: "successor-seed-text-runs[\(i)].spans")
+            var spans: [ArcaSeedTextRunSpan] = []
+            spans.reserveCapacity(rawSpans.count)
+            var prevEnd: UInt64?
+            for (j, rawSpan) in rawSpans.enumerated() {
+                let spanTuple = try expectArray(rawSpan, count: 3, what: "seed-text-run-span[\(j)]")
+                guard case .uint(let startScalar) = spanTuple[0],
+                      case .uint(let scalarLen) = spanTuple[1] else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run start and len must be uint")
+                }
+                guard scalarLen >= 1 else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run scalar_len must be at least 1")
+                }
+                if let prevEnd, startScalar < prevEnd {
+                    throw ArcaError.invalidCbor("Structural: successor-id-map seed-text-runs spans must be ascending and non-overlapping")
+                }
+                let (end, overflow) = startScalar.addingReportingOverflow(scalarLen)
+                guard !overflow else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run span end overflows u64")
+                }
+                prevEnd = end
+                let rawOp = try expectArray(spanTuple[2], count: 3, what: "seed-text-run-op-id")
+                let actor = try expectId16(rawOp[0], what: "seed-text-run-actor")
+                guard case .uint(let actorSeq) = rawOp[1], actorSeq >= 1 else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run actor_sequence must be at least 1")
+                }
+                guard case .uint(let opIdx) = rawOp[2], opIdx <= UInt64(UInt32.max) else {
+                    throw ArcaError.invalidCbor("Structural: seed-text-run operation_index exceeds u32")
+                }
+                spans.append(ArcaSeedTextRunSpan(
+                    startScalar: startScalar,
+                    scalarLen: scalarLen,
+                    operationId: ArcaOperationId(actor: actor, sequence: actorSeq, index: opIdx)
+                ))
+            }
+            seedTextRuns[textId] = spans
+        }
+        return ArcaSuccessorIdMap(
+            version: version,
+            components: components,
+            texts: texts,
+            comments: comments,
+            seedTextRuns: seedTextRuns
         )
     }
 

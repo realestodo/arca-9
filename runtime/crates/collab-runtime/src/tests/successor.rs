@@ -574,7 +574,8 @@ fn seal_blocks_every_mutation_surface_without_side_effects_and_recovers_all_six_
         assert!(!seeded.id_map.components.contains_key(&detached_2));
     }
 
-    //    (c) ComponentDefinitions at 100% hard limit with unused custom definitions dropped!
+    //    (c) ComponentDefinitions at 100% hard limit: default seeding preserves all custom
+    //        definitions, while opt-in `prune_unused_definitions: true` reclaims unused ones!
     {
         let official_count = ComponentRegistry::official().definitions().count();
         let (unused_a, _) = custom_callout_manifest("app.unused-a");
@@ -644,10 +645,27 @@ fn seal_blocks_every_mutation_surface_without_side_effects_and_recovers_all_six_
         }
         assert_eq!(capped.budget_usage().definitions, official_count + 3);
         capped.seal(succ_doc, succ_scope).unwrap();
-        let seeded = capped.seed_successor(succ_doc, succ_scope, local).unwrap();
+        let seeded_default = capped.seed_successor(succ_doc, succ_scope, local).unwrap();
         assert_eq!(
-            seeded.runtime.budget_usage().definitions,
-            official_count + 1
+            seeded_default.runtime.budget_usage().definitions,
+            official_count + 3,
+            "default seed_successor must preserve all predecessor custom definitions"
+        );
+        let seeded_pruned = capped
+            .seed_successor_with_options(
+                succ_doc,
+                succ_scope,
+                local,
+                None,
+                crate::SeedSuccessorOptions {
+                    prune_unused_definitions: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            seeded_pruned.runtime.budget_usage().definitions,
+            official_count + 1,
+            "opt-in prune_unused_definitions must reclaim unused custom definitions"
         );
     }
 
@@ -827,7 +845,7 @@ fn seed_successor_preserves_full_plate_parity_document_and_empty_predecessor_lin
     // Full Plate-parity predecessor document:
     let mut pred = DocumentRuntime::new(pred_doc, pred_scope, author_a);
 
-    // 1. Custom 131 definitions: `app.callout-card` (live) and `app.unused-widget` (unused -> dropped).
+    // 1. Custom 131 definitions: `app.callout-card` (live) and `app.unused-widget` (uninstantiated -> preserved by default).
     let (live_manifest, live_def_key) = custom_callout_manifest("app.callout-card");
     let (unused_manifest, _unused_def_key) = custom_callout_manifest("app.unused-widget");
     pred.transact(
@@ -1446,11 +1464,11 @@ fn seed_successor_preserves_full_plate_parity_document_and_empty_predecessor_lin
     )
     .unwrap();
 
-    // Unused definition and unreferenced detached/tombstoned blocks were dropped!
+    // Both custom definitions are carried forward by default; unreferenced detached/tombstoned blocks were dropped!
     let official_count = ComponentRegistry::official().definitions().count();
     assert_eq!(
         seeded.runtime.budget_usage().definitions,
-        official_count + 1
+        official_count + 2
     );
     assert!(!seeded.id_map.components.contains_key(&col_deleted));
     assert!(!seeded
@@ -2960,4 +2978,264 @@ fn per_manifest_registry_append_splits_across_chunks_when_definitions_exceed_max
             .len(),
         20
     );
+}
+
+fn custom_container_manifest(
+    type_id: &str,
+    allowed_type_ids: &[&str],
+    capabilities: &[&str],
+) -> (CanonicalValue, PinnedDefinitionKey) {
+    let allowed: Vec<CanonicalValue> = allowed_type_ids
+        .iter()
+        .map(|tid| {
+            cv_map(vec![
+                ("type_id", CanonicalValue::Text((*tid).to_owned())),
+                ("schema_version", CanonicalValue::Int(1)),
+            ])
+        })
+        .collect();
+    let slots = if allowed.is_empty() {
+        cv_map(vec![])
+    } else {
+        cv_map(vec![(
+            "children",
+            cv_map(vec![
+                ("allowed_definitions", CanonicalValue::Array(allowed)),
+                ("min", CanonicalValue::Int(0)),
+                ("max", CanonicalValue::Int(64)),
+            ]),
+        )])
+    };
+    let manifest = cv_map(vec![
+        ("manifest_format", CanonicalValue::Int(1)),
+        ("type_id", CanonicalValue::Text(type_id.to_owned())),
+        ("schema_version", CanonicalValue::Int(1)),
+        (
+            "state_profile",
+            CanonicalValue::Text("core.generic.v1".into()),
+        ),
+        ("fields", cv_map(vec![])),
+        ("slots", slots),
+        ("commands", CanonicalValue::Array(vec![])),
+        ("anchors", CanonicalValue::Array(vec![])),
+        (
+            "capabilities",
+            CanonicalValue::Array(
+                capabilities
+                    .iter()
+                    .map(|c| CanonicalValue::Text((*c).to_owned()))
+                    .collect(),
+            ),
+        ),
+        (
+            "migration_policy",
+            CanonicalValue::Text("explicit_only".into()),
+        ),
+    ]);
+    let def = ComponentDefinition::from_manifest(manifest.clone()).unwrap();
+    let key = PinnedDefinitionKey {
+        type_id: def.key().type_id.clone(),
+        schema_version: def.key().schema_version,
+        definition_hash: def.hash(),
+    };
+    (manifest, key)
+}
+
+#[test]
+fn seed_successor_carries_full_custom_registry_in_tarjan_scc_topological_order() {
+    let pred_doc = doc_id(0x71);
+    let pred_scope = scope_id(0x71);
+    let succ_doc = doc_id(0x71);
+    let succ_scope = scope_id(0x72);
+    let restore_scope = scope_id(0x73);
+    let author = ActorId::from_bytes([0x71; 16]);
+
+    // 1. Pick a (section, gallery) pair where `section.hash < gallery.hash` so ascending-hash
+    //    emission fails `key_visible` when `section` allows `gallery` in its `children` slot!
+    let (gallery_manifest, gallery_key, section_manifest, section_key) = (0u32..1000)
+        .find_map(|i| {
+            let g_tid = format!("com.irrumpe.gallery-{i}");
+            let s_tid = format!("com.irrumpe.section-{i}");
+            let (gm, gk) = custom_container_manifest(&g_tid, &[], &["core.flow-block"]);
+            let (sm, sk) = custom_container_manifest(&s_tid, &[&g_tid], &["core.container"]);
+            (sk.definition_hash < gk.definition_hash).then_some((gm, gk, sm, sk))
+        })
+        .expect("must find hash-order-reversed section < gallery pair");
+    assert!(
+        section_key.definition_hash < gallery_key.definition_hash,
+        "section hash must sort before gallery hash"
+    );
+
+    // 2. Uninstantiated custom `core.flow-block` definition (zero component instances).
+    let (uninstantiated_flow_manifest, uninstantiated_flow_key) =
+        custom_container_manifest("com.irrumpe.unused-flow", &[], &["core.flow-block"]);
+
+    // 3. Mutually recursive custom container definitions (`A` allows `B`, `B` allows `A`).
+    let (rec_a_manifest, rec_a_key) = custom_container_manifest(
+        "com.irrumpe.recursive-a",
+        &["com.irrumpe.recursive-b"],
+        &["core.container"],
+    );
+    let (rec_b_manifest, rec_b_key) = custom_container_manifest(
+        "com.irrumpe.recursive-b",
+        &["com.irrumpe.recursive-a"],
+        &["core.container"],
+    );
+
+    let mut pred = DocumentRuntime::new(pred_doc, pred_scope, author);
+    pred.transact(
+        TransactionMetadata::default(),
+        &[Command::AppendRegistryDefinitions {
+            definitions: vec![
+                gallery_manifest,
+                section_manifest,
+                uninstantiated_flow_manifest,
+                rec_a_manifest,
+                rec_b_manifest,
+            ],
+        }],
+    )
+    .unwrap();
+
+    // Instantiate ONLY `section` (NOT `gallery`, NOT `unused-flow`, NOT `recursive-a`/`b`).
+    let created_section = pred
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::CreateComponent {
+                definition: section_key.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            }],
+        )
+        .unwrap()
+        .created[0]
+        .clone();
+    let CreatedIdentity::Component(sec_id) = created_section else {
+        panic!("expected component");
+    };
+    pred.transact(
+        TransactionMetadata::default(),
+        &[Command::AttachComponent {
+            component_id: sec_id,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        }],
+    )
+    .unwrap();
+
+    // Both `seed_successor` and checkpoint-restore `seed_successor_from_snapshot_with_restore_metadata`
+    // MUST succeed and preserve ALL 5 custom definitions!
+    let snap = pred.current_snapshot();
+    let seeded_seal = pred
+        .seed_successor(succ_doc, succ_scope, author)
+        .expect("seed_successor must order gallery before section and carry all custom defs");
+    let restore_meta = crate::CheckpointRestoreExtension {
+        checkpoint_id: [0x55; 16],
+        restored_state_hash: pred.state_hash().unwrap(),
+    };
+    let seeded_restore = crate::seed_successor_from_snapshot_with_restore_metadata(
+        &snap,
+        succ_doc,
+        restore_scope,
+        author,
+        Some(restore_meta),
+    )
+    .expect("checkpoint restore seed_successor must carry all custom defs in SCC order");
+
+    for (label, seeded) in [("seal", &seeded_seal), ("restore", &seeded_restore)] {
+        let reg = seeded.runtime.component_registry();
+        for key in [
+            &gallery_key,
+            &section_key,
+            &uninstantiated_flow_key,
+            &rec_a_key,
+            &rec_b_key,
+        ] {
+            assert!(
+                reg.definition_by_hash(&key.definition_hash).is_some(),
+                "{label}: missing carried custom definition {}",
+                key.type_id
+            );
+        }
+
+        // Verify RegistryAppend structure: acyclic singletons stay 1-manifest-per-op,
+        // while mutually recursive {rec_a, rec_b} are emitted atomically in a single 2-manifest op!
+        let reg_ops: Vec<Vec<[u8; 32]>> = seeded
+            .seed_changes
+            .iter()
+            .flat_map(|ch| ch.body().operations().iter())
+            .filter_map(|op| match op {
+                Operation::RegistryAppend(append) => Some(
+                    append
+                        .definitions
+                        .iter()
+                        .map(|m| {
+                            ComponentDefinition::from_manifest(m.clone())
+                                .unwrap()
+                                .hash()
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .collect();
+        let gallery_pos = reg_ops
+            .iter()
+            .position(|batch| batch == &vec![gallery_key.definition_hash])
+            .expect("gallery must be emitted as singleton RegistryAppend");
+        let section_pos = reg_ops
+            .iter()
+            .position(|batch| batch == &vec![section_key.definition_hash])
+            .expect("section must be emitted as singleton RegistryAppend");
+        assert!(
+            gallery_pos < section_pos,
+            "{label}: gallery must be emitted before section despite section.hash < gallery.hash"
+        );
+        assert!(
+            reg_ops
+                .iter()
+                .any(|batch| batch == &vec![uninstantiated_flow_key.definition_hash]),
+            "{label}: uninstantiated flow block must be emitted as singleton RegistryAppend"
+        );
+        let mut expected_rec_scc = vec![rec_a_key.definition_hash, rec_b_key.definition_hash];
+        expected_rec_scc.sort();
+        assert!(
+            reg_ops.iter().any(|batch| batch == &expected_rec_scc),
+            "{label}: mutually recursive A/B must be emitted atomically in one sorted SCC op"
+        );
+    }
+
+    // Opt-in `prune_unused_definitions: true` drops `unused-flow` and `rec_a`/`rec_b` while
+    // retaining transitive slot dependency `gallery` required by pinned `section` in SCC order!
+    let pruned = pred
+        .seed_successor_with_options(
+            succ_doc,
+            scope_id(0x74),
+            author,
+            None,
+            crate::SeedSuccessorOptions {
+                prune_unused_definitions: true,
+            },
+        )
+        .expect("pruned seed_successor must keep transitive slot dependency gallery");
+    let pruned_reg = pruned.runtime.component_registry();
+    assert!(pruned_reg
+        .definition_by_hash(&section_key.definition_hash)
+        .is_some());
+    assert!(
+        pruned_reg
+            .definition_by_hash(&gallery_key.definition_hash)
+            .is_some(),
+        "pruned mode must retain gallery because pinned section allows it in its children slot"
+    );
+    assert!(pruned_reg
+        .definition_by_hash(&uninstantiated_flow_key.definition_hash)
+        .is_none());
+    assert!(pruned_reg
+        .definition_by_hash(&rec_a_key.definition_hash)
+        .is_none());
+    assert!(pruned_reg
+        .definition_by_hash(&rec_b_key.definition_hash)
+        .is_none());
 }

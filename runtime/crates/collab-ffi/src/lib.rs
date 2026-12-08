@@ -9,15 +9,19 @@ use std::sync::{Mutex, RwLock, TryLockError};
 
 use collab_codec::{decode_canonical_with_limits, DecodeLimits, MIB};
 use collab_history::{
-    canonical_value_from_cbor, decode_host_command, decode_host_step, decode_text_anchor,
-    encode_created_identities, encode_text_anchor_v1, HostCommand, TEXT_ANCHOR_FORMAT_VERSION,
+    canonical_value_from_cbor, decode_bulk_host_command, decode_bulk_host_step,
+    decode_host_command, decode_text_anchor, encode_created_identities, encode_successor_id_map,
+    encode_text_anchor_v1, TEXT_ANCHOR_FORMAT_VERSION,
 };
-use collab_runtime::{ApplyResult, CommitResult, DocumentRuntime};
+use collab_runtime::{
+    ApplyResult, BudgetLimit, CommitResult, DeferredApplyResult, DeferredChunkedCommitResult,
+    DeferredCommitResult, DeferredUndoToMarkResult, DocumentRuntime, StagedCommitError,
+};
 use collab_snapshot::Snapshot;
 use collab_types::{
-    ActorId, AnchorAssociation, ArtifactKind, BatchDisposition, CanonicalValue, ChangeId,
-    CollabError, Command, CommentId, ComponentId, ComponentKernelError, DocumentId,
-    KernelStateHash, LimitKind, MarkBoundaryMode, MetadataValue, Patch, PatchBatchV1,
+    ActorId, AnchorAssociation, ArtifactKind, AuthoringPrivileges, BatchDisposition,
+    CanonicalValue, ChangeId, CollabError, Command, CommentId, ComponentId, ComponentKernelError,
+    DocumentId, KernelStateHash, LimitKind, MarkBoundaryMode, MetadataValue, Patch, PatchBatchV1,
     ProjectionCursor, ProjectionDiagnostic, ProjectionInstance, ProjectionRevision, ResyncReason,
     ScopeId, SnapshotBlobHash, SnapshotInvariant, TextId, TransactionHandle, TransactionMetadata,
     UndoReason, PATCH_FORMAT_VERSION_V1, PROJECTION_PATCH_BATCH_VERSION,
@@ -26,7 +30,7 @@ use collab_types::{
 pub type ArcaStatusCode = u32;
 
 pub const ARCA_ABI_VERSION_MAJOR: u16 = 1;
-pub const ARCA_ABI_VERSION_MINOR: u16 = 2;
+pub const ARCA_ABI_VERSION_MINOR: u16 = 3;
 
 pub const ARCA_PATCH_FORMAT_VERSION_V1: u16 = PATCH_FORMAT_VERSION_V1;
 pub const ARCA_TEXT_ANCHOR_VERSION_V1: u16 = TEXT_ANCHOR_FORMAT_VERSION;
@@ -77,11 +81,17 @@ pub const ARCA_CAP_GENERIC_HOST_COMMANDS: u32 = 1 << 6;
 /// The generic read surface (roadmap step 2, RM6): `arca_runtime_read` answers one canonical
 /// CBOR read query (`read-query`, wire-protocol.cddl) with the canonical CBOR of its view.
 pub const ARCA_CAP_GENERIC_READS: u32 = 1 << 7;
+/// Native C ABI v1.3 surface (ADR-0019 Amendment 1): deferred-hash commit/apply/undo/redo,
+/// chunked multi-change commits, atomic subtree tombstoning, budget telemetry, `SuccessorIdMap`
+/// seeding, monotonic `UndoMark`/depths, sanitized `last_error_message`, and structural authoring
+/// privileges.
+pub const ARCA_CAP_NATIVE_ABI_V1_3: u32 = 1 << 8;
 pub const ARCA_CAP_ALL: u32 = ARCA_CAP_CAUSAL_DATASET_REGISTERS
     | ARCA_CAP_PROJECTION_REVISIONS_V1
     | ARCA_CAP_COMPONENT_REGISTRY_ATTESTATION
     | ARCA_CAP_GENERIC_HOST_COMMANDS
-    | ARCA_CAP_GENERIC_READS;
+    | ARCA_CAP_GENERIC_READS
+    | ARCA_CAP_NATIVE_ABI_V1_3;
 
 pub const ARCA_MARK_BOUNDARY_FIXED: u32 = 0;
 pub const ARCA_MARK_BOUNDARY_EXPANDING: u32 = 1;
@@ -121,6 +131,8 @@ pub const ARCA_SUBCODE_UNDO_NO_VISIBLE_EFFECT: u32 = 7;
 pub const ARCA_SUBCODE_STALE_TRANSACTION: u32 = 0;
 pub const ARCA_SUBCODE_STALE_PRECONDITION_FAILED: u32 = 1;
 pub const ARCA_SUBCODE_STALE_DOCUMENT_SEALED: u32 = 2;
+pub const ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED: u32 = 3;
+pub const ARCA_SUBCODE_STALE_UNDO_MARK_STALE: u32 = 4;
 
 pub const ARCA_SUBCODE_EMPTY_OPERATIONS: u32 = 0;
 pub const ARCA_SUBCODE_EMPTY_INSERT_RUN: u32 = 1;
@@ -495,12 +507,85 @@ pub struct ArcaSnapshotArtifact {
     pub kernel_state_hash: ArcaHash32,
 }
 
+/// Move-only deferred-hash result of a local document mutation (`native-abi` 1.3,
+/// ADR-0019 Amendment 1). Omits `state_hash` to avoid eager canonical hashing on hot paths.
+///
+/// Intentionally does not implement `Copy` or `Clone`.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ArcaDeferredCommitResult {
+    pub change_id: ArcaHash32,
+    pub patch_format_version: u16,
+    pub reserved_u16: [u16; 3],
+    pub outbound_change: ArcaByteBuffer,
+    pub patch_list_cbor: ArcaByteBuffer,
+    pub created_cbor: ArcaByteBuffer,
+}
+
+/// Move-only deferred-hash result of applying remote changes (`native-abi` 1.3,
+/// ADR-0019 Amendment 1). Omits `state_hash` to avoid eager canonical hashing on hot paths.
+///
+/// Intentionally does not implement `Copy` or `Clone`.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ArcaDeferredApplyResult {
+    pub accepted_changes: u64,
+    pub pending_changes: u64,
+    pub patch_format_version: u16,
+    pub reserved_u16: [u16; 3],
+    pub patch_list_cbor: ArcaByteBuffer,
+}
+
+/// Move-only result of a chunked multi-change commit (`native-abi` 1.3, ADR-0019 Amendment 1).
+///
+/// Intentionally does not implement `Copy` or `Clone`.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ArcaChunkedCommitResult {
+    pub group_id: ArcaId16,
+    pub change_ids_cbor: ArcaByteBuffer,
+    pub changes_cbor: ArcaByteBuffer,
+    pub created_cbor: ArcaByteBuffer,
+    pub patches_cbor: ArcaByteBuffer,
+    pub patch_format_version: u16,
+    pub has_state_hash: u8,
+    pub _reserved: [u8; 5],
+    pub state_hash: ArcaHash32,
+}
+
+/// Move-only result of `arca_runtime_undo_to_mark_deferred_hash` (`native-abi` 1.3,
+/// ADR-0019 Amendment 1).
+///
+/// Intentionally does not implement `Copy` or `Clone`.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct ArcaUndoToMarkResult {
+    pub mark_id: u64,
+    pub undo_depth: u64,
+    pub redo_depth: u64,
+    pub change_ids_cbor: ArcaByteBuffer,
+    pub changes_cbor: ArcaByteBuffer,
+    pub patches_cbor: ArcaByteBuffer,
+    pub patch_format_version: u16,
+    pub can_undo: u8,
+    pub can_redo: u8,
+    pub has_state_hash: u8,
+    pub _reserved: [u8; 3],
+    pub state_hash: ArcaHash32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ArcaErrorState {
+    detail: ArcaErrorDetail,
+    message: Option<String>,
+}
+
 /// Opaque runtime handle with non-blocking shared-read / exclusive-write
 /// synchronization and panic poisoning.
 pub struct ArcaRuntime {
     poisoned: AtomicBool,
     runtime: RwLock<DocumentRuntime>,
-    last_error: Mutex<ArcaErrorDetail>,
+    last_error: Mutex<ArcaErrorState>,
 }
 
 const _: fn() = || {
@@ -513,12 +598,22 @@ impl ArcaRuntime {
         Self {
             poisoned: AtomicBool::new(false),
             runtime: RwLock::new(runtime),
-            last_error: Mutex::new(ArcaErrorDetail::ok()),
+            last_error: Mutex::new(ArcaErrorState {
+                detail: ArcaErrorDetail::ok(),
+                message: None,
+            }),
         }
     }
 
-    fn record_handle_error(&self, detail: ArcaErrorDetail) {
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = detail;
+    fn record_handle_error(&self, detail: ArcaErrorDetail, message: Option<String>) {
+        let mut state = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+        state.detail = detail;
+        state.message = message;
+    }
+
+    fn clear_handle_error_message(&self) {
+        let mut state = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
+        state.message = None;
     }
 }
 
@@ -777,6 +872,18 @@ pub fn error_to_detail(error: &CollabError) -> ArcaErrorDetail {
             0,
             0,
         ),
+        CollabError::UndoMarkEvicted => ArcaErrorDetail::with_subcode(
+            ARCA_STATUS_STALE_TRANSACTION,
+            ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED,
+            0,
+            0,
+        ),
+        CollabError::UndoMarkStale => ArcaErrorDetail::with_subcode(
+            ARCA_STATUS_STALE_TRANSACTION,
+            ARCA_SUBCODE_STALE_UNDO_MARK_STALE,
+            0,
+            0,
+        ),
         CollabError::UnknownTransaction => {
             ArcaErrorDetail::status_only(ARCA_STATUS_UNKNOWN_TRANSACTION)
         }
@@ -880,7 +987,36 @@ pub fn error_to_detail(error: &CollabError) -> ArcaErrorDetail {
             0,
         ),
         CollabError::ComponentKernel(kernel_err) => component_kernel_error_to_detail(kernel_err),
+        // Native C ABI v1 preserves its 28 status codes unchanged across 1.0..=1.3; map
+        // `CollabError::PermissionDenied` to `ARCA_STATUS_RUNTIME_ERROR (4)` with
+        // `ARCA_SUBCODE_NONE (0)` while exposing the sanitized diagnostic via
+        // `arca_runtime_last_error_message`.
+        CollabError::PermissionDenied { .. } => {
+            ArcaErrorDetail::status_only(ARCA_STATUS_RUNTIME_ERROR)
+        }
     }
+}
+
+/// Maps `error` to an [`ArcaErrorDetail`], enriching `primary_value` from
+/// `runtime.last_error_primary_value()` (e.g., `1..=6` `PlacementConflictReason` on
+/// `InvalidPlacement`, matching `collab-wasm` and ADR-0029 Item 10).
+fn runtime_error_to_detail(runtime: &DocumentRuntime, error: &CollabError) -> ArcaErrorDetail {
+    let mut detail = error_to_detail(error);
+    let should_enrich = matches!(
+        error,
+        CollabError::ComponentKernel(_)
+            | CollabError::InvalidRange
+            | CollabError::InvalidAnchor
+            | CollabError::UnknownAtom
+            | CollabError::UnknownChange
+    );
+    if should_enrich && detail.primary_value == 0 {
+        let primary = runtime.last_error_primary_value();
+        if primary != 0 {
+            detail.primary_value = u64::from(primary);
+        }
+    }
+    detail
 }
 
 pub fn decode_boolean_u8(flag: u8) -> Result<bool, ArcaErrorDetail> {
@@ -1124,6 +1260,109 @@ fn anchor_error_to_detail(error: CollabError) -> ArcaErrorDetail {
     }
 }
 
+fn encode_change_ids_cbor(ids: &[ChangeId]) -> Result<Vec<u8>, ArcaErrorDetail> {
+    let array = collab_codec::CborValue::Array(
+        ids.iter()
+            .map(|id| collab_codec::CborValue::Bytes(id.as_bytes().to_vec()))
+            .collect(),
+    );
+    collab_codec::encode(&array).map_err(|err| error_to_detail(&CollabError::from(err)))
+}
+
+fn encode_byte_slices_cbor<'a>(
+    items: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Vec<u8>, ArcaErrorDetail> {
+    let array = collab_codec::CborValue::Array(
+        items
+            .into_iter()
+            .map(|bytes| collab_codec::CborValue::Bytes(bytes.to_vec()))
+            .collect(),
+    );
+    collab_codec::encode(&array).map_err(|err| error_to_detail(&CollabError::from(err)))
+}
+
+fn deferred_commit_result_to_abi(
+    result: DeferredCommitResult,
+) -> Result<ArcaDeferredCommitResult, ArcaErrorDetail> {
+    let mut change_id = [0u8; ChangeId::LENGTH];
+    change_id.copy_from_slice(result.change_id.as_bytes());
+    let patch_bytes =
+        Patch::encode_list_v1(&result.patches).map_err(|err| error_to_detail(&err))?;
+    let created_bytes =
+        encode_created_identities(&result.created).map_err(|err| error_to_detail(&err))?;
+    Ok(ArcaDeferredCommitResult {
+        change_id: ArcaHash32 { bytes: change_id },
+        patch_format_version: ARCA_PATCH_FORMAT_VERSION_V1,
+        reserved_u16: [0; 3],
+        outbound_change: ArcaByteBuffer::from_vec(result.outbound_change),
+        patch_list_cbor: ArcaByteBuffer::from_vec(patch_bytes),
+        created_cbor: ArcaByteBuffer::from_vec(created_bytes),
+    })
+}
+
+fn deferred_apply_result_to_abi(
+    result: DeferredApplyResult,
+) -> Result<ArcaDeferredApplyResult, ArcaErrorDetail> {
+    let patch_bytes =
+        Patch::encode_list_v1(&result.patches).map_err(|err| error_to_detail(&err))?;
+    Ok(ArcaDeferredApplyResult {
+        accepted_changes: result.accepted_changes as u64,
+        pending_changes: result.pending_changes as u64,
+        patch_format_version: ARCA_PATCH_FORMAT_VERSION_V1,
+        reserved_u16: [0; 3],
+        patch_list_cbor: ArcaByteBuffer::from_vec(patch_bytes),
+    })
+}
+
+fn deferred_chunked_commit_result_to_abi(
+    result: DeferredChunkedCommitResult,
+) -> Result<ArcaChunkedCommitResult, ArcaErrorDetail> {
+    let change_ids: Vec<ChangeId> = result.changes.iter().map(|rec| rec.id()).collect();
+    let change_ids_bytes = encode_change_ids_cbor(&change_ids)?;
+    let changes_bytes =
+        encode_byte_slices_cbor(result.changes.iter().map(|rec| rec.canonical_bytes()))?;
+    let created_bytes =
+        encode_created_identities(&result.created).map_err(|err| error_to_detail(&err))?;
+    let patch_bytes =
+        Patch::encode_list_v1(&result.patches).map_err(|err| error_to_detail(&err))?;
+    Ok(ArcaChunkedCommitResult {
+        group_id: ArcaId16 {
+            bytes: result.group_id,
+        },
+        change_ids_cbor: ArcaByteBuffer::from_vec(change_ids_bytes),
+        changes_cbor: ArcaByteBuffer::from_vec(changes_bytes),
+        created_cbor: ArcaByteBuffer::from_vec(created_bytes),
+        patches_cbor: ArcaByteBuffer::from_vec(patch_bytes),
+        patch_format_version: ARCA_PATCH_FORMAT_VERSION_V1,
+        has_state_hash: 0,
+        _reserved: [0; 5],
+        state_hash: ArcaHash32::default(),
+    })
+}
+
+fn deferred_undo_to_mark_result_to_abi(
+    result: DeferredUndoToMarkResult,
+) -> Result<ArcaUndoToMarkResult, ArcaErrorDetail> {
+    let change_ids_bytes = encode_change_ids_cbor(&result.change_ids)?;
+    let changes_bytes = encode_byte_slices_cbor(result.changes.iter().map(Vec::as_slice))?;
+    let patch_bytes =
+        Patch::encode_list_v1(&result.patches).map_err(|err| error_to_detail(&err))?;
+    Ok(ArcaUndoToMarkResult {
+        mark_id: result.mark_id,
+        undo_depth: result.undo_depth as u64,
+        redo_depth: result.redo_depth as u64,
+        change_ids_cbor: ArcaByteBuffer::from_vec(change_ids_bytes),
+        changes_cbor: ArcaByteBuffer::from_vec(changes_bytes),
+        patches_cbor: ArcaByteBuffer::from_vec(patch_bytes),
+        patch_format_version: ARCA_PATCH_FORMAT_VERSION_V1,
+        can_undo: u8::from(result.can_undo),
+        can_redo: u8::from(result.can_redo),
+        has_state_hash: 0,
+        _reserved: [0; 3],
+        state_hash: ArcaHash32::default(),
+    })
+}
+
 fn commit_result_to_abi(result: CommitResult) -> Result<ArcaCommitResult, ArcaErrorDetail> {
     let mut change_id = [0u8; ChangeId::LENGTH];
     change_id.copy_from_slice(result.change_id.as_bytes());
@@ -1226,6 +1465,7 @@ where
         Ok(guard) => guard,
         Err(TryLockError::WouldBlock) => {
             let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_BUSY);
+            handle.clear_handle_error_message();
             set_thread_error(detail);
             return ARCA_STATUS_HANDLE_BUSY;
         }
@@ -1233,7 +1473,7 @@ where
             handle.poisoned.store(true, Ordering::Release);
             let _guard = poisoned.into_inner();
             let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_POISONED);
-            handle.record_handle_error(detail);
+            handle.record_handle_error(detail, None);
             set_thread_error(detail);
             return ARCA_STATUS_HANDLE_POISONED;
         }
@@ -1241,27 +1481,36 @@ where
 
     if handle.poisoned.load(Ordering::Acquire) {
         let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_POISONED);
-        handle.record_handle_error(detail);
+        handle.record_handle_error(detail, None);
         set_thread_error(detail);
         return ARCA_STATUS_HANDLE_POISONED;
     }
 
+    // Clear any prior per-runtime refusal detail on entry to every exclusive call so a subsequent
+    // failure (including pre-runtime argument or CBOR decode errors) never leaks a stale message
+    // or primary_value from an earlier failure (ADR-0029 Item 10 / Wave 3 M2).
+    guard.clear_last_error();
+
     match catch_unwind(AssertUnwindSafe(|| op(&mut guard))) {
         Ok(Ok(())) => {
             let ok = ArcaErrorDetail::ok();
-            handle.record_handle_error(ok);
+            handle.record_handle_error(ok, None);
             set_thread_error(ok);
             ARCA_STATUS_OK
         }
         Ok(Err(detail)) => {
-            handle.record_handle_error(detail);
+            let message = guard
+                .last_error_message()
+                .filter(|msg| !msg.is_empty())
+                .map(str::to_owned);
+            handle.record_handle_error(detail, message);
             set_thread_error(detail);
             detail.status
         }
         Err(_) => {
             handle.poisoned.store(true, Ordering::Release);
             let detail = ArcaErrorDetail::status_only(ARCA_STATUS_PANIC);
-            handle.record_handle_error(detail);
+            handle.record_handle_error(detail, None);
             set_thread_error(detail);
             ARCA_STATUS_PANIC
         }
@@ -1286,6 +1535,7 @@ where
         Ok(guard) => guard,
         Err(TryLockError::WouldBlock) => {
             let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_BUSY);
+            handle.clear_handle_error_message();
             set_thread_error(detail);
             return ARCA_STATUS_HANDLE_BUSY;
         }
@@ -1293,7 +1543,7 @@ where
             handle.poisoned.store(true, Ordering::Release);
             let _guard = poisoned.into_inner();
             let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_POISONED);
-            handle.record_handle_error(detail);
+            handle.record_handle_error(detail, None);
             set_thread_error(detail);
             return ARCA_STATUS_HANDLE_POISONED;
         }
@@ -1301,7 +1551,7 @@ where
 
     if handle.poisoned.load(Ordering::Acquire) {
         let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_POISONED);
-        handle.record_handle_error(detail);
+        handle.record_handle_error(detail, None);
         set_thread_error(detail);
         return ARCA_STATUS_HANDLE_POISONED;
     }
@@ -1312,14 +1562,14 @@ where
             ARCA_STATUS_OK
         }
         Ok(Err(detail)) => {
-            handle.record_handle_error(detail);
+            handle.record_handle_error(detail, None);
             set_thread_error(detail);
             detail.status
         }
         Err(_) => {
             handle.poisoned.store(true, Ordering::Release);
             let detail = ArcaErrorDetail::status_only(ARCA_STATUS_PANIC);
-            handle.record_handle_error(detail);
+            handle.record_handle_error(detail, None);
             set_thread_error(detail);
             ARCA_STATUS_PANIC
         }
@@ -1583,7 +1833,11 @@ pub unsafe extern "C" fn arca_runtime_last_error(
         }
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
-    let last_err = *handle.last_error.lock().unwrap_or_else(|e| e.into_inner());
+    let last_err = handle
+        .last_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .detail;
     // SAFETY: `out_detail` was checked non-null above.
     unsafe {
         *out_detail = last_err;
@@ -1776,7 +2030,7 @@ fn transact_single_command(
         let cmd = build_command()?;
         let result = runtime
             .transact(TransactionMetadata::default(), &[cmd])
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let abi_result = commit_result_to_abi(result)?;
         // SAFETY: `out_result` was checked non-null above.
         unsafe {
@@ -1988,7 +2242,7 @@ pub unsafe extern "C" fn arca_runtime_begin_transaction(
         };
         let handle = runtime
             .begin_transaction(metadata)
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         // SAFETY: `out_tx_handle` was checked non-null above.
         unsafe {
             *out_tx_handle = handle.value();
@@ -2027,7 +2281,7 @@ pub unsafe extern "C" fn arca_runtime_execute_command(
         let cmd = unsafe { read_arca_command(&*command)? };
         let cmd_result = runtime
             .execute(TransactionHandle(tx_handle), cmd)
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let patch_bytes =
             Patch::encode_list_v1(&cmd_result.patches).map_err(|err| error_to_detail(&err))?;
         // SAFETY: `out_patch_list_cbor` was checked non-null above.
@@ -2069,10 +2323,10 @@ pub unsafe extern "C" fn arca_runtime_execute_host_command(
     with_runtime_exclusive(runtime, |runtime| {
         // SAFETY: Caller upholds slice validity for `command_ptr` and `command_len`.
         let bytes = unsafe { read_host_command_bytes(command_ptr, command_len)? };
-        let command = decode_host_step(bytes).map_err(|err| error_to_detail(&err))?;
+        let command = decode_bulk_host_step(bytes).map_err(|err| error_to_detail(&err))?;
         let result = runtime
             .execute(TransactionHandle(tx_handle), command)
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let patch_bytes =
             Patch::encode_list_v1(&result.patches).map_err(|err| error_to_detail(&err))?;
         let created_bytes =
@@ -2109,7 +2363,7 @@ pub unsafe extern "C" fn arca_runtime_commit_transaction(
     with_runtime_exclusive(runtime, |runtime| {
         let result = runtime
             .commit(TransactionHandle(tx_handle))
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let abi_result = commit_result_to_abi(result)?;
         // SAFETY: `out_result` was checked non-null above.
         unsafe {
@@ -2132,7 +2386,7 @@ pub unsafe extern "C" fn arca_runtime_abort_transaction(
     with_runtime_exclusive(runtime, |runtime| {
         runtime
             .abort(TransactionHandle(tx_handle))
-            .map_err(|err| error_to_detail(&err))
+            .map_err(|err| runtime_error_to_detail(runtime, &err))
     })
 }
 
@@ -2182,7 +2436,7 @@ pub unsafe extern "C" fn arca_runtime_transact(
         };
         let result = runtime
             .transact(metadata, &commands)
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let abi_result = commit_result_to_abi(result)?;
         // SAFETY: `out_result` was checked non-null above.
         unsafe {
@@ -2222,17 +2476,16 @@ pub unsafe extern "C" fn arca_runtime_transact_host_command(
         let undoable_bool = decode_boolean_u8(undoable)?;
         // SAFETY: Caller upholds slice validity for `command_ptr` and `command_len`.
         let bytes = unsafe { read_host_command_bytes(command_ptr, command_len)? };
-        let commands = match decode_host_command(bytes).map_err(|err| error_to_detail(&err))? {
-            HostCommand::Step(command) => vec![command],
-            HostCommand::Transaction(commands) => commands,
-        };
+        let (preconditions, commands) = decode_host_command(bytes)
+            .map_err(|err| error_to_detail(&err))?
+            .into_parts();
         let metadata = TransactionMetadata {
             undoable: undoable_bool,
             ..TransactionMetadata::default()
         };
         let result = runtime
-            .transact(metadata, &commands)
-            .map_err(|err| error_to_detail(&err))?;
+            .transact_with_preconditions(metadata, &preconditions, &commands)
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let abi_result = commit_result_to_abi(result)?;
         // SAFETY: `out_result` was checked non-null above.
         unsafe {
@@ -2267,7 +2520,7 @@ pub unsafe extern "C" fn arca_runtime_undo_change(
                 ChangeId::from_bytes(target_change_id.bytes),
                 TransactionMetadata::default(),
             )
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let abi_result = commit_result_to_abi(result)?;
         // SAFETY: `out_result` was checked non-null above.
         unsafe {
@@ -2325,7 +2578,8 @@ fn replay_session_entry(
         *out_result = ArcaCommitResult::default();
     }
     with_runtime_exclusive(runtime, |runtime| {
-        let Some(result) = replay(runtime).map_err(|err| error_to_detail(&err))? else {
+        let Some(result) = replay(runtime).map_err(|err| runtime_error_to_detail(runtime, &err))?
+        else {
             return Ok(());
         };
         let abi_result = commit_result_to_abi(result)?;
@@ -2648,7 +2902,7 @@ pub unsafe extern "C" fn arca_runtime_apply_change(
         let change_bytes = unsafe { read_bytes(change_ptr, change_len, LimitKind::ChangeBytes)? };
         let result = runtime
             .apply_change(change_bytes)
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let abi_result = apply_result_to_abi(result)?;
         // SAFETY: `out_result` was checked non-null above.
         unsafe {
@@ -2773,7 +3027,7 @@ pub unsafe extern "C" fn arca_runtime_apply_changes(
         let slices = unsafe { read_byte_slices(changes_ptr, changes_len)? };
         let result = runtime
             .apply_changes(slices)
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let abi_result = apply_result_to_abi(result)?;
         // SAFETY: `out_result` was checked non-null above.
         unsafe {
@@ -2818,7 +3072,7 @@ pub unsafe extern "C" fn arca_runtime_apply_changes_projected(
         let slices = unsafe { read_byte_slices(changes_ptr, changes_len)? };
         let projected = runtime
             .apply_changes_projected(slices)
-            .map_err(|err| error_to_detail(&err))?;
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let state_hash = runtime.state_hash().map_err(|err| error_to_detail(&err))?;
         let batch_bytes = projected
             .batch
@@ -2960,10 +3214,9 @@ pub unsafe extern "C" fn arca_runtime_transact_projected_host_command(
         }
         // SAFETY: Caller upholds slice validity for `command_cbor_ptr` and `command_cbor_len`.
         let bytes = unsafe { read_host_command_bytes(command_cbor_ptr, command_cbor_len)? };
-        let commands = match decode_host_command(bytes).map_err(|err| error_to_detail(&err))? {
-            HostCommand::Step(command) => vec![command],
-            HostCommand::Transaction(commands) => commands,
-        };
+        let (preconditions, commands) = decode_host_command(bytes)
+            .map_err(|err| error_to_detail(&err))?
+            .into_parts();
         let base_revision = current_cursor.revision();
         let previous_quarantined = runtime.graph().quarantined().clone();
         let metadata = TransactionMetadata {
@@ -2971,8 +3224,8 @@ pub unsafe extern "C" fn arca_runtime_transact_projected_host_command(
             ..TransactionMetadata::default()
         };
         let commit = runtime
-            .transact(metadata, &commands)
-            .map_err(|err| error_to_detail(&err))?;
+            .transact_with_preconditions(metadata, &preconditions, &commands)
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
         let mut diagnostics = Vec::new();
         let pending_count = runtime.graph().pending().len() + runtime.queued_remote_change_count();
         if pending_count != 0 {
@@ -3388,6 +3641,988 @@ pub unsafe extern "C" fn arca_snapshot_artifact_free(artifact: *mut ArcaSnapshot
     }
 }
 
+/* ==========================================================================
+ * Native C ABI v1.3 Additive Entry Points (ADR-0019 Amendment 1)
+ * ========================================================================== */
+
+/// Sets the session-scoped structural authoring privilege (`ADR-0027`, `native-abi` 1.3).
+///
+/// `structural` must be `0` (false) or `1` (true); any value `> 1` fails closed with
+/// `ARCA_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+/// `runtime` must be a valid non-null pointer to an [`ArcaRuntime`].
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_set_authoring_privileges(
+    runtime: *mut ArcaRuntime,
+    structural: u8,
+) -> ArcaStatusCode {
+    with_runtime_exclusive(runtime, |runtime| {
+        let structural_bool = decode_boolean_u8(structural)?;
+        runtime.set_authoring_privileges(AuthoringPrivileges {
+            structural: structural_bool,
+        });
+        Ok(())
+    })
+}
+
+/// Writes `1` to `*out_structural` if this session currently holds structural authoring privilege,
+/// or `0` otherwise, under the shared read lock (`ADR-0027`, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_structural` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_has_structural_privilege(
+    runtime: *const ArcaRuntime,
+    out_structural: *mut u8,
+) -> ArcaStatusCode {
+    read_session_flag(runtime, out_structural, |runtime| {
+        runtime.authoring_privileges().structural
+    })
+}
+
+/// Copies the sanitized `key=value;` UTF-8 refusal diagnostic recorded by the most recent failed
+/// local mutation into `*out_utf8` under a shared read lock (`ADR-0029` Item 10, `native-abi` 1.3).
+///
+/// When no diagnostic message is present (initial state or after a successful/cleared exclusive
+/// call), writes an empty [`ArcaByteBuffer`] (`ptr == NULL`, `len == 0`, `owner == NULL`) and
+/// returns `ARCA_STATUS_OK`. Never contains document text content or user field values.
+///
+/// # Safety
+/// `runtime` and `out_utf8` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_last_error_message(
+    runtime: *const ArcaRuntime,
+    out_utf8: *mut ArcaByteBuffer,
+) -> ArcaStatusCode {
+    if out_utf8.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_utf8` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_utf8 = ArcaByteBuffer::empty();
+    }
+    if runtime.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `runtime` was checked non-null above.
+    let handle = unsafe { &*runtime };
+    let _guard = match handle.runtime.try_read() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => {
+            let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_BUSY);
+            set_thread_error(detail);
+            return ARCA_STATUS_HANDLE_BUSY;
+        }
+        Err(TryLockError::Poisoned(poisoned)) => {
+            handle.poisoned.store(true, Ordering::Release);
+            let _guard = poisoned.into_inner();
+            let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_POISONED);
+            handle.record_handle_error(detail, None);
+            set_thread_error(detail);
+            return ARCA_STATUS_HANDLE_POISONED;
+        }
+    };
+    if handle.poisoned.load(Ordering::Acquire) {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_HANDLE_POISONED);
+        handle.record_handle_error(detail, None);
+        set_thread_error(detail);
+        return ARCA_STATUS_HANDLE_POISONED;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let message = handle
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .message
+            .clone();
+        if let Some(message) = message.filter(|msg| !msg.is_empty()) {
+            // SAFETY: `out_utf8` was checked non-null above.
+            unsafe {
+                *out_utf8 = ArcaByteBuffer::from_vec(message.into_bytes());
+            }
+        }
+    })) {
+        Ok(()) => {
+            set_thread_error(ArcaErrorDetail::ok());
+            ARCA_STATUS_OK
+        }
+        Err(_) => {
+            handle.poisoned.store(true, Ordering::Release);
+            let detail = ArcaErrorDetail::status_only(ARCA_STATUS_PANIC);
+            handle.record_handle_error(detail, None);
+            set_thread_error(detail);
+            ARCA_STATUS_PANIC
+        }
+    }
+}
+
+/// Exports the canonical `budget-report-view` CBOR bytes of `runtime` into `*out_report_cbor`
+/// under a shared read lock (`ADR-0029` Item 8, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_report_cbor` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_budget_report(
+    runtime: *const ArcaRuntime,
+    out_report_cbor: *mut ArcaByteBuffer,
+) -> ArcaStatusCode {
+    if out_report_cbor.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_report_cbor` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_report_cbor = ArcaByteBuffer::empty();
+    }
+    with_runtime_shared(runtime, |runtime| {
+        let bytes = runtime.budget_report_cbor();
+        // SAFETY: `out_report_cbor` was checked non-null above.
+        unsafe {
+            *out_report_cbor = ArcaByteBuffer::from_vec(bytes);
+        }
+        Ok(())
+    })
+}
+
+/// Atomically tombstones `component_id` and every attached descendant in one transaction without
+/// computing a canonical `KernelStateHash` (`ADR-0029` Item 8, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_tombstone_subtree_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    component_id: ArcaId16,
+    undoable: u8,
+    out_result: *mut ArcaDeferredCommitResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaDeferredCommitResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let undoable_bool = decode_boolean_u8(undoable)?;
+        let result = runtime
+            .tombstone_subtree_deferred_hash(
+                ComponentId::from_bytes(component_id.bytes),
+                undoable_bool,
+            )
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let abi_result = deferred_commit_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+/// Writes the current number of entries on the session undo stack into `*out_depth` under a shared
+/// read lock (`ADR-0029` Item 10, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_depth` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_undo_depth(
+    runtime: *const ArcaRuntime,
+    out_depth: *mut u64,
+) -> ArcaStatusCode {
+    if out_depth.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_depth` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_depth = 0;
+    }
+    with_runtime_shared(runtime, |runtime| {
+        let depth = runtime.undo_depth() as u64;
+        // SAFETY: `out_depth` was checked non-null above.
+        unsafe {
+            *out_depth = depth;
+        }
+        Ok(())
+    })
+}
+
+/// Writes the current number of entries on the session redo stack into `*out_depth` under a shared
+/// read lock (`ADR-0029` Item 10, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_depth` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_redo_depth(
+    runtime: *const ArcaRuntime,
+    out_depth: *mut u64,
+) -> ArcaStatusCode {
+    if out_depth.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_depth` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_depth = 0;
+    }
+    with_runtime_shared(runtime, |runtime| {
+        let depth = runtime.redo_depth() as u64;
+        // SAFETY: `out_depth` was checked non-null above.
+        unsafe {
+            *out_depth = depth;
+        }
+        Ok(())
+    })
+}
+
+/// Closes the current undo group boundary and writes the top undo entry's monotonic mark ID
+/// (`0` if the undo stack is empty) into `*out_mark_id` under the exclusive write lock
+/// (`ADR-0029` Item 10, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_mark_id` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_undo_mark(
+    runtime: *mut ArcaRuntime,
+    out_mark_id: *mut u64,
+) -> ArcaStatusCode {
+    if out_mark_id.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_mark_id` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_mark_id = 0;
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let mark_id = runtime.undo_mark();
+        // SAFETY: `out_mark_id` was checked non-null above.
+        unsafe {
+            *out_mark_id = mark_id;
+        }
+        Ok(())
+    })
+}
+
+/// Replays every session undo entry strictly above `mark_id` without computing a canonical
+/// `KernelStateHash` (`ADR-0029` Item 10, `native-abi` 1.3).
+///
+/// Returns `ARCA_STATUS_STALE_TRANSACTION (12)` with subcode
+/// `ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED (3)` if `mark_id` was evicted by the 1,000-entry ring
+/// buffer cap, or `ARCA_SUBCODE_STALE_UNDO_MARK_STALE (4)` if `mark_id > 0` is no longer present
+/// on the undo stack.
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_undo_to_mark_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    mark_id: u64,
+    out_result: *mut ArcaUndoToMarkResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaUndoToMarkResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let result = runtime
+            .undo_to_mark_deferred_hash(mark_id)
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let abi_result = deferred_undo_to_mark_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+/// Commits `tx_handle` without computing a canonical `KernelStateHash` (`native-abi` 1.3,
+/// ADR-0019 Amendment 1).
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_commit_transaction_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    tx_handle: u64,
+    out_result: *mut ArcaDeferredCommitResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaDeferredCommitResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let result = runtime
+            .commit_deferred_hash(TransactionHandle(tx_handle))
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let abi_result = deferred_commit_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+/// Executes one canonical CBOR `host-command` (step, tag-14 batch, or tag-20 conditional
+/// transaction) as one atomic transaction without computing a canonical `KernelStateHash`
+/// (`native-abi` 1.3, ADR-0019 Amendment 1).
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers, and `command_ptr` must be valid for
+/// `command_len` bytes when `command_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_transact_host_command_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    undoable: u8,
+    command_ptr: *const u8,
+    command_len: u64,
+    out_result: *mut ArcaDeferredCommitResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaDeferredCommitResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let undoable_bool = decode_boolean_u8(undoable)?;
+        // SAFETY: Caller upholds slice validity for `command_ptr` and `command_len`.
+        let bytes = unsafe { read_host_command_bytes(command_ptr, command_len)? };
+        let (preconditions, commands) = decode_host_command(bytes)
+            .map_err(|err| error_to_detail(&err))?
+            .into_parts();
+        let metadata = TransactionMetadata {
+            undoable: undoable_bool,
+            ..TransactionMetadata::default()
+        };
+        let result = runtime
+            .transact_with_preconditions_deferred_hash(metadata, &preconditions, &commands)
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let abi_result = deferred_commit_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+/// Applies a slice of canonical `ChangeBody` wire payloads atomically to `runtime` without
+/// computing a canonical `KernelStateHash` (`native-abi` 1.3, ADR-0019 Amendment 1).
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers; when `changes_len > 0`,
+/// `changes_ptr` must point to `changes_len` valid [`ArcaByteSlice`] entries whose byte ranges
+/// remain valid for the call duration.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_apply_changes_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    changes_ptr: *const ArcaByteSlice,
+    changes_len: u64,
+    out_result: *mut ArcaDeferredApplyResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaDeferredApplyResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        // SAFETY: Caller upholds slice validity for `changes_ptr` and each `ArcaByteSlice`.
+        let slices = unsafe { read_byte_slices(changes_ptr, changes_len)? };
+        let result = runtime
+            .apply_changes_deferred_hash(slices)
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let abi_result = deferred_apply_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+fn replay_session_entry_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    out_performed: *mut u8,
+    out_result: *mut ArcaDeferredCommitResult,
+    replay: impl FnOnce(&mut DocumentRuntime) -> collab_types::Result<Option<DeferredCommitResult>>,
+) -> ArcaStatusCode {
+    // SAFETY: Zero-initialize every non-null output pointer on entry before any fallible check.
+    unsafe {
+        if !out_performed.is_null() {
+            *out_performed = 0;
+        }
+        if !out_result.is_null() {
+            *out_result = ArcaDeferredCommitResult::default();
+        }
+    }
+    if out_performed.is_null() || out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let Some(result) = replay(runtime).map_err(|err| runtime_error_to_detail(runtime, &err))?
+        else {
+            return Ok(());
+        };
+        let abi_result = deferred_commit_result_to_abi(result)?;
+        // SAFETY: both output pointers were checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+            *out_performed = 1;
+        }
+        Ok(())
+    })
+}
+
+/// Undoes the newest session undo entry without computing a canonical `KernelStateHash`
+/// (`native-abi` 1.3, ADR-0019 Amendment 1). Mirrors `arca_runtime_undo`: on an empty stack,
+/// sets `*out_performed = 0` and leaves `*out_result` zeroed.
+///
+/// # Safety
+/// `runtime`, `out_performed`, and `out_result` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_undo_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    out_performed: *mut u8,
+    out_result: *mut ArcaDeferredCommitResult,
+) -> ArcaStatusCode {
+    replay_session_entry_deferred_hash(
+        runtime,
+        out_performed,
+        out_result,
+        DocumentRuntime::undo_deferred_hash,
+    )
+}
+
+/// Redoes the newest session redo entry without computing a canonical `KernelStateHash`
+/// (`native-abi` 1.3, ADR-0019 Amendment 1). Mirrors `arca_runtime_redo`: on an empty stack,
+/// sets `*out_performed = 0` and leaves `*out_result` zeroed.
+///
+/// # Safety
+/// `runtime`, `out_performed`, and `out_result` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_redo_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    out_performed: *mut u8,
+    out_result: *mut ArcaDeferredCommitResult,
+) -> ArcaStatusCode {
+    replay_session_entry_deferred_hash(
+        runtime,
+        out_performed,
+        out_result,
+        DocumentRuntime::redo_deferred_hash,
+    )
+}
+
+/// Commits `tx_handle` atomically into one or more chained `ChangeRecord`s (splitting large
+/// transactions exceeding single-change limits under `arcanine.atomic-group.v1`) without computing
+/// a canonical `KernelStateHash` (`ADR-0029` Item 7, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_commit_transaction_chunked_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    tx_handle: u64,
+    out_result: *mut ArcaChunkedCommitResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaChunkedCommitResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let result = runtime
+            .commit_transaction_chunked_deferred_hash(TransactionHandle(tx_handle))
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let abi_result = deferred_chunked_commit_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+/// Decodes a bulk canonical CBOR `host-command` (up to `16 MiB` / `65,536` steps, including tag-14
+/// batches, tag-20 conditional transactions, and `InsertText > 256 KiB` auto-splitting) and
+/// commits it atomically into one or more chained `ChangeRecord`s without computing a canonical
+/// `KernelStateHash` (`ADR-0029` Item 7, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers, and `command_ptr` must be valid for
+/// `command_len` bytes when `command_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_transact_host_command_chunked_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    undoable: u8,
+    command_ptr: *const u8,
+    command_len: u64,
+    out_result: *mut ArcaChunkedCommitResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaChunkedCommitResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let undoable_bool = decode_boolean_u8(undoable)?;
+        // SAFETY: Caller upholds slice validity for `command_ptr` and `command_len`.
+        let bytes = unsafe { read_host_command_bytes(command_ptr, command_len)? };
+        let (preconditions, commands) = decode_bulk_host_command(bytes)
+            .map_err(|err| error_to_detail(&err))?
+            .into_parts();
+        let metadata = TransactionMetadata {
+            undoable: undoable_bool,
+            ..TransactionMetadata::default()
+        };
+        let result = runtime
+            .transact_chunked_with_preconditions_gated_deferred_hash(
+                metadata,
+                &preconditions,
+                &commands,
+                BudgetLimit::LocalReserve,
+                false,
+                |_| Ok::<(), std::convert::Infallible>(()),
+            )
+            .map_err(|err| match err {
+                StagedCommitError::Runtime(error) => runtime_error_to_detail(runtime, &error),
+                StagedCommitError::ConflictingDefinitions => {
+                    unreachable!("refuse_conflicting_definitions is false")
+                }
+                StagedCommitError::Persist(never) => match never {},
+            })?;
+        let abi_result = deferred_chunked_commit_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+/// Deterministically seeds a clean-genesis successor scope from `runtime` under a shared read lock
+/// and exports both:
+/// - `*out_seed_changes_cbor`: canonical CBOR array `[* bstr]` of genesis `ChangeBody` wire bytes;
+/// - `*out_successor_id_map_cbor`: canonical `successor-id-map` CBOR (`ADR-0029` Addition A)
+///   mapping every seeded component, text, comment, and `seed_text_run`.
+///
+/// The genesis change actor is derived deterministically per `ADR-0026`; `seed_actor_id` is passed
+/// as the local actor ID of the seeded successor runtime.
+///
+/// # Safety
+/// `runtime`, `out_seed_changes_cbor`, and `out_successor_id_map_cbor` must be valid non-null
+/// pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_seed_successor_with_id_map(
+    runtime: *const ArcaRuntime,
+    successor_document_id: ArcaId16,
+    successor_scope_id: ArcaId16,
+    seed_actor_id: ArcaId16,
+    out_seed_changes_cbor: *mut ArcaByteBuffer,
+    out_successor_id_map_cbor: *mut ArcaByteBuffer,
+) -> ArcaStatusCode {
+    // SAFETY: Zero-initialize every non-null output buffer on entry before any fallible check.
+    unsafe {
+        if !out_seed_changes_cbor.is_null() {
+            *out_seed_changes_cbor = ArcaByteBuffer::empty();
+        }
+        if !out_successor_id_map_cbor.is_null() {
+            *out_successor_id_map_cbor = ArcaByteBuffer::empty();
+        }
+    }
+    if out_seed_changes_cbor.is_null() || out_successor_id_map_cbor.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    with_runtime_shared(runtime, |runtime| {
+        let seeded = runtime
+            .seed_successor(
+                DocumentId::from_bytes(successor_document_id.bytes),
+                ScopeId::from_bytes(successor_scope_id.bytes),
+                ActorId::from_bytes(seed_actor_id.bytes),
+            )
+            .map_err(|err| error_to_detail(&err))?;
+        let seed_changes_bytes =
+            encode_byte_slices_cbor(seeded.seed_changes.iter().map(|rec| rec.canonical_bytes()))?;
+        let id_map_bytes =
+            encode_successor_id_map(&seeded.id_map).map_err(|err| error_to_detail(&err))?;
+        // SAFETY: Both output pointers were checked non-null above.
+        unsafe {
+            *out_seed_changes_cbor = ArcaByteBuffer::from_vec(seed_changes_bytes);
+            *out_successor_id_map_cbor = ArcaByteBuffer::from_vec(id_map_bytes);
+        }
+        Ok(())
+    })
+}
+
+/// Sets the session-scoped default `ChangeMetadata.principal_id` inherited by locally authored
+/// changes (transactions, chunked commits, undo, redo, and undo-to-mark) whenever the transaction
+/// metadata does not specify one explicitly (`SPEC-013`, `ADR-0029` §5.2, `native-abi` 1.3).
+///
+/// Passing `principal_utf8_ptr == NULL && principal_utf8_len == 0` (or an empty UTF-8 slice)
+/// clears the default principal to `None`. Passing `principal_utf8_ptr == NULL &&
+/// principal_utf8_len > 0` fails closed with `ARCA_STATUS_NULL_POINTER`; invalid UTF-8 fails
+/// closed with `ARCA_STATUS_INVALID_UTF8`.
+///
+/// # Safety
+/// `runtime` must be a valid non-null pointer to an [`ArcaRuntime`], and when
+/// `principal_utf8_len > 0`, `principal_utf8_ptr` must be valid for `principal_utf8_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_set_principal_id(
+    runtime: *mut ArcaRuntime,
+    principal_utf8_ptr: *const u8,
+    principal_utf8_len: u64,
+) -> ArcaStatusCode {
+    with_runtime_exclusive(runtime, |runtime| {
+        // SAFETY: Caller upholds slice validity for `principal_utf8_ptr` and `principal_utf8_len`.
+        let principal = unsafe {
+            read_optional_utf8(
+                principal_utf8_ptr,
+                principal_utf8_len,
+                LimitKind::MetadataBytes,
+            )?
+        };
+        runtime.set_principal_id(principal);
+        Ok(())
+    })
+}
+
+/// Copies the session-scoped default `ChangeMetadata.principal_id` UTF-8 bytes of `runtime` into
+/// `*out_principal_utf8` under a shared read lock (`SPEC-013`, `ADR-0029` §5.2, `native-abi` 1.3).
+///
+/// When no default principal is configured (`None`), writes an empty [`ArcaByteBuffer`]
+/// (`ptr == NULL`, `len == 0`, `owner == NULL`) and returns `ARCA_STATUS_OK`.
+///
+/// # Safety
+/// `runtime` and `out_principal_utf8` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_principal_id(
+    runtime: *const ArcaRuntime,
+    out_principal_utf8: *mut ArcaByteBuffer,
+) -> ArcaStatusCode {
+    if out_principal_utf8.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_principal_utf8` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_principal_utf8 = ArcaByteBuffer::empty();
+    }
+    with_runtime_shared(runtime, |runtime| {
+        if let Some(principal) = runtime.principal_id().filter(|p| !p.is_empty()) {
+            // SAFETY: `out_principal_utf8` was checked non-null above.
+            unsafe {
+                *out_principal_utf8 = ArcaByteBuffer::from_vec(principal.as_bytes().to_vec());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Sets the session-scoped default `ChangeMetadata.origin` inherited by locally authored changes
+/// (`ADR-0031` Item 9, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` must be a valid non-null pointer to an [`ArcaRuntime`], and when
+/// `origin_utf8_len > 0`, `origin_utf8_ptr` must be valid for `origin_utf8_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_set_origin(
+    runtime: *mut ArcaRuntime,
+    origin_utf8_ptr: *const u8,
+    origin_utf8_len: u64,
+) -> ArcaStatusCode {
+    with_runtime_exclusive(runtime, |runtime| {
+        // SAFETY: Caller upholds slice validity for `origin_utf8_ptr` and `origin_utf8_len`.
+        let origin = unsafe {
+            read_optional_utf8(origin_utf8_ptr, origin_utf8_len, LimitKind::MetadataBytes)?
+        };
+        runtime.set_origin(origin);
+        Ok(())
+    })
+}
+
+/// Copies the session-scoped default `ChangeMetadata.origin` UTF-8 bytes of `runtime` into
+/// `*out_origin_utf8` under a shared read lock (`ADR-0031` Item 9, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_origin_utf8` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_origin(
+    runtime: *const ArcaRuntime,
+    out_origin_utf8: *mut ArcaByteBuffer,
+) -> ArcaStatusCode {
+    if out_origin_utf8.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_origin_utf8` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_origin_utf8 = ArcaByteBuffer::empty();
+    }
+    with_runtime_shared(runtime, |runtime| {
+        if let Some(origin) = runtime.origin().filter(|p| !p.is_empty()) {
+            // SAFETY: `out_origin_utf8` was checked non-null above.
+            unsafe {
+                *out_origin_utf8 = ArcaByteBuffer::from_vec(origin.as_bytes().to_vec());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Sets the session-scoped default `arcanine.acting_for` attribution inherited by locally authored
+/// changes (`ADR-0031` Item 9, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` must be a valid non-null pointer to an [`ArcaRuntime`], and when
+/// `acting_for_utf8_len > 0`, `acting_for_utf8_ptr` must be valid for `acting_for_utf8_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_set_acting_for(
+    runtime: *mut ArcaRuntime,
+    acting_for_utf8_ptr: *const u8,
+    acting_for_utf8_len: u64,
+) -> ArcaStatusCode {
+    with_runtime_exclusive(runtime, |runtime| {
+        // SAFETY: Caller upholds slice validity for `acting_for_utf8_ptr` and `acting_for_utf8_len`.
+        let acting_for = unsafe {
+            read_optional_utf8(
+                acting_for_utf8_ptr,
+                acting_for_utf8_len,
+                LimitKind::MetadataBytes,
+            )?
+        };
+        runtime.set_acting_for(acting_for);
+        Ok(())
+    })
+}
+
+/// Copies the session-scoped default `arcanine.acting_for` UTF-8 bytes of `runtime` into
+/// `*out_acting_for_utf8` under a shared read lock (`ADR-0031` Item 9, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_acting_for_utf8` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_acting_for(
+    runtime: *const ArcaRuntime,
+    out_acting_for_utf8: *mut ArcaByteBuffer,
+) -> ArcaStatusCode {
+    if out_acting_for_utf8.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_acting_for_utf8` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_acting_for_utf8 = ArcaByteBuffer::empty();
+    }
+    with_runtime_shared(runtime, |runtime| {
+        if let Some(acting_for) = runtime.acting_for().filter(|p| !p.is_empty()) {
+            // SAFETY: `out_acting_for_utf8` was checked non-null above.
+            unsafe {
+                *out_acting_for_utf8 = ArcaByteBuffer::from_vec(acting_for.as_bytes().to_vec());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Atomically tombstones `component_id` and every currently attached descendant, splitting cleanly
+/// across atomic chained `ChangeRecord`s (`arcanine.atomic-group.v1`) when the subtree exceeds
+/// single-change limits (`> 4,096` live components / `> 512 KiB`), without computing a canonical
+/// `KernelStateHash` (`ADR-0029` Item 10, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_result` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_tombstone_subtree_chunked_deferred_hash(
+    runtime: *mut ArcaRuntime,
+    component_id: ArcaId16,
+    undoable: u8,
+    out_result: *mut ArcaChunkedCommitResult,
+) -> ArcaStatusCode {
+    if out_result.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_result` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_result = ArcaChunkedCommitResult::default();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let undoable_bool = decode_boolean_u8(undoable)?;
+        let metadata = TransactionMetadata {
+            undoable: undoable_bool,
+            ..TransactionMetadata::default()
+        };
+        let result = runtime
+            .tombstone_subtree_chunked_deferred_hash(
+                metadata,
+                ComponentId::from_bytes(component_id.bytes),
+            )
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let abi_result = deferred_chunked_commit_result_to_abi(result)?;
+        // SAFETY: `out_result` was checked non-null above.
+        unsafe {
+            *out_result = abi_result;
+        }
+        Ok(())
+    })
+}
+
+/// Unconditionally measures exact canonical `SnapshotValues` and `SnapshotBytes` under the
+/// exclusive write lock and exports the exact canonical `budget-report-view` CBOR bytes into
+/// `*out_report_cbor` (`ADR-0029` Item 10, `native-abi` 1.3).
+///
+/// # Safety
+/// `runtime` and `out_report_cbor` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn arca_runtime_exact_budget_report(
+    runtime: *mut ArcaRuntime,
+    out_report_cbor: *mut ArcaByteBuffer,
+) -> ArcaStatusCode {
+    if out_report_cbor.is_null() {
+        let detail = ArcaErrorDetail::status_only(ARCA_STATUS_NULL_POINTER);
+        set_thread_error(detail);
+        return ARCA_STATUS_NULL_POINTER;
+    }
+    // SAFETY: `out_report_cbor` was checked non-null above; zero-initialize on entry.
+    unsafe {
+        *out_report_cbor = ArcaByteBuffer::empty();
+    }
+    with_runtime_exclusive(runtime, |runtime| {
+        let _ = runtime
+            .exact_budget_report()
+            .map_err(|err| runtime_error_to_detail(runtime, &err))?;
+        let bytes = runtime.budget_report_cbor();
+        // SAFETY: `out_report_cbor` was checked non-null above.
+        unsafe {
+            *out_report_cbor = ArcaByteBuffer::from_vec(bytes);
+        }
+        Ok(())
+    })
+}
+
+/// Frees all buffers inside an [`ArcaDeferredCommitResult`] and zeroes the struct in place.
+/// Idempotent on repeated calls or null.
+///
+/// # Safety
+/// `result` must be null or point to a valid [`ArcaDeferredCommitResult`].
+#[no_mangle]
+pub unsafe extern "C" fn arca_deferred_commit_result_free(result: *mut ArcaDeferredCommitResult) {
+    if result.is_null() {
+        return;
+    }
+    // SAFETY: `result` is non-null; free all owned buffers and zero the struct.
+    unsafe {
+        arca_buffer_free(ptr::addr_of_mut!((*result).outbound_change));
+        arca_buffer_free(ptr::addr_of_mut!((*result).patch_list_cbor));
+        arca_buffer_free(ptr::addr_of_mut!((*result).created_cbor));
+        *result = ArcaDeferredCommitResult::default();
+    }
+}
+
+/// Frees all buffers inside an [`ArcaDeferredApplyResult`] and zeroes the struct in place.
+/// Idempotent on repeated calls or null.
+///
+/// # Safety
+/// `result` must be null or point to a valid [`ArcaDeferredApplyResult`].
+#[no_mangle]
+pub unsafe extern "C" fn arca_deferred_apply_result_free(result: *mut ArcaDeferredApplyResult) {
+    if result.is_null() {
+        return;
+    }
+    // SAFETY: `result` is non-null; free `patch_list_cbor` and zero the struct.
+    unsafe {
+        arca_buffer_free(ptr::addr_of_mut!((*result).patch_list_cbor));
+        *result = ArcaDeferredApplyResult::default();
+    }
+}
+
+/// Frees all buffers inside an [`ArcaChunkedCommitResult`] and zeroes the struct in place.
+/// Idempotent on repeated calls or null.
+///
+/// # Safety
+/// `result` must be null or point to a valid [`ArcaChunkedCommitResult`].
+#[no_mangle]
+pub unsafe extern "C" fn arca_chunked_commit_result_free(result: *mut ArcaChunkedCommitResult) {
+    if result.is_null() {
+        return;
+    }
+    // SAFETY: `result` is non-null; free all four owned buffers and zero the struct.
+    unsafe {
+        arca_buffer_free(ptr::addr_of_mut!((*result).change_ids_cbor));
+        arca_buffer_free(ptr::addr_of_mut!((*result).changes_cbor));
+        arca_buffer_free(ptr::addr_of_mut!((*result).created_cbor));
+        arca_buffer_free(ptr::addr_of_mut!((*result).patches_cbor));
+        *result = ArcaChunkedCommitResult::default();
+    }
+}
+
+/// Frees all buffers inside an [`ArcaUndoToMarkResult`] and zeroes the struct in place.
+/// Idempotent on repeated calls or null.
+///
+/// # Safety
+/// `result` must be null or point to a valid [`ArcaUndoToMarkResult`].
+#[no_mangle]
+pub unsafe extern "C" fn arca_undo_to_mark_result_free(result: *mut ArcaUndoToMarkResult) {
+    if result.is_null() {
+        return;
+    }
+    // SAFETY: `result` is non-null; free all three owned buffers and zero the struct.
+    unsafe {
+        arca_buffer_free(ptr::addr_of_mut!((*result).change_ids_cbor));
+        arca_buffer_free(ptr::addr_of_mut!((*result).changes_cbor));
+        arca_buffer_free(ptr::addr_of_mut!((*result).patches_cbor));
+        *result = ArcaUndoToMarkResult::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -3682,6 +4917,59 @@ mod tests {
         assert_eq!(align_of::<ArcaProjectionCursor>(), 8);
         assert_eq!(offset_of!(ArcaProjectionCursor, instance_id), 0);
         assert_eq!(offset_of!(ArcaProjectionCursor, revision), 16);
+
+        assert_eq!(size_of::<ArcaDeferredCommitResult>(), 112);
+        assert_eq!(align_of::<ArcaDeferredCommitResult>(), 8);
+        assert_eq!(offset_of!(ArcaDeferredCommitResult, change_id), 0);
+        assert_eq!(
+            offset_of!(ArcaDeferredCommitResult, patch_format_version),
+            32
+        );
+        assert_eq!(offset_of!(ArcaDeferredCommitResult, reserved_u16), 34);
+        assert_eq!(offset_of!(ArcaDeferredCommitResult, outbound_change), 40);
+        assert_eq!(offset_of!(ArcaDeferredCommitResult, patch_list_cbor), 64);
+        assert_eq!(offset_of!(ArcaDeferredCommitResult, created_cbor), 88);
+
+        assert_eq!(size_of::<ArcaDeferredApplyResult>(), 48);
+        assert_eq!(align_of::<ArcaDeferredApplyResult>(), 8);
+        assert_eq!(offset_of!(ArcaDeferredApplyResult, accepted_changes), 0);
+        assert_eq!(offset_of!(ArcaDeferredApplyResult, pending_changes), 8);
+        assert_eq!(
+            offset_of!(ArcaDeferredApplyResult, patch_format_version),
+            16
+        );
+        assert_eq!(offset_of!(ArcaDeferredApplyResult, reserved_u16), 18);
+        assert_eq!(offset_of!(ArcaDeferredApplyResult, patch_list_cbor), 24);
+
+        assert_eq!(size_of::<ArcaChunkedCommitResult>(), 152);
+        assert_eq!(align_of::<ArcaChunkedCommitResult>(), 8);
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, group_id), 0);
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, change_ids_cbor), 16);
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, changes_cbor), 40);
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, created_cbor), 64);
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, patches_cbor), 88);
+        assert_eq!(
+            offset_of!(ArcaChunkedCommitResult, patch_format_version),
+            112
+        );
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, has_state_hash), 114);
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, _reserved), 115);
+        assert_eq!(offset_of!(ArcaChunkedCommitResult, state_hash), 120);
+
+        assert_eq!(size_of::<ArcaUndoToMarkResult>(), 136);
+        assert_eq!(align_of::<ArcaUndoToMarkResult>(), 8);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, mark_id), 0);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, undo_depth), 8);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, redo_depth), 16);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, change_ids_cbor), 24);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, changes_cbor), 48);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, patches_cbor), 72);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, patch_format_version), 96);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, can_undo), 98);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, can_redo), 99);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, has_state_hash), 100);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, _reserved), 101);
+        assert_eq!(offset_of!(ArcaUndoToMarkResult, state_hash), 104);
 
         assert_eq!(ARCA_PATCH_BATCH_VERSION_V1, 1);
         assert_eq!(ARCA_BATCH_DISPOSITION_IGNORED_OLD, 0);
@@ -4202,6 +5490,14 @@ mod tests {
         assert_eq!(stale.status, ARCA_STATUS_STALE_TRANSACTION);
         assert_eq!(stale.subcode, ARCA_SUBCODE_STALE_TRANSACTION);
 
+        let mark_evicted = error_to_detail(&CollabError::UndoMarkEvicted);
+        assert_eq!(mark_evicted.status, ARCA_STATUS_STALE_TRANSACTION);
+        assert_eq!(mark_evicted.subcode, ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED);
+
+        let mark_stale = error_to_detail(&CollabError::UndoMarkStale);
+        assert_eq!(mark_stale.status, ARCA_STATUS_STALE_TRANSACTION);
+        assert_eq!(mark_stale.subcode, ARCA_SUBCODE_STALE_UNDO_MARK_STALE);
+
         let id_len = error_to_detail(&CollabError::InvalidIdLength {
             expected: 16,
             actual: 8,
@@ -4224,6 +5520,14 @@ mod tests {
         assert_eq!(hex_char.status, ARCA_STATUS_INVALID_ID);
         assert_eq!(hex_char.subcode, ARCA_SUBCODE_ID_INVALID_HEX_CHARACTER);
         assert_eq!(hex_char.primary_value, 5);
+
+        let denied = error_to_detail(&CollabError::PermissionDenied {
+            reason: "setting scope policy requires structural authoring privilege".into(),
+        });
+        assert_eq!(denied.status, ARCA_STATUS_RUNTIME_ERROR);
+        assert_eq!(denied.subcode, ARCA_SUBCODE_NONE);
+        assert_eq!(denied.primary_value, 0);
+        assert_eq!(denied.secondary_value, 0);
     }
 
     #[test]
@@ -4324,19 +5628,19 @@ mod tests {
     #[test]
     fn abi_version_and_capability_negotiation() {
         let v = arca_abi_version();
-        assert_eq!(v, ArcaAbiVersion { major: 1, minor: 2 });
+        assert_eq!(v, ArcaAbiVersion { major: 1, minor: 3 });
         assert_eq!(ARCA_ABI_VERSION_MAJOR, 1);
-        assert_eq!(ARCA_ABI_VERSION_MINOR, 2);
+        assert_eq!(ARCA_ABI_VERSION_MINOR, 3);
 
-        // RM7a: native-abi 1.2 accepts callers built against 1.0, 1.1, and 1.2.
-        for minimum_minor in 0..=2u16 {
+        // ADR-0019 Amendment 1: native-abi 1.3 accepts callers built against 1.0..=1.3.
+        for minimum_minor in 0..=3u16 {
             let mut actual = ArcaAbiVersion::default();
             assert_eq!(
                 unsafe { arca_abi_check_version(1, minimum_minor, &mut actual) },
                 ARCA_STATUS_OK,
                 "minimum minor {minimum_minor}"
             );
-            assert_eq!(actual, ArcaAbiVersion { major: 1, minor: 2 });
+            assert_eq!(actual, ArcaAbiVersion { major: 1, minor: 3 });
             assert_eq!(
                 unsafe { arca_abi_check_version(1, minimum_minor, ptr::null_mut()) },
                 ARCA_STATUS_OK
@@ -4345,10 +5649,10 @@ mod tests {
 
         let mut minor_mismatch = ArcaAbiVersion::default();
         assert_eq!(
-            unsafe { arca_abi_check_version(1, 3, &mut minor_mismatch) },
+            unsafe { arca_abi_check_version(1, 4, &mut minor_mismatch) },
             ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION
         );
-        assert_eq!(minor_mismatch, ArcaAbiVersion { major: 1, minor: 2 });
+        assert_eq!(minor_mismatch, ArcaAbiVersion { major: 1, minor: 3 });
         let mut detail = ArcaErrorDetail::default();
         assert_eq!(
             unsafe { arca_last_thread_error(&mut detail) },
@@ -4356,15 +5660,15 @@ mod tests {
         );
         assert_eq!(detail.status, ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION);
         assert_eq!(detail.subcode, ARCA_SUBCODE_ARTIFACT_NATIVE_ABI);
-        assert_eq!(detail.primary_value, (1u64 << 16) | 3);
-        assert_eq!(detail.secondary_value, (1u64 << 16) | 2);
+        assert_eq!(detail.primary_value, (1u64 << 16) | 4);
+        assert_eq!(detail.secondary_value, (1u64 << 16) | 3);
 
         let mut mismatch_actual = ArcaAbiVersion::default();
         assert_eq!(
             unsafe { arca_abi_check_version(2, 0, &mut mismatch_actual) },
             ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION
         );
-        assert_eq!(mismatch_actual, ArcaAbiVersion { major: 1, minor: 2 });
+        assert_eq!(mismatch_actual, ArcaAbiVersion { major: 1, minor: 3 });
         assert_eq!(
             unsafe { arca_last_thread_error(&mut detail) },
             ARCA_STATUS_OK
@@ -4372,7 +5676,7 @@ mod tests {
         assert_eq!(detail.status, ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION);
         assert_eq!(detail.subcode, ARCA_SUBCODE_ARTIFACT_NATIVE_ABI);
         assert_eq!(detail.primary_value, 2u64 << 16);
-        assert_eq!(detail.secondary_value, (1u64 << 16) | 2);
+        assert_eq!(detail.secondary_value, (1u64 << 16) | 3);
 
         assert_eq!(
             unsafe { arca_abi_capabilities(ptr::null_mut()) },
@@ -4382,7 +5686,7 @@ mod tests {
         assert_eq!(unsafe { arca_abi_capabilities(&mut caps) }, ARCA_STATUS_OK);
         // ADR-0021: one current version per artifact,
         // (change-body 2, canonical-state 4, snapshot-blob 4, sync frame 4).
-        assert_eq!(caps.abi_version, ArcaAbiVersion { major: 1, minor: 2 });
+        assert_eq!(caps.abi_version, ArcaAbiVersion { major: 1, minor: 3 });
         assert_eq!(caps.default_change_body_version, 2);
         assert_eq!(caps.default_canonical_state_epoch, 4);
         assert_eq!(caps.default_snapshot_format_version, 4);
@@ -4393,8 +5697,9 @@ mod tests {
         assert_eq!(caps.supported_state_epoch_mask, 1 << 3);
         assert_eq!(caps.supported_snapshot_version_mask, 1 << 3);
         assert_eq!(caps.supported_protocol_version_mask, 1 << 3);
-        assert_eq!(ARCA_CAP_ALL, 0x0000_00E5);
-        assert_eq!(caps.capability_flags, 0x0000_00E5);
+        assert_eq!(ARCA_CAP_NATIVE_ABI_V1_3, 1 << 8);
+        assert_eq!(ARCA_CAP_ALL, 0x0000_01E5);
+        assert_eq!(caps.capability_flags, 0x0000_01E5);
         assert_eq!(
             caps.capability_flags & (1 << 1),
             0,
@@ -5987,7 +7292,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            58
+            87
         );
     }
 
@@ -6055,8 +7360,37 @@ mod tests {
             "arca_commit_result_free",
             "arca_apply_result_free",
             "arca_snapshot_artifact_free",
+            "arca_runtime_set_authoring_privileges",
+            "arca_runtime_has_structural_privilege",
+            "arca_runtime_last_error_message",
+            "arca_runtime_budget_report",
+            "arca_runtime_tombstone_subtree_deferred_hash",
+            "arca_runtime_undo_depth",
+            "arca_runtime_redo_depth",
+            "arca_runtime_undo_mark",
+            "arca_runtime_undo_to_mark_deferred_hash",
+            "arca_runtime_commit_transaction_deferred_hash",
+            "arca_runtime_transact_host_command_deferred_hash",
+            "arca_runtime_apply_changes_deferred_hash",
+            "arca_runtime_undo_deferred_hash",
+            "arca_runtime_redo_deferred_hash",
+            "arca_runtime_commit_transaction_chunked_deferred_hash",
+            "arca_runtime_transact_host_command_chunked_deferred_hash",
+            "arca_runtime_seed_successor_with_id_map",
+            "arca_deferred_commit_result_free",
+            "arca_deferred_apply_result_free",
+            "arca_chunked_commit_result_free",
+            "arca_undo_to_mark_result_free",
+            "arca_runtime_set_principal_id",
+            "arca_runtime_principal_id",
+            "arca_runtime_tombstone_subtree_chunked_deferred_hash",
+            "arca_runtime_exact_budget_report",
+            "arca_runtime_set_origin",
+            "arca_runtime_origin",
+            "arca_runtime_set_acting_for",
+            "arca_runtime_acting_for",
         ];
-        assert_eq!(symbols.len(), 58);
+        assert_eq!(symbols.len(), 87);
         // The header, the manifest and this list declare exactly the same
         // function set: nothing missing and nothing left over.
         let expected: BTreeSet<String> = symbols.iter().map(|sym| sym.to_string()).collect();
@@ -6133,8 +7467,28 @@ mod tests {
                 size_of::<ArcaSnapshotArtifact>(),
                 align_of::<ArcaSnapshotArtifact>(),
             ),
+            (
+                "ArcaDeferredCommitResult",
+                size_of::<ArcaDeferredCommitResult>(),
+                align_of::<ArcaDeferredCommitResult>(),
+            ),
+            (
+                "ArcaDeferredApplyResult",
+                size_of::<ArcaDeferredApplyResult>(),
+                align_of::<ArcaDeferredApplyResult>(),
+            ),
+            (
+                "ArcaChunkedCommitResult",
+                size_of::<ArcaChunkedCommitResult>(),
+                align_of::<ArcaChunkedCommitResult>(),
+            ),
+            (
+                "ArcaUndoToMarkResult",
+                size_of::<ArcaUndoToMarkResult>(),
+                align_of::<ArcaUndoToMarkResult>(),
+            ),
         ];
-        assert_eq!(structs.len(), 13);
+        assert_eq!(structs.len(), 17);
         for (name, size, align) in structs {
             assert!(
                 header.contains(&format!("typedef struct {name}")),
@@ -6304,6 +7658,14 @@ mod tests {
             (
                 "ARCA_SUBCODE_STALE_DOCUMENT_SEALED",
                 u64::from(ARCA_SUBCODE_STALE_DOCUMENT_SEALED),
+            ),
+            (
+                "ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED",
+                u64::from(ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED),
+            ),
+            (
+                "ARCA_SUBCODE_STALE_UNDO_MARK_STALE",
+                u64::from(ARCA_SUBCODE_STALE_UNDO_MARK_STALE),
             ),
             (
                 "ARCA_SUBCODE_EMPTY_OPERATIONS",
@@ -9749,7 +11111,7 @@ mod tests {
 
         let file = collab_conformance::catalog_parity_v1_goldens();
         assert_eq!(file.format_version, 1, "format_version must be 1");
-        assert_eq!(file.families.len(), 49, "expected exactly 49 families");
+        assert_eq!(file.families.len(), 51, "expected exactly 51 families");
         assert!(
             file.families.windows(2).all(|w| w[0].id < w[1].id),
             "families must be strictly sorted by id"
@@ -10076,8 +11438,1425 @@ mod tests {
         }
 
         assert_eq!(
-            total_permutations, 618,
-            "expected exactly 618 permutations across all 49 families"
+            total_permutations, 648,
+            "expected exactly 648 permutations across all 51 families"
         );
+    }
+
+    /// ADR-0019 Amendment 1 (`native-abi` 1.3): exercises all 21 additive v1.3 exports, 4 new
+    /// move-only structs, subcodes `(12, 3)`/`(12, 4)`, `primary_value` enrichment on placement
+    /// refusals, per-call `last_error_detail` clearing, chunked commits (>4,096 ops), budget
+    /// report CBOR, `SuccessorIdMap` seeding, and idempotent `*_free` destructors.
+    #[test]
+    fn native_abi_v1_3_full_surface_and_error_contracts() {
+        use collab_history::{
+            decode_budget_report_view, decode_created_identities, decode_successor_id_map,
+            encode_host_command, encode_host_step, HostCommand,
+        };
+        use collab_types::{
+            BlockRef, CreatedIdentity, DefinitionKey, PinnedDefinitionKey, PlacementTarget,
+            ProtectedAction, ProtectedDefinitionRule, ScopePolicyV1, ScopeRootPolicy,
+        };
+        use std::collections::BTreeSet;
+
+        let doc = ArcaId16 { bytes: [0x31; 16] };
+        let scope = ArcaId16 { bytes: [0x32; 16] };
+        let actor_a = ArcaId16 { bytes: [0x33; 16] };
+        let actor_b = ArcaId16 { bytes: [0x34; 16] };
+
+        let mut rt_a: *mut ArcaRuntime = ptr::null_mut();
+        let mut rt_b: *mut ArcaRuntime = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                arca_runtime_new(doc, scope, actor_a, &mut rt_a),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                arca_runtime_new(doc, scope, actor_b, &mut rt_b),
+                ARCA_STATUS_OK
+            );
+        }
+
+        let buf_bytes = |buf: &ArcaByteBuffer| -> Vec<u8> {
+            if buf.len == 0 {
+                Vec::new()
+            } else {
+                unsafe { slice::from_raw_parts(buf.ptr, buf.len as usize) }.to_vec()
+            }
+        };
+
+        // Resolve official definition hashes for core.paragraph@1, core.blockquote@1, core.heading@1,
+        // and core.table-row@1 (used to trigger SlotConstraintViolation primary_value = 3).
+        let official_registry = ComponentRegistry::official();
+        let hash_of = |type_id: &str| -> PinnedDefinitionKey {
+            let def = official_registry
+                .entries()
+                .find(|entry| entry.definition().key().type_id == type_id)
+                .unwrap_or_else(|| panic!("official definition {type_id}"))
+                .definition();
+            PinnedDefinitionKey {
+                type_id: def.key().type_id.clone(),
+                schema_version: def.key().schema_version,
+                definition_hash: def.hash(),
+            }
+        };
+        let para_key = hash_of("core.paragraph");
+        let quote_key = hash_of("core.blockquote");
+        let table_row_key = hash_of("core.table-row");
+
+        // 1. Authoring privileges + ScopePolicy gating + last_error_message / clearing
+        unsafe {
+            let mut has_struct = 9u8;
+            assert_eq!(
+                arca_runtime_has_structural_privilege(rt_a, &mut has_struct),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(has_struct, 0);
+            assert_eq!(
+                arca_runtime_set_authoring_privileges(rt_a, 2),
+                ARCA_STATUS_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                arca_runtime_has_structural_privilege(rt_a, ptr::null_mut()),
+                ARCA_STATUS_NULL_POINTER
+            );
+
+            // Attempt SetScopePolicy (tag 19) without structural privilege -> PermissionDenied.
+            let policy = ScopePolicyV1 {
+                scope_root: Some(ScopeRootPolicy {
+                    allowed_definitions: vec![
+                        DefinitionKey::new("core.paragraph", 1),
+                        DefinitionKey::new("core.blockquote", 1),
+                    ],
+                    allowed_capabilities: Vec::new(),
+                    max: None,
+                    leading: None,
+                }),
+                protected_definitions: vec![ProtectedDefinitionRule {
+                    definition: DefinitionKey::new("core.blockquote", 1),
+                    protected_actions: BTreeSet::from([ProtectedAction::Tombstone]),
+                    protected_fields: BTreeSet::new(),
+                }],
+                text_policy_overrides: Vec::new(),
+            };
+            let set_policy_cmd =
+                encode_host_command(&HostCommand::Step(Command::SetScopePolicy(policy.clone())))
+                    .unwrap();
+            let mut def_res = ArcaDeferredCommitResult::default();
+            assert_eq!(
+                arca_runtime_transact_host_command_deferred_hash(
+                    rt_a,
+                    1,
+                    set_policy_cmd.as_ptr(),
+                    set_policy_cmd.len() as u64,
+                    &mut def_res,
+                ),
+                ARCA_STATUS_RUNTIME_ERROR
+            );
+            assert!(
+                def_res.outbound_change.ptr.is_null() && def_res.outbound_change.owner.is_null()
+            );
+            let mut err_msg = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_last_error_message(rt_a, &mut err_msg),
+                ARCA_STATUS_OK
+            );
+            let msg_str = String::from_utf8(buf_bytes(&err_msg)).unwrap();
+            assert!(
+                !msg_str.is_empty(),
+                "PermissionDenied must populate sanitized last_error_message"
+            );
+            arca_buffer_free(&mut err_msg);
+
+            // Grant structural privilege and commit SetScopePolicy via deferred-hash path.
+            assert_eq!(
+                arca_runtime_set_authoring_privileges(rt_a, 1),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                arca_runtime_has_structural_privilege(rt_a, &mut has_struct),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(has_struct, 1);
+
+            // Successful exclusive call cleared last_error_message.
+            assert_eq!(
+                arca_runtime_last_error_message(rt_a, &mut err_msg),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(err_msg.len, 0);
+            assert!(err_msg.owner.is_null());
+
+            assert_eq!(
+                arca_runtime_transact_host_command_deferred_hash(
+                    rt_a,
+                    0,
+                    set_policy_cmd.as_ptr(),
+                    set_policy_cmd.len() as u64,
+                    &mut def_res,
+                ),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(def_res.patch_format_version, ARCA_PATCH_FORMAT_VERSION_V1);
+            assert!(def_res.outbound_change.len > 0);
+            let policy_change_bytes = buf_bytes(&def_res.outbound_change);
+            arca_deferred_commit_result_free(&mut def_res);
+            // Idempotent double-free & null-free.
+            arca_deferred_commit_result_free(&mut def_res);
+            arca_deferred_commit_result_free(ptr::null_mut());
+
+            // Apply to rt_b via arca_runtime_apply_changes_deferred_hash.
+            let slice_entry = ArcaByteSlice::from_slice(&policy_change_bytes);
+            let mut apply_def = ArcaDeferredApplyResult::default();
+            assert_eq!(
+                arca_runtime_apply_changes_deferred_hash(rt_b, &slice_entry, 1, &mut apply_def),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(apply_def.accepted_changes, 1);
+            assert_eq!(apply_def.pending_changes, 0);
+            assert_eq!(apply_def.patch_format_version, ARCA_PATCH_FORMAT_VERSION_V1);
+            arca_deferred_apply_result_free(&mut apply_def);
+            arca_deferred_apply_result_free(&mut apply_def);
+            arca_deferred_apply_result_free(ptr::null_mut());
+
+            // 2. Placement refusal -> primary_value in 1..=6 + sanitized last_error_message,
+            // then cleared on next fallible call (decode error).
+            let mut tx_bad = 0u64;
+            assert_eq!(
+                arca_runtime_begin_transaction(rt_a, 1, &mut tx_bad),
+                ARCA_STATUS_OK
+            );
+            let create_row = encode_host_step(&Command::CreateComponent {
+                definition: table_row_key.clone(),
+                initial_fields: Default::default(),
+                references: Default::default(),
+            })
+            .unwrap();
+            let mut p_buf = ArcaByteBuffer::empty();
+            let mut c_buf = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_bad,
+                    create_row.as_ptr(),
+                    create_row.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            let created_row = decode_created_identities(&buf_bytes(&c_buf)).unwrap();
+            let row_id = match &created_row[0] {
+                CreatedIdentity::Component(id) => *id,
+                other => panic!("expected Component, got {other:?}"),
+            };
+            arca_buffer_free(&mut p_buf);
+            arca_buffer_free(&mut c_buf);
+
+            // Attaching core.table-row at ScopeRoot violates slot/root constraints -> InvalidPlacement.
+            let attach_row = encode_host_step(&Command::AttachComponent {
+                component_id: row_id,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            })
+            .unwrap();
+            let place_status = arca_runtime_execute_host_command(
+                rt_a,
+                tx_bad,
+                attach_row.as_ptr(),
+                attach_row.len() as u64,
+                &mut p_buf,
+                &mut c_buf,
+            );
+            assert_eq!(place_status, ARCA_STATUS_INVALID_COMPONENT_PLACEMENT);
+            let mut place_detail = ArcaErrorDetail::default();
+            assert_eq!(
+                arca_runtime_last_error(rt_a, &mut place_detail),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(place_detail.status, ARCA_STATUS_INVALID_COMPONENT_PLACEMENT);
+            assert_eq!(place_detail.subcode, ARCA_SUBCODE_KERNEL_INVALID_PLACEMENT);
+            assert!(
+                (1..=6).contains(&place_detail.primary_value),
+                "expected PlacementConflictReason primary_value in 1..=6, got {}",
+                place_detail.primary_value
+            );
+            assert_eq!(
+                arca_runtime_last_error_message(rt_a, &mut err_msg),
+                ARCA_STATUS_OK
+            );
+            let place_msg = String::from_utf8(buf_bytes(&err_msg)).unwrap();
+            assert!(place_msg.contains("reason="), "got {place_msg:?}");
+            arca_buffer_free(&mut err_msg);
+
+            // Next fallible call failing BEFORE DocumentRuntime (malformed CBOR) MUST clear
+            // the prior last_error_message so nothing leaks across calls.
+            let garbage = [0xFFu8];
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_bad,
+                    garbage.as_ptr(),
+                    garbage.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_CODEC_ERROR
+            );
+            assert_eq!(
+                arca_runtime_last_error_message(rt_a, &mut err_msg),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                err_msg.len, 0,
+                "stale last_error_message must be cleared per fallible call"
+            );
+            assert_eq!(arca_runtime_abort_transaction(rt_a, tx_bad), ARCA_STATUS_OK);
+
+            // 3. Build a blockquote -> child paragraph + text + comment via
+            //    arca_runtime_commit_transaction_deferred_hash.
+            let mut tx_tree = 0u64;
+            assert_eq!(
+                arca_runtime_begin_transaction(rt_a, 1, &mut tx_tree),
+                ARCA_STATUS_OK
+            );
+            let create_quote = encode_host_step(&Command::CreateComponent {
+                definition: quote_key.clone(),
+                initial_fields: Default::default(),
+                references: Default::default(),
+            })
+            .unwrap();
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_tree,
+                    create_quote.as_ptr(),
+                    create_quote.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            let quote_id = match &decode_created_identities(&buf_bytes(&c_buf)).unwrap()[0] {
+                CreatedIdentity::Component(id) => *id,
+                other => panic!("expected quote Component, got {other:?}"),
+            };
+            arca_buffer_free(&mut p_buf);
+            arca_buffer_free(&mut c_buf);
+
+            let attach_quote = encode_host_step(&Command::AttachComponent {
+                component_id: quote_id,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            })
+            .unwrap();
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_tree,
+                    attach_quote.as_ptr(),
+                    attach_quote.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            arca_buffer_free(&mut p_buf);
+            arca_buffer_free(&mut c_buf);
+
+            let create_para = encode_host_step(&Command::CreateComponent {
+                definition: para_key.clone(),
+                initial_fields: Default::default(),
+                references: Default::default(),
+            })
+            .unwrap();
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_tree,
+                    create_para.as_ptr(),
+                    create_para.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            let para_created = decode_created_identities(&buf_bytes(&c_buf)).unwrap();
+            let para_id = match &para_created[0] {
+                CreatedIdentity::Component(id) => *id,
+                other => panic!("expected para Component, got {other:?}"),
+            };
+            let para_text_id = match &para_created[1] {
+                CreatedIdentity::Text(id) => *id,
+                other => panic!("expected para Text, got {other:?}"),
+            };
+            arca_buffer_free(&mut p_buf);
+            arca_buffer_free(&mut c_buf);
+
+            let attach_para = encode_host_step(&Command::AttachComponent {
+                component_id: para_id,
+                target: PlacementTarget::ComponentSlot {
+                    parent: quote_id,
+                    slot: "content".into(),
+                },
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            })
+            .unwrap();
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_tree,
+                    attach_para.as_ptr(),
+                    attach_para.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            arca_buffer_free(&mut p_buf);
+            arca_buffer_free(&mut c_buf);
+
+            let insert_para = encode_host_step(&Command::InsertText {
+                text_id: para_text_id,
+                scalar_index: 0,
+                text: "hello v1.3".into(),
+            })
+            .unwrap();
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_tree,
+                    insert_para.as_ptr(),
+                    insert_para.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            arca_buffer_free(&mut p_buf);
+            arca_buffer_free(&mut c_buf);
+
+            let create_comment = encode_host_step(&Command::CreateTextComment {
+                text_id: para_text_id,
+                start_scalar: 0,
+                end_scalar: 5,
+                body: "comment body".into(),
+                created_by: MetadataValue::Text("author-1".into()),
+                quoted_context: Some("hello".into()),
+            })
+            .unwrap();
+            assert_eq!(
+                arca_runtime_execute_host_command(
+                    rt_a,
+                    tx_tree,
+                    create_comment.as_ptr(),
+                    create_comment.len() as u64,
+                    &mut p_buf,
+                    &mut c_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            let comment_id = match &decode_created_identities(&buf_bytes(&c_buf)).unwrap()[0] {
+                CreatedIdentity::Comment(id) => *id,
+                other => panic!("expected Comment, got {other:?}"),
+            };
+            arca_buffer_free(&mut p_buf);
+            arca_buffer_free(&mut c_buf);
+
+            let mut tree_commit = ArcaDeferredCommitResult::default();
+            assert_eq!(
+                arca_runtime_commit_transaction_deferred_hash(rt_a, tx_tree, &mut tree_commit),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                tree_commit.patch_format_version,
+                ARCA_PATCH_FORMAT_VERSION_V1
+            );
+            let tree_change = buf_bytes(&tree_commit.outbound_change);
+            arca_deferred_commit_result_free(&mut tree_commit);
+
+            // Sync rt_b via apply_changes_deferred_hash and confirm identical on-demand state_hash.
+            let tree_slice = ArcaByteSlice::from_slice(&tree_change);
+            let mut apply_def = ArcaDeferredApplyResult::default();
+            assert_eq!(
+                arca_runtime_apply_changes_deferred_hash(rt_b, &tree_slice, 1, &mut apply_def),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(apply_def.accepted_changes, 1);
+            arca_deferred_apply_result_free(&mut apply_def);
+
+            let mut hash_a = ArcaHash32::default();
+            let mut hash_b = ArcaHash32::default();
+            assert_eq!(arca_runtime_state_hash(rt_a, &mut hash_a), ARCA_STATUS_OK);
+            assert_eq!(arca_runtime_state_hash(rt_b, &mut hash_b), ARCA_STATUS_OK);
+            assert_eq!(hash_a, hash_b);
+
+            // 4. Budget report CBOR (decode_budget_report_view verifies canonical budget-report-view).
+            let mut report_buf = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_budget_report(rt_a, &mut report_buf),
+                ARCA_STATUS_OK
+            );
+            let report = decode_budget_report_view(&buf_bytes(&report_buf)).unwrap();
+            assert_eq!(report.version, 1);
+            assert_eq!(report.dimensions.len(), 5);
+            assert!(report.dimensions[0].used >= 2);
+            assert!(report.dimensions[4].hard_limit > 0);
+            arca_buffer_free(&mut report_buf);
+
+            // 5. Seed successor with SuccessorIdMap (Addition A): decode seed_changes + id_map.
+            let succ_doc = ArcaId16 { bytes: [0x41; 16] };
+            let succ_scope = ArcaId16 { bytes: [0x42; 16] };
+            let seed_actor = ArcaId16 { bytes: [0x43; 16] };
+            let mut seed_changes_buf = ArcaByteBuffer::empty();
+            let mut id_map_buf = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_seed_successor_with_id_map(
+                    rt_a,
+                    succ_doc,
+                    succ_scope,
+                    seed_actor,
+                    &mut seed_changes_buf,
+                    &mut id_map_buf,
+                ),
+                ARCA_STATUS_OK
+            );
+            let seed_changes_cbor = decode_canonical(&buf_bytes(&seed_changes_buf)).unwrap();
+            let CborValue::Array(seed_items) = seed_changes_cbor else {
+                panic!("seed_changes_cbor must be CBOR array");
+            };
+            assert!(!seed_items.is_empty());
+            let decoded_id_map = decode_successor_id_map(&buf_bytes(&id_map_buf)).unwrap();
+            assert!(decoded_id_map.components.contains_key(&quote_id));
+            assert!(decoded_id_map.components.contains_key(&para_id));
+            assert!(decoded_id_map.texts.contains_key(&para_text_id));
+            assert!(decoded_id_map.comments.contains_key(&comment_id));
+            let new_para_text_id = decoded_id_map.texts[&para_text_id];
+            assert!(decoded_id_map
+                .seed_text_runs
+                .contains_key(&new_para_text_id));
+            // Replay seed_changes into a fresh successor runtime via apply_changes_deferred_hash.
+            let seed_raw: Vec<Vec<u8>> = seed_items
+                .into_iter()
+                .map(|v| match v {
+                    CborValue::Bytes(b) => b,
+                    other => panic!("expected bstr in seed_changes, got {other:?}"),
+                })
+                .collect();
+            let seed_slices: Vec<ArcaByteSlice> = seed_raw
+                .iter()
+                .map(|b| ArcaByteSlice::from_slice(b))
+                .collect();
+            let mut succ_rt: *mut ArcaRuntime = ptr::null_mut();
+            assert_eq!(
+                arca_runtime_new(succ_doc, succ_scope, seed_actor, &mut succ_rt),
+                ARCA_STATUS_OK
+            );
+            let mut succ_apply = ArcaDeferredApplyResult::default();
+            assert_eq!(
+                arca_runtime_apply_changes_deferred_hash(
+                    succ_rt,
+                    seed_slices.as_ptr(),
+                    seed_slices.len() as u64,
+                    &mut succ_apply,
+                ),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(succ_apply.accepted_changes, seed_raw.len() as u64);
+            arca_deferred_apply_result_free(&mut succ_apply);
+            let new_para_text = id_from_slice(decoded_id_map.texts[&para_text_id].as_bytes());
+            let mut vis_buf = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_visible_text(succ_rt, new_para_text, &mut vis_buf),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(buf_bytes(&vis_buf), b"hello v1.3");
+            arca_buffer_free(&mut vis_buf);
+            assert_eq!(arca_runtime_destroy(&mut succ_rt), ARCA_STATUS_OK);
+            arca_buffer_free(&mut seed_changes_buf);
+            arca_buffer_free(&mut id_map_buf);
+
+            // 6. Tombstone subtree deferred hash (protected blockquote refused when structural=0,
+            //    allowed when structural=1, and reverts cleanly via undo_deferred_hash / redo_deferred_hash).
+            assert_eq!(
+                arca_runtime_set_authoring_privileges(rt_a, 0),
+                ARCA_STATUS_OK
+            );
+            let mut tomb_res = ArcaDeferredCommitResult::default();
+            assert_eq!(
+                arca_runtime_tombstone_subtree_deferred_hash(
+                    rt_a,
+                    id_from_slice(quote_id.as_bytes()),
+                    1,
+                    &mut tomb_res,
+                ),
+                ARCA_STATUS_RUNTIME_ERROR
+            );
+            assert_eq!(
+                arca_runtime_set_authoring_privileges(rt_a, 1),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(arca_runtime_close_undo_group(rt_a), ARCA_STATUS_OK);
+            let mut mark_before_tomb = 0u64;
+            assert_eq!(
+                arca_runtime_undo_mark(rt_a, &mut mark_before_tomb),
+                ARCA_STATUS_OK
+            );
+            assert!(mark_before_tomb >= 1);
+            assert_eq!(
+                arca_runtime_tombstone_subtree_deferred_hash(
+                    rt_a,
+                    id_from_slice(quote_id.as_bytes()),
+                    1,
+                    &mut tomb_res,
+                ),
+                ARCA_STATUS_OK
+            );
+            assert!(tomb_res.outbound_change.len > 0);
+            arca_deferred_commit_result_free(&mut tomb_res);
+
+            // Check undo_depth / redo_depth + undo_deferred_hash / redo_deferred_hash.
+            let mut u_depth = 0u64;
+            let mut r_depth = 0u64;
+            assert_eq!(arca_runtime_undo_depth(rt_a, &mut u_depth), ARCA_STATUS_OK);
+            assert_eq!(arca_runtime_redo_depth(rt_a, &mut r_depth), ARCA_STATUS_OK);
+            assert_eq!(u_depth, 2);
+            assert_eq!(r_depth, 0);
+
+            let mut performed = 9u8;
+            let mut undo_res = ArcaDeferredCommitResult::default();
+            assert_eq!(
+                arca_runtime_undo_deferred_hash(rt_a, &mut performed, &mut undo_res),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(performed, 1);
+            assert!(undo_res.outbound_change.len > 0);
+            arca_deferred_commit_result_free(&mut undo_res);
+
+            assert_eq!(arca_runtime_undo_depth(rt_a, &mut u_depth), ARCA_STATUS_OK);
+            assert_eq!(arca_runtime_redo_depth(rt_a, &mut r_depth), ARCA_STATUS_OK);
+            assert_eq!(u_depth, 1);
+            assert_eq!(r_depth, 1);
+
+            let mut redo_res = ArcaDeferredCommitResult::default();
+            assert_eq!(
+                arca_runtime_redo_deferred_hash(rt_a, &mut performed, &mut redo_res),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(performed, 1);
+            assert!(redo_res.outbound_change.len > 0);
+            arca_deferred_commit_result_free(&mut redo_res);
+
+            // Empty redo stack -> performed = 0 and zeroed result.
+            assert_eq!(
+                arca_runtime_redo_deferred_hash(rt_a, &mut performed, &mut redo_res),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(performed, 0);
+            assert!(redo_res.outbound_change.owner.is_null() && redo_res.patch_format_version == 0);
+
+            // 7. undo_to_mark_deferred_hash back to mark_before_tomb + UndoMarkStale (12, 4).
+            let mut mark_res = ArcaUndoToMarkResult::default();
+            assert_eq!(
+                arca_runtime_undo_to_mark_deferred_hash(rt_a, mark_before_tomb, &mut mark_res),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(mark_res.mark_id, mark_before_tomb);
+            assert_eq!(mark_res.undo_depth, 1);
+            assert_eq!(mark_res.redo_depth, 1);
+            assert_eq!(mark_res.can_undo, 1);
+            assert_eq!(mark_res.can_redo, 1);
+            assert_eq!(mark_res.has_state_hash, 0);
+            assert_eq!(mark_res.patch_format_version, ARCA_PATCH_FORMAT_VERSION_V1);
+            assert!(matches!(
+                decode_canonical(&buf_bytes(&mark_res.change_ids_cbor)).unwrap(),
+                CborValue::Array(ref v) if v.len() == 1
+            ));
+            assert!(matches!(
+                decode_canonical(&buf_bytes(&mark_res.changes_cbor)).unwrap(),
+                CborValue::Array(ref v) if v.len() == 1
+            ));
+            arca_undo_to_mark_result_free(&mut mark_res);
+            arca_undo_to_mark_result_free(&mut mark_res);
+            arca_undo_to_mark_result_free(ptr::null_mut());
+
+            // Stale mark (999999 never existed) -> (12, 4).
+            assert_eq!(
+                arca_runtime_undo_to_mark_deferred_hash(rt_a, 999_999, &mut mark_res),
+                ARCA_STATUS_STALE_TRANSACTION
+            );
+            let mut stale_detail = ArcaErrorDetail::default();
+            assert_eq!(
+                arca_runtime_last_error(rt_a, &mut stale_detail),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(stale_detail.status, ARCA_STATUS_STALE_TRANSACTION);
+            assert_eq!(stale_detail.subcode, ARCA_SUBCODE_STALE_UNDO_MARK_STALE);
+
+            // 8. UndoMarkEvicted (12, 3): push >1,000 undo entries on a fresh runtime.
+            let mut rt_evict: *mut ArcaRuntime = ptr::null_mut();
+            assert_eq!(
+                arca_runtime_new(
+                    ArcaId16 { bytes: [0x51; 16] },
+                    ArcaId16 { bytes: [0x52; 16] },
+                    ArcaId16 { bytes: [0x53; 16] },
+                    &mut rt_evict,
+                ),
+                ARCA_STATUS_OK
+            );
+            let evict_text = create_root_text(rt_evict);
+            let mut evicted_mark = 0u64;
+            assert_eq!(
+                arca_runtime_undo_mark(rt_evict, &mut evicted_mark),
+                ARCA_STATUS_OK
+            );
+            let step_a = encode_host_command(&HostCommand::Step(Command::InsertText {
+                text_id: TextId::from_bytes(evict_text.bytes),
+                scalar_index: 0,
+                text: "x".into(),
+            }))
+            .unwrap();
+            for _ in 0..1_005 {
+                assert_eq!(arca_runtime_close_undo_group(rt_evict), ARCA_STATUS_OK);
+                let mut r = ArcaDeferredCommitResult::default();
+                assert_eq!(
+                    arca_runtime_transact_host_command_deferred_hash(
+                        rt_evict,
+                        1,
+                        step_a.as_ptr(),
+                        step_a.len() as u64,
+                        &mut r,
+                    ),
+                    ARCA_STATUS_OK
+                );
+                arca_deferred_commit_result_free(&mut r);
+            }
+            let mut evict_res = ArcaUndoToMarkResult::default();
+            assert_eq!(
+                arca_runtime_undo_to_mark_deferred_hash(rt_evict, evicted_mark, &mut evict_res),
+                ARCA_STATUS_STALE_TRANSACTION
+            );
+            let mut evict_detail = ArcaErrorDetail::default();
+            assert_eq!(
+                arca_runtime_last_error(rt_evict, &mut evict_detail),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(evict_detail.status, ARCA_STATUS_STALE_TRANSACTION);
+            assert_eq!(evict_detail.subcode, ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED);
+            assert_eq!(arca_runtime_destroy(&mut rt_evict), ARCA_STATUS_OK);
+
+            // 9. Chunked commits (>4,096 ops) via BOTH:
+            //    (a) arca_runtime_commit_transaction_chunked_deferred_hash
+            //    (b) arca_runtime_transact_host_command_chunked_deferred_hash
+            let mut rt_chunk: *mut ArcaRuntime = ptr::null_mut();
+            let mut rt_chunk_peer: *mut ArcaRuntime = ptr::null_mut();
+            let c_doc = ArcaId16 { bytes: [0x61; 16] };
+            let c_scope = ArcaId16 { bytes: [0x62; 16] };
+            assert_eq!(
+                arca_runtime_new(
+                    c_doc,
+                    c_scope,
+                    ArcaId16 { bytes: [0x63; 16] },
+                    &mut rt_chunk
+                ),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                arca_runtime_new(
+                    c_doc,
+                    c_scope,
+                    ArcaId16 { bytes: [0x64; 16] },
+                    &mut rt_chunk_peer,
+                ),
+                ARCA_STATUS_OK
+            );
+            let chunk_text = create_root_text(rt_chunk);
+            let chunk_text_id = TextId::from_bytes(chunk_text.bytes);
+            // Sync root text creation to peer via snapshot so peer starts at identical genesis.
+            let mut init_snap = ArcaSnapshotArtifact::default();
+            assert_eq!(
+                arca_runtime_snapshot(rt_chunk, &mut init_snap),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(arca_runtime_destroy(&mut rt_chunk_peer), ARCA_STATUS_OK);
+            assert_eq!(
+                arca_runtime_from_snapshot(
+                    init_snap.snapshot_blob_bytes.ptr,
+                    init_snap.snapshot_blob_bytes.len,
+                    ArcaId16 { bytes: [0x64; 16] },
+                    &mut rt_chunk_peer,
+                ),
+                ARCA_STATUS_OK
+            );
+            arca_snapshot_artifact_free(&mut init_snap);
+
+            // (a) Stage 4,200 InsertText steps in one transaction and commit chunked.
+            let mut tx_chunk = 0u64;
+            assert_eq!(
+                arca_runtime_begin_transaction(rt_chunk, 1, &mut tx_chunk),
+                ARCA_STATUS_OK
+            );
+            let one_char_step = encode_host_step(&Command::InsertText {
+                text_id: chunk_text_id,
+                scalar_index: 0,
+                text: "a".into(),
+            })
+            .unwrap();
+            for _ in 0..4_200 {
+                let mut lp = ArcaByteBuffer::empty();
+                let mut lc = ArcaByteBuffer::empty();
+                assert_eq!(
+                    arca_runtime_execute_host_command(
+                        rt_chunk,
+                        tx_chunk,
+                        one_char_step.as_ptr(),
+                        one_char_step.len() as u64,
+                        &mut lp,
+                        &mut lc,
+                    ),
+                    ARCA_STATUS_OK
+                );
+                arca_buffer_free(&mut lp);
+                arca_buffer_free(&mut lc);
+            }
+            let mut chunked_res = ArcaChunkedCommitResult::default();
+            assert_eq!(
+                arca_runtime_commit_transaction_chunked_deferred_hash(
+                    rt_chunk,
+                    tx_chunk,
+                    &mut chunked_res,
+                ),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                chunked_res.patch_format_version,
+                ARCA_PATCH_FORMAT_VERSION_V1
+            );
+            assert_eq!(chunked_res.has_state_hash, 0);
+            assert_eq!(chunked_res.state_hash, ArcaHash32::default());
+            let CborValue::Array(chunk_ids) =
+                decode_canonical(&buf_bytes(&chunked_res.change_ids_cbor)).unwrap()
+            else {
+                panic!("change_ids_cbor must be array");
+            };
+            let CborValue::Array(chunk_changes) =
+                decode_canonical(&buf_bytes(&chunked_res.changes_cbor)).unwrap()
+            else {
+                panic!("changes_cbor must be array");
+            };
+            assert!(
+                chunk_ids.len() >= 3 && chunk_ids.len() == chunk_changes.len(),
+                "4,200 ops must split into >= 3 chunks (got {})",
+                chunk_ids.len()
+            );
+            let chunk_raw: Vec<Vec<u8>> = chunk_changes
+                .into_iter()
+                .map(|v| match v {
+                    CborValue::Bytes(b) => b,
+                    other => panic!("expected bstr, got {other:?}"),
+                })
+                .collect();
+            let chunk_slices: Vec<ArcaByteSlice> = chunk_raw
+                .iter()
+                .map(|b| ArcaByteSlice::from_slice(b))
+                .collect();
+            let mut peer_apply = ArcaDeferredApplyResult::default();
+            assert_eq!(
+                arca_runtime_apply_changes_deferred_hash(
+                    rt_chunk_peer,
+                    chunk_slices.as_ptr(),
+                    chunk_slices.len() as u64,
+                    &mut peer_apply,
+                ),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(peer_apply.accepted_changes, chunk_raw.len() as u64);
+            arca_deferred_apply_result_free(&mut peer_apply);
+            arca_chunked_commit_result_free(&mut chunked_res);
+            arca_chunked_commit_result_free(&mut chunked_res);
+            arca_chunked_commit_result_free(ptr::null_mut());
+
+            // (b) Bulk host-command batch with 4,200 steps via
+            //     arca_runtime_transact_host_command_chunked_deferred_hash.
+            let bulk_steps: Vec<Command> = (0..4_200)
+                .map(|_| Command::InsertText {
+                    text_id: chunk_text_id,
+                    scalar_index: 0,
+                    text: "b".into(),
+                })
+                .collect();
+            let bulk_bytes = encode_host_command(&HostCommand::Transaction(bulk_steps)).unwrap();
+            let mut bulk_res = ArcaChunkedCommitResult::default();
+            assert_eq!(
+                arca_runtime_transact_host_command_chunked_deferred_hash(
+                    rt_chunk,
+                    1,
+                    bulk_bytes.as_ptr(),
+                    bulk_bytes.len() as u64,
+                    &mut bulk_res,
+                ),
+                ARCA_STATUS_OK
+            );
+            let CborValue::Array(bulk_changes) =
+                decode_canonical(&buf_bytes(&bulk_res.changes_cbor)).unwrap()
+            else {
+                panic!("changes_cbor must be array");
+            };
+            assert!(bulk_changes.len() >= 3);
+            let bulk_raw: Vec<Vec<u8>> = bulk_changes
+                .into_iter()
+                .map(|v| match v {
+                    CborValue::Bytes(b) => b,
+                    other => panic!("expected bstr, got {other:?}"),
+                })
+                .collect();
+            let bulk_slices: Vec<ArcaByteSlice> = bulk_raw
+                .iter()
+                .map(|b| ArcaByteSlice::from_slice(b))
+                .collect();
+            assert_eq!(
+                arca_runtime_apply_changes_deferred_hash(
+                    rt_chunk_peer,
+                    bulk_slices.as_ptr(),
+                    bulk_slices.len() as u64,
+                    &mut peer_apply,
+                ),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(peer_apply.accepted_changes, bulk_raw.len() as u64);
+            arca_deferred_apply_result_free(&mut peer_apply);
+            arca_chunked_commit_result_free(&mut bulk_res);
+
+            let mut h_chunk_a = ArcaHash32::default();
+            let mut h_chunk_b = ArcaHash32::default();
+            assert_eq!(
+                arca_runtime_state_hash(rt_chunk, &mut h_chunk_a),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                arca_runtime_state_hash(rt_chunk_peer, &mut h_chunk_b),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(h_chunk_a, h_chunk_b);
+
+            assert_eq!(arca_runtime_destroy(&mut rt_chunk_peer), ARCA_STATUS_OK);
+            assert_eq!(arca_runtime_destroy(&mut rt_chunk), ARCA_STATUS_OK);
+            assert_eq!(arca_runtime_destroy(&mut rt_b), ARCA_STATUS_OK);
+            assert_eq!(arca_runtime_destroy(&mut rt_a), ARCA_STATUS_OK);
+        }
+    }
+
+    #[test]
+    fn last_error_message_does_not_leak_across_failed_shared_read_or_handle_busy() {
+        use collab_history::{decode_created_identities, encode_host_step};
+        use collab_types::{BlockRef, CreatedIdentity, PinnedDefinitionKey, PlacementTarget};
+        use std::sync::{Arc, Barrier};
+
+        let doc = ArcaId16 { bytes: [0x61; 16] };
+        let scope = ArcaId16 { bytes: [0x62; 16] };
+        let actor_id = ArcaId16 { bytes: [0x63; 16] };
+
+        let mut rt: *mut ArcaRuntime = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                arca_runtime_new(doc, scope, actor_id, &mut rt),
+                ARCA_STATUS_OK
+            );
+        }
+
+        let official_registry = ComponentRegistry::official();
+        let table_row_def = official_registry
+            .entries()
+            .find(|entry| entry.definition().key().type_id == "core.table-row")
+            .expect("core.table-row definition")
+            .definition();
+        let table_row_key = PinnedDefinitionKey {
+            type_id: table_row_def.key().type_id.clone(),
+            schema_version: table_row_def.key().schema_version,
+            definition_hash: table_row_def.hash(),
+        };
+
+        let trigger_placement_refusal = |rt: *mut ArcaRuntime| -> String {
+            unsafe {
+                let mut tx = 0u64;
+                assert_eq!(
+                    arca_runtime_begin_transaction(rt, 1, &mut tx),
+                    ARCA_STATUS_OK
+                );
+                let create_row = encode_host_step(&Command::CreateComponent {
+                    definition: table_row_key.clone(),
+                    initial_fields: Default::default(),
+                    references: Default::default(),
+                })
+                .unwrap();
+                let mut p_buf = ArcaByteBuffer::empty();
+                let mut c_buf = ArcaByteBuffer::empty();
+                assert_eq!(
+                    arca_runtime_execute_host_command(
+                        rt,
+                        tx,
+                        create_row.as_ptr(),
+                        create_row.len() as u64,
+                        &mut p_buf,
+                        &mut c_buf,
+                    ),
+                    ARCA_STATUS_OK
+                );
+                let created_bytes = slice::from_raw_parts(c_buf.ptr, c_buf.len as usize).to_vec();
+                let created = decode_created_identities(&created_bytes).unwrap();
+                let row_id = match &created[0] {
+                    CreatedIdentity::Component(id) => *id,
+                    other => panic!("expected Component, got {other:?}"),
+                };
+                arca_buffer_free(&mut p_buf);
+                arca_buffer_free(&mut c_buf);
+
+                let attach_row = encode_host_step(&Command::AttachComponent {
+                    component_id: row_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                })
+                .unwrap();
+                assert_eq!(
+                    arca_runtime_execute_host_command(
+                        rt,
+                        tx,
+                        attach_row.as_ptr(),
+                        attach_row.len() as u64,
+                        &mut p_buf,
+                        &mut c_buf,
+                    ),
+                    ARCA_STATUS_INVALID_COMPONENT_PLACEMENT
+                );
+                let mut err_msg = ArcaByteBuffer::empty();
+                assert_eq!(
+                    arca_runtime_last_error_message(rt, &mut err_msg),
+                    ARCA_STATUS_OK
+                );
+                let msg = String::from_utf8(
+                    slice::from_raw_parts(err_msg.ptr, err_msg.len as usize).to_vec(),
+                )
+                .unwrap();
+                arca_buffer_free(&mut err_msg);
+                assert!(
+                    msg.contains("reason="),
+                    "expected placement reason, got {msg:?}"
+                );
+                // Keep transaction open? Abort clears via exclusive call, so abort AFTER checks below
+                // if needed; wait: aborting would clear last_error_message, so leave tx aborted
+                // only when starting fresh or abort first before next test.
+                // Actually let's abort only after each phase!
+                msg
+            }
+        };
+
+        unsafe {
+            // Phase 1: Failed placement mutation populates last_error_message, then a failed
+            // shared read (`arca_runtime_read` with malformed CBOR) MUST clear last_error_message!
+            let _ = trigger_placement_refusal(rt);
+            let garbage = [0xFFu8];
+            let mut out_view = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_read(rt, garbage.as_ptr(), garbage.len() as u64, &mut out_view),
+                ARCA_STATUS_CODEC_ERROR
+            );
+            let mut err_msg = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_last_error_message(rt, &mut err_msg),
+                ARCA_STATUS_OK
+            );
+            let leaked = if err_msg.len == 0 {
+                String::new()
+            } else {
+                String::from_utf8(slice::from_raw_parts(err_msg.ptr, err_msg.len as usize).to_vec())
+                    .unwrap()
+            };
+            arca_buffer_free(&mut err_msg);
+            assert_eq!(
+                leaked, "",
+                "failed shared read must not inherit stale last_error_message from earlier mutation"
+            );
+
+            // Abort the transaction left open by Phase 1.
+            assert_eq!(arca_runtime_abort_transaction(rt, 1), ARCA_STATUS_OK);
+
+            // Phase 2: Failed placement mutation populates last_error_message, then an exclusive
+            // call contending against a shared reader gets HANDLE_BUSY and MUST NOT leak the
+            // earlier mutation's last_error_message!
+            let _ = trigger_placement_refusal(rt);
+            let enter = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let enter_bg = Arc::clone(&enter);
+            let release_bg = Arc::clone(&release);
+            let rt_addr = rt as usize;
+            let reader = std::thread::spawn(move || {
+                let rt_ptr = rt_addr as *const ArcaRuntime;
+                let status = with_test_shared_guard(rt_ptr, |_| {
+                    enter_bg.wait();
+                    release_bg.wait();
+                    Ok(())
+                });
+                assert_eq!(status, ARCA_STATUS_OK);
+            });
+            enter.wait();
+            assert_eq!(
+                arca_runtime_set_authoring_privileges(rt, 1),
+                ARCA_STATUS_HANDLE_BUSY
+            );
+            let mut busy_msg = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_last_error_message(rt, &mut busy_msg),
+                ARCA_STATUS_OK
+            );
+            let leaked_busy = if busy_msg.len == 0 {
+                String::new()
+            } else {
+                String::from_utf8(
+                    slice::from_raw_parts(busy_msg.ptr, busy_msg.len as usize).to_vec(),
+                )
+                .unwrap()
+            };
+            arca_buffer_free(&mut busy_msg);
+            release.wait();
+            reader.join().unwrap();
+            assert_eq!(
+                leaked_busy, "",
+                "HANDLE_BUSY must not leave stale last_error_message from earlier mutation"
+            );
+
+            assert_eq!(arca_runtime_abort_transaction(rt, 2), ARCA_STATUS_OK);
+            assert_eq!(arca_runtime_destroy(&mut rt), ARCA_STATUS_OK);
+        }
+    }
+
+    #[test]
+    fn native_abi_v1_3_principal_id_chunked_tombstone_and_exact_budget_report() {
+        let doc = ArcaId16 { bytes: [0x61; 16] };
+        let scope = ArcaId16 { bytes: [0x62; 16] };
+        let actor = ArcaId16 { bytes: [0x63; 16] };
+        let mut rt: *mut ArcaRuntime = ptr::null_mut();
+
+        // SAFETY: All pointers are valid stack locals and freed before exit.
+        unsafe {
+            assert_eq!(arca_runtime_new(doc, scope, actor, &mut rt), ARCA_STATUS_OK);
+
+            // 1. Default principal_id is None (empty ArcaByteBuffer).
+            let mut principal_buf = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_principal_id(rt, &mut principal_buf),
+                ARCA_STATUS_OK
+            );
+            assert!(principal_buf.ptr.is_null());
+            assert_eq!(principal_buf.len, 0);
+            assert!(principal_buf.owner.is_null());
+
+            // Null / invalid UTF-8 argument validation fails closed.
+            assert_eq!(
+                arca_runtime_principal_id(rt, ptr::null_mut()),
+                ARCA_STATUS_NULL_POINTER
+            );
+            assert_eq!(
+                arca_runtime_set_principal_id(rt, ptr::null(), 3),
+                ARCA_STATUS_NULL_POINTER
+            );
+            let bad_utf8 = [0xffu8, 0xfeu8];
+            assert_eq!(
+                arca_runtime_set_principal_id(rt, bad_utf8.as_ptr(), bad_utf8.len() as u64),
+                ARCA_STATUS_INVALID_UTF8
+            );
+
+            // Set valid UTF-8 principal and verify getter + ChangeMetadata propagation.
+            let alice = b"user:alice-ffi";
+            assert_eq!(
+                arca_runtime_set_principal_id(rt, alice.as_ptr(), alice.len() as u64),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                arca_runtime_principal_id(rt, &mut principal_buf),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                slice::from_raw_parts(principal_buf.ptr, principal_buf.len as usize),
+                alice
+            );
+            arca_buffer_free(&mut principal_buf);
+
+            // Author a change and verify decoded ChangeBody carries principal_id == "user:alice-ffi".
+            let official = ComponentRegistry::official();
+            let pin = |type_id: &str| {
+                let def = official
+                    .entries()
+                    .find(|entry| entry.definition().key().type_id == type_id)
+                    .unwrap()
+                    .definition();
+                collab_types::PinnedDefinitionKey {
+                    type_id: type_id.into(),
+                    schema_version: 1,
+                    definition_hash: def.hash(),
+                }
+            };
+            let quote_pin = pin("core.blockquote");
+            let para_pin = pin("core.paragraph");
+            let create_quote = collab_history::encode_host_step(&Command::CreateComponent {
+                definition: quote_pin,
+                initial_fields: std::collections::BTreeMap::new(),
+                references: std::collections::BTreeMap::new(),
+            })
+            .unwrap();
+            let mut commit_res = ArcaDeferredCommitResult::default();
+            assert_eq!(
+                arca_runtime_transact_host_command_deferred_hash(
+                    rt,
+                    1,
+                    create_quote.as_ptr(),
+                    create_quote.len() as u64,
+                    &mut commit_res,
+                ),
+                ARCA_STATUS_OK
+            );
+            let change_bytes = slice::from_raw_parts(
+                commit_res.outbound_change.ptr,
+                commit_res.outbound_change.len as usize,
+            );
+            let record = collab_history::ChangeRecord::decode(change_bytes).unwrap();
+            assert_eq!(
+                record.body().metadata().principal_id,
+                Some(MetadataValue::Text("user:alice-ffi".into()))
+            );
+            let created = collab_history::decode_created_identities(slice::from_raw_parts(
+                commit_res.created_cbor.ptr,
+                commit_res.created_cbor.len as usize,
+            ))
+            .unwrap();
+            let quote_id = match &created[0] {
+                collab_types::CreatedIdentity::Component(cid) => *cid,
+                other => panic!("expected Component identity, got {other:?}"),
+            };
+            arca_deferred_commit_result_free(&mut commit_res);
+
+            // Clear principal_id with (NULL, 0) and confirm None.
+            assert_eq!(
+                arca_runtime_set_principal_id(rt, ptr::null(), 0),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(
+                arca_runtime_principal_id(rt, &mut principal_buf),
+                ARCA_STATUS_OK
+            );
+            assert!(principal_buf.ptr.is_null());
+            assert_eq!(principal_buf.len, 0);
+
+            // 2. Attach quote and 4,100 child paragraphs (> 4,096 single-change limit) to exercise
+            // arca_runtime_tombstone_subtree_chunked_deferred_hash and arca_runtime_exact_budget_report.
+            let attach_quote = collab_history::encode_host_step(&Command::AttachComponent {
+                component_id: quote_id,
+                target: collab_types::PlacementTarget::ScopeRoot,
+                before: collab_types::BlockRef::Start,
+                after: collab_types::BlockRef::End,
+            })
+            .unwrap();
+            assert_eq!(
+                arca_runtime_transact_host_command_deferred_hash(
+                    rt,
+                    0,
+                    attach_quote.as_ptr(),
+                    attach_quote.len() as u64,
+                    &mut commit_res,
+                ),
+                ARCA_STATUS_OK
+            );
+            arca_deferred_commit_result_free(&mut commit_res);
+
+            let create_para = collab_history::encode_host_step(&Command::CreateComponent {
+                definition: para_pin,
+                initial_fields: std::collections::BTreeMap::new(),
+                references: std::collections::BTreeMap::new(),
+            })
+            .unwrap();
+            let mut tx_h: u64 = 0;
+            assert_eq!(
+                arca_runtime_begin_transaction(rt, 0, &mut tx_h),
+                ARCA_STATUS_OK
+            );
+            let mut prev_child: Option<ComponentId> = None;
+            for _ in 0..4_100usize {
+                let mut p_buf = ArcaByteBuffer::empty();
+                let mut c_buf = ArcaByteBuffer::empty();
+                assert_eq!(
+                    arca_runtime_execute_host_command(
+                        rt,
+                        tx_h,
+                        create_para.as_ptr(),
+                        create_para.len() as u64,
+                        &mut p_buf,
+                        &mut c_buf,
+                    ),
+                    ARCA_STATUS_OK
+                );
+                let created_child = collab_history::decode_created_identities(
+                    slice::from_raw_parts(c_buf.ptr, c_buf.len as usize),
+                )
+                .unwrap();
+                let cid = match &created_child[0] {
+                    collab_types::CreatedIdentity::Component(id) => *id,
+                    other => panic!("expected Component identity, got {other:?}"),
+                };
+                arca_buffer_free(&mut p_buf);
+                arca_buffer_free(&mut c_buf);
+
+                let attach_child = collab_history::encode_host_step(&Command::AttachComponent {
+                    component_id: cid,
+                    target: collab_types::PlacementTarget::ComponentSlot {
+                        parent: quote_id,
+                        slot: "content".into(),
+                    },
+                    before: prev_child.map_or(
+                        collab_types::BlockRef::Start,
+                        collab_types::BlockRef::Component,
+                    ),
+                    after: collab_types::BlockRef::End,
+                })
+                .unwrap();
+                assert_eq!(
+                    arca_runtime_execute_host_command(
+                        rt,
+                        tx_h,
+                        attach_child.as_ptr(),
+                        attach_child.len() as u64,
+                        &mut p_buf,
+                        &mut c_buf,
+                    ),
+                    ARCA_STATUS_OK
+                );
+                arca_buffer_free(&mut p_buf);
+                arca_buffer_free(&mut c_buf);
+                prev_child = Some(cid);
+            }
+            let mut chunked_seed = ArcaChunkedCommitResult::default();
+            assert_eq!(
+                arca_runtime_commit_transaction_chunked_deferred_hash(rt, tx_h, &mut chunked_seed),
+                ARCA_STATUS_OK
+            );
+            arca_chunked_commit_result_free(&mut chunked_seed);
+
+            // 3. Exact budget report matches actual snapshot blob length byte-for-byte.
+            assert_eq!(
+                arca_runtime_exact_budget_report(rt, ptr::null_mut()),
+                ARCA_STATUS_NULL_POINTER
+            );
+            let mut exact_cbor = ArcaByteBuffer::empty();
+            assert_eq!(
+                arca_runtime_exact_budget_report(rt, &mut exact_cbor),
+                ARCA_STATUS_OK
+            );
+            let exact_view = collab_history::decode_budget_report_view(slice::from_raw_parts(
+                exact_cbor.ptr,
+                exact_cbor.len as usize,
+            ))
+            .unwrap();
+            arca_buffer_free(&mut exact_cbor);
+            let mut snap = ArcaSnapshotArtifact::default();
+            assert_eq!(arca_runtime_snapshot(rt, &mut snap), ARCA_STATUS_OK);
+            let snap_bytes_dim = exact_view
+                .dimensions
+                .iter()
+                .find(|d| d.name == LimitKind::SnapshotBytes.registry_name())
+                .unwrap();
+            assert_eq!(snap_bytes_dim.used, snap.snapshot_blob_bytes.len);
+            let live_dim = exact_view
+                .dimensions
+                .iter()
+                .find(|d| d.name == LimitKind::LiveComponents.registry_name())
+                .unwrap();
+            assert_eq!(live_dim.used, 4_101);
+            arca_snapshot_artifact_free(&mut snap);
+
+            // 4. Tombstone the 4,101-component subtree (> 4,096 single-change limit) in chunks!
+            let quote_id_abi = ArcaId16 {
+                bytes: *quote_id.as_bytes(),
+            };
+            assert_eq!(
+                arca_runtime_tombstone_subtree_chunked_deferred_hash(
+                    rt,
+                    quote_id_abi,
+                    1,
+                    ptr::null_mut(),
+                ),
+                ARCA_STATUS_NULL_POINTER
+            );
+            assert_eq!(
+                arca_runtime_tombstone_subtree_chunked_deferred_hash(
+                    rt,
+                    quote_id_abi,
+                    2,
+                    &mut chunked_seed,
+                ),
+                ARCA_STATUS_INVALID_ARGUMENT
+            );
+            let mut tomb_res = ArcaChunkedCommitResult::default();
+            assert_eq!(
+                arca_runtime_tombstone_subtree_chunked_deferred_hash(
+                    rt,
+                    quote_id_abi,
+                    1,
+                    &mut tomb_res,
+                ),
+                ARCA_STATUS_OK
+            );
+            assert_eq!(tomb_res.has_state_hash, 0);
+            let tomb_changes_cbor = decode_canonical_with_limits(
+                slice::from_raw_parts(
+                    tomb_res.changes_cbor.ptr,
+                    tomb_res.changes_cbor.len as usize,
+                ),
+                DecodeLimits::snapshot(64 * MIB),
+            )
+            .unwrap();
+            let collab_codec::CborValue::Array(chunks) = tomb_changes_cbor else {
+                panic!("expected CBOR array of chunk changes");
+            };
+            assert!(
+                chunks.len() >= 2,
+                "4,101-component subtree tombstone must split across >= 2 chunks, got {}",
+                chunks.len()
+            );
+            arca_chunked_commit_result_free(&mut tomb_res);
+
+            // Confirm 0 live components and 4,101 tombstoned components via exact budget report.
+            assert_eq!(
+                arca_runtime_exact_budget_report(rt, &mut exact_cbor),
+                ARCA_STATUS_OK
+            );
+            let after_tomb = collab_history::decode_budget_report_view(slice::from_raw_parts(
+                exact_cbor.ptr,
+                exact_cbor.len as usize,
+            ))
+            .unwrap();
+            arca_buffer_free(&mut exact_cbor);
+            assert_eq!(
+                after_tomb
+                    .dimensions
+                    .iter()
+                    .find(|d| d.name == LimitKind::LiveComponents.registry_name())
+                    .unwrap()
+                    .used,
+                0
+            );
+            assert_eq!(
+                after_tomb
+                    .dimensions
+                    .iter()
+                    .find(|d| d.name == LimitKind::TombstonedComponents.registry_name())
+                    .unwrap()
+                    .used,
+                4_101
+            );
+
+            assert_eq!(arca_runtime_destroy(&mut rt), ARCA_STATUS_OK);
+        }
     }
 }

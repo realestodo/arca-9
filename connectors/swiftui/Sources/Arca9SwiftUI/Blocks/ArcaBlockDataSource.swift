@@ -106,6 +106,15 @@ public struct ArcaBlockNodeSnapshot: Equatable, Sendable {
         return entries
     }
 
+    var tableCellAttributes: [String: ArcaMarkValue] {
+        // The registry can admit noncanonical keys. Keep their case when indexing stored values.
+        var attributes: [String: ArcaMarkValue] = [:]
+        for entry in mapField("cell_attributes") {
+            attributes[entry.key] = entry.value
+        }
+        return attributes
+    }
+
     public func ownedTextId(_ name: String = "text") -> ArcaId? {
         guard let field = fields[name], case .ownedText(let textId) = field else {
             return nil
@@ -612,6 +621,237 @@ public final class ArcaBlockLocalState {
     }
 }
 
+/// Resolution mode controlling which media URL sources an official media renderer
+/// (`core.image`, `core.video`, `core.audio`, `core.file`, `core.media-embed`) may resolve
+/// (`ADR-0023` Amd. 1, Wave B Item 3(b), Wave D Item 14, Addendum F).
+///
+/// Raw string values match TypeScript/React `ArcaMediaUrlMode` (`"allow-external"`,
+/// `"resolved-only"`, `"asset-ref-only"`).
+public enum ArcaMediaURLPolicyMode: String, Equatable, Hashable, Sendable {
+    /// Resolves `asset_ref` via `resolveAssetURL`, then falls back to validated
+    /// `url` / `source_url` / `blob.external_url`, then `resolveBlobURL(blob)`.
+    case allowExternal = "allow-external"
+    /// Resolves only via host resolvers `resolveAssetURL(asset_ref)` and
+    /// `resolveBlobURL(blob)`; never falls back to `url`, `source_url`, or `blob.external_url`.
+    case resolvedOnly = "resolved-only"
+    /// Resolves strictly via `resolveAssetURL(asset_ref)`; never falls back to
+    /// `url`, `source_url`, `blob.external_url`, or `resolveBlobURL(blob)`.
+    case assetRefOnly = "asset-ref-only"
+}
+
+/// Policy controlling which media URL sources official media renderers may resolve, either
+/// uniformly across all media blocks (`.allowExternal`, `.resolvedOnly`, `.assetRefOnly`) or
+/// per component definition via `.perDefinition(default:byDefinition:)` (Addendum F).
+///
+/// Definition lookup checks exact `"<type_id>@<schema_version>"` first, then bare `"<type_id>"`,
+/// falling back to `defaultMode`.
+public struct ArcaMediaURLPolicy: Equatable, Hashable, Sendable {
+    public var defaultMode: ArcaMediaURLPolicyMode
+    public var byDefinition: [String: ArcaMediaURLPolicyMode]
+
+    /// Raw string value of `defaultMode` (`"allow-external"`, `"resolved-only"`, `"asset-ref-only"`).
+    public var rawValue: String { defaultMode.rawValue }
+
+    public init(
+        default defaultMode: ArcaMediaURLPolicyMode = .allowExternal,
+        byDefinition: [String: ArcaMediaURLPolicyMode] = [:]
+    ) {
+        self.defaultMode = defaultMode
+        self.byDefinition = byDefinition
+    }
+
+    /// Resolves `asset_ref`, then external `url`/`source_url`/`blob.external_url`, then `resolveBlobURL`.
+    public static let allowExternal = ArcaMediaURLPolicy(default: .allowExternal)
+    /// Resolves only through `resolveAssetURL` and `resolveBlobURL` (blocks external URLs).
+    public static let resolvedOnly = ArcaMediaURLPolicy(default: .resolvedOnly)
+    /// Resolves strictly through `resolveAssetURL(asset_ref)` for all media blocks.
+    public static let assetRefOnly = ArcaMediaURLPolicy(default: .assetRefOnly)
+
+    /// Creates a per-definition media URL policy (e.g., default `.assetRefOnly` while allowing
+    /// `"core.video"` and `"core.media-embed"` to render third-party external players).
+    public static func perDefinition(
+        default defaultMode: ArcaMediaURLPolicyMode,
+        byDefinition: [String: ArcaMediaURLPolicyMode]
+    ) -> ArcaMediaURLPolicy {
+        ArcaMediaURLPolicy(default: defaultMode, byDefinition: byDefinition)
+    }
+
+    /// Resolves the effective mode for a component definition, checking `"<typeId>@<schemaVersion>"`
+    /// first, then `"<typeId>"`, then `defaultMode`.
+    public func mode(forTypeId typeId: String, schemaVersion: UInt32? = nil) -> ArcaMediaURLPolicyMode {
+        if let schemaVersion, let exact = byDefinition["\(typeId)@\(schemaVersion)"] {
+            return exact
+        }
+        return byDefinition[typeId] ?? defaultMode
+    }
+}
+
+/// Metadata passed to `ArcaBlockActions.resolveAssetURL` for official media blocks
+/// (`ADR-0023` Amd. 1).
+public struct ArcaAssetResolutionContext: Equatable, Hashable, Sendable {
+    public let blockId: ArcaId
+    public let typeId: String
+    public let fieldName: String
+    public let mediaType: String?
+
+    public init(
+        blockId: ArcaId,
+        typeId: String,
+        fieldName: String = "asset_ref",
+        mediaType: String? = nil
+    ) {
+        self.blockId = blockId
+        self.typeId = typeId
+        self.fieldName = fieldName
+        self.mediaType = mediaType
+    }
+}
+
+/// Allowlisted external embed providers for `core.video` and `core.media-embed` (`0.1.0-alpha.5` Item 1).
+public enum ArcaEmbedProviderId: String, CaseIterable, Equatable, Hashable, Sendable {
+    case youtube = "youtube"
+    case vimeo = "vimeo"
+    case loom = "loom"
+    case figma = "figma"
+}
+
+/// Resolved external embed player metadata produced by `resolveArcaEmbedPlayer` (`0.1.0-alpha.5` Item 1).
+public struct ArcaResolvedEmbedPlayer: Equatable, Hashable, Sendable {
+    public let provider: ArcaEmbedProviderId
+    public let embedURL: URL
+    public let title: String
+    public let aspectRatio: CGFloat
+
+    public init(
+        provider: ArcaEmbedProviderId,
+        embedURL: URL,
+        title: String,
+        aspectRatio: CGFloat = 16.0 / 9.0
+    ) {
+        self.provider = provider
+        self.embedURL = embedURL
+        self.title = title
+        self.aspectRatio = aspectRatio
+    }
+}
+
+/// Resolves an external URL for `core.video` / `core.media-embed` to an allowlisted embed player URL
+/// (`youtube`, `vimeo`, `loom`, `figma`), or returns `nil` when unrecognized or not in `allowedProviders`.
+public func resolveArcaEmbedPlayer(
+    url rawURL: URL,
+    allowedProviders: [ArcaEmbedProviderId] = ArcaEmbedProviderId.allCases
+) -> ArcaResolvedEmbedPlayer? {
+    guard let components = URLComponents(url: rawURL, resolvingAgainstBaseURL: false),
+          let scheme = components.scheme?.lowercased(),
+          (scheme == "http" || scheme == "https"),
+          let host = components.host?.lowercased(),
+          !host.isEmpty else {
+        return nil
+    }
+    let allowedSet = Set(allowedProviders)
+    let segments = rawURL.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+    let queryItems = components.queryItems ?? []
+    let queryValue: (String) -> String? = { name in
+        queryItems.first(where: { $0.name == name })?.value
+    }
+
+    func isSafeVideoToken(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 64 else { return false }
+        return value.unicodeScalars.allSatisfy { s in
+            (s >= "a" && s <= "z") || (s >= "A" && s <= "Z") || (s >= "0" && s <= "9") || s == "_" || s == "-"
+        }
+    }
+
+    // YouTube: youtube.com/watch?v=, youtu.be/<id>, youtube.com/shorts/<id>, youtube.com/embed/<id>
+    if allowedSet.contains(.youtube) {
+        var videoId: String?
+        if host == "youtu.be" || host == "www.youtu.be" {
+            videoId = segments.first
+        } else if host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" || host == "youtube-nocookie.com" || host == "www.youtube-nocookie.com" {
+            if segments.first == "watch" {
+                videoId = queryValue("v")
+            } else if segments.count >= 2 && (segments[0] == "embed" || segments[0] == "shorts" || segments[0] == "live") {
+                videoId = segments[1]
+            }
+        }
+        if let id = videoId, isSafeVideoToken(id),
+           let embedURL = URL(string: "https://www.youtube-nocookie.com/embed/\(id)") {
+            return ArcaResolvedEmbedPlayer(
+                provider: .youtube,
+                embedURL: embedURL,
+                title: "YouTube video",
+                aspectRatio: 16.0 / 9.0
+            )
+        }
+    }
+
+    // Vimeo: vimeo.com/<digits>, player.vimeo.com/video/<digits>
+    if allowedSet.contains(.vimeo) {
+        var vimeoId: String?
+        if host == "vimeo.com" || host == "www.vimeo.com" {
+            vimeoId = segments.first(where: { !$0.isEmpty && $0.allSatisfy(\.isNumber) })
+        } else if host == "player.vimeo.com", segments.count >= 2, segments[0] == "video",
+                  segments[1].allSatisfy(\.isNumber) {
+            vimeoId = segments[1]
+        }
+        if let id = vimeoId, !id.isEmpty, id.count <= 32,
+           let embedURL = URL(string: "https://player.vimeo.com/video/\(id)") {
+            return ArcaResolvedEmbedPlayer(
+                provider: .vimeo,
+                embedURL: embedURL,
+                title: "Vimeo video",
+                aspectRatio: 16.0 / 9.0
+            )
+        }
+    }
+
+    // Loom: loom.com/share/<id>, loom.com/embed/<id>
+    if allowedSet.contains(.loom), (host == "loom.com" || host == "www.loom.com") {
+        if segments.count >= 2 && (segments[0] == "share" || segments[0] == "embed") && isSafeVideoToken(segments[1]),
+           let embedURL = URL(string: "https://www.loom.com/embed/\(segments[1])") {
+            return ArcaResolvedEmbedPlayer(
+                provider: .loom,
+                embedURL: embedURL,
+                title: "Loom video",
+                aspectRatio: 16.0 / 9.0
+            )
+        }
+    }
+
+    // Figma: figma.com/file|design|proto|board|deck|slides|embed/...
+    if allowedSet.contains(.figma), (host == "figma.com" || host == "www.figma.com" || host == "embed.figma.com") {
+        if host == "embed.figma.com" {
+            return ArcaResolvedEmbedPlayer(
+                provider: .figma,
+                embedURL: rawURL,
+                title: "Figma embed",
+                aspectRatio: 16.0 / 10.0
+            )
+        }
+        if segments.first == "embed", let inner = queryValue("url"), !inner.isEmpty {
+            return ArcaResolvedEmbedPlayer(
+                provider: .figma,
+                embedURL: rawURL,
+                title: "Figma embed",
+                aspectRatio: 16.0 / 10.0
+            )
+        }
+        let validFigmaRoots: Set<String> = ["file", "design", "proto", "board", "deck", "slides"]
+        if let first = segments.first, validFigmaRoots.contains(first),
+           let encoded = rawURL.absoluteString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let embedURL = URL(string: "https://www.figma.com/embed?embed_host=arca9&url=\(encoded)") {
+            return ArcaResolvedEmbedPlayer(
+                provider: .figma,
+                embedURL: embedURL,
+                title: "Figma embed",
+                aspectRatio: 16.0 / 10.0
+            )
+        }
+    }
+
+    return nil
+}
+
 /// Host-supplied interactive callbacks invoked by block and rich-text renderers.
 public struct ArcaBlockActions: Sendable {
     public var onSelectHeading: (@MainActor @Sendable (ArcaId) -> Void)?
@@ -620,6 +860,10 @@ public struct ArcaBlockActions: Sendable {
     public var onActivateFootnote: (@MainActor @Sendable (String) -> Void)?
     public var onOpenMedia: (@MainActor @Sendable (ArcaId, URL?) -> Void)?
     public var resolveBlobURL: (@MainActor @Sendable (Data, String) -> URL?)?
+    public var resolveAssetURL: (@MainActor @Sendable (String, ArcaAssetResolutionContext) -> URL?)?
+    public var mediaUrlPolicy: ArcaMediaURLPolicy?
+    /// Allowlisted external embed providers for `core.video` and `core.media-embed` (defaults to all 4 when `nil`).
+    public var allowedEmbedProviders: [ArcaEmbedProviderId]?
 
     // Headless editor host hooks (v0.1.0-alpha.3)
     public var onSelectionChange: (@MainActor @Sendable (ArcaEditorSelectionState?) -> Void)?
@@ -628,6 +872,16 @@ public struct ArcaBlockActions: Sendable {
     public var onPasteFiles: (@MainActor @Sendable ([URL], ArcaBlockPasteLocation) async -> Bool)?
     public var onPasteUrl: (@MainActor @Sendable (URL, ArcaBlockPasteLocation) async -> Bool)?
     public var onBeforeBlockDelete: (@MainActor @Sendable (ArcaId) -> Bool)?
+
+    /// Effective media URL policy, defaulting to `.allowExternal` when `mediaUrlPolicy` is `nil`.
+    public var effectiveMediaUrlPolicy: ArcaMediaURLPolicy {
+        mediaUrlPolicy ?? .allowExternal
+    }
+
+    /// Effective allowlisted embed providers, defaulting to YouTube, Vimeo, Loom, and Figma.
+    public var effectiveAllowedEmbedProviders: [ArcaEmbedProviderId] {
+        allowedEmbedProviders ?? ArcaEmbedProviderId.allCases
+    }
 
     public static let none = ArcaBlockActions()
 
@@ -643,7 +897,10 @@ public struct ArcaBlockActions: Sendable {
         onMentionTrigger: (@MainActor @Sendable (ArcaMentionTriggerEvent?) -> Void)? = nil,
         onPasteFiles: (@MainActor @Sendable ([URL], ArcaBlockPasteLocation) async -> Bool)? = nil,
         onPasteUrl: (@MainActor @Sendable (URL, ArcaBlockPasteLocation) async -> Bool)? = nil,
-        onBeforeBlockDelete: (@MainActor @Sendable (ArcaId) -> Bool)? = nil
+        onBeforeBlockDelete: (@MainActor @Sendable (ArcaId) -> Bool)? = nil,
+        resolveAssetURL: (@MainActor @Sendable (String, ArcaAssetResolutionContext) -> URL?)? = nil,
+        mediaUrlPolicy: ArcaMediaURLPolicy? = nil,
+        allowedEmbedProviders: [ArcaEmbedProviderId]? = nil
     ) {
         self.onSelectHeading = onSelectHeading
         self.onActivateLink = onActivateLink
@@ -651,6 +908,9 @@ public struct ArcaBlockActions: Sendable {
         self.onActivateFootnote = onActivateFootnote
         self.onOpenMedia = onOpenMedia
         self.resolveBlobURL = resolveBlobURL
+        self.resolveAssetURL = resolveAssetURL
+        self.mediaUrlPolicy = mediaUrlPolicy
+        self.allowedEmbedProviders = allowedEmbedProviders
         self.onSelectionChange = onSelectionChange
         self.onSlashTrigger = onSlashTrigger
         self.onMentionTrigger = onMentionTrigger
@@ -2097,14 +2357,15 @@ extension ArcaObservableDocument: ArcaBlockDataSource {
         let columns = untrackedSlotChildren(parent: tableId, slot: "columns")
         guard columns.contains(columnId) else { return }
         let rows = untrackedSlotChildren(parent: tableId, slot: "rows")
+        let columnKey = columnId.hex
         var steps: [ArcaHostStepCommand] = []
         for rowId in rows {
             if let rowBlock = untrackedBlockSnapshot(id: rowId) {
-                for childId in rowBlock.children(inSlot: "cell:\(columnId.hex)") {
+                for childId in rowBlock.children(inSlot: "cell:\(columnKey)") {
                     steps.append(.tombstoneComponent(componentId: childId))
                 }
-                if rowBlock.mapField("cell_attributes").contains(where: { $0.key.lowercased() == columnId.hex.lowercased() }) {
-                    steps.append(.setField(componentId: rowId, field: "cell_attributes", key: columnId.hex, value: .clear))
+                if rowBlock.mapField("cell_attributes").contains(where: { $0.key == columnKey }) {
+                    steps.append(.setField(componentId: rowId, field: "cell_attributes", key: columnKey, value: .clear))
                 }
             }
         }
@@ -2118,16 +2379,15 @@ extension ArcaObservableDocument: ArcaBlockDataSource {
         guard let rowBlock = untrackedBlockSnapshot(id: rowId), !columns.isEmpty else {
             return false
         }
-        let nextHeader = !ArcaEditorCommands.isTableRowHeader(rowBlock: rowBlock, columnIds: columns)
-        let attrs = Dictionary(
-            uniqueKeysWithValues: rowBlock.mapField("cell_attributes").map { ($0.key.lowercased(), $0.value) }
-        )
+        let cellAttributes = rowBlock.tableCellAttributes
+        let nextHeader = !ArcaEditorCommands.isTableRowHeader(cellAttributes: cellAttributes, columnIds: columns)
         let steps: [ArcaHostStepCommand] = columns.map { colId in
-            .setField(
+            let columnKey = colId.hex
+            return .setField(
                 componentId: rowId,
                 field: "cell_attributes",
-                key: colId.hex,
-                value: .set(ArcaEditorCommands.withCellAttributeHeader(existing: attrs[colId.hex.lowercased()], header: nextHeader))
+                key: columnKey,
+                value: .set(ArcaEditorCommands.withCellAttributeHeader(existing: cellAttributes[columnKey], header: nextHeader))
             )
         }
         try await executeAtomicSteps(steps)
@@ -2818,14 +3078,15 @@ extension ArcaThinDocumentStore: ArcaBlockDataSource {
         let columns = slotChildren(parent: tableId, slot: "columns")
         guard columns.contains(columnId) else { return }
         let rows = slotChildren(parent: tableId, slot: "rows")
+        let columnKey = columnId.hex
         var steps: [ArcaHostStepCommand] = []
         for rowId in rows {
             if let rowBlock = blockSnapshot(id: rowId) {
-                for childId in rowBlock.children(inSlot: "cell:\(columnId.hex)") {
+                for childId in rowBlock.children(inSlot: "cell:\(columnKey)") {
                     steps.append(.tombstoneComponent(componentId: childId))
                 }
-                if rowBlock.mapField("cell_attributes").contains(where: { $0.key.lowercased() == columnId.hex.lowercased() }) {
-                    steps.append(.setField(componentId: rowId, field: "cell_attributes", key: columnId.hex, value: .clear))
+                if rowBlock.mapField("cell_attributes").contains(where: { $0.key == columnKey }) {
+                    steps.append(.setField(componentId: rowId, field: "cell_attributes", key: columnKey, value: .clear))
                 }
             }
         }
@@ -2837,16 +3098,15 @@ extension ArcaThinDocumentStore: ArcaBlockDataSource {
     public func toggleTableHeaderRow(tableId: ArcaId, rowId: ArcaId) async throws -> Bool {
         let columns = slotChildren(parent: tableId, slot: "columns")
         guard let rowBlock = blockSnapshot(id: rowId), !columns.isEmpty else { return false }
-        let nextHeader = !ArcaEditorCommands.isTableRowHeader(rowBlock: rowBlock, columnIds: columns)
-        let attrs = Dictionary(
-            uniqueKeysWithValues: rowBlock.mapField("cell_attributes").map { ($0.key.lowercased(), $0.value) }
-        )
+        let cellAttributes = rowBlock.tableCellAttributes
+        let nextHeader = !ArcaEditorCommands.isTableRowHeader(cellAttributes: cellAttributes, columnIds: columns)
         let steps: [ArcaHostStepCommand] = columns.map { colId in
-            .setField(
+            let columnKey = colId.hex
+            return .setField(
                 componentId: rowId,
                 field: "cell_attributes",
-                key: colId.hex,
-                value: .set(ArcaEditorCommands.withCellAttributeHeader(existing: attrs[colId.hex.lowercased()], header: nextHeader))
+                key: columnKey,
+                value: .set(ArcaEditorCommands.withCellAttributeHeader(existing: cellAttributes[columnKey], header: nextHeader))
             )
         }
         try await executeThinSteps(steps)

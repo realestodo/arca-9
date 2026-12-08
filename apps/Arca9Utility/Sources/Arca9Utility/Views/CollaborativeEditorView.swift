@@ -8,37 +8,45 @@ struct CollaborativeEditorView: View {
         VStack(spacing: 12) {
             RelayConvergenceHeaderView(store: store)
 
-            if let replicaA = store.replicaA, let replicaB = store.replicaB {
-                HStack(alignment: .top, spacing: 12) {
-                    ReplicaEditorPaneView(
-                        title: "Replica A — Alice (Actor 0x01)",
-                        authorName: "alice",
-                        accentColor: .blue,
-                        document: replicaA,
-                        ackCount: store.ackCountA,
-                        onAddComment: {
-                            store.addSampleComment(on: replicaA, author: "alice")
-                        }
-                    )
+            VSplitView {
+                Group {
+                    if let replicaA = store.replicaA, let replicaB = store.replicaB {
+                        HStack(alignment: .top, spacing: 12) {
+                            ReplicaEditorPaneView(
+                                title: "Replica A — Alice (Actor 0x01)",
+                                authorName: "alice",
+                                accentColor: .blue,
+                                document: replicaA,
+                                ackCount: store.ackCountA,
+                                onAddComment: {
+                                    store.addSampleComment(on: replicaA, author: "alice")
+                                }
+                            )
 
-                    ReplicaEditorPaneView(
-                        title: "Replica B — Bob (Actor 0x02)",
-                        authorName: "bob",
-                        accentColor: .purple,
-                        document: replicaB,
-                        ackCount: store.ackCountB,
-                        onAddComment: {
-                            store.addSampleComment(on: replicaB, author: "bob")
+                            ReplicaEditorPaneView(
+                                title: "Replica B — Bob (Actor 0x02)",
+                                authorName: "bob",
+                                accentColor: .purple,
+                                document: replicaB,
+                                ackCount: store.ackCountB,
+                                onAddComment: {
+                                    store.addSampleComment(on: replicaB, author: "bob")
+                                }
+                            )
                         }
-                    )
+                    } else {
+                        ProgressView("Initializing runtime replicas…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ProgressView("Initializing runtime replicas…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+                .frame(minHeight: 300, maxHeight: .infinity)
+                .padding(.bottom, 6)
 
-            PatchInspectorFooterView(store: store)
+                PatchInspectorFooterView(store: store)
+                    .frame(minHeight: 150, idealHeight: 190, maxHeight: 340)
+                    .padding(.top, 6)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(16)
         .task {
@@ -51,11 +59,12 @@ private struct RelayConvergenceHeaderView: View {
     var store: CollaborativeEditorStore
 
     var body: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
                 HStack(spacing: 8) {
                     Text("Arca-9 Utility — Collaborative Studio")
                         .font(.title3.weight(.semibold))
+                        .lineLimit(1)
                     Label(
                         store.isConverged ? "CONVERGED" : "SYNCING",
                         systemImage: store.isConverged ? "checkmark.seal.fill" : "arrow.triangle.2.circlepath"
@@ -65,43 +74,57 @@ private struct RelayConvergenceHeaderView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(.quaternary, in: Capsule())
+                    .fixedSize()
                 }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            await store.toggleConnection()
+                        }
+                    } label: {
+                        Label(
+                            store.isConnected ? "Disconnect" : "Reconnect",
+                            systemImage: store.isConnected ? "wifi.slash" : "wifi"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        Task {
+                            await store.runConcurrentEditAndSelectionRemapDemo()
+                        }
+                    } label: {
+                        Label("Concurrent Edit + Anchor Remap", systemImage: "bolt.horizontal.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .fixedSize()
+            }
+
+            HStack(spacing: 12) {
                 Text(store.statusBanner)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-            }
+                    .truncationMode(.tail)
 
-            Spacer()
+                Spacer(minLength: 8)
 
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("Relay: \(store.relayURLString)")
-                    .font(.system(.caption, design: .monospaced))
-                Text("StateHash: \((store.replicaA?.stateHash ?? .zero).hex.prefix(16))…")
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-
-            Button {
-                Task {
-                    await store.toggleConnection()
+                HStack(spacing: 12) {
+                    Text("Relay: \(store.relayURLString)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text("StateHash: \((store.replicaA?.stateHash ?? .zero).hex.prefix(16))…")
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
                 }
-            } label: {
-                Label(
-                    store.isConnected ? "Disconnect" : "Reconnect",
-                    systemImage: store.isConnected ? "wifi.slash" : "wifi"
-                )
+                .fixedSize()
             }
-            .buttonStyle(.bordered)
-
-            Button {
-                Task {
-                    await store.runConcurrentEditAndSelectionRemapDemo()
-                }
-            } label: {
-                Label("Concurrent Edit + Anchor Remap", systemImage: "bolt.horizontal.fill")
-            }
-            .buttonStyle(.borderedProminent)
         }
         .padding(12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
@@ -154,6 +177,7 @@ private struct ReplicaEditorPaneView: View {
                             _ = try await doc.toggleMarkAtSelection(key: "core.bold", value: .bool(true))
                         }
                     }
+                    .tint(document.typingMarks["core.bold"] != nil ? .accentColor : nil)
                     .controlSize(.small)
 
                     Button(document.typingMarks["core.italic"] != nil ? "Italic ✓" : "Italic") {
@@ -161,6 +185,7 @@ private struct ReplicaEditorPaneView: View {
                             _ = try await doc.toggleMarkAtSelection(key: "core.italic", value: .bool(true))
                         }
                     }
+                    .tint(document.typingMarks["core.italic"] != nil ? .accentColor : nil)
                     .controlSize(.small)
 
                     Button("👨‍👩‍👧‍👦 Emoji") {
@@ -256,6 +281,7 @@ private struct ReplicaEditorPaneView: View {
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
         }
         .padding(12)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 }
@@ -297,9 +323,13 @@ private struct CommentThreadCardView: View {
                     .lineLimit(2)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color.yellow.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+        )
     }
 }
 
@@ -313,7 +343,7 @@ private struct PatchInspectorFooterView: View {
                     .font(.caption.weight(.semibold))
                 Spacer()
                 Text("\(store.patchLog.count) recent events")
-                    .font(.caption2)
+                    .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             ScrollView {
@@ -325,9 +355,9 @@ private struct PatchInspectorFooterView: View {
                     }
                 }
             }
-            .frame(height: 92)
+            .frame(minHeight: 100, maxHeight: .infinity)
             .padding(8)
-            .background(.black.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            .background(.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
         }
         .padding(10)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))

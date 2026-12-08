@@ -29,8 +29,9 @@ A convenience `transact(metadata, commands)` MAY be provided.
 Inbound remote changes received while one or more live local transactions are open (`apply_change*` or `SilentRecordBatch`) are validated and queued in arrival order without mutating live materialized state or advancing the projection revision until a local transaction commits or no live open transaction remains:
 
 - **Abort**: `abort` drops the open transaction and drains queued remote changes in arrival order when no live open transaction remains.
-- **Commit**: when any local transaction commits, queued remote changes are drained in arrival order onto the live base first, every declared `TransactionPrecondition` (`FrontierEquals`, `TextEquals`, `ComponentLifecycle`, `FieldValueEquals`) is evaluated against the post-drain materialized state, fork-replaced dependencies captured by the transaction are remapped to their canonical winners without pulling in unobserved concurrent heads, and the transaction's commands are validated and committed against that post-drain state.
-- **Failure modes**: a violated `TransactionPrecondition` fails closed with non-retryable `PreconditionFailed` (`is_retryable() == false`) and poisons the failed transaction handle (keeping `abort(handle)` valid while no longer blocking subsequent remote ingestion); a concurrent *local* transaction that committed while another local transaction handle was open continues to fail that sibling handle with `StaleTransaction`. Pending-only remote changes that require no materialized rebuild do not advance the projection revision.
+- **Commit**: when any local transaction commits, queued remote changes are drained in arrival order onto the live base first, every declared `TransactionPrecondition` (`FrontierEquals`, `StateHashEquals`, `TextEquals`, `TextHashEquals`, `ComponentLifecycle`, `FieldValueEquals`, `SlotChildrenEquals`, `SubtreeHashEquals`; [ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)) is evaluated against the post-drain materialized state, fork-replaced dependencies captured by the transaction are remapped to their canonical winners without pulling in unobserved concurrent heads, and the transaction's commands are validated and committed against that post-drain state.
+- **Conditional host commands (`host-command` tag `20`)**: hosts submit conditional atomic transactions across Rust, Native C ABI `1.2`, WASM, and thin `CommandRequest` using `host-conditional-transaction = [20, [preconditions: [+ host-precondition], commands: [+ host-step-command]]]` (`1..=64` preconditions, non-nesting; `host-precondition` tags `0..=7` in `schemas/wire-protocol.cddl`). `TextHashEquals` compares raw `SHA-256` of canonical `text-view` CBOR; `SubtreeHashEquals` compares raw `SHA-256` of canonical `subtree-view` CBOR (`read-query` tag `10`) so concurrent edits outside the target subtree never reject the write. Preconditions are evaluated strictly at commit/acceptance time and MUST NEVER enter `change-body@2`.
+- **Failure modes**: a violated `TransactionPrecondition` fails closed with non-retryable `PreconditionFailed` (`is_retryable() == false`; status `12`, subcode `1` across both C ABI and WASM) and poisons the failed transaction handle (keeping `abort(handle)` valid while no longer blocking subsequent remote ingestion); a concurrent *local* transaction that committed while another local transaction handle was open continues to fail that sibling handle with `StaleTransaction`. Pending-only remote changes that require no materialized rebuild do not advance the projection revision.
 
 ## Transaction metadata
 
@@ -59,6 +60,10 @@ Client metadata is size-limited and MUST NOT affect convergence.
 - schema migration commands.
 
 Commands MUST be validated against the current snapshot and component schema.
+
+When `Command::InsertText` carries UTF-8 bytes exceeding `MAX_INSERT_RUN_BYTES_V1` (`262,144` bytes), command lowering MUST automatically split the payload along valid Unicode scalar boundaries into chained `TextInsertRun` (`32`) operations of at most `256 KiB` each (chaining each chunk's `left_origin` onto the previous chunk's last atom) while preserving exact visible text and canonical determinism ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)).
+
+For subtree removal without leaving orphaned `Detached` descendants in `live_components`, `DocumentRuntime` provides `tombstone_subtree(root, undoable)` and `collect_tombstone_subtree_commands(root)` ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)), which traverse attached descendants bottom-up (post-order) and emit `TombstoneComponent` for every attached descendant followed by `root` in one atomic transaction while respecting `scope_policy.protected_definitions` and authoring privileges.
 
 A text command names a text that an accepted operation created. `CreateRootText`
 is the generic host command that creates a root text: it lowers to one operation
@@ -189,7 +194,7 @@ creation (`RM4.12`), hosts use the session undo/redo stacks below, exposed
 across Rust, Native C ABI `1.2` (`RM7a`: `arca_runtime_can_undo`,
 `arca_runtime_can_redo`, `arca_runtime_close_undo_group`, `arca_runtime_undo`,
 `arca_runtime_redo`), `collab-wasm` (`canUndo`, `canRedo`, `closeUndoGroup`,
-`undo`, `redo`), and `arcanine-relay` thin sessions.
+`undo`, `redo`), and `arca9-relay` thin sessions.
 
 ### Undo and redo stacks
 
@@ -233,6 +238,22 @@ other change.
   boundary are one entry, and so are consecutive backspaces or forward
   deletes. `close_undo_group()` starts a new entry; the runtime has no clock,
   so a host calls it after a pause in typing. A replay also closes the group.
+- Monotonic undo marks and stack depths ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)).
+  Every entry pushed onto the undo stack carries a session-scoped strictly
+  monotonic `id: u64` starting at `1`, and the stack tracks `max_evicted_id`
+  as entries roll off the 1,000-entry ring buffer. `undo_depth()` and
+  `redo_depth()` inspect stack counts without mutation. `undo_mark() -> u64`
+  calls `close_undo_group()` (preventing later edits from merging across the
+  mark) and returns the top entry's `id` (or `0` when empty).
+  `undo_to_mark(mark_id)` fails closed with `UndoMarkEvicted` when
+  `(mark_id > 0 && mark_id <= max_evicted_id)` or
+  `(mark_id == 0 && max_evicted_id > 0)`, fails with `UndoMarkStale` when
+  `mark_id > 0` is no longer present in the undo stack (for example after manual
+  undo and branching), succeeds as an empty no-op when already at `mark_id`,
+  and otherwise pops and replays all entries strictly above `mark_id` until
+  top equals `mark_id`, returning all produced `change_ids`, `changes`,
+  aggregated `patches`, final `state_hash` (optional in deferred mode),
+  `can_undo`, `can_redo`, `undo_depth`, and `redo_depth`.
 
 Known limits: the guards compare values, so an identical write of another
 actor over the author's write is reverted with it; the tombstone of a
@@ -284,6 +305,21 @@ a staged overlay, not a copy of the runtime (RM4.6 P3, BK5):
   indexes, take one full copy of the graph before they run, and that copy covers everything they do.
   A clone of a graph never carries a journal. A silent batch holds one savepoint for its whole life
   (the commit releases it, a drop rolls it back) and opens a nested savepoint for each record.
+- Large transactions exceeding single-change soft ceilings (`2,048` operations or `512 KiB`
+  canonical bytes) commit atomically through `commit_transaction_chunked` /
+  `commit_transaction_chunked_deferred_hash` / `transact_chunked_gated` ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)):
+  lowered operations are partitioned into chained `ChangeRecord`s (each `<= 2,048` ops and
+  `<= 512 KiB`, sharing `transaction_id`, consecutive `actor_sequence`, linear direct-dependency
+  chaining, and advisory `arcanine.atomic-group.v1` extension metadata), staged all-or-nothing
+  under ONE `SilentRecordBatch` rollback savepoint, ONE budget check, ONE persistence callback,
+  and ONE session undo group.
+- Structured sanitized refusal details ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)):
+  when local authoring refuses a placement, envelope, or reference command, the runtime records
+  sanitized `key=value;` diagnostics (`last_error_detail()` / `last_error_message()`) carrying
+  `reason` (`PlacementConflictReason` mapped `1..=6` where `6 = DuplicateSiblingKey`),
+  `component`, `parent`, `slot`, `child_type`, `field`, or `map_key` — never leaking document
+  text content. Historical remote-replay placement skips are exposed in `O(1)` via
+  `placement_diagnostics()` and `read-query` tag `13` (`PlacementDiagnostics`).
 
 ## R0 projection and authoring contract
 

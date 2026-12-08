@@ -2,7 +2,7 @@
 
 Status: Accepted Block Kernel contract, implemented in Rust (K1 and K2) as the only document model
 Depends on: SPEC-002, SPEC-004, SPEC-006, SPEC-011
-Related ADRs: ADR-0003, ADR-0012, ADR-0013, ADR-0016, ADR-0017, ADR-0018, ADR-0021, ADR-0022, ADR-0023
+Related ADRs: ADR-0003, ADR-0012, ADR-0013, ADR-0016, ADR-0017, ADR-0018, ADR-0021, ADR-0022, ADR-0023, ADR-0027, ADR-0028
 
 ## 1. Scope and current implementation
 
@@ -189,14 +189,33 @@ declarations include only implemented text points/ranges; component, field and
 cell anchors remain deferred. Profiles are reviewed contract data, not automatic
 proof that a future runtime implementation conforms to them.
 
-Manifest format 1 is amended in place by ADR-0022 (decisions 4 and 6): the
-closed `value_schema` grammar, the `profile_map` kind, and the optional
-`root_placeable` key replace the Draft 2020-12 schemas of the earlier format.
+Manifest format 1 is amended in place by ADR-0022 (decisions 4 and 6), ADR-0027,
+and ADR-0028: the closed `value_schema` grammar, the `profile_map` kind, and the
+optional `root_placeable` key replace the Draft 2020-12 schemas of the earlier format.
 `root_placeable` is a boolean that defaults to true (ADR-0022 decision 8.2, row 1).
+`component-definition-v1.commands` is declarative metadata only and does not gate
+runtime mutations; action protection uses `scope_policy.protected_definitions` (ADR-0027).
+A `profile_state` field may declare optional `unique_among_siblings: bool` (default
+`false`, ADR-0027), which is valid ONLY when `required: true` AND `immutable: true`.
+An `owned_resource` field with `text_policy: "rich"` may declare optional
+`allowed_marks` (subset of the 14 active formatting mark keys) and `allowed_inlines`
+(subset of the 4 inline kinds); both keys are forbidden when `text_policy` is `"plain"`
+(ADR-0027).
+A `slots` entry declares `allowed_definitions` (`0..=64` exact definition keys) and
+optional `allowed_capabilities` (`1..=64` unique `capability-id` strings using the
+`type-id` grammar, ADR-0028); at least one of `allowed_definitions` or
+`allowed_capabilities` MUST be non-empty. In the official set O, the six FLOW container
+slots (`core.blockquote.content`, `core.callout.content`, `core.column.content`,
+`core.details.content`, `core.footnote-definition.content`, and `core.table-row.cell`)
+declare `"allowed_capabilities": ["core.flow-block"]`, all 20 official FLOW definitions
+declare `"core.flow-block"` in `capabilities`, and structural slots
+(`core.details.summary`, `core.column-group.columns`, `core.table.columns`,
+`core.table.rows`) remain strictly closed.
 A `slots` entry may carry the optional key `slot_family` (ADR-0023 decision 2), a
 closed object `{prefix, key_slot, key_definition}`. The entry that carries it
 declares the family and no static slot (rule F1): its name equals the `prefix`, its
-`min` is 0 and its `max` is null, its `allowed_definitions` apply to every member,
+`min` is 0 and its `max` is null, its `allowed_definitions` and `allowed_capabilities`
+apply to every member,
 the `prefix` is the text `cell` (ADR-0023 decision 2 fixes it, and a definition that
 names another prefix is an invalid definition), `key_slot` follows the plain slot
 grammar (`[a-z][a-z0-9_]*`, at most 64 bytes), and `key_definition` is a definition
@@ -205,6 +224,12 @@ never contains a colon. The members of a family are the placement-target slots
 `cell:<32 lowercase hexadecimal digits>`, where the digits are the ComponentId of the
 key component (rule F2); the wire grammar of a target slot stays an unconstrained
 non-empty text.
+Official media definitions (`core.image@1`, `core.video@1`, `core.audio@1`,
+`core.file@1`, `core.media-embed@1`) include optional `alt` (`text <= 2048`) and
+`asset_ref` (`text <= 512`) fields, `core.excalidraw@1.files` includes optional
+`asset_ref` (`text <= 512`), and `width` on `core.image@1`, `core.video@1`,
+`core.file@1`, and `core.media-embed@1` accepts `one_of[positive_decimal (<= 32B),
+decimal_percent (<= 32B)]` (ADR-0023 Amendment 1).
 No frozen format-1 clause remains. `value_schema` values use the closed grammar
 of ADR-0022 decision 4 and nothing else; the Draft 2020-12 vocabulary (for
 example `integer`, `minimum`, and `maximum`) is refused.
@@ -330,17 +355,22 @@ required operations continue to fail artifact-version/capability negotiation.
 A plugin installation is not permission to reinterpret already pinned bytes.
 
 Every `owned_resource` RText field declares `text_policy` as `"rich"` or `"plain"`
-(ADR-0022 decision 4, ADR-0023 Consequences, ADR-0024 rules I4 and M3; root texts
-created by operation `36` are always `"rich"` under rule T5). `"rich"` admits
-`InsertText`, `DeleteText`, inline void atoms (`InsertInline`, operation `35`),
+(ADR-0022 decision 4, ADR-0023 Consequences, ADR-0024 rules I4 and M3, ADR-0027;
+root texts created by operation `36` are always `"rich"` under rule T5). `"rich"`
+admits `InsertText`, `DeleteText`, inline void atoms (`InsertInline`, operation `35`),
 formatting marks (`SetMark` and `ClearMark`, operation `34`) from the closed mark
-catalog of ADR-0024 decision 3, and comments. `"plain"` (used by `core.code-block@1`
-and `core.equation@1`) admits `InsertText`, `DeleteText`, and comments, while
-rejecting formatting marks (`SetMark` and `ClearMark`, operation `34`) and inline
-atoms (`InsertInline`, operation `35`) with `CollabError::Structural` at operation
-application and `CollabError::InvalidSnapshot` (`TextOwnership`) at snapshot
-admission (insert/delete suggestion marks `core.suggestion:<hex>` remain review
-metadata rather than formatting under rule M3 once suggestions are enabled).
+catalog of ADR-0024 decision 3, and comments; a `"rich"` field MAY further narrow
+admitted marks and inline kinds via manifest `allowed_marks` (subset of the 14 active
+formatting keys) and `allowed_inlines` (subset of the 4 inline kinds), enforced as a
+pure causal-past Tier 1 rule at command lowering, change materialization, and snapshot
+admission, and documents MAY narrow official or custom definitions at local authoring
+and relay boundaries via `scope_policy.text_policy_overrides` (Tier 2). `"plain"`
+(used by `core.code-block@1` and `core.equation@1`) forbids `allowed_marks` and
+`allowed_inlines`, admits `InsertText`, `DeleteText`, and comments, and uniformly
+rejects ALL `TextMarkSpan` (operation `34`) and `InsertInline` (operation `35`)
+operations with `CollabError::Structural` at operation application and
+`CollabError::InvalidSnapshot` (`TextOwnership`) at snapshot admission while
+ADR-0024 decision 6 suggestions remain deferred.
 
 ## 7. Schema migration
 
@@ -546,7 +576,7 @@ or of another definition are refused with `InvalidComponentReference`.
 ## 10. Component placement and lifecycle (K2)
 
 ADR-0018 defines the placement relation of the Block Kernel, amended in place by
-ADR-0022 decision 8 and ADR-0023 decision 2.
+ADR-0022 decision 8, ADR-0023 decision 2, ADR-0027, and ADR-0028.
 Every component in a scope has one derived `ComponentLifecycleState`:
 
 - `Attached { target: PlacementTarget, index: u32 }`: placed in `ScopeRoot` or
@@ -590,11 +620,24 @@ accepted `Tombstone`). The target: a `ScopeRoot` target of a definition whose `r
 false is `SlotConstraintViolation`; a slot target checks the parent chain (the component is its own
 parent or an ancestor of the parent: `CycleDetected`), then parent existence, non-tombstoned
 state and `ScopeRoot` reachability (`TargetUnavailable`), then that the slot is a declared static
-slot or a member of a slot family of the parent and that `allowed_definitions` admits the child
-(`SlotConstraintViolation`), then for a family member rule F2 (`TargetUnavailable` unless the key
+slot or a member of a slot family of the parent and that either `allowed_definitions`
+contains the child's definition key or `allowed_capabilities` intersects the child
+definition's `capabilities` (ADR-0028; otherwise `SlotConstraintViolation`), then for a
+family member rule F2 (`TargetUnavailable` unless the key
 component exists, has the key definition, has its 129 in the causal past of the entry, and is
-attached in the key slot of the parent of the owner), and then the `max` of a static slot
-(`SlotConstraintViolation`). Leaving a slot below its `min` is `SlotConstraintViolation`. The
+attached in the key slot of the parent of the owner), then sibling key uniqueness
+(ADR-0027: if any `unique_among_siblings: true` field on the child's pinned definition
+matches the canonical CBOR value of an `Attached` sibling of the same definition key
+in the target slot, skip and record `PlacementConflictReason::DuplicateSiblingKey` `5`),
+and then the `max` of a static slot (`SlotConstraintViolation`). For `ScopeRoot`, an
+effective `scope_policy.scope_root` additionally enforces Layer 1 placement constraints
+(`allowed_definitions`, `allowed_capabilities`, `max`, `leading.max`, and `field_equals`
+on `immutable: true` fields; violations record `SlotConstraintViolation`) and
+`unique_among_siblings` (`DuplicateSiblingKey`), while local authoring and the relay
+durability gate additionally enforce Layer 2 live `field_equals` and `empty_texts`
+predicates on both `ScopeRoot` placements and subsequent `SetField`/`InsertText`/`InsertInline`
+mutations targeting components attached in the leading prefix (ADR-0027). Leaving a slot
+below its `min` is `SlotConstraintViolation`. The
 anchors then follow the table of ADR-0022 decision 8.2: `End` before `Start` and the same component
 on both sides are `InvalidAnchorOrder`, so are an anchor that names the placed component and an
 anchor that was never placed in the target, and every other pair is placed: both anchors present
@@ -621,7 +664,21 @@ except the cascade itself. The rule is kept as a defensive rule.
 any kernel reduction, whether or not the placement log is empty.
 
 `Restore` transitions a tombstoned component back to `Attached`. Snapshot admission applies rule O1
-to every placement entry and recomputes `(states, diagnostics)` from `log`.
+to every placement entry and recomputes `(states, diagnostics)` from `log` under the
+effective `scope_policy`.
+
+**Document scope policy (ADR-0027).** Operation `132` (`scope-policy-set`, lowered from
+`host-set-scope-policy` tag `19`, queried via `read-query` tag `9` `scope-policy-view`)
+establishes an immutable genesis scope policy when well-formed and neither a prior
+operation `132` nor any `ScopeRoot` placement (`128` targeting `[0]`) exists in its
+causal past. Canonical state omits `scope_policy` when empty; otherwise `scope_policy =
+[entries]` stores every admitted genesis `[operation-id, scope-policy-v1]` pair sorted
+ascending by `OperationId`, with `entries[0]` as the deterministic effective policy.
+`protected_definitions` and operation `132` are authorized via `SPEC-013` `"structural"`
+on the relay and local `AuthoringPrivileges { structural }`. During `ADR-0026` successor
+seeding (`seed_successor_from_snapshot`), an active effective policy is carried forward
+via genesis operation `132` before any `ScopeRoot` placement, and `reapply-step` skips
+operation `132`.
 
 ## 11. Required proofs
 

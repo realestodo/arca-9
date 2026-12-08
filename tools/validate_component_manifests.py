@@ -59,6 +59,20 @@ OFFICIAL_KEYS = [
 ]
 TYPE_ID = re.compile(r"^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$")
 NAME = re.compile(r"^[a-z][a-z0-9_]*$")
+# Closed set of official `core.*` capability identifiers declared in O (ADR-0028 + Decision D5).
+# Any capability identifier starting with `core.` outside this set is reserved and refused.
+OFFICIAL_CORE_CAPABILITIES = (
+    "core.chart-projection",
+    "core.comments",
+    "core.container",
+    "core.dataset-view",
+    "core.flow-block",
+    "core.shared-views",
+    "core.structured-data",
+    "core.table-projection",
+    "core.text-input",
+    "core.text-marks",
+)
 # ADR-0023 decision 2 fixes the only slot family prefix.
 SLOT_FAMILY_PREFIX = "cell"
 TOP_KEYS = {
@@ -201,10 +215,10 @@ def definition_key(value: object) -> tuple[str, int]:
     return value["type_id"], value["schema_version"]
 
 
-def validate_slot_family(name: str, slot: dict, official: set[tuple[str, int]]) -> None:
+def validate_slot_family(name: str, slot: dict, official: set[tuple[str, int]] | None) -> None:
     """ADR-0023 decision 2 and rule F1: the entry that carries slot_family declares the family named by
     its prefix and no static slot, with min 0 and max null. The rule is closed: prefix, key_slot (plain
-    slot grammar), and key_definition (an official definition key)."""
+    slot grammar), and key_definition (a valid definition key, inside O for official definitions)."""
     rule = slot["slot_family"]
     if not isinstance(rule, dict) or set(rule) != {"prefix", "key_slot", "key_definition"}:
         raise ValidationError(f"slot {name!r} slot_family keys differ from {{prefix, key_slot, key_definition}}")
@@ -217,8 +231,65 @@ def validate_slot_family(name: str, slot: dict, official: set[tuple[str, int]]) 
         raise ValidationError(f"slot {name!r} is a slot family and must be named by its prefix {rule['prefix']!r}")
     if slot["min"] != 0 or slot["max"] is not None:
         raise ValidationError(f"slot {name!r} is a slot family: min must be 0 and max null (rule F1)")
-    if definition_key(rule["key_definition"]) not in official:
-        raise ValidationError(f"slot {name!r} slot_family key_definition is outside the official set")
+    key_tid, key_ver = definition_key(rule["key_definition"])
+    if official is not None:
+        if (key_tid, key_ver) not in official:
+            raise ValidationError(f"slot {name!r} slot_family key_definition is outside the official set")
+    elif len(key_tid.encode("ascii", "replace")) > 128 or not TYPE_ID.match(key_tid) or not 1 <= key_ver <= 4294967295:
+        raise ValidationError(f"slot {name!r} slot_family key_definition is outside the grammar")
+
+
+def validate_capability_id(cap: object, context: str) -> None:
+    if not isinstance(cap, str) or len(cap.encode("ascii", "replace")) > 128 or not TYPE_ID.fullmatch(cap):
+        raise ValidationError(f"{context} is outside the identifier grammar: {cap!r}")
+    if cap.startswith("core.") and cap not in OFFICIAL_CORE_CAPABILITIES:
+        raise ValidationError(f"{context} uses an undeclared core.* capability identifier: {cap!r}")
+
+
+def validate_slots(slots: object, official: set[tuple[str, int]] | None) -> None:
+    """Validate component slots under ADR-0022, ADR-0023 decision 2, and ADR-0028."""
+    if not isinstance(slots, dict) or len(slots) > 32:
+        raise ValidationError("slots must be an object with at most 32 entries")
+    base_keys = {"allowed_definitions", "min", "max"}
+    optional_keys = {"allowed_capabilities", "slot_family"}
+    for name, slot in slots.items():
+        if (
+            not isinstance(name, str)
+            or len(name) > 64
+            or not NAME.match(name)
+            or not isinstance(slot, dict)
+            or not base_keys <= set(slot)
+            or set(slot) - (base_keys | optional_keys)
+        ):
+            raise ValidationError(
+                f"slot {name!r} keys differ from {{allowed_definitions, min, max}} and optional {{allowed_capabilities, slot_family}}"
+            )
+        if "slot_family" in slot:
+            validate_slot_family(name, slot, official)
+        allowed = slot["allowed_definitions"]
+        if not isinstance(allowed, list) or len(allowed) > 64:
+            raise ValidationError(f"slot {name!r} allows at most 64 allowed definitions")
+        for target in allowed:
+            tid, ver = definition_key(target)
+            if official is not None:
+                if (tid, ver) not in official:
+                    raise ValidationError(f"slot {name!r} allows a definition outside the official set")
+            elif len(tid.encode("ascii", "replace")) > 128 or not TYPE_ID.match(tid) or not 1 <= ver <= 4294967295:
+                raise ValidationError(f"slot {name!r} allows a definition key outside the grammar")
+        allowed_caps = slot.get("allowed_capabilities")
+        if "allowed_capabilities" in slot:
+            if not isinstance(allowed_caps, list) or not 1 <= len(allowed_caps) <= 64:
+                raise ValidationError(f"slot {name!r} allowed_capabilities must contain one to 64 capability identifiers")
+            if len(allowed_caps) != len(set(allowed_caps)):
+                raise ValidationError(f"slot {name!r} allowed_capabilities must be unique")
+            for cap in allowed_caps:
+                validate_capability_id(cap, f"slot {name!r} allowed_capabilities entry")
+        if len(allowed) == 0 and not allowed_caps:
+            raise ValidationError(f"slot {name!r} needs at least one allowed definition or allowed capability")
+        if not is_int(slot["min"]) or not 0 <= slot["min"] <= 65536:
+            raise ValidationError(f"slot {name!r} minimum is out of bounds")
+        if slot["max"] is not None and (not is_int(slot["max"]) or not slot["min"] <= slot["max"] <= 65536):
+            raise ValidationError(f"slot {name!r} maximum is out of bounds")
 
 
 def validate_definition(definition: object, catalog_profiles: dict, official: set[tuple[str, int]]) -> tuple[str, int]:
@@ -261,25 +332,7 @@ def validate_definition(definition: object, catalog_profiles: dict, official: se
     if owned > 64:
         raise ValidationError("owned resource fields exceed 64")
     validate_appended_shape(definition["state_profile"], fields)
-    slots = definition["slots"]
-    if not isinstance(slots, dict) or len(slots) > 32:
-        raise ValidationError("slots must be an object with at most 32 entries")
-    for name, slot in slots.items():
-        base_keys = {"allowed_definitions", "min", "max"}
-        if not NAME.match(name) or not isinstance(slot, dict) or set(slot) not in (base_keys, base_keys | {"slot_family"}):
-            raise ValidationError(f"slot {name!r} keys differ from {{allowed_definitions, min, max}} and the optional slot_family")
-        if "slot_family" in slot:
-            validate_slot_family(name, slot, official)
-        allowed = slot["allowed_definitions"]
-        if not isinstance(allowed, list) or not 1 <= len(allowed) <= 64:
-            raise ValidationError(f"slot {name!r} needs one to 64 allowed definitions")
-        for target in allowed:
-            if definition_key(target) not in official:
-                raise ValidationError(f"slot {name!r} allows a definition outside the official set")
-        if not is_int(slot["min"]) or not 0 <= slot["min"] <= 65536:
-            raise ValidationError(f"slot {name!r} minimum is out of bounds")
-        if slot["max"] is not None and (not is_int(slot["max"]) or not slot["min"] <= slot["max"] <= 65536):
-            raise ValidationError(f"slot {name!r} maximum is out of bounds")
+    validate_slots(definition["slots"], official)
     commands = definition["commands"]
     if not isinstance(commands, list) or len(commands) > 64:
         raise ValidationError("commands must be a list of at most 64 entries")
@@ -302,10 +355,10 @@ def validate_definition(definition: object, catalog_profiles: dict, official: se
     if not isinstance(anchors, list) or len(anchors) != len(set(anchors)) or not set(anchors) <= {"text_point", "text_range"}:
         raise ValidationError("anchors must be unique text_point or text_range families")
     capabilities = definition["capabilities"]
-    if not isinstance(capabilities, list) or len(capabilities) != len(set(capabilities)) or not all(
-        isinstance(item, str) and TYPE_ID.match(item) for item in capabilities
-    ):
+    if not isinstance(capabilities, list) or len(capabilities) != len(set(capabilities)):
         raise ValidationError("capabilities must be unique identifiers")
+    for item in capabilities:
+        validate_capability_id(item, "capabilities entry")
     return type_id, version
 
 
@@ -318,6 +371,29 @@ GENERIC_COMMANDS = (
     "AttachComponent", "MoveComponent", "DetachComponent", "TombstoneComponent", "RestoreComponent",
 )
 TEXT_POLICIES = ("rich", "plain")
+# ADR-0024 decision 3 and ADR-0027: the 14 active formatting mark keys and 4 inline kinds.
+ACTIVE_MARK_KEYS = (
+    "core.bold",
+    "core.italic",
+    "core.underline",
+    "core.strikethrough",
+    "core.code",
+    "core.subscript",
+    "core.superscript",
+    "core.highlight",
+    "core.kbd",
+    "core.color",
+    "core.background-color",
+    "core.font-size",
+    "core.font-family",
+    "core.link",
+)
+INLINE_KINDS = (
+    "core.mention",
+    "core.date",
+    "core.inline-equation",
+    "core.footnote-reference",
+)
 # ADR-0023 decision 4 (block styles) and decision 3 (list fields): the optional fields of a text block.
 BLOCK_STYLE_FIELDS = {"text_align", "line_height", "indent", "text_indent"}
 LIST_FIELDS = {"list_type", "list_style", "list_id", "list_start", "list_restart", "checked", "list_levels"}
@@ -339,16 +415,21 @@ EXPECTED_CELL_VALUE = {"type": "one_of", "options": [
 
 
 def validate_appended_field(name: str, field: object) -> str:
-    """One field of an appended definition: the closed kinds, with text_policy on owned fields."""
+    """One field of an appended or official definition: the closed kinds, with ADR-0027 text subsets
+    and sibling uniqueness constraints."""
     if not NAME.match(name) or len(name) > 64:
         raise ValidationError(f"field name is outside the grammar: {name!r}")
     if not isinstance(field, dict) or field.get("kind") not in FIELD_KEYS:
         raise ValidationError(f"field {name!r} has an unknown kind")
     kind = field["kind"]
-    expected = dict.fromkeys(FIELD_KEYS[kind])
+    required_keys = set(FIELD_KEYS[kind])
+    optional_keys: set[str] = set()
     if kind == "owned_resource":
-        expected = dict.fromkeys(FIELD_KEYS[kind] | {"text_policy"})
-    if set(field) != set(expected):
+        required_keys |= {"text_policy"}
+        optional_keys = {"allowed_marks", "allowed_inlines"}
+    elif kind == "profile_state":
+        optional_keys = {"unique_among_siblings"}
+    if not required_keys <= set(field) or set(field) - (required_keys | optional_keys):
         raise ValidationError(f"owned field {name!r} keys differ from the {kind} shape" if kind == "owned_resource" else f"field {name!r} keys differ from the {kind} shape")
     if not isinstance(field.get("required"), bool):
         raise ValidationError(f"field {name!r} required must be a boolean")
@@ -357,6 +438,28 @@ def validate_appended_field(name: str, field: object) -> str:
             raise ValidationError(f"owned field {name!r} must be replicated RText")
         if field["text_policy"] not in TEXT_POLICIES:
             raise ValidationError(f"owned field {name!r} text_policy must be rich or plain")
+        if "allowed_marks" in field:
+            if field["text_policy"] == "plain":
+                raise ValidationError(f"owned field {name!r} with text_policy 'plain' must not declare allowed_marks")
+            marks = field["allowed_marks"]
+            if (
+                not isinstance(marks, list)
+                or len(marks) > len(ACTIVE_MARK_KEYS)
+                or len(marks) != len(set(marks))
+                or not all(isinstance(m, str) and m in ACTIVE_MARK_KEYS for m in marks)
+            ):
+                raise ValidationError(f"owned field {name!r} allowed_marks must be unique keys from the 14 active formatting marks")
+        if "allowed_inlines" in field:
+            if field["text_policy"] == "plain":
+                raise ValidationError(f"owned field {name!r} with text_policy 'plain' must not declare allowed_inlines")
+            inlines = field["allowed_inlines"]
+            if (
+                not isinstance(inlines, list)
+                or len(inlines) > len(INLINE_KINDS)
+                or len(inlines) != len(set(inlines))
+                or not all(isinstance(i, str) and i in INLINE_KINDS for i in inlines)
+            ):
+                raise ValidationError(f"owned field {name!r} allowed_inlines must be unique keys from the 4 inline kinds")
     elif kind == "profile_map":
         if field["state_class"] != "replicated" or field["required"] is not False:
             raise ValidationError(f"profile map {name!r} must be replicated and never required")
@@ -367,6 +470,12 @@ def validate_appended_field(name: str, field: object) -> str:
     elif kind == "profile_state":
         if field["state_class"] != "replicated" or not isinstance(field["immutable"], bool):
             raise ValidationError(f"profile field {name!r} must be replicated with an immutable flag")
+        if "unique_among_siblings" in field:
+            unique = field["unique_among_siblings"]
+            if not isinstance(unique, bool):
+                raise ValidationError(f"profile field {name!r} unique_among_siblings must be a boolean")
+            if unique is True and not (field["required"] is True and field["immutable"] is True):
+                raise ValidationError(f"profile field {name!r} unique_among_siblings requires required=true and immutable=true")
         value_schema_ok(field["value_schema"])
     elif kind == "reference":
         if field["state_class"] != "replicated" or not isinstance(field["immutable"], bool):
@@ -433,6 +542,7 @@ def validate_appended_definition(definition: object) -> tuple[str, int]:
     if owned > 64:
         raise ValidationError("owned resource fields exceed 64")
     validate_appended_shape(definition["state_profile"], fields)
+    validate_slots(definition["slots"], None)
     commands = definition["commands"]
     if not isinstance(commands, list) or len(commands) > 64:
         raise ValidationError("commands must be a list of at most 64 entries")
@@ -443,6 +553,11 @@ def validate_appended_definition(definition: object) -> tuple[str, int]:
             raise ValidationError("command name is outside the grammar")
         if command["runtime_command"] not in GENERIC_COMMANDS:
             raise ValidationError(f"command {command['runtime_command']!r} is not a generic command of decision 5")
+    capabilities = definition["capabilities"]
+    if not isinstance(capabilities, list) or len(capabilities) > 64 or len(capabilities) != len(set(capabilities)):
+        raise ValidationError("capabilities must be at most 64 unique identifiers")
+    for item in capabilities:
+        validate_capability_id(item, "capabilities entry")
     return type_id, version
 
 
@@ -478,6 +593,18 @@ def validate_registry(root: Path) -> int:
     official = set(OFFICIAL_KEYS)
     for definition in definitions:
         validate_definition(definition, catalog_profiles, official)
+    observed_core_caps = sorted(
+        {
+            cap
+            for definition in definitions
+            for cap in definition["capabilities"]
+            if isinstance(cap, str) and cap.startswith("core.")
+        }
+    )
+    if tuple(observed_core_caps) != OFFICIAL_CORE_CAPABILITIES:
+        raise ValidationError(
+            f"official core.* capabilities {observed_core_caps} differ from closed set {list(OFFICIAL_CORE_CAPABILITIES)}"
+        )
     by_key = {(d["type_id"], d["schema_version"]): d for d in definitions}
     # RM4.5 R2b (ADR-0023 decision 1, planner decision D3): the official paragraph and heading are
     # core.generic.v1 definitions with no slots, one rich owned text, the block styles and list fields, and for the heading one

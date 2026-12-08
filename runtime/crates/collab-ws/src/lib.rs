@@ -1,18 +1,29 @@
 pub mod auth;
 mod negotiation;
+pub mod ops;
 pub use auth::{
     extract_ws_upgrade_ticket, sign_room_ticket_ed25519, sign_room_ticket_hs256, AuthError,
-    AuthenticatedTicket, RoomTicketClaims, RoomTicketVerifier, TicketAlgorithm, TicketPermissions,
-    VerificationKey, ARCANINE_TICKET_SUBPROTOCOL_PREFIX, ARCANINE_WS_SUBPROTOCOL,
-    DEFAULT_CLOCK_SKEW_SECS, MAX_CLOCK_SKEW_SECS,
+    AuthenticatedTicket, FeedScope, RoomTicketClaims, RoomTicketVerifier, TicketAlgorithm,
+    TicketPermissions, VerificationKey, ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
+    ARCANINE_WS_SUBPROTOCOL, DEFAULT_CLOCK_SKEW_SECS, MAX_CLOCK_SKEW_SECS,
 };
+pub use collab_provider::{LogId, PurgeMode};
 pub use negotiation::{
     supported_state_profiles, ClientHello, Nack, ServerHello, EXECUTABLE_ARTIFACT_TUPLE,
 };
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+pub use ops::{
+    constant_time_bearer_matches, run_http_healthcheck, CoalescedHealthCache, CommitMetricKind,
+    CommitMetricOutcome, OpsServerConfig, PrefixedStream, PurgeDocumentOutcome, RelayMetrics,
+    ShutdownReport, WsUpgradeOutcome, DEFAULT_HEALTHCHECK_CLIENT_TIMEOUT_SECS,
+    DEFAULT_HEALTH_CHECK_TIMEOUT, DEFAULT_HEALTH_CHECK_TTL, DEFAULT_PRUNE_CHANGES_MIN_AGE_SECS,
+    DEFAULT_PRUNE_CHANGES_RETAIN_TAIL, DEFAULT_ROOM_LEASE_ACQUIRE_RETRY_BUDGET,
+    DEFAULT_ROOM_LEASE_TTL_SECS, DEFAULT_SHUTDOWN_TIMEOUT_SECS, MAX_HTTP_HEADERS,
+    MAX_HTTP_HEAD_BYTES, MIN_CLI_ROOM_LEASE_TTL_SECS,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use collab_codec::decode_canonical;
@@ -20,18 +31,22 @@ use collab_codec::{
     canonical_map, decode_canonical_with_limits, encode, expect_array, expect_bytes, expect_text,
     expect_u64, CborValue, DecodeLimits,
 };
-use collab_provider::{DurableDocumentStore, ProviderError};
+use collab_provider::{
+    CheckpointRecord, DurableDocumentStore, GlobalFeedEventKind, ProviderError, PruneChangesPolicy,
+    PurgeScopeOutcome, RoomLease, RoomLeaseOwnerId, DEFAULT_PRUNE_CHANGES_CHUNK_SIZE,
+    MAX_CHECKPOINT_LABEL_BYTES, MAX_CLIENT_OPERATION_ID_BYTES,
+};
 use collab_relay::{RelayError, RelayRoom, RelayRoomConfig};
 use collab_types::identifier_cbor::CborId;
 use collab_types::{
     ActorId, ArtifactKind, ChangeId, CollabError, ComponentRegistryIdentity, DocumentId,
-    KernelStateHash, LimitKind, ScopeId, SnapshotBlobHash,
+    KernelStateHash, LimitKind, ScopeId, SnapshotBlobHash, TransactionId,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{
     Callback as WsUpgradeCallback, ErrorResponse as WsErrorResponse, Request as WsUpgradeRequest,
     Response as WsUpgradeResponse,
@@ -45,9 +60,34 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 pub const WIRE_PROTOCOL_VERSION: u16 = collab_types::SYNC_PROTOCOL_FRAME_VERSION;
 pub const SUPPORTED_WIRE_PROTOCOL_VERSIONS: &[u64] = &[WIRE_PROTOCOL_VERSION as u64];
 pub const WIRE_PROTOCOL_FRAME_TAGS: &[u64] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
 ];
+pub const MAX_FEED_BATCH_CHANGES: u64 = 1024;
+const MAX_FEED_REPLAY_BUFFER_ENTRIES: usize = 16_384;
 pub const MAX_SNAPSHOT_CHUNK_DATA_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_READ_STREAM_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_VERSION_SUMMARY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Canonical CBOR encoding of `[[12, []]]`: a compact 4-byte rule P-U unknown patch (`kind = 12 > 11`,
+/// empty payload -> `PatchTarget::Document`, `schemas/wire-protocol.cddl` rule P-U). Used when a
+/// durably committed `CommandResponse`, `UndoMarkResponse`, or `PatchPush` would otherwise exceed
+/// `peer_max_frame_bytes` (for example after a >1 MiB `InsertText` bulk write or undo), so thin
+/// callers keep `change_id`/`state_hash`/`created`/`can_undo`/`can_redo` and thin observers stay
+/// connected and resynchronize cleanly via `readDocument()`.
+const RESYNC_PATCH_LIST_CBOR: &[u8] = &[0x81, 0x82, 0x0c, 0x80];
+
+/// Transport-layer tungstenite frame ceiling: permits up to [`MAX_VERSION_SUMMARY_BYTES`] (16 MiB)
+/// whenever the configured `max_frame_bytes` is at least [`DEFAULT_MAX_FRAME_BYTES`] (1 MiB) so
+/// over-50k-actor `VersionSummary` frames reach [`decode_binary_frame_with_max`], while preserving
+/// smaller explicitly configured test/restricted caps (< 1 MiB).
+fn transport_max_frame_bytes(max_frame_bytes: usize) -> usize {
+    if max_frame_bytes >= DEFAULT_MAX_FRAME_BYTES {
+        max_frame_bytes.max(MAX_VERSION_SUMMARY_BYTES)
+    } else {
+        max_frame_bytes
+    }
+}
 
 /// Default bound of the per-session outbound frame queue. SPEC-007
 /// (Backpressure) requires bounded outbound queues; a session that keeps the
@@ -87,6 +127,9 @@ pub enum WsRelayError {
     Codec(String),
     Artifact(CollabError),
     Protocol(String),
+    InvalidFeedBatchSize {
+        actual: u64,
+    },
     Relay(RelayError),
     Transport(String),
 }
@@ -110,6 +153,10 @@ impl std::fmt::Display for WsRelayError {
                 write!(formatter, "{}", sanitize_collab_error_diagnostic(error))
             }
             Self::Protocol(message) => write!(formatter, "protocol error: {message}"),
+            Self::InvalidFeedBatchSize { actual } => write!(
+                formatter,
+                "feed-subscribe max_batch_changes must be in 1..={MAX_FEED_BATCH_CHANGES}, got {actual}"
+            ),
             Self::Relay(error) => write!(formatter, "relay error: {}", relay_error_nack(error).1),
             Self::Transport(message) => write!(formatter, "transport error: {message}"),
         }
@@ -148,10 +195,15 @@ impl From<tokio_tungstenite::tungstenite::Error> for WsRelayError {
     }
 }
 
+pub use collab_provider::CheckpointId;
+pub use collab_relay::ThinActorMode;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientOpen {
     pub max_frame_bytes: u64,
     pub presence: bool,
+    pub device_id: Option<String>,
+    pub actor_mode: collab_relay::ThinActorMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +229,10 @@ pub enum CommandRequest {
         undoable: bool,
         undo_group: Option<String>,
     },
+    CreateUndoMark,
+    UndoToMark {
+        mark_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,14 +247,24 @@ pub struct CommandResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadRequest {
-    Query { query_bytes: Vec<u8> },
+    Query {
+        query_bytes: Vec<u8>,
+    },
     RegistryKeys,
+    BudgetReport,
+    AsOf {
+        checkpoint_id: CheckpointId,
+        query_bytes: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadResponse {
     pub state_hash: KernelStateHash,
     pub view_bytes: Vec<u8>,
+    pub ingest_cursor: Option<u64>,
+    pub log_id: Option<LogId>,
+    pub global_feed_cursor: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,12 +313,15 @@ pub struct SnapshotChunk {
 pub struct SealRequest {
     pub successor_document_id: DocumentId,
     pub successor_scope_id: ScopeId,
+    pub expected_state_hash: Option<KernelStateHash>,
+    pub expected_cursor: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeLineage {
     pub predecessor: Option<collab_types::PredecessorLink>,
     pub seal: Option<collab_types::DocumentSeal>,
+    pub successor_id_map: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +333,248 @@ pub enum PlanReapplyRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanReapplyResponse {
     pub plan_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConditionalChangeBatch {
+    pub changes: Vec<Vec<u8>>,
+    pub preconditions: Vec<collab_types::TransactionPrecondition>,
+    pub client_operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadStreamStart {
+    pub state_hash: KernelStateHash,
+    pub total_bytes: u64,
+    pub view_sha256: [u8; 32],
+    pub ingest_cursor: Option<u64>,
+    pub log_id: Option<LogId>,
+    pub global_feed_cursor: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadStreamChunk {
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkCommandStart {
+    pub upload_id: u64,
+    pub total_bytes: u64,
+    pub sha256: [u8; 32],
+    pub undoable: bool,
+    pub undo_group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkCommandChunk {
+    pub upload_id: u64,
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkCommandCommit {
+    pub upload_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeGroupStart {
+    pub group_id: [u8; 16],
+    pub total_changes: u64,
+    pub total_bytes: u64,
+    pub preconditions: Option<Vec<collab_types::TransactionPrecondition>>,
+    pub client_operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeGroupChunk {
+    pub group_id: [u8; 16],
+    pub index: u64,
+    pub changes: Vec<Vec<u8>>,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeGroupCommit {
+    pub group_id: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoMarkResponse {
+    pub mark_id: u64,
+    pub undo_depth: u64,
+    pub redo_depth: u64,
+    pub change_ids: Vec<ChangeId>,
+    pub state_hash: KernelStateHash,
+    pub patches: Vec<u8>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuccessorIdMapResponse {
+    pub sealed_state_hash: KernelStateHash,
+    pub successor_document_id: DocumentId,
+    pub successor_scope_id: ScopeId,
+    pub map_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedMode {
+    Changes,
+    MetadataOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedEntry {
+    pub ingest_cursor: u64,
+    pub change_id: ChangeId,
+    pub actor_id: ActorId,
+    pub actor_sequence: u64,
+    pub transaction_id: TransactionId,
+    pub canonical_bytes: Option<Vec<u8>>,
+    pub attribution: Option<collab_types::ChangeAttribution>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedSubscribe {
+    pub after_cursor: Option<u64>,
+    pub mode: FeedMode,
+    pub max_batch_changes: u64,
+    pub expected_log_id: Option<LogId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedBatch {
+    pub entries: Vec<FeedEntry>,
+    pub next_cursor: u64,
+    pub caught_up: bool,
+    pub state_hash: KernelStateHash,
+    pub log_id: Option<LogId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedCursorExpired {
+    pub pruned_through_cursor: u64,
+    pub latest_cursor: u64,
+    pub state_hash: KernelStateHash,
+    pub log_id: Option<LogId>,
+}
+
+/// Multi-document / tenant-wide ordered feed subscription (`ADR-0031` G1, wire tag 45).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiFeedSubscribe {
+    pub after_cursor: Option<u64>,
+    pub mode: FeedMode,
+    pub max_batch_events: u64,
+    pub expected_log_id: Option<LogId>,
+    pub document_filter: Option<Vec<DocumentId>>,
+}
+
+/// Variant payload of one ordered event in [`MultiFeedBatch`] (`ADR-0031` G1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultiFeedEventKind {
+    Change {
+        ingest_cursor: u64,
+        change_id: ChangeId,
+        actor_id: ActorId,
+        actor_sequence: u64,
+        transaction_id: TransactionId,
+        canonical_bytes: Option<Vec<u8>>,
+        attribution: collab_types::ChangeAttribution,
+    },
+    ScopeSealed {
+        sealed_ingest_cursor: u64,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        sealed_state_hash: Option<KernelStateHash>,
+        is_checkpoint_restore: bool,
+    },
+    ScopePurged {
+        mode: PurgeMode,
+    },
+}
+
+/// One ordered event in [`MultiFeedBatch`] (`ADR-0031` G1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiFeedEvent {
+    pub global_cursor: u64,
+    pub document_id: DocumentId,
+    pub scope_id: ScopeId,
+    pub kind: MultiFeedEventKind,
+}
+
+/// Batch frame pushed on a multi-document feed subscription (`ADR-0031` G1, wire tag 46).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiFeedBatch {
+    pub events: Vec<MultiFeedEvent>,
+    pub next_cursor: u64,
+    pub caught_up: bool,
+    pub log_id: LogId,
+}
+
+/// Cursor-expired frame for multi-document feed subscriptions (`ADR-0031` G1, wire tag 47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiFeedCursorExpired {
+    pub pruned_through_cursor: u64,
+    pub latest_cursor: u64,
+    pub log_id: LogId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointMetadata {
+    pub checkpoint_id: CheckpointId,
+    pub snapshot_generation: u64,
+    pub state_hash: KernelStateHash,
+    pub ingest_cursor: u64,
+    pub label: String,
+    pub created_by: Option<String>,
+    pub created_at_unix_secs: u64,
+}
+
+impl From<CheckpointRecord> for CheckpointMetadata {
+    fn from(record: CheckpointRecord) -> Self {
+        Self {
+            checkpoint_id: record.checkpoint_id,
+            snapshot_generation: record.snapshot_generation,
+            state_hash: record.state_hash,
+            ingest_cursor: record.ingest_cursor,
+            label: record.label,
+            created_by: record.created_by,
+            created_at_unix_secs: record.created_at_unix_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointRequest {
+    Create { label: String },
+    List,
+    Delete { checkpoint_id: CheckpointId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckpointResponse {
+    Created(CheckpointMetadata),
+    Listed(Vec<CheckpointMetadata>),
+    Deleted {
+        checkpoint_id: CheckpointId,
+        deleted: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealFromCheckpointRequest {
+    pub checkpoint_id: CheckpointId,
+    pub successor_document_id: DocumentId,
+    pub successor_scope_id: ScopeId,
+    pub expected_state_hash: Option<KernelStateHash>,
+    pub expected_cursor: Option<u64>,
+    pub source_scope_id: Option<ScopeId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -293,6 +604,29 @@ pub enum FrameType {
     ScopeLineage,
     PlanReapplyRequest,
     PlanReapplyResponse,
+    ConditionalChangeBatch,
+    FeedSubscribe,
+    FeedBatch,
+    FeedCursorExpired,
+    FeedUnsubscribe,
+    ReadStreamStart,
+    ReadStreamChunk,
+    BulkCommandStart,
+    BulkCommandChunk,
+    BulkCommandCommit,
+    ChangeGroupStart,
+    ChangeGroupChunk,
+    ChangeGroupCommit,
+    CheckpointRequest,
+    CheckpointResponse,
+    SealFromCheckpointRequest,
+    UndoMarkResponse,
+    SuccessorIdMapRequest,
+    SuccessorIdMapResponse,
+    MultiFeedSubscribe,
+    MultiFeedBatch,
+    MultiFeedCursorExpired,
+    MultiFeedUnsubscribe,
 }
 
 impl FrameType {
@@ -323,6 +657,29 @@ impl FrameType {
             Self::ScopeLineage => 23,
             Self::PlanReapplyRequest => 24,
             Self::PlanReapplyResponse => 25,
+            Self::ConditionalChangeBatch => 26,
+            Self::FeedSubscribe => 27,
+            Self::FeedBatch => 28,
+            Self::FeedCursorExpired => 29,
+            Self::FeedUnsubscribe => 30,
+            Self::ReadStreamStart => 31,
+            Self::ReadStreamChunk => 32,
+            Self::BulkCommandStart => 33,
+            Self::BulkCommandChunk => 34,
+            Self::BulkCommandCommit => 35,
+            Self::ChangeGroupStart => 36,
+            Self::ChangeGroupChunk => 37,
+            Self::ChangeGroupCommit => 38,
+            Self::CheckpointRequest => 39,
+            Self::CheckpointResponse => 40,
+            Self::SealFromCheckpointRequest => 41,
+            Self::UndoMarkResponse => 42,
+            Self::SuccessorIdMapRequest => 43,
+            Self::SuccessorIdMapResponse => 44,
+            Self::MultiFeedSubscribe => 45,
+            Self::MultiFeedBatch => 46,
+            Self::MultiFeedCursorExpired => 47,
+            Self::MultiFeedUnsubscribe => 48,
         }
     }
 
@@ -353,6 +710,29 @@ impl FrameType {
             23 => Ok(Self::ScopeLineage),
             24 => Ok(Self::PlanReapplyRequest),
             25 => Ok(Self::PlanReapplyResponse),
+            26 => Ok(Self::ConditionalChangeBatch),
+            27 => Ok(Self::FeedSubscribe),
+            28 => Ok(Self::FeedBatch),
+            29 => Ok(Self::FeedCursorExpired),
+            30 => Ok(Self::FeedUnsubscribe),
+            31 => Ok(Self::ReadStreamStart),
+            32 => Ok(Self::ReadStreamChunk),
+            33 => Ok(Self::BulkCommandStart),
+            34 => Ok(Self::BulkCommandChunk),
+            35 => Ok(Self::BulkCommandCommit),
+            36 => Ok(Self::ChangeGroupStart),
+            37 => Ok(Self::ChangeGroupChunk),
+            38 => Ok(Self::ChangeGroupCommit),
+            39 => Ok(Self::CheckpointRequest),
+            40 => Ok(Self::CheckpointResponse),
+            41 => Ok(Self::SealFromCheckpointRequest),
+            42 => Ok(Self::UndoMarkResponse),
+            43 => Ok(Self::SuccessorIdMapRequest),
+            44 => Ok(Self::SuccessorIdMapResponse),
+            45 => Ok(Self::MultiFeedSubscribe),
+            46 => Ok(Self::MultiFeedBatch),
+            47 => Ok(Self::MultiFeedCursorExpired),
+            48 => Ok(Self::MultiFeedUnsubscribe),
             _ => Err(WsRelayError::Protocol(format!(
                 "unsupported frame type tag {tag}"
             ))),
@@ -368,6 +748,7 @@ pub enum FramePayload {
     CatchUpBatch(CatchUpBatch),
     ChangeBatch {
         changes: Vec<Vec<u8>>,
+        client_operation_id: Option<String>,
     },
     SnapshotStart(SnapshotStart),
     SnapshotChunk(SnapshotChunk),
@@ -395,6 +776,29 @@ pub enum FramePayload {
     ScopeLineage(ScopeLineage),
     PlanReapplyRequest(PlanReapplyRequest),
     PlanReapplyResponse(PlanReapplyResponse),
+    ConditionalChangeBatch(ConditionalChangeBatch),
+    FeedSubscribe(FeedSubscribe),
+    FeedBatch(FeedBatch),
+    FeedCursorExpired(FeedCursorExpired),
+    FeedUnsubscribe,
+    ReadStreamStart(ReadStreamStart),
+    ReadStreamChunk(ReadStreamChunk),
+    BulkCommandStart(BulkCommandStart),
+    BulkCommandChunk(BulkCommandChunk),
+    BulkCommandCommit(BulkCommandCommit),
+    ChangeGroupStart(ChangeGroupStart),
+    ChangeGroupChunk(ChangeGroupChunk),
+    ChangeGroupCommit(ChangeGroupCommit),
+    CheckpointRequest(CheckpointRequest),
+    CheckpointResponse(CheckpointResponse),
+    SealFromCheckpointRequest(SealFromCheckpointRequest),
+    UndoMarkResponse(UndoMarkResponse),
+    SuccessorIdMapRequest,
+    SuccessorIdMapResponse(SuccessorIdMapResponse),
+    MultiFeedSubscribe(MultiFeedSubscribe),
+    MultiFeedBatch(MultiFeedBatch),
+    MultiFeedCursorExpired(MultiFeedCursorExpired),
+    MultiFeedUnsubscribe,
 }
 
 impl FramePayload {
@@ -425,6 +829,29 @@ impl FramePayload {
             Self::ScopeLineage(_) => FrameType::ScopeLineage,
             Self::PlanReapplyRequest(_) => FrameType::PlanReapplyRequest,
             Self::PlanReapplyResponse(_) => FrameType::PlanReapplyResponse,
+            Self::ConditionalChangeBatch(_) => FrameType::ConditionalChangeBatch,
+            Self::FeedSubscribe(_) => FrameType::FeedSubscribe,
+            Self::FeedBatch(_) => FrameType::FeedBatch,
+            Self::FeedCursorExpired(_) => FrameType::FeedCursorExpired,
+            Self::FeedUnsubscribe => FrameType::FeedUnsubscribe,
+            Self::ReadStreamStart(_) => FrameType::ReadStreamStart,
+            Self::ReadStreamChunk(_) => FrameType::ReadStreamChunk,
+            Self::BulkCommandStart(_) => FrameType::BulkCommandStart,
+            Self::BulkCommandChunk(_) => FrameType::BulkCommandChunk,
+            Self::BulkCommandCommit(_) => FrameType::BulkCommandCommit,
+            Self::ChangeGroupStart(_) => FrameType::ChangeGroupStart,
+            Self::ChangeGroupChunk(_) => FrameType::ChangeGroupChunk,
+            Self::ChangeGroupCommit(_) => FrameType::ChangeGroupCommit,
+            Self::CheckpointRequest(_) => FrameType::CheckpointRequest,
+            Self::CheckpointResponse(_) => FrameType::CheckpointResponse,
+            Self::SealFromCheckpointRequest(_) => FrameType::SealFromCheckpointRequest,
+            Self::UndoMarkResponse(_) => FrameType::UndoMarkResponse,
+            Self::SuccessorIdMapRequest => FrameType::SuccessorIdMapRequest,
+            Self::SuccessorIdMapResponse(_) => FrameType::SuccessorIdMapResponse,
+            Self::MultiFeedSubscribe(_) => FrameType::MultiFeedSubscribe,
+            Self::MultiFeedBatch(_) => FrameType::MultiFeedBatch,
+            Self::MultiFeedCursorExpired(_) => FrameType::MultiFeedCursorExpired,
+            Self::MultiFeedUnsubscribe => FrameType::MultiFeedUnsubscribe,
         }
     }
 }
@@ -449,6 +876,26 @@ impl WireFrame {
         max_frame_bytes: u64,
         presence: bool,
     ) -> Self {
+        Self::client_open_with_options(
+            document_id,
+            scope_id,
+            request_id,
+            max_frame_bytes,
+            presence,
+            None,
+            collab_relay::ThinActorMode::SessionActor,
+        )
+    }
+
+    pub fn client_open_with_options(
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        max_frame_bytes: u64,
+        presence: bool,
+        device_id: Option<String>,
+        actor_mode: collab_relay::ThinActorMode,
+    ) -> Self {
         Self {
             protocol_version: WIRE_PROTOCOL_VERSION,
             frame_type: FrameType::ClientOpen,
@@ -459,6 +906,8 @@ impl WireFrame {
             payload: FramePayload::ClientOpen(ClientOpen {
                 max_frame_bytes,
                 presence,
+                device_id,
+                actor_mode,
             }),
             checksum: None,
         }
@@ -568,6 +1017,43 @@ impl WireFrame {
         }
     }
 
+    pub fn command_create_undo_mark(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::CommandRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::CommandRequest(CommandRequest::CreateUndoMark),
+            checksum: None,
+        }
+    }
+
+    pub fn command_undo_to_mark(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        mark_id: u64,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::CommandRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::CommandRequest(CommandRequest::UndoToMark { mark_id }),
+            checksum: None,
+        }
+    }
+
     pub fn seal_request(
         session_id: ActorId,
         document_id: DocumentId,
@@ -575,6 +1061,29 @@ impl WireFrame {
         request_id: u64,
         successor_document_id: DocumentId,
         successor_scope_id: ScopeId,
+    ) -> Self {
+        Self::seal_request_with_preconditions(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            successor_document_id,
+            successor_scope_id,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_request_with_preconditions(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        expected_state_hash: Option<KernelStateHash>,
+        expected_cursor: Option<u64>,
     ) -> Self {
         Self {
             protocol_version: WIRE_PROTOCOL_VERSION,
@@ -586,6 +1095,8 @@ impl WireFrame {
             payload: FramePayload::SealRequest(SealRequest {
                 successor_document_id,
                 successor_scope_id,
+                expected_state_hash,
+                expected_cursor,
             }),
             checksum: None,
         }
@@ -617,6 +1128,26 @@ impl WireFrame {
         predecessor: Option<collab_types::PredecessorLink>,
         seal: Option<collab_types::DocumentSeal>,
     ) -> Self {
+        Self::scope_lineage_with_id_map(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            predecessor,
+            seal,
+            None,
+        )
+    }
+
+    pub fn scope_lineage_with_id_map(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: Option<u64>,
+        predecessor: Option<collab_types::PredecessorLink>,
+        seal: Option<collab_types::DocumentSeal>,
+        successor_id_map: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             protocol_version: WIRE_PROTOCOL_VERSION,
             frame_type: FrameType::ScopeLineage,
@@ -624,7 +1155,11 @@ impl WireFrame {
             document_id,
             scope_id: Some(scope_id),
             request_id,
-            payload: FramePayload::ScopeLineage(ScopeLineage { predecessor, seal }),
+            payload: FramePayload::ScopeLineage(ScopeLineage {
+                predecessor,
+                seal,
+                successor_id_map,
+            }),
             checksum: None,
         }
     }
@@ -723,12 +1258,858 @@ impl WireFrame {
         }
     }
 
+    pub fn read_budget_report(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ReadRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ReadRequest(ReadRequest::BudgetReport),
+            checksum: None,
+        }
+    }
+
+    pub fn read_as_of(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        checkpoint_id: CheckpointId,
+        query_bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ReadRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ReadRequest(ReadRequest::AsOf {
+                checkpoint_id,
+                query_bytes,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn feed_subscribe(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        after_cursor: Option<u64>,
+        mode: FeedMode,
+        max_batch_changes: u64,
+    ) -> Self {
+        Self::feed_subscribe_with_log_id(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            after_cursor,
+            mode,
+            max_batch_changes,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_subscribe_with_log_id(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        after_cursor: Option<u64>,
+        mode: FeedMode,
+        max_batch_changes: u64,
+        expected_log_id: Option<LogId>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::FeedSubscribe,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::FeedSubscribe(FeedSubscribe {
+                after_cursor,
+                mode,
+                max_batch_changes,
+                expected_log_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_batch(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: Option<u64>,
+        entries: Vec<FeedEntry>,
+        next_cursor: u64,
+        caught_up: bool,
+        state_hash: KernelStateHash,
+    ) -> Self {
+        Self::feed_batch_with_log_id(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            entries,
+            next_cursor,
+            caught_up,
+            state_hash,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_batch_with_log_id(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: Option<u64>,
+        entries: Vec<FeedEntry>,
+        next_cursor: u64,
+        caught_up: bool,
+        state_hash: KernelStateHash,
+        log_id: Option<LogId>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::FeedBatch,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id,
+            payload: FramePayload::FeedBatch(FeedBatch {
+                entries,
+                next_cursor,
+                caught_up,
+                state_hash,
+                log_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_cursor_expired(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        pruned_through_cursor: u64,
+        latest_cursor: u64,
+        state_hash: KernelStateHash,
+    ) -> Self {
+        Self::feed_cursor_expired_with_log_id(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            pruned_through_cursor,
+            latest_cursor,
+            state_hash,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_cursor_expired_with_log_id(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        pruned_through_cursor: u64,
+        latest_cursor: u64,
+        state_hash: KernelStateHash,
+        log_id: Option<LogId>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::FeedCursorExpired,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::FeedCursorExpired(FeedCursorExpired {
+                pruned_through_cursor,
+                latest_cursor,
+                state_hash,
+                log_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn multi_feed_subscribe(
+        session_id: ActorId,
+        request_id: u64,
+        after_cursor: Option<u64>,
+        mode: FeedMode,
+        max_batch_events: u64,
+        expected_log_id: Option<LogId>,
+        document_filter: Option<Vec<DocumentId>>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::MultiFeedSubscribe,
+            session_id,
+            document_id: DocumentId::from_bytes([0u8; 16]),
+            scope_id: None,
+            request_id: Some(request_id),
+            payload: FramePayload::MultiFeedSubscribe(MultiFeedSubscribe {
+                after_cursor,
+                mode,
+                max_batch_events,
+                expected_log_id,
+                document_filter,
+            }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn multi_feed_batch(
+        session_id: ActorId,
+        request_id: Option<u64>,
+        events: Vec<MultiFeedEvent>,
+        next_cursor: u64,
+        caught_up: bool,
+        log_id: LogId,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::MultiFeedBatch,
+            session_id,
+            document_id: DocumentId::from_bytes([0u8; 16]),
+            scope_id: None,
+            request_id,
+            payload: FramePayload::MultiFeedBatch(MultiFeedBatch {
+                events,
+                next_cursor,
+                caught_up,
+                log_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn multi_feed_cursor_expired(
+        session_id: ActorId,
+        request_id: u64,
+        pruned_through_cursor: u64,
+        latest_cursor: u64,
+        log_id: LogId,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::MultiFeedCursorExpired,
+            session_id,
+            document_id: DocumentId::from_bytes([0u8; 16]),
+            scope_id: None,
+            request_id: Some(request_id),
+            payload: FramePayload::MultiFeedCursorExpired(MultiFeedCursorExpired {
+                pruned_through_cursor,
+                latest_cursor,
+                log_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn multi_feed_unsubscribe(session_id: ActorId, request_id: u64) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::MultiFeedUnsubscribe,
+            session_id,
+            document_id: DocumentId::from_bytes([0u8; 16]),
+            scope_id: None,
+            request_id: Some(request_id),
+            payload: FramePayload::MultiFeedUnsubscribe,
+            checksum: None,
+        }
+    }
+
+    pub fn feed_unsubscribe(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::FeedUnsubscribe,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::FeedUnsubscribe,
+            checksum: None,
+        }
+    }
+
+    pub fn checkpoint_create(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        label: String,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::CheckpointRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::CheckpointRequest(CheckpointRequest::Create { label }),
+            checksum: None,
+        }
+    }
+
+    pub fn checkpoint_list(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::CheckpointRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::CheckpointRequest(CheckpointRequest::List),
+            checksum: None,
+        }
+    }
+
+    pub fn checkpoint_delete(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        checkpoint_id: CheckpointId,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::CheckpointRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::CheckpointRequest(CheckpointRequest::Delete { checkpoint_id }),
+            checksum: None,
+        }
+    }
+
+    pub fn checkpoint_response(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        response: CheckpointResponse,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::CheckpointResponse,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::CheckpointResponse(response),
+            checksum: None,
+        }
+    }
+
+    pub fn seal_from_checkpoint_request(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        checkpoint_id: CheckpointId,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+    ) -> Self {
+        Self::seal_from_checkpoint_request_with_options(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            checkpoint_id,
+            successor_document_id,
+            successor_scope_id,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_from_checkpoint_request_with_options(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        checkpoint_id: CheckpointId,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        expected_state_hash: Option<KernelStateHash>,
+        expected_cursor: Option<u64>,
+        source_scope_id: Option<ScopeId>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::SealFromCheckpointRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::SealFromCheckpointRequest(SealFromCheckpointRequest {
+                checkpoint_id,
+                successor_document_id,
+                successor_scope_id,
+                expected_state_hash,
+                expected_cursor,
+                source_scope_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn conditional_change_batch(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        changes: Vec<Vec<u8>>,
+        preconditions: Vec<collab_types::TransactionPrecondition>,
+    ) -> Self {
+        Self::conditional_change_batch_with_op_id(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            changes,
+            preconditions,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn conditional_change_batch_with_op_id(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        changes: Vec<Vec<u8>>,
+        preconditions: Vec<collab_types::TransactionPrecondition>,
+        client_operation_id: Option<String>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ConditionalChangeBatch,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ConditionalChangeBatch(ConditionalChangeBatch {
+                changes,
+                preconditions,
+                client_operation_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn read_stream_start(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        state_hash: KernelStateHash,
+        total_bytes: u64,
+        view_sha256: [u8; 32],
+    ) -> Self {
+        Self::read_stream_start_with_cursor(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            state_hash,
+            total_bytes,
+            view_sha256,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_stream_start_with_cursor(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        state_hash: KernelStateHash,
+        total_bytes: u64,
+        view_sha256: [u8; 32],
+        ingest_cursor: Option<u64>,
+        log_id: Option<LogId>,
+        global_feed_cursor: Option<u64>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ReadStreamStart,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ReadStreamStart(ReadStreamStart {
+                state_hash,
+                total_bytes,
+                view_sha256,
+                ingest_cursor,
+                log_id,
+                global_feed_cursor,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn read_stream_chunk(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+        done: bool,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ReadStreamChunk,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ReadStreamChunk(ReadStreamChunk { offset, data, done }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_command_start(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        upload_id: u64,
+        total_bytes: u64,
+        sha256: [u8; 32],
+        undoable: bool,
+        undo_group: Option<String>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::BulkCommandStart,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::BulkCommandStart(BulkCommandStart {
+                upload_id,
+                total_bytes,
+                sha256,
+                undoable,
+                undo_group,
+            }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bulk_command_chunk(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        upload_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+        done: bool,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::BulkCommandChunk,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::BulkCommandChunk(BulkCommandChunk {
+                upload_id,
+                offset,
+                data,
+                done,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn bulk_command_commit(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        upload_id: u64,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::BulkCommandCommit,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::BulkCommandCommit(BulkCommandCommit { upload_id }),
+            checksum: None,
+        }
+    }
+
+    pub fn change_group_start(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        group_id: [u8; 16],
+        total_changes: u64,
+        total_bytes: u64,
+    ) -> Self {
+        Self::change_group_start_with_options(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            group_id,
+            total_changes,
+            total_bytes,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn change_group_start_conditional(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        group_id: [u8; 16],
+        total_changes: u64,
+        total_bytes: u64,
+        preconditions: Vec<collab_types::TransactionPrecondition>,
+    ) -> Self {
+        Self::change_group_start_with_options(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            group_id,
+            total_changes,
+            total_bytes,
+            Some(preconditions),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn change_group_start_with_options(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        group_id: [u8; 16],
+        total_changes: u64,
+        total_bytes: u64,
+        preconditions: Option<Vec<collab_types::TransactionPrecondition>>,
+        client_operation_id: Option<String>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ChangeGroupStart,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ChangeGroupStart(ChangeGroupStart {
+                group_id,
+                total_changes,
+                total_bytes,
+                preconditions,
+                client_operation_id,
+            }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn change_group_chunk(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        group_id: [u8; 16],
+        index: u64,
+        changes: Vec<Vec<u8>>,
+        done: bool,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ChangeGroupChunk,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ChangeGroupChunk(ChangeGroupChunk {
+                group_id,
+                index,
+                changes,
+                done,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn change_group_commit(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        group_id: [u8; 16],
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::ChangeGroupCommit,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::ChangeGroupCommit(ChangeGroupCommit { group_id }),
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn undo_mark_response(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        mark_id: u64,
+        undo_depth: u64,
+        redo_depth: u64,
+        change_ids: Vec<ChangeId>,
+        state_hash: KernelStateHash,
+        patches: Vec<u8>,
+        can_undo: bool,
+        can_redo: bool,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::UndoMarkResponse,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::UndoMarkResponse(UndoMarkResponse {
+                mark_id,
+                undo_depth,
+                redo_depth,
+                change_ids,
+                state_hash,
+                patches,
+                can_undo,
+                can_redo,
+            }),
+            checksum: None,
+        }
+    }
+
+    pub fn successor_id_map_request(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::SuccessorIdMapRequest,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::SuccessorIdMapRequest,
+            checksum: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn successor_id_map_response(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        sealed_state_hash: KernelStateHash,
+        successor_document_id: DocumentId,
+        successor_scope_id: ScopeId,
+        map_bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::SuccessorIdMapResponse,
+            session_id,
+            document_id,
+            scope_id: Some(scope_id),
+            request_id: Some(request_id),
+            payload: FramePayload::SuccessorIdMapResponse(SuccessorIdMapResponse {
+                sealed_state_hash,
+                successor_document_id,
+                successor_scope_id,
+                map_bytes,
+            }),
+            checksum: None,
+        }
+    }
+
     pub fn change_batch(
         session_id: ActorId,
         document_id: DocumentId,
         scope_id: ScopeId,
         request_id: u64,
         changes: Vec<Vec<u8>>,
+    ) -> Self {
+        Self::change_batch_with_op_id(session_id, document_id, scope_id, request_id, changes, None)
+    }
+
+    pub fn change_batch_with_op_id(
+        session_id: ActorId,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        request_id: u64,
+        changes: Vec<Vec<u8>>,
+        client_operation_id: Option<String>,
     ) -> Self {
         Self {
             protocol_version: WIRE_PROTOCOL_VERSION,
@@ -737,7 +2118,10 @@ impl WireFrame {
             document_id,
             scope_id: Some(scope_id),
             request_id: Some(request_id),
-            payload: FramePayload::ChangeBatch { changes },
+            payload: FramePayload::ChangeBatch {
+                changes,
+                client_operation_id,
+            },
             checksum: None,
         }
     }
@@ -907,8 +2291,59 @@ impl WireFrame {
         // null payload for Ping/Pong/Close. Those checks make the decode<->encode
         // round-trip total, so re-encoding to compare bytes is redundant work on
         // every inbound frame.
-        let value = decode_canonical_with_limits(bytes, DecodeLimits::frame(max_frame_bytes))?;
-        Self::from_cbor(value)
+        match decode_canonical_with_limits(bytes, DecodeLimits::frame(max_frame_bytes)) {
+            Ok(value) => Self::from_cbor(value),
+            Err(
+                orig @ collab_codec::CodecError::LimitExceeded {
+                    limit:
+                        collab_codec::DecodeLimit::ArrayEntries
+                        | collab_codec::DecodeLimit::TotalValues
+                        | collab_codec::DecodeLimit::InputBytes
+                        | collab_codec::DecodeLimit::TotalPayloadBytes,
+                    ..
+                },
+            ) => {
+                // ADR-0029 Q(a): allow `VersionSummary` frames (tag 3) to decode with
+                // `DecodeLimits::version_summary` (up to 262,144 actors) while preserving
+                // `DecodeLimits::frame(max_frame_bytes)` for every other frame type.
+                // Peek `"frame_type"` from raw CBOR so a tag-3 frame exceeding
+                // `version_summary` limits reports its true `version_summary` error
+                // (e.g. `CborArrayEntries(262145, 262144)` or `InputBytes(>16 MiB)`)
+                // instead of being masked behind the initial 1 MiB `frame` error.
+                let summary_max = transport_max_frame_bytes(max_frame_bytes);
+                let is_raw_version_summary =
+                    raw_cbor_frame_type(bytes) == Some(FrameType::VersionSummary.tag());
+                if bytes.len() > summary_max {
+                    if is_raw_version_summary {
+                        return Err(collab_codec::CodecError::LimitExceeded {
+                            limit: collab_codec::DecodeLimit::InputBytes,
+                            actual: bytes.len(),
+                            maximum: summary_max,
+                        }
+                        .into());
+                    }
+                    return Err(orig.into());
+                }
+                if !is_raw_version_summary {
+                    return Err(orig.into());
+                }
+                let value =
+                    decode_canonical_with_limits(bytes, DecodeLimits::version_summary(summary_max))
+                        .map_err(WsRelayError::from)?;
+                let is_version_summary = matches!(
+                    &value,
+                    CborValue::Map(entries) if entries.iter().any(|(k, v)| {
+                        matches!(k, CborValue::Text(key) if key == "frame_type")
+                            && matches!(v, CborValue::Int(tag) if *tag == i128::from(FrameType::VersionSummary.tag()))
+                    })
+                );
+                if !is_version_summary {
+                    return Err(orig.into());
+                }
+                Self::from_cbor(value)
+            }
+            Err(other) => Err(other.into()),
+        }
     }
 
     fn to_cbor(&self) -> WsResult<CborValue> {
@@ -1054,6 +2489,10 @@ type OutboundBytes = Arc<Vec<u8>>;
 enum WriterPayload {
     Binary(OutboundBytes),
     WsPong(Vec<u8>),
+    GracefulClose {
+        frames: Vec<OutboundBytes>,
+        ws_close: Option<CloseFrame<'static>>,
+    },
 }
 
 #[derive(Debug)]
@@ -1095,6 +2534,51 @@ struct SessionReceiver {
     rx: mpsc::Receiver<QueuedItem>,
 }
 
+fn try_reserve(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = current.checked_add(amount) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+struct PresenceBucket {
+    tokens: f64,
+    last_refill: tokio::time::Instant,
+    burst: u32,
+    rate: u32,
+}
+
+impl PresenceBucket {
+    fn new(burst: u32, rate: u32, now: tokio::time::Instant) -> Self {
+        Self {
+            tokens: f64::from(burst),
+            last_refill: now,
+            burst,
+            rate,
+        }
+    }
+
+    fn take_at(&mut self, now: tokio::time::Instant) -> bool {
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * f64::from(self.rate)).min(f64::from(self.burst));
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
 impl SessionSender {
     fn channel(
         frame_capacity: usize,
@@ -1115,17 +2599,11 @@ impl SessionSender {
     }
 
     fn reserve_lease(&self, byte_len: usize) -> Option<QueuedByteLease> {
-        self.queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                let next = current.checked_add(byte_len)?;
-                (next <= self.max_queue_bytes).then_some(next)
-            })
-            .ok()
-            .map(|_| QueuedByteLease {
-                counter: Arc::clone(&self.queued_bytes),
-                drained: Arc::clone(&self.drained),
-                byte_len,
-            })
+        try_reserve(&self.queued_bytes, byte_len, self.max_queue_bytes).then(|| QueuedByteLease {
+            counter: Arc::clone(&self.queued_bytes),
+            drained: Arc::clone(&self.drained),
+            byte_len,
+        })
     }
 
     fn try_send_binary(&self, bytes: OutboundBytes) -> std::result::Result<(), EnqueueError> {
@@ -1200,6 +2678,30 @@ impl SessionSender {
             Err(TrySendError::Closed(_)) => Err(EnqueueError::Closed),
         }
     }
+
+    fn try_send_graceful_close(
+        &self,
+        frames: Vec<OutboundBytes>,
+        ws_close: Option<CloseFrame<'static>>,
+    ) -> std::result::Result<(), EnqueueError> {
+        if self.tx.is_closed() {
+            return Err(EnqueueError::Closed);
+        }
+        let zero_lease = QueuedByteLease {
+            counter: Arc::clone(&self.queued_bytes),
+            drained: Arc::clone(&self.drained),
+            byte_len: 0,
+        };
+        let item = QueuedItem {
+            payload: WriterPayload::GracefulClose { frames, ws_close },
+            _lease: zero_lease,
+        };
+        match self.tx.try_send(item) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(EnqueueError::Full),
+            Err(TrySendError::Closed(_)) => Err(EnqueueError::Closed),
+        }
+    }
 }
 
 impl SessionReceiver {
@@ -1218,6 +2720,13 @@ impl SessionReceiver {
                 payload: WriterPayload::WsPong(bytes),
                 ..
             } => Ok(Arc::new(bytes)),
+            QueuedItem {
+                payload: WriterPayload::GracefulClose { frames, .. },
+                ..
+            } => Ok(frames
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Arc::new(Vec::new()))),
         }
     }
 }
@@ -1275,14 +2784,50 @@ impl SessionCapacityLimiter {
     }
 
     fn try_acquire(&self) -> Option<SessionCapacityLease> {
-        self.active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < self.max).then(|| current + 1)
-            })
-            .ok()
-            .map(|_| SessionCapacityLease {
-                active_sessions: Arc::clone(&self.active),
-            })
+        try_reserve(&self.active, 1, self.max).then(|| SessionCapacityLease {
+            active_sessions: Arc::clone(&self.active),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SessionMetricGuard {
+    metrics: Arc<RelayMetrics>,
+    is_thin: bool,
+}
+
+impl SessionMetricGuard {
+    fn new(metrics: Arc<RelayMetrics>, is_thin: bool) -> Self {
+        metrics.inc_session(is_thin);
+        Self { metrics, is_thin }
+    }
+}
+
+impl Drop for SessionMetricGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_session(self.is_thin);
+    }
+}
+
+type EmbeddedDeviceSlotTable = Arc<SyncMutex<BTreeMap<(String, String), BTreeSet<u64>>>>;
+
+#[derive(Debug)]
+struct EmbeddedDeviceSlotLease {
+    table: EmbeddedDeviceSlotTable,
+    key: (String, String),
+    slot: u64,
+    actor_id: ActorId,
+}
+
+impl Drop for EmbeddedDeviceSlotLease {
+    fn drop(&mut self) {
+        let mut table = lock_sync_recover(&self.table);
+        if let Some(slots) = table.get_mut(&self.key) {
+            slots.remove(&self.slot);
+            if slots.is_empty() {
+                table.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -1294,7 +2839,18 @@ struct SessionEntry {
     cancel_reader: watch::Sender<bool>,
     accepts_presence: bool,
     is_thin: bool,
+    seal_lineage_notified: bool,
+    embedded_device_slot: Option<EmbeddedDeviceSlotLease>,
     _capacity_lease: SessionCapacityLease,
+    _metric_guard: SessionMetricGuard,
+}
+
+impl SessionEntry {
+    fn embedded_assigned_actor_id(&self) -> Option<ActorId> {
+        self.embedded_device_slot
+            .as_ref()
+            .map(|lease| lease.actor_id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1371,12 +2927,47 @@ where
     }
 }
 
+static NEXT_ROOM_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct SingleRoomLeaseRenewalHandle {
+    stop_tx: watch::Sender<bool>,
+}
+
+impl Drop for SingleRoomLeaseRenewalHandle {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LiveFeedCommit {
+    entries: Vec<FeedEntry>,
+    state_hash: KernelStateHash,
+}
+
+#[derive(Debug)]
+struct FeedSubscription {
+    registration_id: u64,
+    subscription_id: u64,
+    sender: SessionSender,
+    mode: FeedMode,
+    max_batch_changes: usize,
+    log_id: Option<LogId>,
+    replaying: bool,
+    last_sent_cursor: u64,
+    buffered_live: Vec<LiveFeedCommit>,
+    buffered_entry_count: usize,
+    lineage_notified: bool,
+}
+
 pub struct WebSocketRelay<P> {
+    room_instance_id: u64,
     registry_identity: ComponentRegistryIdentity,
     /// The state profiles used by the room's effective registry, sorted (rules H3, H5).
     state_profiles: Vec<String>,
     document_id: DocumentId,
     scope_id: ScopeId,
+    provider: P,
     max_frame_bytes: usize,
     outbound_queue_frames: usize,
     outbound_queue_bytes: usize,
@@ -1386,24 +2977,118 @@ pub struct WebSocketRelay<P> {
     presence_burst: u32,
     presence_per_second: u32,
     catch_up_snapshot_threshold_bytes: usize,
+    prune_changes_policy: PruneChangesPolicy,
     session_limiter: SessionCapacityLimiter,
     room: Arc<RwLock<RelayRoom<P>>>,
     thin_order_lock: Arc<Mutex<()>>,
     sessions: Arc<SyncMutex<BTreeMap<ActorId, SessionEntry>>>,
+    embedded_device_slots: EmbeddedDeviceSlotTable,
     presence: Arc<SyncMutex<BTreeMap<ActorId, RegisteredPresence>>>,
+    feed_subscribers: Arc<SyncMutex<BTreeMap<ActorId, FeedSubscription>>>,
+    next_feed_subscription_id: Arc<AtomicU64>,
     next_registration_id: Arc<AtomicU64>,
     blocking_permits: Arc<Semaphore>,
     multi_room_slots: Option<Arc<SyncMutex<RoomSlotMap<P>>>>,
+    global_feed_notify: Arc<Notify>,
     auth_verifier: Option<Arc<RoomTicketVerifier>>,
+    allow_unattributed_embedded: bool,
+    ops: Arc<ops::RelayOpsState>,
+    in_flight_writes: Arc<ops::InFlightTracker>,
+    in_flight_room_bg_tasks: Arc<ops::InFlightTracker>,
+    commit_seq: Arc<AtomicU64>,
+    last_snapshotted_commit_seq: Arc<AtomicU64>,
+    purged: Arc<AtomicBool>,
+    lease_lost: Arc<AtomicBool>,
+    single_room_lease: Arc<SyncMutex<Option<RoomLease>>>,
+    single_room_lease_renewal: Arc<SyncMutex<Option<SingleRoomLeaseRenewalHandle>>>,
 }
 
-impl<P> Clone for WebSocketRelay<P> {
+#[derive(Debug)]
+enum RegisterSessionError {
+    ScopePurged,
+    LeaseLost,
+    Ws(WsRelayError),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evict_sessions_going_away_raw<P>(
+    sessions: &Arc<SyncMutex<BTreeMap<ActorId, SessionEntry>>>,
+    presence: &Arc<SyncMutex<BTreeMap<ActorId, RegisteredPresence>>>,
+    feed_subscribers: &Arc<SyncMutex<BTreeMap<ActorId, FeedSubscription>>>,
+    room: &Arc<RwLock<RelayRoom<P>>>,
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    targets: Vec<(ActorId, u64)>,
+    reason: &'static str,
+) where
+    P: DurableDocumentStore + Clone + Send + Sync + 'static,
+{
+    for (sid, reg_id) in targets {
+        let entry = {
+            let mut map = lock_sync_recover(sessions);
+            let removed = match map.get(&sid) {
+                Some(entry) if entry.registration_id == reg_id => map.remove(&sid),
+                _ => None,
+            };
+            let mut pres = lock_sync_recover(presence);
+            if pres.get(&sid).is_some_and(|p| p.registration_id == reg_id) {
+                pres.remove(&sid);
+            }
+            let mut feed = lock_sync_recover(feed_subscribers);
+            if feed.get(&sid).is_some_and(|f| f.registration_id == reg_id) {
+                feed.remove(&sid);
+            }
+            removed
+        };
+        let Some(mut entry) = entry else {
+            continue;
+        };
+        let frames = close_for_target(sid, document_id, Some(scope_id))
+            .encode()
+            .map(|b| vec![Arc::new(b)])
+            .unwrap_or_default();
+        if let Some(terminal) = entry.terminal.take() {
+            let _ = terminal.send(TerminalSignal {
+                frames,
+                ws_close: Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: reason.into(),
+                }),
+            });
+        }
+        let _ = entry.cancel_reader.send(true);
+        if entry.is_thin {
+            if let Ok(mut guard) = room.try_write() {
+                guard.close_thin_session(sid);
+            } else {
+                let mut close_guard = ThinSessionOpenGuard {
+                    room: Arc::clone(room),
+                    session_id: sid,
+                    armed: true,
+                };
+                if let Ok(mut guard) =
+                    tokio::time::timeout(Duration::from_millis(50), room.write()).await
+                {
+                    guard.close_thin_session(sid);
+                    close_guard.armed = false;
+                } else {
+                    // Do not stall forced GoingAway eviction behind a long blocking commit.
+                    close_guard.armed = false;
+                }
+            }
+        }
+    }
+}
+
+impl<P: Clone> Clone for WebSocketRelay<P> {
     fn clone(&self) -> Self {
         Self {
+            room_instance_id: self.room_instance_id,
             registry_identity: self.registry_identity,
             state_profiles: self.state_profiles.clone(),
             document_id: self.document_id,
             scope_id: self.scope_id,
+            provider: self.provider.clone(),
             max_frame_bytes: self.max_frame_bytes,
             outbound_queue_frames: self.outbound_queue_frames,
             outbound_queue_bytes: self.outbound_queue_bytes,
@@ -1413,15 +3098,30 @@ impl<P> Clone for WebSocketRelay<P> {
             presence_burst: self.presence_burst,
             presence_per_second: self.presence_per_second,
             catch_up_snapshot_threshold_bytes: self.catch_up_snapshot_threshold_bytes,
+            prune_changes_policy: self.prune_changes_policy,
             session_limiter: self.session_limiter.clone(),
             room: self.room.clone(),
             thin_order_lock: self.thin_order_lock.clone(),
             sessions: self.sessions.clone(),
+            embedded_device_slots: self.embedded_device_slots.clone(),
             presence: self.presence.clone(),
+            feed_subscribers: self.feed_subscribers.clone(),
+            next_feed_subscription_id: self.next_feed_subscription_id.clone(),
             next_registration_id: self.next_registration_id.clone(),
             blocking_permits: self.blocking_permits.clone(),
             multi_room_slots: self.multi_room_slots.clone(),
+            global_feed_notify: self.global_feed_notify.clone(),
             auth_verifier: self.auth_verifier.clone(),
+            allow_unattributed_embedded: self.allow_unattributed_embedded,
+            ops: self.ops.clone(),
+            in_flight_writes: self.in_flight_writes.clone(),
+            in_flight_room_bg_tasks: self.in_flight_room_bg_tasks.clone(),
+            commit_seq: self.commit_seq.clone(),
+            last_snapshotted_commit_seq: self.last_snapshotted_commit_seq.clone(),
+            purged: self.purged.clone(),
+            lease_lost: self.lease_lost.clone(),
+            single_room_lease: self.single_room_lease.clone(),
+            single_room_lease_renewal: self.single_room_lease_renewal.clone(),
         }
     }
 }
@@ -1502,12 +3202,138 @@ fn extract_envelope_hints(bytes: &[u8], max_frame_bytes: usize) -> EnvelopeHints
     hints
 }
 
+/// Reads one definite-length CBOR head `(major_type, argument)` without enforcing full decode
+/// limits, advancing `pos`. Returns `None` on truncated, indefinite-length, or reserved CBOR heads.
+fn peek_cbor_head(bytes: &[u8], pos: &mut usize) -> Option<(u8, u64)> {
+    let initial = *bytes.get(*pos)?;
+    *pos += 1;
+    let major = initial >> 5;
+    let ai = initial & 0x1f;
+    let arg = match ai {
+        0..=23 => u64::from(ai),
+        24 => {
+            let b = *bytes.get(*pos)?;
+            *pos += 1;
+            u64::from(b)
+        }
+        25 => {
+            let slice: [u8; 2] = bytes.get(*pos..*pos + 2)?.try_into().ok()?;
+            *pos += 2;
+            u64::from(u16::from_be_bytes(slice))
+        }
+        26 => {
+            let slice: [u8; 4] = bytes.get(*pos..*pos + 4)?.try_into().ok()?;
+            *pos += 4;
+            u64::from(u32::from_be_bytes(slice))
+        }
+        27 => {
+            let slice: [u8; 8] = bytes.get(*pos..*pos + 8)?.try_into().ok()?;
+            *pos += 8;
+            u64::from_be_bytes(slice)
+        }
+        _ => return None,
+    };
+    Some((major, arg))
+}
+
+/// Skips one definite-length CBOR item in `bytes` starting at `*pos` using a fixed stack (max
+/// nesting depth 64, zero heap allocation). Returns `None` on malformed, indefinite, or
+/// over-nested CBOR.
+fn skip_raw_cbor_item(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    let mut stack = [0usize; 64];
+    let mut depth = 1usize;
+    stack[0] = 1;
+    while depth > 0 {
+        let top = depth - 1;
+        if stack[top] == 0 {
+            depth -= 1;
+            continue;
+        }
+        stack[top] -= 1;
+        let (major, arg) = peek_cbor_head(bytes, pos)?;
+        match major {
+            0 | 1 | 7 => {}
+            2 | 3 => {
+                let len = usize::try_from(arg).ok()?;
+                let end = pos.checked_add(len)?;
+                if end > bytes.len() {
+                    return None;
+                }
+                *pos = end;
+            }
+            4 => {
+                let count = usize::try_from(arg).ok()?;
+                if count > 0 {
+                    if depth >= stack.len() {
+                        return None;
+                    }
+                    stack[depth] = count;
+                    depth += 1;
+                }
+            }
+            5 => {
+                let count = usize::try_from(arg).ok()?.checked_mul(2)?;
+                if count > 0 {
+                    if depth >= stack.len() {
+                        return None;
+                    }
+                    stack[depth] = count;
+                    depth += 1;
+                }
+            }
+            6 => {
+                if depth >= stack.len() {
+                    return None;
+                }
+                stack[depth] = 1;
+                depth += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// Peeks the top-level `"frame_type"` unsigned integer of a raw CBOR wire-frame map without
+/// applying full `DecodeLimits::frame` caps (used on limit-exceeded error paths so oversized
+/// `VersionSummary` frames report their true `version_summary` limit instead of a masked 1 MiB
+/// frame limit).
+fn raw_cbor_frame_type(bytes: &[u8]) -> Option<u64> {
+    let mut pos = 0usize;
+    let (major, count) = peek_cbor_head(bytes, &mut pos)?;
+    if major != 5 || count > 64 {
+        return None;
+    }
+    for _ in 0..count {
+        let (key_major, key_len) = peek_cbor_head(bytes, &mut pos)?;
+        if key_major != 3 || key_len > 64 {
+            return None;
+        }
+        let klen = usize::try_from(key_len).ok()?;
+        let key_end = pos.checked_add(klen)?;
+        let key = bytes.get(pos..key_end)?;
+        pos = key_end;
+        if key == b"frame_type" {
+            let (val_major, val) = peek_cbor_head(bytes, &mut pos)?;
+            return (val_major == 0).then_some(val);
+        }
+        skip_raw_cbor_item(bytes, &mut pos)?;
+    }
+    None
+}
+
 fn decode_binary_frame_with_max(bytes: &[u8], max_frame_bytes: usize) -> WsResult<WireFrame> {
-    if bytes.len() > max_frame_bytes {
+    let summary_max = transport_max_frame_bytes(max_frame_bytes);
+    if bytes.len() > summary_max {
+        let reported_max = if raw_cbor_frame_type(bytes) == Some(FrameType::VersionSummary.tag()) {
+            summary_max
+        } else {
+            max_frame_bytes
+        };
         return Err(CollabError::limit_exceeded(
             LimitKind::CborInputBytes,
             bytes.len(),
-            max_frame_bytes,
+            reported_max,
         )
         .into());
     }
@@ -1605,7 +3431,36 @@ fn relay_error_nack_for_target(
     scope_id: Option<ScopeId>,
     error: &RelayError,
 ) -> WireFrame {
-    let (code, diagnostic) = relay_error_nack(error);
+    relay_error_nack_for_target_with_detail(request, document_id, scope_id, error, None)
+}
+
+fn relay_error_nack_for_target_with_detail(
+    request: &WireFrame,
+    document_id: DocumentId,
+    scope_id: Option<ScopeId>,
+    error: &RelayError,
+    last_error_detail: Option<&str>,
+) -> WireFrame {
+    let (code, mut diagnostic) = relay_error_nack(error);
+    if let Some(detail) = last_error_detail.filter(|s| !s.is_empty()) {
+        // Attach `runtime.last_error_message()` ONLY for runtime kernel/authoring refusals that
+        // do not already carry their own self-contained diagnostic (never overwrite a
+        // `ServiceWriter` `PolicyRefused`, `PreconditionFailed`, CBOR `Structural` decode error,
+        // or `UndoMarkEvicted`/`UndoMarkStale`).
+        let should_enrich = matches!(
+            error,
+            RelayError::CommandRejected(
+                CollabError::ComponentKernel(_)
+                    | CollabError::InvalidRange
+                    | CollabError::InvalidAnchor
+                    | CollabError::UnknownAtom
+                    | CollabError::UnknownChange
+            )
+        );
+        if should_enrich {
+            diagnostic = detail.to_owned();
+        }
+    }
     let mut nack = nack_for_target(request, document_id, scope_id, code, &diagnostic);
     if let Some((artifact, offered, supported)) = relay_error_artifact_versions(error) {
         if let FramePayload::Nack(rejection) = &mut nack.payload {
@@ -1719,13 +3574,39 @@ async fn read_first_handshake_frame<S>(
     handshake_timeout: Duration,
     max_frame_bytes: usize,
     fixed_target: Option<(DocumentId, ScopeId)>,
+    mut drain_rx: watch::Receiver<bool>,
 ) -> WsResult<Option<WireFrame>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let handshake_wait = tokio::time::timeout(handshake_timeout, async {
         loop {
-            match stream.next().await {
+            if *drain_rx.borrow() {
+                let _ = sink
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: "relay shutting down".into(),
+                    })))
+                    .await;
+                return Ok(None);
+            }
+            let next_item = tokio::select! {
+                biased;
+                changed = drain_rx.changed() => {
+                    if changed.is_ok() && *drain_rx.borrow() {
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: "relay shutting down".into(),
+                            })))
+                            .await;
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                item = stream.next() => item,
+            };
+            match next_item {
                 None => {
                     return Err(WsRelayError::Protocol(
                         "socket closed before client hello".into(),
@@ -1743,7 +3624,7 @@ where
                         "socket closed before client hello".into(),
                     ));
                 }
-                Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
+                Some(Ok(Message::Binary(bytes))) => return Ok(Some(bytes)),
                 Some(Ok(_)) => {
                     let err = WsRelayError::Protocol(
                         "only binary WebSocket messages are accepted".into(),
@@ -1759,7 +3640,8 @@ where
     .await;
 
     let first_bytes = match handshake_wait {
-        Ok(Ok(bytes)) => bytes,
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) => return Ok(None),
         Ok(Err(err)) => return Err(err),
         Err(_) => {
             let _ = sink
@@ -1824,6 +3706,7 @@ fn unauthorized_http_response() -> WsErrorResponse {
 struct AuthUpgradeCallback<'a> {
     verifier: Option<&'a RoomTicketVerifier>,
     verified_ticket: &'a mut Option<AuthenticatedTicket>,
+    auth_rejected: &'a mut bool,
 }
 
 impl WsUpgradeCallback for AuthUpgradeCallback<'_> {
@@ -1834,13 +3717,18 @@ impl WsUpgradeCallback for AuthUpgradeCallback<'_> {
     ) -> Result<WsUpgradeResponse, WsErrorResponse> {
         if let Some(verifier) = self.verifier {
             let (maybe_ticket, negotiated_proto) =
-                extract_ws_upgrade_ticket(request).map_err(|_| unauthorized_http_response())?;
+                extract_ws_upgrade_ticket(request).map_err(|_| {
+                    *self.auth_rejected = true;
+                    unauthorized_http_response()
+                })?;
             let Some(raw_ticket) = maybe_ticket else {
+                *self.auth_rejected = true;
                 return Err(unauthorized_http_response());
             };
-            let authenticated = verifier
-                .verify(&raw_ticket)
-                .map_err(|_| unauthorized_http_response())?;
+            let authenticated = verifier.verify(&raw_ticket).map_err(|_| {
+                *self.auth_rejected = true;
+                unauthorized_http_response()
+            })?;
             *self.verified_ticket = Some(authenticated);
             if negotiated_proto == Some(ARCANINE_WS_SUBPROTOCOL) {
                 response.headers_mut().insert(
@@ -1866,25 +3754,52 @@ async fn accept_ws_with_auth<S>(
     ws_config: WebSocketConfig,
     handshake_timeout: Duration,
     auth_verifier: Option<&Arc<RoomTicketVerifier>>,
+    metrics: Option<&RelayMetrics>,
 ) -> WsResult<(WebSocketStream<S>, Option<AuthenticatedTicket>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut verified_ticket = None;
-    let ws = tokio::time::timeout(
+    let mut auth_rejected = false;
+    let upgrade_res = tokio::time::timeout(
         handshake_timeout,
         tokio_tungstenite::accept_hdr_async_with_config(
             stream,
             AuthUpgradeCallback {
                 verifier: auth_verifier.map(Arc::as_ref),
                 verified_ticket: &mut verified_ticket,
+                auth_rejected: &mut auth_rejected,
             },
             Some(ws_config),
         ),
     )
-    .await
-    .map_err(|_| WsRelayError::Transport("WebSocket upgrade handshake timed out".into()))??;
-    Ok((ws, verified_ticket))
+    .await;
+    match upgrade_res {
+        Ok(Ok(ws)) => {
+            if let Some(m) = metrics {
+                m.record_ws_upgrade(WsUpgradeOutcome::Accepted);
+            }
+            Ok((ws, verified_ticket))
+        }
+        Ok(Err(ws_err)) => {
+            if let Some(m) = metrics {
+                m.record_ws_upgrade(if auth_rejected {
+                    WsUpgradeOutcome::RejectedAuth
+                } else {
+                    WsUpgradeOutcome::Error
+                });
+            }
+            Err(WsRelayError::from(ws_err))
+        }
+        Err(_) => {
+            if let Some(m) = metrics {
+                m.record_ws_upgrade(WsUpgradeOutcome::Error);
+            }
+            Err(WsRelayError::Transport(
+                "WebSocket upgrade handshake timed out".into(),
+            ))
+        }
+    }
 }
 
 fn authorize_handshake(
@@ -1895,7 +3810,10 @@ fn authorize_handshake(
     if ticket.is_expired_at(auth::current_unix_secs(), clock_skew_secs) {
         return Err(("TokenExpired", "room ticket has expired"));
     }
-    if frame.document_id != ticket.document_id || frame.scope_id != Some(ticket.scope_id) {
+    if !ticket.is_room_bound()
+        || frame.document_id != ticket.document_id
+        || frame.scope_id != Some(ticket.scope_id)
+    {
         return Err((
             "Forbidden",
             "ticket does not authorize requested document or scope",
@@ -1916,14 +3834,66 @@ fn is_comment_command(cmd: &collab_types::Command) -> bool {
     )
 }
 
+fn is_comment_only_host_command(command: &collab_history::HostCommand) -> bool {
+    let steps = command.step_commands();
+    !steps.is_empty() && steps.iter().all(is_comment_command)
+}
+
 fn is_comment_only_command_bytes(command_bytes: &[u8]) -> bool {
-    match collab_history::decode_host_command(command_bytes) {
-        Ok(collab_history::HostCommand::Step(cmd)) => is_comment_command(&cmd),
-        Ok(collab_history::HostCommand::Transaction(cmds)) => {
-            !cmds.is_empty() && cmds.iter().all(is_comment_command)
+    collab_history::decode_host_command(command_bytes)
+        .map(|cmd| is_comment_only_host_command(&cmd))
+        .unwrap_or(false)
+}
+
+fn command_structural_refusal(cmd: &collab_types::Command) -> Option<&'static str> {
+    match cmd {
+        collab_types::Command::AppendRegistryDefinitions { .. } => {
+            Some("operation 131 requires structural permission")
         }
-        Err(_) => false,
+        collab_types::Command::SetScopePolicy(_) => {
+            Some("operation 132 requires structural permission")
+        }
+        _ => None,
     }
+}
+
+fn host_command_structural_refusal(command: &collab_history::HostCommand) -> Option<&'static str> {
+    command
+        .step_commands()
+        .iter()
+        .find_map(command_structural_refusal)
+}
+
+fn command_bytes_structural_refusal(command_bytes: &[u8]) -> Option<&'static str> {
+    collab_history::decode_host_command(command_bytes)
+        .ok()
+        .and_then(|cmd| host_command_structural_refusal(&cmd))
+}
+
+fn authorize_decoded_bulk_command(
+    decoded: std::result::Result<&collab_history::HostCommand, &CollabError>,
+    ticket: &AuthenticatedTicket,
+    clock_skew_secs: u64,
+) -> Result<(), (&'static str, &'static str)> {
+    if ticket.permissions.write {
+        if let Ok(cmd) = decoded {
+            if let Some(msg) = host_command_structural_refusal(cmd) {
+                if !ticket.permissions.allows_structural() {
+                    return Err(("Forbidden", msg));
+                }
+            }
+        }
+    } else if ticket.permissions.comment {
+        if !decoded.is_ok_and(is_comment_only_host_command) {
+            return Err(("Forbidden", "ticket lacks permission for command"));
+        }
+    } else {
+        return Err(("Forbidden", "ticket lacks permission for command"));
+    }
+    if ticket.is_expired_at(auth::current_unix_secs(), clock_skew_secs) {
+        return Err(("TokenExpired", "room ticket has expired"));
+    }
+    Ok(())
 }
 
 fn authorize_command_request(
@@ -1931,18 +3901,24 @@ fn authorize_command_request(
     ticket: &AuthenticatedTicket,
     clock_skew_secs: u64,
 ) -> Result<(), (&'static str, &'static str)> {
-    let permitted = if ticket.permissions.write {
-        true
+    if ticket.permissions.write {
+        if let CommandRequest::Execute { command_bytes, .. } = req {
+            if let Some(msg) = command_bytes_structural_refusal(command_bytes) {
+                if !ticket.permissions.allows_structural() {
+                    return Err(("Forbidden", msg));
+                }
+            }
+        }
     } else if ticket.permissions.comment {
-        matches!(
+        let comment_only = matches!(
             req,
             CommandRequest::Execute { command_bytes, .. }
                 if is_comment_only_command_bytes(command_bytes)
-        )
+        );
+        if !comment_only {
+            return Err(("Forbidden", "ticket lacks permission for command"));
+        }
     } else {
-        false
-    };
-    if !permitted {
         return Err(("Forbidden", "ticket lacks permission for command"));
     }
     if ticket.is_expired_at(auth::current_unix_secs(), clock_skew_secs) {
@@ -2040,6 +4016,8 @@ where
     pub fn new(room: RelayRoom<P>) -> Self {
         let document_id = room.document_id();
         let scope_id = room.scope_id();
+        let provider = room.provider().clone();
+        let initial_lease = room.room_lease();
         let registry_identity = room.component_registry_identity();
         let state_profiles = room
             .runtime()
@@ -2049,10 +4027,12 @@ where
             .map(str::to_owned)
             .collect();
         Self {
+            room_instance_id: NEXT_ROOM_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             registry_identity,
             state_profiles,
             document_id,
             scope_id,
+            provider,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             outbound_queue_frames: DEFAULT_OUTBOUND_QUEUE_FRAMES,
             outbound_queue_bytes: DEFAULT_OUTBOUND_QUEUE_BYTES,
@@ -2062,15 +4042,30 @@ where
             presence_burst: DEFAULT_PRESENCE_BURST,
             presence_per_second: DEFAULT_PRESENCE_PER_SECOND,
             catch_up_snapshot_threshold_bytes: DEFAULT_CATCH_UP_SNAPSHOT_THRESHOLD_BYTES,
+            prune_changes_policy: PruneChangesPolicy::Never,
             session_limiter: SessionCapacityLimiter::new(DEFAULT_MAX_CONCURRENT_SESSIONS),
             room: Arc::new(RwLock::new(room)),
             thin_order_lock: Arc::new(Mutex::new(())),
             sessions: Arc::new(SyncMutex::new(BTreeMap::new())),
+            embedded_device_slots: Arc::new(SyncMutex::new(BTreeMap::new())),
             presence: Arc::new(SyncMutex::new(BTreeMap::new())),
+            feed_subscribers: Arc::new(SyncMutex::new(BTreeMap::new())),
+            next_feed_subscription_id: Arc::new(AtomicU64::new(1)),
             next_registration_id: Arc::new(AtomicU64::new(1)),
             blocking_permits: Arc::new(Semaphore::new(DEFAULT_BLOCKING_PERMITS)),
             multi_room_slots: None,
+            global_feed_notify: Arc::new(Notify::new()),
             auth_verifier: None,
+            allow_unattributed_embedded: false,
+            ops: Arc::new(ops::RelayOpsState::default()),
+            in_flight_writes: Arc::new(ops::InFlightTracker::default()),
+            in_flight_room_bg_tasks: Arc::new(ops::InFlightTracker::default()),
+            commit_seq: Arc::new(AtomicU64::new(0)),
+            last_snapshotted_commit_seq: Arc::new(AtomicU64::new(0)),
+            purged: Arc::new(AtomicBool::new(false)),
+            lease_lost: Arc::new(AtomicBool::new(false)),
+            single_room_lease: Arc::new(SyncMutex::new(initial_lease)),
+            single_room_lease_renewal: Arc::new(SyncMutex::new(None)),
         }
     }
 
@@ -2079,9 +4074,619 @@ where
         self
     }
 
+    /// Allows ticketed embedded `ChangeBatch`, `ConditionalChangeBatch`, and `ChangeGroupCommit`
+    /// submissions that omit `ChangeMetadata.principal_id` (`--allow-unattributed-embedded`,
+    /// dev-only — NEVER enable in production). Spoofed mismatches (`principal_id != ticket.sub`)
+    /// are ALWAYS refused regardless of this setting (`SPEC-013`, `ADR-0029` §5.2).
+    pub fn with_allow_unattributed_embedded(mut self, allow: bool) -> Self {
+        self.allow_unattributed_embedded = allow;
+        self
+    }
+
+    pub fn with_prune_changes_policy(mut self, policy: PruneChangesPolicy) -> Self {
+        self.prune_changes_policy = policy;
+        self
+    }
+
+    pub fn with_health_check_config(mut self, ttl: Duration, timeout: Duration) -> Self {
+        self.ops = Arc::new(ops::RelayOpsState::new(ttl, timeout));
+        self
+    }
+
+    fn with_ops_state(mut self, ops: Arc<ops::RelayOpsState>) -> Self {
+        self.ops = ops;
+        self
+    }
+
     fn with_multi_room_slots(mut self, slots: Arc<SyncMutex<RoomSlotMap<P>>>) -> Self {
         self.multi_room_slots = Some(slots);
         self
+    }
+
+    fn with_global_feed_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.global_feed_notify = notify;
+        self
+    }
+
+    pub fn metrics(&self) -> Arc<RelayMetrics> {
+        Arc::clone(&self.ops.metrics)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.ops.is_draining()
+    }
+
+    pub fn begin_drain(&self) {
+        self.ops.begin_drain();
+    }
+
+    pub fn render_prometheus_metrics(&self) -> String {
+        let rooms_loaded = usize::from(
+            !self.purged.load(Ordering::Acquire) && !self.lease_lost.load(Ordering::Acquire),
+        );
+        self.ops
+            .metrics
+            .render_prometheus(rooms_loaded, self.blocking_permits.available_permits())
+    }
+
+    /// Starts background lease renewal for a single-room `WebSocketRelay` that was recovered
+    /// with a [`RoomLease`] (`ADR-0031` Item 14f).
+    ///
+    /// Holds only `Weak` references to shared relay state (never cloning
+    /// `single_room_lease_renewal`), so dropping the last `WebSocketRelay` without calling
+    /// `shutdown()` stops the renewal task cleanly with zero `Arc` cycles.
+    pub fn start_single_room_lease_renewal(&self, renew_interval: Option<Duration>) {
+        let Some(lease) = *lock_sync_recover(&self.single_room_lease) else {
+            return;
+        };
+        let mut slot = lock_sync_recover(&self.single_room_lease_renewal);
+        if slot.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        *slot = Some(SingleRoomLeaseRenewalHandle { stop_tx });
+        drop(slot);
+
+        let interval_dur = renew_interval.unwrap_or_else(|| {
+            Duration::from_secs(lease.ttl_secs / 3).max(Duration::from_millis(200))
+        });
+        let provider = self.provider.clone();
+        let doc = self.document_id;
+        let scope = self.scope_id;
+        let lease_weak = Arc::downgrade(&self.single_room_lease);
+        let lease_lost_weak = Arc::downgrade(&self.lease_lost);
+        let ops_weak = Arc::downgrade(&self.ops);
+        let sessions_weak = Arc::downgrade(&self.sessions);
+        let presence_weak = Arc::downgrade(&self.presence);
+        let feed_weak = Arc::downgrade(&self.feed_subscribers);
+        let room_weak = Arc::downgrade(&self.room);
+        handle.spawn(async move {
+            let mut ticker =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval_dur, interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_renewed = Instant::now();
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let (Some(lease_arc), Some(ops_arc)) =
+                            (lease_weak.upgrade(), ops_weak.upgrade())
+                        else {
+                            break;
+                        };
+                        if ops_arc.is_draining() {
+                            break;
+                        }
+                        let Some(active) = *lock_sync_recover(&lease_arc) else {
+                            break;
+                        };
+                        let p = provider.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            p.renew_room_leases(
+                                active.owner_id,
+                                &[(doc, scope, active.fencing_generation)],
+                                active.ttl_secs,
+                            )
+                        })
+                        .await;
+                        let lost_reason = match res {
+                            Ok(Ok(renewed)) => {
+                                if renewed.iter().any(|&(d, s)| d == doc && s == scope) {
+                                    last_renewed = Instant::now();
+                                    ops_arc.metrics.record_lease_renewal_ok(1);
+                                    None
+                                } else {
+                                    Some("room ownership lease lost")
+                                }
+                            }
+                            _ => {
+                                ops_arc.metrics.record_lease_renewal_error(1);
+                                if last_renewed.elapsed() >= Duration::from_secs(active.ttl_secs) {
+                                    Some("room ownership lease expired")
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(reason) = lost_reason {
+                            ops_arc.metrics.record_lease_renewal_lost(1);
+                            ops_arc.mark_unready();
+                            *lock_sync_recover(&lease_arc) = None;
+                            if let Some(sessions_arc) = sessions_weak.upgrade() {
+                                let targets: Vec<(ActorId, u64)> = {
+                                    let sessions = lock_sync_recover(&sessions_arc);
+                                    if let Some(lease_lost_arc) = lease_lost_weak.upgrade() {
+                                        lease_lost_arc.store(true, Ordering::Release);
+                                    }
+                                    sessions
+                                        .iter()
+                                        .map(|(sid, entry)| (*sid, entry.registration_id))
+                                        .collect()
+                                };
+                                if let (Some(presence_arc), Some(feed_arc), Some(room_arc)) = (
+                                    presence_weak.upgrade(),
+                                    feed_weak.upgrade(),
+                                    room_weak.upgrade(),
+                                ) {
+                                    evict_sessions_going_away_raw(
+                                        &sessions_arc,
+                                        &presence_arc,
+                                        &feed_arc,
+                                        &room_arc,
+                                        doc,
+                                        scope,
+                                        targets,
+                                        reason,
+                                    )
+                                    .await;
+                                }
+                            } else if let Some(lease_lost_arc) = lease_lost_weak.upgrade() {
+                                lease_lost_arc.store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn serve_ops_stream<S>(&self, stream: S, config: &OpsServerConfig) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let relay_purge = self.clone();
+        let relay_list = self.clone();
+        let relay_purge_doc = self.clone();
+        ops::handle_ops_stream(
+            stream,
+            config,
+            &self.ops,
+            &self.provider,
+            || self.render_prometheus_metrics(),
+            move |doc, scope, mode| async move { relay_purge.purge_scope(doc, scope, mode).await },
+            move |doc| async move { relay_list.list_document_scopes(doc).await },
+            move |doc, mode| async move { relay_purge_doc.purge_document(doc, mode).await },
+        )
+        .await
+    }
+
+    pub fn spawn_ops_server(
+        &self,
+        listener: tokio::net::TcpListener,
+        config: OpsServerConfig,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let listener = self.run_ops_listener(listener, config, stop_rx);
+        let handle = tokio::spawn(async move {
+            if let Err(error) = listener.await {
+                eprintln!("operations listener failed: {error}");
+            }
+        });
+        (stop_tx, handle)
+    }
+
+    #[doc(hidden)]
+    pub fn run_ops_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+        config: OpsServerConfig,
+        stop_rx: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
+        let relay = self.clone();
+        let config = Arc::new(config);
+        ops::run_tcp_listener(
+            listener,
+            stop_rx,
+            ops::MAX_PENDING_OPS_CONNECTIONS,
+            Arc::clone(&self.ops),
+            move |stream, slot| {
+                let relay = relay.clone();
+                let config = Arc::clone(&config);
+                async move {
+                    let _slot = slot;
+                    let _ = relay.serve_ops_stream(stream, &config).await;
+                }
+            },
+        )
+    }
+
+    pub async fn purge_scope(
+        &self,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        mode: PurgeMode,
+    ) -> WsResult<PurgeScopeOutcome> {
+        let is_own = document_id == self.document_id && scope_id == self.scope_id;
+        if is_own {
+            self.purged.store(true, Ordering::Release);
+            *lock_sync_recover(&self.single_room_lease_renewal) = None;
+            *lock_sync_recover(&self.single_room_lease) = None;
+            self.evict_all_sessions_purged().await;
+            self.in_flight_writes.wait_until_zero().await;
+            self.in_flight_room_bg_tasks.wait_until_zero().await;
+        }
+        let permit = self
+            .blocking_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| WsRelayError::Transport("blocking permit semaphore closed".into()))?;
+        let provider = self.provider.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            provider.purge_scope(document_id, scope_id, mode)
+        })
+        .await
+        .map_err(|join_err| {
+            WsRelayError::Transport(format!("purge_scope blocking task panicked: {join_err}"))
+        })?
+        .map_err(|err| WsRelayError::Relay(RelayError::Provider(err)))?;
+        self.global_feed_notify.notify_waiters();
+        Ok(outcome)
+    }
+
+    /// Returns the sorted, deduplicated union of durable provider scopes and this loaded room (if
+    /// matching `document_id` and not purged), offloaded via `spawn_blocking`.
+    pub async fn list_document_scopes(&self, document_id: DocumentId) -> WsResult<Vec<ScopeId>> {
+        let permit = self
+            .blocking_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| WsRelayError::Transport("blocking permit semaphore closed".into()))?;
+        let provider = self.provider.clone();
+        let provider_scopes = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            provider.list_scopes(document_id)
+        })
+        .await
+        .map_err(|join_err| {
+            WsRelayError::Transport(format!("list_scopes blocking task panicked: {join_err}"))
+        })?
+        .map_err(|err| WsRelayError::Relay(RelayError::Provider(err)))?;
+        let mut scopes: BTreeSet<ScopeId> = provider_scopes.into_iter().collect();
+        if self.document_id == document_id && !self.purged.load(Ordering::Acquire) {
+            scopes.insert(self.scope_id);
+        }
+        Ok(scopes.into_iter().collect())
+    }
+
+    /// Enumerates all scopes of `document_id` (provider union loaded room) and purges every scope
+    /// via [`Self::purge_scope`].
+    pub async fn purge_document(
+        &self,
+        document_id: DocumentId,
+        mode: PurgeMode,
+    ) -> WsResult<PurgeDocumentOutcome> {
+        let scopes = self.list_document_scopes(document_id).await?;
+        let mut purged_scopes = Vec::with_capacity(scopes.len());
+        let mut deleted_changes = 0u64;
+        let mut deleted_snapshots = 0u64;
+        let mut tombstoned = false;
+        for scope_id in scopes {
+            let outcome = self.purge_scope(document_id, scope_id, mode).await?;
+            purged_scopes.push(scope_id);
+            deleted_changes = deleted_changes.saturating_add(outcome.deleted_changes);
+            deleted_snapshots = deleted_snapshots.saturating_add(outcome.deleted_snapshots);
+            tombstoned |= outcome.tombstoned;
+        }
+        Ok(PurgeDocumentOutcome {
+            document_id,
+            purged_scopes,
+            deleted_changes,
+            deleted_snapshots,
+            tombstoned,
+        })
+    }
+
+    /// Executes the deterministic `ADR-0031` Item 14b graceful drain sequence for a single-room relay.
+    pub async fn shutdown(&self, timeout: Duration, flush_snapshots: bool) -> ShutdownReport {
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.ops.begin_drain_with_deadline(deadline);
+        *lock_sync_recover(&self.single_room_lease_renewal) = None;
+
+        let mut clean = true;
+        if tokio::time::timeout_at(deadline, self.ops.active_connections.wait_until_zero())
+            .await
+            .is_err()
+        {
+            clean = false;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                self.evict_all_sessions_going_away("relay shutdown timeout"),
+            )
+            .await;
+        }
+        if tokio::time::timeout_at(deadline, self.in_flight_writes.wait_until_zero())
+            .await
+            .is_err()
+        {
+            clean = false;
+        }
+        if tokio::time::timeout_at(deadline, self.ops.in_flight_bg_tasks.wait_until_zero())
+            .await
+            .is_err()
+        {
+            clean = false;
+        }
+
+        let mut snapshots_flushed = 0usize;
+        if flush_snapshots && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, self.flush_snapshot_if_dirty()).await {
+                Ok(true) => snapshots_flushed = 1,
+                Ok(false) => {}
+                Err(_) => clean = false,
+            }
+        }
+
+        let mut leases_released = 0usize;
+        let active_lease = lock_sync_recover(&self.single_room_lease).take();
+        if let Some(lease) = active_lease {
+            let lease_deadline =
+                deadline.max(tokio::time::Instant::now() + Duration::from_millis(500));
+            let provider = self.provider.clone();
+            let doc = self.document_id;
+            let scope = self.scope_id;
+            match tokio::time::timeout_at(
+                lease_deadline,
+                tokio::task::spawn_blocking(move || {
+                    provider.release_room_lease(
+                        doc,
+                        scope,
+                        lease.owner_id,
+                        lease.fencing_generation,
+                    )
+                }),
+            )
+            .await
+            {
+                Ok(Ok(Ok(true))) => leases_released = 1,
+                Ok(_) => {}
+                Err(_) => clean = false,
+            }
+        }
+
+        ShutdownReport {
+            clean,
+            idle_rooms_evicted: 0,
+            snapshots_flushed,
+            leases_released,
+        }
+    }
+
+    pub(crate) fn has_in_flight_tasks(&self) -> bool {
+        self.in_flight_writes.count() > 0 || self.in_flight_room_bg_tasks.count() > 0
+    }
+
+    pub(crate) fn is_dirty_since_snapshot(&self) -> bool {
+        self.commit_seq.load(Ordering::Acquire)
+            > self.last_snapshotted_commit_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn flush_snapshot_if_dirty(&self) -> bool {
+        if self.purged.load(Ordering::Acquire)
+            || self.lease_lost.load(Ordering::Acquire)
+            || !self.is_dirty_since_snapshot()
+        {
+            return false;
+        }
+        let target_seq = self.commit_seq.load(Ordering::Acquire);
+        let room = Arc::clone(&self.room).write_owned().await;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut room = room;
+            room.persist_snapshot()
+        })
+        .await;
+        match outcome {
+            Ok(collab_relay::SnapshotWriteOutcome::Persisted { .. }) => {
+                self.last_snapshotted_commit_seq
+                    .fetch_max(target_seq, Ordering::Release);
+                self.ops.metrics.record_snapshot(true);
+                true
+            }
+            _ => {
+                self.ops.metrics.record_snapshot(false);
+                false
+            }
+        }
+    }
+
+    async fn evict_all_sessions_going_away(&self, reason: &'static str) {
+        let targets: Vec<(ActorId, u64)> = {
+            let sessions = lock_sync_recover(&self.sessions);
+            sessions
+                .iter()
+                .map(|(sid, entry)| (*sid, entry.registration_id))
+                .collect()
+        };
+        for (sid, reg_id) in targets {
+            let frames = self
+                .close_for(sid)
+                .encode()
+                .map(|b| vec![Arc::new(b)])
+                .unwrap_or_default();
+            self.terminate_session_with_signal(
+                sid,
+                reg_id,
+                frames,
+                Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: reason.into(),
+                }),
+            )
+            .await;
+        }
+    }
+
+    async fn evict_all_sessions_purged(&self) {
+        let targets: Vec<(ActorId, u64)> = {
+            let sessions = lock_sync_recover(&self.sessions);
+            self.purged.store(true, Ordering::Release);
+            sessions
+                .iter()
+                .map(|(sid, entry)| (*sid, entry.registration_id))
+                .collect()
+        };
+        for (sid, reg_id) in targets {
+            let mut frames = Vec::with_capacity(2);
+            if let Ok(nack) = self
+                .unsolicited_nack(sid, "Forbidden", "scope has been purged")
+                .encode()
+            {
+                frames.push(Arc::new(nack));
+            }
+            if let Ok(close) = self.close_for(sid).encode() {
+                frames.push(Arc::new(close));
+            }
+            self.terminate_session_with_signal(
+                sid,
+                reg_id,
+                frames,
+                Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "scope has been purged".into(),
+                }),
+            )
+            .await;
+        }
+    }
+
+    async fn evict_room_purged(&self) {
+        self.purged.store(true, Ordering::Release);
+        if let Some(ref slots) = self.multi_room_slots {
+            let mut map = lock_sync_recover(slots);
+            let key = (self.document_id, self.scope_id);
+            let matches_self = matches!(
+                map.get(&key),
+                Some(RoomSlotEntry::Ready { relay, .. })
+                    if relay.room_instance_id == self.room_instance_id
+            );
+            if matches_self {
+                map.remove(&key);
+            }
+        }
+        *lock_sync_recover(&self.single_room_lease_renewal) = None;
+        *lock_sync_recover(&self.single_room_lease) = None;
+        self.evict_all_sessions_purged().await;
+    }
+
+    async fn mark_lease_lost_and_evict_going_away(&self, reason: &'static str) {
+        let targets: Vec<(ActorId, u64)> = {
+            let sessions = lock_sync_recover(&self.sessions);
+            self.lease_lost.store(true, Ordering::Release);
+            sessions
+                .iter()
+                .map(|(sid, entry)| (*sid, entry.registration_id))
+                .collect()
+        };
+        evict_sessions_going_away_raw(
+            &self.sessions,
+            &self.presence,
+            &self.feed_subscribers,
+            &self.room,
+            self.document_id,
+            self.scope_id,
+            targets,
+            reason,
+        )
+        .await;
+    }
+
+    async fn self_fence_room(&self, reason: &'static str) {
+        {
+            let _sessions = lock_sync_recover(&self.sessions);
+            self.lease_lost.store(true, Ordering::Release);
+        }
+        if let Some(ref slots) = self.multi_room_slots {
+            let mut map = lock_sync_recover(slots);
+            let key = (self.document_id, self.scope_id);
+            let matches_self = matches!(
+                map.get(&key),
+                Some(RoomSlotEntry::Ready { relay, .. })
+                    if relay.room_instance_id == self.room_instance_id
+            );
+            if matches_self {
+                map.remove(&key);
+            }
+        } else {
+            self.ops.mark_unready();
+        }
+        *lock_sync_recover(&self.single_room_lease_renewal) = None;
+        *lock_sync_recover(&self.single_room_lease) = None;
+        self.evict_all_sessions_going_away(reason).await;
+    }
+
+    async fn send_purged_rejection<S>(
+        &self,
+        sink: &mut SplitSink<WebSocketStream<S>, Message>,
+        first: &WireFrame,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let nack = self.nack_for(first, "Forbidden", "scope has been purged");
+        self.ops.metrics.record_nack("Forbidden");
+        let close = self.close_for(first.session_id);
+        let _ = sink.send(Message::Binary(nack.encode()?)).await;
+        let _ = sink.send(Message::Binary(close.encode()?)).await;
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "scope has been purged".into(),
+            })))
+            .await;
+        Ok(())
+    }
+
+    async fn send_lease_lost_rejection<S>(
+        &self,
+        sink: &mut SplitSink<WebSocketStream<S>, Message>,
+        first: &WireFrame,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let nack = self.nack_for(first, "ProviderUnavailable", "room ownership lease lost");
+        self.ops.metrics.record_nack("ProviderUnavailable");
+        let close = self.close_for(first.session_id);
+        let _ = sink.send(Message::Binary(nack.encode()?)).await;
+        let _ = sink.send(Message::Binary(close.encode()?)).await;
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "room ownership lease lost".into(),
+            })))
+            .await;
+        Ok(())
     }
 
     pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
@@ -2136,25 +4741,132 @@ where
     }
 
     pub fn websocket_config(&self) -> WebSocketConfig {
+        let transport_max = transport_max_frame_bytes(self.max_frame_bytes);
         WebSocketConfig {
-            max_message_size: Some(self.max_frame_bytes),
-            max_frame_size: Some(self.max_frame_bytes),
+            max_message_size: Some(transport_max),
+            max_frame_size: Some(transport_max),
             ..Default::default()
         }
+    }
+
+    #[doc(hidden)]
+    pub fn run_data_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+        stop_rx: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
+        let relay = self.clone();
+        ops::run_tcp_listener(
+            listener,
+            stop_rx,
+            ops::MAX_PENDING_DATA_CONNECTIONS,
+            Arc::clone(&self.ops),
+            move |stream, slot| {
+                let relay = relay.clone();
+                async move {
+                    let _ = relay.accept_socket_with_slot(stream, Some(slot)).await;
+                }
+            },
+        )
     }
 
     pub async fn accept_socket<S>(&self, stream: S) -> WsResult<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (ws, auth_ticket) = accept_ws_with_auth(
-            stream,
-            self.websocket_config(),
-            self.handshake_timeout,
-            self.auth_verifier.as_ref(),
-        )
-        .await?;
-        self.handle_socket_with_ticket(ws, auth_ticket).await
+        self.accept_socket_with_slot(stream, None).await
+    }
+
+    async fn accept_socket_with_slot<S>(
+        &self,
+        mut stream: S,
+        pending_slot: Option<OwnedSemaphorePermit>,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let start = Instant::now();
+        match ops::read_http_head(&mut stream, self.handshake_timeout).await {
+            ops::HttpHeadOutcome::WebSocketUpgrade { prefix } => {
+                if self.ops.is_draining() {
+                    self.ops
+                        .metrics
+                        .record_ws_upgrade(WsUpgradeOutcome::RejectedDraining);
+                    let _ = ops::write_draining_503(&mut stream, false).await;
+                    return Ok(());
+                }
+                let _conn_guard = self.ops.active_connections.acquire();
+                if self.ops.is_draining() {
+                    self.ops
+                        .metrics
+                        .record_ws_upgrade(WsUpgradeOutcome::RejectedDraining);
+                    let _ = ops::write_draining_503(&mut stream, false).await;
+                    return Ok(());
+                }
+                let remaining = self.handshake_timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    self.ops.metrics.record_ws_upgrade(WsUpgradeOutcome::Error);
+                    return Err(WsRelayError::Transport(
+                        "WebSocket upgrade handshake timed out".into(),
+                    ));
+                }
+                let prefixed = ops::PrefixedStream::new(prefix, stream);
+                let (ws, auth_ticket) = accept_ws_with_auth(
+                    prefixed,
+                    self.websocket_config(),
+                    remaining,
+                    self.auth_verifier.as_ref(),
+                    Some(&self.ops.metrics),
+                )
+                .await?;
+                self.handle_socket_with_ticket_and_slot(ws, auth_ticket, pending_slot)
+                    .await
+            }
+            ops::HttpHeadOutcome::HttpRequest { method, path, .. } => {
+                ops::handle_public_http_request(
+                    &mut stream,
+                    &method,
+                    &path,
+                    &self.ops,
+                    &self.provider,
+                )
+                .await
+            }
+            ops::HttpHeadOutcome::HeadersTooLarge => {
+                let _ = ops::write_http_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json",
+                    &[],
+                    br#"{"error":"headers_too_large"}"#,
+                    false,
+                )
+                .await;
+                Err(WsRelayError::Transport(
+                    "HTTP request headers exceeded 16 KiB limit".into(),
+                ))
+            }
+            ops::HttpHeadOutcome::Malformed => {
+                let _ = ops::write_http_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[],
+                    br#"{"error":"bad_request"}"#,
+                    false,
+                )
+                .await;
+                Err(WsRelayError::Transport("malformed HTTP/1.1 request".into()))
+            }
+            ops::HttpHeadOutcome::Closed => Err(WsRelayError::Transport(
+                "connection closed before HTTP/WebSocket handshake completed".into(),
+            )),
+            ops::HttpHeadOutcome::TimedOut => Err(WsRelayError::Transport(
+                "WebSocket upgrade handshake timed out".into(),
+            )),
+        }
     }
 
     fn auth_clock_skew_secs(&self) -> u64 {
@@ -2211,6 +4923,22 @@ where
             .is_some_and(|entry| entry.registration_id == registration_id))
     }
 
+    /// Linearized write-entry check under `self.sessions`: fails closed if the room was purged
+    /// or lost its lease, or if `(session_id, registration_id)` was evicted.
+    fn is_session_owner_for_write(
+        &self,
+        session_id: ActorId,
+        registration_id: u64,
+    ) -> WsResult<bool> {
+        let sessions = lock_sync(&self.sessions)?;
+        if self.purged.load(Ordering::Acquire) || self.lease_lost.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        Ok(sessions
+            .get(&session_id)
+            .is_some_and(|entry| entry.registration_id == registration_id))
+    }
+
     /// Records an ephemeral presence update only while `(session_id, registration_id)`
     /// owns the live session registration.
     ///
@@ -2255,6 +4983,54 @@ where
         Ok(Some(should_broadcast))
     }
 
+    fn acquire_embedded_device_slot(
+        &self,
+        room: &RelayRoom<P>,
+        subject: &str,
+        device_id: &str,
+        sessions: &BTreeMap<ActorId, SessionEntry>,
+    ) -> WsResult<EmbeddedDeviceSlotLease> {
+        if device_id.is_empty() || device_id.len() > 128 {
+            return Err(WsRelayError::Protocol(
+                "client-hello device_id must be 1..=128 UTF-8 bytes".into(),
+            ));
+        }
+        let key = (subject.to_owned(), device_id.to_owned());
+        let mut table = lock_sync(&self.embedded_device_slots)?;
+        let active_slots = table.get(&key);
+        let mut slot = 0u64;
+        let actor_id = loop {
+            let slot_in_use = active_slots.is_some_and(|set| set.contains(&slot));
+            if !slot_in_use {
+                let candidate = collab_relay::derive_embedded_device_actor_id(
+                    self.document_id,
+                    self.scope_id,
+                    subject,
+                    device_id,
+                    slot,
+                );
+                let collides = room.is_reserved_actor_id(candidate)
+                    || sessions.contains_key(&candidate)
+                    || sessions
+                        .values()
+                        .any(|entry| entry.embedded_assigned_actor_id() == Some(candidate));
+                if !collides {
+                    break candidate;
+                }
+            }
+            slot = slot.checked_add(1).ok_or_else(|| {
+                WsRelayError::Protocol("embedded device actor slots exhausted".into())
+            })?;
+        };
+        table.entry(key.clone()).or_default().insert(slot);
+        Ok(EmbeddedDeviceSlotLease {
+            table: Arc::clone(&self.embedded_device_slots),
+            key,
+            slot,
+            actor_id,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn register_session_with_lease(
         &self,
@@ -2264,12 +5040,27 @@ where
         cancel_reader: watch::Sender<bool>,
         accepts_presence: bool,
         is_thin: bool,
+        embedded_device_slot: Option<EmbeddedDeviceSlotLease>,
         capacity_lease: SessionCapacityLease,
-    ) -> WsResult<u64> {
-        let mut sessions = lock_sync(&self.sessions)?;
+    ) -> Result<u64, (RegisterSessionError, SessionCapacityLease)> {
+        // A failed registration returns the lease to the socket handler so
+        // terminal writes stay within the session limit.
+        let mut sessions = match lock_sync(&self.sessions) {
+            Ok(sessions) => sessions,
+            Err(error) => return Err((RegisterSessionError::Ws(error), capacity_lease)),
+        };
+        if self.purged.load(Ordering::Acquire) {
+            return Err((RegisterSessionError::ScopePurged, capacity_lease));
+        }
+        if self.lease_lost.load(Ordering::Acquire) {
+            return Err((RegisterSessionError::LeaseLost, capacity_lease));
+        }
         if sessions.contains_key(&session_id) {
-            return Err(WsRelayError::Protocol(
-                "duplicate live session_id is not allowed".into(),
+            return Err((
+                RegisterSessionError::Ws(WsRelayError::Protocol(
+                    "duplicate live session_id is not allowed".into(),
+                )),
+                capacity_lease,
             ));
         }
         let registration_id = self.next_registration_id.fetch_add(1, Ordering::Relaxed);
@@ -2282,7 +5073,10 @@ where
                 cancel_reader,
                 accepts_presence,
                 is_thin,
+                seal_lineage_notified: false,
+                embedded_device_slot,
                 _capacity_lease: capacity_lease,
+                _metric_guard: SessionMetricGuard::new(Arc::clone(&self.ops.metrics), is_thin),
             },
         );
         Ok(registration_id)
@@ -2308,12 +5102,26 @@ where
             cancel_tx,
             accepts_presence,
             is_thin,
+            None,
             lease,
         )
+        .map_err(|(err, _lease)| match err {
+            RegisterSessionError::ScopePurged => {
+                WsRelayError::Relay(RelayError::Provider(ProviderError::ScopePurged {
+                    document_id: self.document_id,
+                    scope_id: self.scope_id,
+                }))
+            }
+            RegisterSessionError::LeaseLost => {
+                WsRelayError::Protocol("room ownership lease lost".into())
+            }
+            RegisterSessionError::Ws(ws) => ws,
+        })
     }
 
-    /// Atomically removes the session registration and presence entry if owned by
-    /// `(session_id, registration_id)`. Strict sync lock order: `self.sessions` -> `self.presence`.
+    /// Atomically removes the session registration, presence entry, and active change-feed
+    /// subscription if owned by `(session_id, registration_id)`.
+    /// Strict sync lock order: `self.sessions` -> `self.presence` -> `self.feed_subscribers`.
     fn remove_session_and_presence_if_owner(
         &self,
         session_id: ActorId,
@@ -2331,7 +5139,18 @@ where
         {
             presence.remove(&session_id);
         }
+        let mut feed = lock_sync_recover(&self.feed_subscribers);
+        if feed
+            .get(&session_id)
+            .is_some_and(|entry| entry.registration_id == registration_id)
+        {
+            feed.remove(&session_id);
+        }
         removed
+    }
+
+    fn has_feed_subscribers(&self) -> bool {
+        !lock_sync_recover(&self.feed_subscribers).is_empty()
     }
 
     #[cfg(test)]
@@ -2382,12 +5201,35 @@ where
 
     pub async fn handle_socket_with_ticket<S>(
         &self,
-        mut socket: WebSocketStream<S>,
+        socket: WebSocketStream<S>,
         auth_ticket: Option<AuthenticatedTicket>,
     ) -> WsResult<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.handle_socket_with_ticket_and_slot(socket, auth_ticket, None)
+            .await
+    }
+
+    async fn handle_socket_with_ticket_and_slot<S>(
+        &self,
+        mut socket: WebSocketStream<S>,
+        auth_ticket: Option<AuthenticatedTicket>,
+        pending_slot: Option<OwnedSemaphorePermit>,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let _handler_guard = self.ops.active_connections.acquire();
+        if self.ops.is_draining() {
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "relay shutting down".into(),
+                })))
+                .await;
+            return Ok(());
+        }
         if self.auth_verifier.is_some() && auth_ticket.is_none() {
             let _ = socket
                 .send(Message::Close(Some(CloseFrame {
@@ -2406,16 +5248,31 @@ where
             self.handshake_timeout,
             self.max_frame_bytes,
             Some((self.document_id, self.scope_id)),
+            self.ops.subscribe_drain(),
         )
         .await?
         else {
             return Ok(());
         };
-        self.handle_socket_after_first_frame(sink, stream, first, auth_ticket)
-            .await
+        if self.purged.load(Ordering::Acquire) {
+            return self.send_purged_rejection(&mut sink, &first).await;
+        }
+        if self.lease_lost.load(Ordering::Acquire) {
+            return self.send_lease_lost_rejection(&mut sink, &first).await;
+        }
+        self.handle_socket_after_first_frame_with_lease(
+            sink,
+            stream,
+            first,
+            auth_ticket,
+            None,
+            pending_slot,
+        )
+        .await
     }
 
-    pub(crate) async fn handle_socket_after_first_frame<S>(
+    #[cfg(test)]
+    async fn handle_socket_after_first_frame<S>(
         &self,
         sink: SplitSink<WebSocketStream<S>, Message>,
         stream: SplitStream<WebSocketStream<S>>,
@@ -2425,8 +5282,15 @@ where
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.handle_socket_after_first_frame_with_lease(sink, stream, first, auth_ticket, None)
-            .await
+        self.handle_socket_after_first_frame_with_lease(
+            sink,
+            stream,
+            first,
+            auth_ticket,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn handle_socket_after_first_frame_with_lease<S>(
@@ -2436,10 +5300,17 @@ where
         first: WireFrame,
         auth_ticket: Option<AuthenticatedTicket>,
         pre_acquired_lease: Option<SessionCapacityLease>,
+        pending_slot: Option<OwnedSemaphorePermit>,
     ) -> WsResult<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        if self.purged.load(Ordering::Acquire) {
+            return self.send_purged_rejection(&mut sink, &first).await;
+        }
+        if self.lease_lost.load(Ordering::Acquire) {
+            return self.send_lease_lost_rejection(&mut sink, &first).await;
+        }
         let auth_clock_skew_secs = self.auth_clock_skew_secs();
         if let Some(ref ticket) = auth_ticket {
             if matches!(
@@ -2505,6 +5376,10 @@ where
                     None => match self.session_limiter.try_acquire() {
                         Some(lease) => lease,
                         None => {
+                            self.ops
+                                .metrics
+                                .record_ws_upgrade(WsUpgradeOutcome::RejectedCapacity);
+                            self.ops.metrics.record_nack("BlockingCapacityExhausted");
                             send_session_capacity_rejection(
                                 &mut sink,
                                 &first,
@@ -2516,25 +5391,40 @@ where
                         }
                     },
                 };
+                drop(pending_slot);
                 let session_id = first.session_id;
                 let hello_request_id = first.request_id;
-                let presence = match &first.payload {
-                    FramePayload::ClientHello(hello) => hello.presence,
+                let (presence, hello_device_id) = match &first.payload {
+                    FramePayload::ClientHello(hello) => (hello.presence, hello.device_id.clone()),
                     _ => {
                         return Err(WsRelayError::Protocol(
                             "ClientHello frame has the wrong payload".into(),
                         ))
                     }
                 };
-                // Join serialization: the state hash is read, the ServerHello is
-                // enqueued, and the session is registered while the shared room read
-                // guard is held so no mutating commit (which requires a write lock)
-                // can slip between state_hash and registration.
+                // Join serialization: the state hash is read, the optional exclusive embedded
+                // device slot is checked out, the ServerHello is enqueued, and the session is
+                // registered while the shared room read guard is held so no mutating commit
+                // (which requires a write lock) can slip between state_hash and registration.
                 let registration_id = {
                     let room = self.room.read().await;
-                    if lock_sync(&self.sessions)?.contains_key(&session_id) {
+                    let slot_or_dup = {
+                        let sessions = lock_sync(&self.sessions)?;
+                        if sessions.contains_key(&session_id) {
+                            None
+                        } else if let Some(ref dev) = hello_device_id {
+                            let subject = auth_ticket
+                                .as_ref()
+                                .map_or("local-anon", |ticket| ticket.subject.as_str());
+                            Some(Some(self.acquire_embedded_device_slot(
+                                &room, subject, dev, &sessions,
+                            )?))
+                        } else {
+                            Some(None)
+                        }
+                    };
+                    let Some(embedded_slot_lease) = slot_or_dup else {
                         drop(room);
-                        drop(capacity_lease);
                         let dup_error = WsRelayError::Protocol(
                             "duplicate live session_id is not allowed".into(),
                         );
@@ -2545,14 +5435,20 @@ where
                         ))))
                         .await?;
                         return Ok(());
-                    }
+                    };
                     let state_hash = room.state_hash()?;
-                    let hello_frame =
-                        self.server_hello_with_hash(session_id, hello_request_id, state_hash);
+                    let assigned_actor_id =
+                        embedded_slot_lease.as_ref().map(|lease| lease.actor_id);
+                    let hello_frame = self.server_hello_with_hash_and_actor(
+                        session_id,
+                        hello_request_id,
+                        state_hash,
+                        assigned_actor_id,
+                    );
                     let encoded_hello = hello_frame.encode()?;
                     if encoded_hello.len() > peer_max_frame_bytes {
+                        drop(embedded_slot_lease);
                         drop(room);
-                        drop(capacity_lease);
                         let err = WsRelayError::Protocol(format!(
                             "ServerHello ({} bytes) exceeds peer max_frame_bytes ({peer_max_frame_bytes})",
                             encoded_hello.len()
@@ -2578,10 +5474,22 @@ where
                         cancel_tx,
                         presence,
                         false,
+                        embedded_slot_lease,
                         capacity_lease,
                     ) {
                         Ok(reg_id) => reg_id,
-                        Err(dup_error @ WsRelayError::Protocol(_)) => {
+                        Err((RegisterSessionError::ScopePurged, _lease)) => {
+                            drop(room);
+                            return self.send_purged_rejection(&mut sink, &first).await;
+                        }
+                        Err((RegisterSessionError::LeaseLost, _lease)) => {
+                            drop(room);
+                            return self.send_lease_lost_rejection(&mut sink, &first).await;
+                        }
+                        Err((
+                            RegisterSessionError::Ws(dup_error @ WsRelayError::Protocol(_)),
+                            _lease,
+                        )) => {
                             drop(room);
                             let nack = self.hello_rejection(&first, &dup_error);
                             sink.send(Message::Binary(nack.encode()?)).await?;
@@ -2591,7 +5499,7 @@ where
                             .await?;
                             return Ok(());
                         }
-                        Err(error) => {
+                        Err((RegisterSessionError::Ws(error), _lease)) => {
                             drop(room);
                             return Err(error);
                         }
@@ -2619,7 +5527,7 @@ where
                                     open.max_frame_bytes
                                 )))
                             } else {
-                                Ok(open.presence)
+                                Ok((open.presence, open.device_id.clone(), open.actor_mode))
                             }
                         }
                         _ => Err(WsRelayError::Protocol(
@@ -2627,8 +5535,8 @@ where
                         )),
                     }
                 };
-                let presence = match open_check {
-                    Ok(presence) => presence,
+                let (presence, open_device_id, open_actor_mode) = match open_check {
+                    Ok(parsed) => parsed,
                     Err(error) => {
                         let nack = self.hello_rejection(&first, &error);
                         sink.send(Message::Binary(nack.encode()?)).await?;
@@ -2639,11 +5547,29 @@ where
                         return Ok(());
                     }
                 };
+                let thin_actor_spec = collab_relay::ThinSessionActorSpec {
+                    subject: auth_ticket
+                        .as_ref()
+                        .map_or_else(|| "local-anon".to_owned(), |ticket| ticket.subject.clone()),
+                    device_id: open_device_id,
+                    mode: open_actor_mode,
+                    principal_id: auth_ticket.as_ref().map(|ticket| ticket.subject.clone()),
+                    origin: auth_ticket
+                        .as_ref()
+                        .and_then(|ticket| ticket.origin.clone()),
+                    acting_for: auth_ticket
+                        .as_ref()
+                        .and_then(|ticket| ticket.acting_for.clone()),
+                };
                 let capacity_lease = match pre_acquired_lease {
                     Some(lease) => lease,
                     None => match self.session_limiter.try_acquire() {
                         Some(lease) => lease,
                         None => {
+                            self.ops
+                                .metrics
+                                .record_ws_upgrade(WsUpgradeOutcome::RejectedCapacity);
+                            self.ops.metrics.record_nack("BlockingCapacityExhausted");
                             send_session_capacity_rejection(
                                 &mut sink,
                                 &first,
@@ -2655,6 +5581,7 @@ where
                         }
                     },
                 };
+                drop(pending_slot);
                 // Join serialization under strict lock order `self.room` -> `self.thin_order_lock` -> `self.sessions`:
                 // open_thin_session, ServerOpen enqueue, and session registration execute atomically
                 // with respect to thin PatchPush fan-out, while releasing `room` right after open.
@@ -2663,8 +5590,11 @@ where
                     let thin_order = self.thin_order_lock.lock().await;
                     let opened = {
                         let sessions = lock_sync(&self.sessions)?;
-                        room.open_thin_session_excluding(|candidate| {
+                        room.open_thin_session_with_spec_excluding(thin_actor_spec, |candidate| {
                             sessions.contains_key(&candidate)
+                                || sessions.values().any(|entry| {
+                                    entry.embedded_assigned_actor_id() == Some(candidate)
+                                })
                         })?
                     };
                     drop(room);
@@ -2700,7 +5630,6 @@ where
                     };
                     if encoded_open.len() > peer_max_frame_bytes {
                         drop(thin_order);
-                        drop(capacity_lease);
                         self.room.write().await.close_thin_session(assigned_id);
                         thin_open_guard.armed = false;
                         let err = WsRelayError::Protocol(format!(
@@ -2729,10 +5658,23 @@ where
                         cancel_tx,
                         presence,
                         true,
+                        None,
                         capacity_lease,
                     ) {
                         Ok(reg_id) => (assigned_id, reg_id, thin_open_guard),
-                        Err(error) => {
+                        Err((RegisterSessionError::ScopePurged, _lease)) => {
+                            drop(thin_order);
+                            self.room.write().await.close_thin_session(assigned_id);
+                            thin_open_guard.armed = false;
+                            return self.send_purged_rejection(&mut sink, &first).await;
+                        }
+                        Err((RegisterSessionError::LeaseLost, _lease)) => {
+                            drop(thin_order);
+                            self.room.write().await.close_thin_session(assigned_id);
+                            thin_open_guard.armed = false;
+                            return self.send_lease_lost_rejection(&mut sink, &first).await;
+                        }
+                        Err((RegisterSessionError::Ws(error), _lease)) => {
                             drop(thin_order);
                             self.room.write().await.close_thin_session(assigned_id);
                             thin_open_guard.armed = false;
@@ -2769,19 +5711,27 @@ where
         };
 
         let writer = tokio::spawn(async move {
+            let mut terminal_open = true;
             loop {
                 tokio::select! {
                     biased;
-                    terminal = &mut terminal_receiver => {
-                        if let Ok(signal) = terminal {
-                            for frame_bytes in signal.frames {
-                                sink.send(Message::Binary(binary_payload(frame_bytes))).await?;
+                    terminal = &mut terminal_receiver, if terminal_open => {
+                        match terminal {
+                            Ok(signal) => {
+                                for frame_bytes in signal.frames {
+                                    sink.send(Message::Binary(binary_payload(frame_bytes))).await?;
+                                }
+                                if let Some(ws_close) = signal.ws_close {
+                                    let _ = sink.send(Message::Close(Some(ws_close))).await;
+                                }
+                                let _ = sink.flush().await;
+                                let _ = sink.close().await;
+                                break;
                             }
-                            if let Some(ws_close) = signal.ws_close {
-                                let _ = sink.send(Message::Close(Some(ws_close))).await;
+                            Err(_) => {
+                                terminal_open = false;
                             }
                         }
-                        break;
                     }
                     item = receiver.recv() => {
                         match item {
@@ -2792,6 +5742,18 @@ where
                                     }
                                     WriterPayload::WsPong(payload) => {
                                         sink.send(Message::Pong(payload)).await?;
+                                    }
+                                    WriterPayload::GracefulClose { frames, ws_close } => {
+                                        for frame_bytes in frames {
+                                            sink.send(Message::Binary(binary_payload(frame_bytes))).await?;
+                                        }
+                                        if let Some(ws_close) = ws_close {
+                                            let _ = sink.send(Message::Close(Some(ws_close))).await;
+                                        }
+                                        let _ = sink.flush().await;
+                                        let _ = sink.close().await;
+                                        drop(_lease);
+                                        break;
                                     }
                                 }
                                 drop(_lease);
@@ -2816,7 +5778,37 @@ where
         }
         drop(thin_open_guard);
 
+        enum ActiveUpload {
+            BulkCommand {
+                upload_id: u64,
+                total_bytes: usize,
+                sha256: [u8; 32],
+                undoable: bool,
+                undo_group: Option<String>,
+                buf: Vec<u8>,
+                done: bool,
+            },
+            ChangeGroup {
+                group_id: [u8; 16],
+                total_changes: usize,
+                total_bytes: usize,
+                next_index: u64,
+                accumulated_bytes: usize,
+                changes: Vec<Vec<u8>>,
+                preconditions: Option<Vec<collab_types::TransactionPrecondition>>,
+                client_operation_id: Option<String>,
+                done: bool,
+            },
+        }
+        enum ThinCommandExecResult {
+            Command(collab_relay::ThinCommandResult),
+            UndoMark(collab_relay::ThinUndoMarkResult),
+        }
+
+        let mut drain_rx = self.ops.subscribe_drain();
+        let mut graceful_drain = false;
         let session_result = async {
+            let mut active_upload: Option<ActiveUpload> = None;
             let mut session_open = true;
             let mut idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
             let mut heartbeat_ticker = tokio::time::interval_at(
@@ -2824,29 +5816,32 @@ where
                 self.heartbeat_interval,
             );
             heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut presence_tokens = f64::from(self.presence_burst);
-            let mut presence_last_refill = tokio::time::Instant::now();
-            let ticket_expiry_deadline = auth_ticket.as_ref().and_then(|ticket| {
-                let expiry_unix_secs = ticket
-                    .expires_at
-                    .saturating_add(auth_clock_skew_secs)
-                    .saturating_add(1);
-                let expiry_system_time =
-                    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(expiry_unix_secs))?;
-                let remaining = expiry_system_time
-                    .duration_since(std::time::SystemTime::now())
-                    .unwrap_or(Duration::ZERO);
-                tokio::time::Instant::now().checked_add(remaining)
-            });
+            let mut presence_bucket = PresenceBucket::new(
+                self.presence_burst,
+                self.presence_per_second,
+                tokio::time::Instant::now(),
+            );
+            let ticket_expiry_deadline = ticket_deadline(auth_ticket.as_ref(), auth_clock_skew_secs);
 
             while session_open {
                 if *cancel_rx.borrow() {
+                    break;
+                }
+                if *drain_rx.borrow() {
+                    graceful_drain = true;
                     break;
                 }
                 let next_msg = tokio::select! {
                     biased;
                     changed = cancel_rx.changed() => {
                         if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    changed = drain_rx.changed() => {
+                        if changed.is_ok() && *drain_rx.borrow() {
+                            graceful_drain = true;
                             break;
                         }
                         continue;
@@ -2959,6 +5954,120 @@ where
                         .await;
                         break;
                     }
+                    Err(
+                        err @ WsRelayError::Artifact(CollabError::LimitExceeded {
+                            limit,
+                            actual,
+                            maximum,
+                        }),
+                    ) => {
+                        let diag = format!(
+                            "limit={};actual={actual};maximum={maximum}",
+                            limit.registry_name()
+                        );
+                        let nack = WireFrame {
+                            protocol_version: WIRE_PROTOCOL_VERSION,
+                            frame_type: FrameType::Nack,
+                            session_id,
+                            document_id: self.document_id,
+                            scope_id: Some(self.scope_id),
+                            request_id: None,
+                            payload: FramePayload::Nack(Nack::new("LimitExceeded", &diag)),
+                            checksum: None,
+                        };
+                        let close_wire =
+                            close_for_target(session_id, self.document_id, Some(self.scope_id));
+                        self.terminate_session_with_signal(
+                            session_id,
+                            registration_id,
+                            vec![Arc::new(nack.encode()?), Arc::new(close_wire.encode()?)],
+                            Some(close_frame_for_decode_error(&err)),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(WsRelayError::InvalidFeedBatchSize { .. }) => {
+                        let hints = extract_envelope_hints(&raw_bytes, self.max_frame_bytes);
+                        let synthetic = WireFrame {
+                            protocol_version: WIRE_PROTOCOL_VERSION,
+                            frame_type: FrameType::FeedSubscribe,
+                            session_id: hints.session_id.unwrap_or(session_id),
+                            document_id: hints.document_id.unwrap_or(self.document_id),
+                            scope_id: hints.scope_id.or(Some(self.scope_id)),
+                            request_id: hints.request_id,
+                            payload: FramePayload::Ping,
+                            checksum: None,
+                        };
+                        if hints.session_id != Some(session_id) {
+                            let nack = self.nack_for(
+                                &synthetic,
+                                "SessionMismatch",
+                                "frame session_id does not match the WebSocket session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if hints.document_id != Some(self.document_id)
+                            || hints.scope_id != Some(self.scope_id)
+                        {
+                            let nack = self.nack_for(
+                                &synthetic,
+                                "DocumentScopeMismatch",
+                                "frame targets a different document or scope",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.read {
+                                let nack = self.nack_for(
+                                    &synthetic,
+                                    "Forbidden",
+                                    "ticket lacks read permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &synthetic,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if hints.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &synthetic,
+                                "UnexpectedFrame",
+                                "FeedSubscribe requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let nack = self.nack_for(
+                            &synthetic,
+                            "InvalidFrame",
+                            "reason=invalid_feed_batch_size;",
+                        );
+                        session_open = self
+                            .enqueue_control(&sender, session_id, registration_id, &nack)
+                            .await?;
+                        continue;
+                    }
                     Err(err) => {
                         self.terminate_session_with_signal(
                             session_id,
@@ -2993,7 +6102,10 @@ where
                     continue;
                 }
                 match &mut frame.payload {
-                    FramePayload::ChangeBatch { changes, .. } => {
+                    FramePayload::ChangeBatch {
+                        changes,
+                        client_operation_id,
+                    } => {
                         if let Some(ref ticket) = auth_ticket {
                             if !ticket.permissions.write {
                                 let nack = self.nack_for(
@@ -3035,18 +6147,22 @@ where
                         // ack, nack, and fan-out constructors below only read
                         // the frame's header fields, never its payload.
                         let changes = std::mem::take(changes);
+                        let client_operation_id = client_operation_id.take();
                         // Strict lock order: acquire the room lock FIRST, then
                         // `thin_order_lock` (if thin sessions exist), then the global
                         // `blocking_permits` permit immediately before `spawn_blocking`.
                         // Contending writers on one hot room queue on the room lock
                         // instead of draining global blocking permits needed by other rooms.
                         let room = Arc::clone(&self.room).write_owned().await;
-                        let thin_order = if room.thin_session_count() > 0 {
+                        let has_feed_subscribers = self.has_feed_subscribers();
+                        let thin_order = if room.thin_session_count() > 0 || has_feed_subscribers {
                             Some(Arc::clone(&self.thin_order_lock).lock_owned().await)
                         } else {
                             None
                         };
-                        if !self.is_session_owner(session_id, registration_id)? {
+                        let write_guard = self.in_flight_writes.acquire();
+                        if !self.is_session_owner_for_write(session_id, registration_id)? {
+                            drop(write_guard);
                             drop(thin_order);
                             drop(room);
                             break;
@@ -3054,6 +6170,7 @@ where
                         let permit = match self.blocking_permits.clone().try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
+                                drop(write_guard);
                                 drop(thin_order);
                                 drop(room);
                                 let nack = self.nack_for(
@@ -3071,20 +6188,58 @@ where
                         // Tie persistence, background snapshot launch, and peer fan-out to a
                         // spawned non-cancellable task so dropping the submitter's reader future
                         // mid-await can never leave a persisted batch unfanned-out to live peers.
+                        let privileges = auth_ticket.as_ref().map_or(
+                            collab_types::AuthoringPrivileges::structural(),
+                            |ticket| ticket.permissions.authoring_privileges(),
+                        );
+                        let ticket_attribution = auth_ticket.as_ref().map(|ticket| {
+                            (
+                                ticket.subject.clone(),
+                                ticket.origin.clone(),
+                                ticket.allowed_origins.clone(),
+                                ticket.acting_for.clone(),
+                            )
+                        });
+                        let allow_unattributed = self.allow_unattributed_embedded;
                         let relay = self.clone();
                         let sender_for_task = sender.clone();
                         let request_meta = request_header_stub(&frame);
                         let commit_task = tokio::spawn(async move {
+                            let _write_guard = write_guard;
                             let submit = tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
-                                let (mut deferred, provider_for_snap) = {
+                                let principal_policy = ticket_attribution.as_ref().map(
+                                    |(subject, origin, allowed_origins, acting_for)| {
+                                        collab_relay::EmbeddedPrincipalPolicy {
+                                            expected_subject: subject.as_str(),
+                                            allow_unattributed,
+                                            expected_origin: origin.as_deref(),
+                                            allowed_origins: allowed_origins.as_deref(),
+                                            expected_acting_for: acting_for.as_deref(),
+                                        }
+                                    },
+                                );
+                                let (mut deferred, provider_for_snap, feed_state_snapshot) = {
                                     let mut room = room;
-                                    let deferred = room.submit_changes_deferred(&changes)?;
+                                    let deferred = room.submit_changes_deferred_with_options(
+                                        &changes,
+                                        privileges,
+                                        principal_policy,
+                                        client_operation_id.as_deref(),
+                                    )?;
                                     let provider = deferred
                                         .pending_snapshot
                                         .as_ref()
                                         .map(|_| room.provider().clone());
-                                    (deferred, provider)
+                                    let feed_snap = if deferred.thin_state_snapshot.is_none()
+                                        && !deferred.fanout_changes.is_empty()
+                                        && has_feed_subscribers
+                                    {
+                                        Some(room.runtime().capture_snapshot_unencoded())
+                                    } else {
+                                        None
+                                    };
+                                    (deferred, provider, feed_snap)
                                 };
                                 let pending_snapshot = deferred.pending_snapshot.take();
                                 let thin_fanout = match deferred.thin_state_snapshot.as_ref() {
@@ -3099,11 +6254,20 @@ where
                                         .map_err(RelayError::InvalidChange),
                                     None => Ok(None),
                                 };
+                                let feed_state_hash = match (&thin_fanout, feed_state_snapshot.as_ref()) {
+                                    (Ok(Some((state_hash, _))), _) => Ok(Some(*state_hash)),
+                                    (_, Some(snapshot)) => snapshot
+                                        .state_hash()
+                                        .map(Some)
+                                        .map_err(RelayError::InvalidChange),
+                                    _ => Ok(None),
+                                };
                                 Ok::<_, RelayError>((
                                     deferred,
                                     pending_snapshot,
                                     provider_for_snap,
                                     thin_fanout,
+                                    feed_state_hash,
                                 ))
                             })
                             .await
@@ -3118,14 +6282,22 @@ where
                                     pending_snapshot,
                                     provider_for_snap,
                                     thin_fanout,
+                                    feed_state_hash,
                                 )) => {
+                                    if !deferred.durable_ids.is_empty() {
+                                        relay.commit_seq.fetch_add(1, Ordering::Release);
+                                    }
                                     if let (Some(pending), Some(provider)) =
                                         (pending_snapshot, provider_for_snap)
                                     {
                                         relay.spawn_background_snapshot(pending, provider);
                                     }
-                                    match thin_fanout {
-                                        Ok(thin_fanout) => {
+                                    match (thin_fanout, feed_state_hash) {
+                                        (Ok(thin_fanout), Ok(feed_state_hash)) => {
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::Batch,
+                                                CommitMetricOutcome::Ok,
+                                            );
                                             relay
                                                 .deliver_deferred_submit_result(
                                                     &sender_for_task,
@@ -3133,12 +6305,17 @@ where
                                                     &request_meta,
                                                     deferred,
                                                     thin_fanout,
+                                                    feed_state_hash,
                                                     thin_order,
                                                 )
                                                 .await
                                         }
-                                        Err(error) => {
+                                        (Err(error), _) | (_, Err(error)) => {
                                             drop(thin_order);
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::Batch,
+                                                CommitMetricOutcome::Nack,
+                                            );
                                             let nack =
                                                 relay.relay_error_nack_frame(&request_meta, &error);
                                             relay
@@ -3154,7 +6331,50 @@ where
                                 }
                                 Err(error) => {
                                     drop(thin_order);
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::Batch,
+                                        CommitMetricOutcome::Nack,
+                                    );
                                     let nack = relay.relay_error_nack_frame(&request_meta, &error);
+                                    if error.is_scope_purged() {
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Policy,
+                                                    reason: "scope has been purged".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.evict_room_purged().await;
+                                        return Ok(false);
+                                    }
+                                    if error.is_lease_lost() {
+                                        relay.ops.metrics.record_lease_renewal_lost(1);
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Away,
+                                                    reason: "room ownership lease lost".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.self_fence_room("room ownership lease lost").await;
+                                        return Ok(false);
+                                    }
                                     relay
                                         .enqueue_control(
                                             &sender_for_task,
@@ -3167,8 +6387,317 @@ where
                             }
                         });
                         session_open = commit_task.await.map_err(|join_err| {
+                            self.ops.metrics.record_commit(
+                                CommitMetricKind::Batch,
+                                CommitMetricOutcome::Error,
+                            );
                             WsRelayError::Transport(format!(
                                 "relay submit_changes commit task panicked: {join_err}"
+                            ))
+                        })??;
+                    }
+                    FramePayload::ConditionalChangeBatch(cond_batch) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.write {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks write permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if is_thin {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "ConditionalChangeBatch is not valid on a thin session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "InvalidFrame",
+                                "ConditionalChangeBatch requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let changes = std::mem::take(&mut cond_batch.changes);
+                        let preconditions = std::mem::take(&mut cond_batch.preconditions);
+                        let client_operation_id = cond_batch.client_operation_id.take();
+                        let room = Arc::clone(&self.room).write_owned().await;
+                        let has_feed_subscribers = self.has_feed_subscribers();
+                        let thin_order = if room.thin_session_count() > 0 || has_feed_subscribers {
+                            Some(Arc::clone(&self.thin_order_lock).lock_owned().await)
+                        } else {
+                            None
+                        };
+                        let write_guard = self.in_flight_writes.acquire();
+                        if !self.is_session_owner_for_write(session_id, registration_id)? {
+                            drop(write_guard);
+                            drop(thin_order);
+                            drop(room);
+                            break;
+                        }
+                        let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                drop(write_guard);
+                                drop(thin_order);
+                                drop(room);
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "BlockingCapacityExhausted",
+                                    "relay blocking capacity is exhausted; retry after \
+                                     in-flight submissions drain",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let privileges = auth_ticket.as_ref().map_or(
+                            collab_types::AuthoringPrivileges::structural(),
+                            |ticket| ticket.permissions.authoring_privileges(),
+                        );
+                        let ticket_attribution = auth_ticket.as_ref().map(|ticket| {
+                            (
+                                ticket.subject.clone(),
+                                ticket.origin.clone(),
+                                ticket.allowed_origins.clone(),
+                                ticket.acting_for.clone(),
+                            )
+                        });
+                        let allow_unattributed = self.allow_unattributed_embedded;
+                        let relay = self.clone();
+                        let sender_for_task = sender.clone();
+                        let request_meta = request_header_stub(&frame);
+                        let commit_task = tokio::spawn(async move {
+                            let _write_guard = write_guard;
+                            let submit = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let principal_policy = ticket_attribution.as_ref().map(
+                                    |(subject, origin, allowed_origins, acting_for)| {
+                                        collab_relay::EmbeddedPrincipalPolicy {
+                                            expected_subject: subject.as_str(),
+                                            allow_unattributed,
+                                            expected_origin: origin.as_deref(),
+                                            allowed_origins: allowed_origins.as_deref(),
+                                            expected_acting_for: acting_for.as_deref(),
+                                        }
+                                    },
+                                );
+                                let (mut deferred, provider_for_snap, feed_state_snapshot) = {
+                                    let mut room = room;
+                                    let deferred = match room
+                                        .submit_conditional_changes_deferred_with_options(
+                                            &changes,
+                                            &preconditions,
+                                            privileges,
+                                            principal_policy,
+                                            client_operation_id.as_deref(),
+                                        ) {
+                                        Ok(deferred) => deferred,
+                                        Err(error) => {
+                                            let detail =
+                                                room.last_error_message().map(str::to_owned);
+                                            return Err(Box::new((error, detail)));
+                                        }
+                                    };
+                                    let provider = deferred
+                                        .pending_snapshot
+                                        .as_ref()
+                                        .map(|_| room.provider().clone());
+                                    let feed_snap = if deferred.thin_state_snapshot.is_none()
+                                        && !deferred.fanout_changes.is_empty()
+                                        && has_feed_subscribers
+                                    {
+                                        Some(room.runtime().capture_snapshot_unencoded())
+                                    } else {
+                                        None
+                                    };
+                                    (deferred, provider, feed_snap)
+                                };
+                                let pending_snapshot = deferred.pending_snapshot.take();
+                                let thin_fanout = match deferred.thin_state_snapshot.as_ref() {
+                                    Some(snapshot) => snapshot
+                                        .state_hash()
+                                        .and_then(|state_hash| {
+                                            collab_types::Patch::encode_list_v1(&deferred.patches)
+                                                .map(|patches_cbor| {
+                                                    Some((state_hash, patches_cbor))
+                                                })
+                                        })
+                                        .map_err(RelayError::InvalidChange),
+                                    None => Ok(None),
+                                };
+                                let feed_state_hash = match (&thin_fanout, feed_state_snapshot.as_ref()) {
+                                    (Ok(Some((state_hash, _))), _) => Ok(Some(*state_hash)),
+                                    (_, Some(snapshot)) => snapshot
+                                        .state_hash()
+                                        .map(Some)
+                                        .map_err(RelayError::InvalidChange),
+                                    _ => Ok(None),
+                                };
+                                Ok::<_, Box<(RelayError, Option<String>)>>((
+                                    deferred,
+                                    pending_snapshot,
+                                    provider_for_snap,
+                                    thin_fanout,
+                                    feed_state_hash,
+                                ))
+                            })
+                            .await
+                            .map_err(|join_err| {
+                                WsRelayError::Transport(format!(
+                                    "relay conditional submit blocking task panicked: {join_err}"
+                                ))
+                            })?;
+                            match submit {
+                                Ok((
+                                    deferred,
+                                    pending_snapshot,
+                                    provider_for_snap,
+                                    thin_fanout,
+                                    feed_state_hash,
+                                )) => {
+                                    if !deferred.durable_ids.is_empty() {
+                                        relay.commit_seq.fetch_add(1, Ordering::Release);
+                                    }
+                                    if let (Some(pending), Some(provider)) =
+                                        (pending_snapshot, provider_for_snap)
+                                    {
+                                        relay.spawn_background_snapshot(pending, provider);
+                                    }
+                                    match (thin_fanout, feed_state_hash) {
+                                        (Ok(thin_fanout), Ok(feed_state_hash)) => {
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::Batch,
+                                                CommitMetricOutcome::Ok,
+                                            );
+                                            relay
+                                                .deliver_deferred_submit_result(
+                                                    &sender_for_task,
+                                                    (session_id, registration_id),
+                                                    &request_meta,
+                                                    deferred,
+                                                    thin_fanout,
+                                                    feed_state_hash,
+                                                    thin_order,
+                                                )
+                                                .await
+                                        }
+                                        (Err(error), _) | (_, Err(error)) => {
+                                            drop(thin_order);
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::Batch,
+                                                CommitMetricOutcome::Nack,
+                                            );
+                                            let nack =
+                                                relay.relay_error_nack_frame(&request_meta, &error);
+                                            relay
+                                                .enqueue_control(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await
+                                        }
+                                    }
+                                }
+                                Err(boxed_err) => {
+                                    let (error, detail) = *boxed_err;
+                                    drop(thin_order);
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::Batch,
+                                        CommitMetricOutcome::Nack,
+                                    );
+                                    let nack = relay.relay_error_nack_frame_with_detail(
+                                        &request_meta,
+                                        &error,
+                                        detail.as_deref(),
+                                    );
+                                    if error.is_scope_purged() {
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Policy,
+                                                    reason: "scope has been purged".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.evict_room_purged().await;
+                                        return Ok(false);
+                                    }
+                                    if error.is_lease_lost() {
+                                        relay.ops.metrics.record_lease_renewal_lost(1);
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Away,
+                                                    reason: "room ownership lease lost".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.self_fence_room("room ownership lease lost").await;
+                                        return Ok(false);
+                                    }
+                                    relay
+                                        .enqueue_control(
+                                            &sender_for_task,
+                                            session_id,
+                                            registration_id,
+                                            &nack,
+                                        )
+                                        .await
+                                }
+                            }
+                        });
+                        session_open = commit_task.await.map_err(|join_err| {
+                            self.ops.metrics.record_commit(
+                                CommitMetricKind::Batch,
+                                CommitMetricOutcome::Error,
+                            );
+                            WsRelayError::Transport(format!(
+                                "relay conditional submit commit task panicked: {join_err}"
                             ))
                         })??;
                     }
@@ -3211,7 +6740,9 @@ where
                         // non-blocking global `blocking_permits` right before `spawn_blocking`.
                         let room = Arc::clone(&self.room).write_owned().await;
                         let thin_order = Arc::clone(&self.thin_order_lock).lock_owned().await;
-                        if !self.is_session_owner(session_id, registration_id)? {
+                        let write_guard = self.in_flight_writes.acquire();
+                        if !self.is_session_owner_for_write(session_id, registration_id)? {
+                            drop(write_guard);
                             drop(thin_order);
                             drop(room);
                             break;
@@ -3219,6 +6750,7 @@ where
                         let permit = match self.blocking_permits.clone().try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
+                                drop(write_guard);
                                 drop(thin_order);
                                 drop(room);
                                 let nack = self.nack_for(
@@ -3235,56 +6767,103 @@ where
                         };
                         // Tie thin command persistence, background snapshot launch, and peer
                         // fan-out to a spawned non-cancellable task.
+                        let privileges = auth_ticket.as_ref().map_or(
+                            collab_types::AuthoringPrivileges::structural(),
+                            |ticket| ticket.permissions.authoring_privileges(),
+                        );
                         let relay = self.clone();
                         let sender_for_task = sender.clone();
                         let request_meta = request_header_stub(&frame);
                         let commit_task = tokio::spawn(async move {
+                            let _write_guard = write_guard;
                             let outcome = tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
-                                let (mut deferred, provider_for_snap) = {
+                                enum DeferredThinExec {
+                                    Command(collab_relay::DeferredThinCommandResult),
+                                    UndoMark(collab_relay::DeferredThinUndoMarkResult),
+                                }
+                                let (deferred_exec, pending_snapshot, provider_for_snap) = {
                                     let mut room = room;
-                                    let deferred = match req {
-                                        CommandRequest::Execute {
-                                            command_bytes,
-                                            undoable,
-                                            undo_group,
-                                        } => room.execute_thin_command_deferred(
-                                            session_id,
-                                            &command_bytes,
-                                            undoable,
-                                            undo_group,
-                                        )?,
-                                        CommandRequest::Undo => {
-                                            room.thin_undo_deferred(session_id)?
+                                    let exec_res: collab_relay::RelayResult<DeferredThinExec> =
+                                        match req {
+                                            CommandRequest::Execute {
+                                                command_bytes,
+                                                undoable,
+                                                undo_group,
+                                            } => room
+                                                .execute_thin_command_deferred_with_privileges(
+                                                    session_id,
+                                                    &command_bytes,
+                                                    undoable,
+                                                    undo_group,
+                                                    privileges,
+                                                )
+                                                .map(DeferredThinExec::Command),
+                                            CommandRequest::Undo => room
+                                                .thin_undo_deferred_with_privileges(
+                                                    session_id, privileges,
+                                                )
+                                                .map(DeferredThinExec::Command),
+                                            CommandRequest::Redo => room
+                                                .thin_redo_deferred_with_privileges(
+                                                    session_id, privileges,
+                                                )
+                                                .map(DeferredThinExec::Command),
+                                            CommandRequest::CloseUndoGroup => room
+                                                .thin_close_undo_group_deferred(session_id)
+                                                .map(DeferredThinExec::Command),
+                                            CommandRequest::ExecuteReapplyPlan {
+                                                plan_bytes,
+                                                undoable,
+                                                undo_group,
+                                            } => room
+                                                .execute_thin_reapply_plan_deferred_with_privileges(
+                                                    session_id,
+                                                    &plan_bytes,
+                                                    undoable,
+                                                    undo_group,
+                                                    privileges,
+                                                )
+                                                .map(DeferredThinExec::Command),
+                                            CommandRequest::CreateUndoMark => room
+                                                .create_thin_undo_mark_deferred(session_id)
+                                                .map(DeferredThinExec::UndoMark),
+                                            CommandRequest::UndoToMark { mark_id } => room
+                                                .thin_undo_to_mark_deferred_with_privileges(
+                                                    session_id, mark_id, privileges,
+                                                )
+                                                .map(DeferredThinExec::UndoMark),
+                                        };
+                                    let mut exec = match exec_res {
+                                        Ok(exec) => exec,
+                                        Err(error) => {
+                                            let detail =
+                                                room.last_error_message().map(str::to_owned);
+                                            return Err(Box::new((error, detail)));
                                         }
-                                        CommandRequest::Redo => {
-                                            room.thin_redo_deferred(session_id)?
-                                        }
-                                        CommandRequest::CloseUndoGroup => {
-                                            room.thin_close_undo_group_deferred(session_id)?
-                                        }
-                                        CommandRequest::ExecuteReapplyPlan {
-                                            plan_bytes,
-                                            undoable,
-                                            undo_group,
-                                        } => room.execute_thin_reapply_plan_deferred(
-                                            session_id,
-                                            &plan_bytes,
-                                            undoable,
-                                            undo_group,
-                                        )?,
                                     };
-                                    let provider = deferred
-                                        .pending_snapshot
+                                    let pending_snapshot = match &mut exec {
+                                        DeferredThinExec::Command(d) => d.pending_snapshot.take(),
+                                        DeferredThinExec::UndoMark(d) => d.pending_snapshot.take(),
+                                    };
+                                    let provider = pending_snapshot
                                         .as_ref()
                                         .map(|_| room.provider().clone());
-                                    (deferred, provider)
+                                    (exec, pending_snapshot, provider)
                                 };
-                                let pending_snapshot = deferred.pending_snapshot.take();
-                                let resolved = deferred
-                                    .into_command_result()
-                                    .map(|(command_result, _)| command_result);
-                                Ok::<_, RelayError>((resolved, pending_snapshot, provider_for_snap))
+                                let resolved = match deferred_exec {
+                                    DeferredThinExec::Command(d) => d
+                                        .into_command_result()
+                                        .map(|(res, _)| ThinCommandExecResult::Command(res)),
+                                    DeferredThinExec::UndoMark(d) => d
+                                        .into_undo_mark_result()
+                                        .map(|(res, _)| ThinCommandExecResult::UndoMark(res)),
+                                };
+                                Ok::<_, Box<(RelayError, Option<String>)>>((
+                                    resolved,
+                                    pending_snapshot,
+                                    provider_for_snap,
+                                ))
                             })
                             .await
                             .map_err(|join_err| {
@@ -3294,13 +6873,29 @@ where
                             })?;
                             match outcome {
                                 Ok((resolved, pending_snapshot, provider_for_snap)) => {
+                                    let emitted_changes = match &resolved {
+                                        Ok(ThinCommandExecResult::Command(result)) => {
+                                            result.change_id.is_some()
+                                        }
+                                        Ok(ThinCommandExecResult::UndoMark(result)) => {
+                                            !result.change_ids.is_empty()
+                                        }
+                                        Err(_) => false,
+                                    };
+                                    if emitted_changes {
+                                        relay.commit_seq.fetch_add(1, Ordering::Release);
+                                    }
                                     if let (Some(pending), Some(provider)) =
                                         (pending_snapshot, provider_for_snap)
                                     {
                                         relay.spawn_background_snapshot(pending, provider);
                                     }
                                     match resolved {
-                                        Ok(result) => {
+                                        Ok(ThinCommandExecResult::Command(result)) => {
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::ThinCommand,
+                                                CommitMetricOutcome::Ok,
+                                            );
                                             relay
                                                 .deliver_thin_command_result(
                                                     &sender_for_task,
@@ -3312,8 +6907,28 @@ where
                                                 )
                                                 .await
                                         }
+                                        Ok(ThinCommandExecResult::UndoMark(result)) => {
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::ThinCommand,
+                                                CommitMetricOutcome::Ok,
+                                            );
+                                            relay
+                                                .deliver_thin_undo_mark_result(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &request_meta,
+                                                    result,
+                                                    Some(thin_order),
+                                                )
+                                                .await
+                                        }
                                         Err(error) => {
                                             drop(thin_order);
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::ThinCommand,
+                                                CommitMetricOutcome::Nack,
+                                            );
                                             let nack =
                                                 relay.relay_error_nack_frame(&request_meta, &error);
                                             relay
@@ -3327,9 +6942,57 @@ where
                                         }
                                     }
                                 }
-                                Err(error) => {
+                                Err(boxed_err) => {
+                                    let (error, detail) = *boxed_err;
                                     drop(thin_order);
-                                    let nack = relay.relay_error_nack_frame(&request_meta, &error);
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::ThinCommand,
+                                        CommitMetricOutcome::Nack,
+                                    );
+                                    let nack = relay.relay_error_nack_frame_with_detail(
+                                        &request_meta,
+                                        &error,
+                                        detail.as_deref(),
+                                    );
+                                    if error.is_scope_purged() {
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Policy,
+                                                    reason: "scope has been purged".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.evict_room_purged().await;
+                                        return Ok(false);
+                                    }
+                                    if error.is_lease_lost() {
+                                        relay.ops.metrics.record_lease_renewal_lost(1);
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Away,
+                                                    reason: "room ownership lease lost".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.self_fence_room("room ownership lease lost").await;
+                                        return Ok(false);
+                                    }
                                     relay
                                         .enqueue_control(
                                             &sender_for_task,
@@ -3342,6 +7005,10 @@ where
                             }
                         });
                         session_open = commit_task.await.map_err(|join_err| {
+                            self.ops.metrics.record_commit(
+                                CommitMetricKind::ThinCommand,
+                                CommitMetricOutcome::Error,
+                            );
                             WsRelayError::Transport(format!(
                                 "relay thin command commit task panicked: {join_err}"
                             ))
@@ -3373,7 +7040,7 @@ where
                                 continue;
                             }
                         }
-                        if !is_thin {
+                        if !is_thin && !matches!(req, ReadRequest::AsOf { .. }) {
                             let nack = self.nack_for(
                                 &frame,
                                 "UnexpectedFrame",
@@ -3396,6 +7063,88 @@ where
                             continue;
                         }
                         let req = std::mem::replace(req, ReadRequest::RegistryKeys);
+                        if let ReadRequest::AsOf {
+                            checkpoint_id,
+                            query_bytes,
+                        } = req
+                        {
+                            // Off-room as-of checkpoint read (`ADR-0030` Item 9): NEVER acquires
+                            // `self.room` lock or touches live room state.
+                            let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    let nack = self.nack_for(
+                                        &frame,
+                                        "BlockingCapacityExhausted",
+                                        "relay blocking capacity is exhausted; retry after \
+                                         in-flight submissions drain",
+                                    );
+                                    session_open = self
+                                        .enqueue_control(&sender, session_id, registration_id, &nack)
+                                        .await?;
+                                    continue;
+                                }
+                            };
+                            let provider = self.provider.clone();
+                            let doc = self.document_id;
+                            let scope = self.scope_id;
+                            let as_of_outcome = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                collab_relay::read_as_of_checkpoint(
+                                    &provider,
+                                    doc,
+                                    scope,
+                                    checkpoint_id,
+                                    &query_bytes,
+                                )
+                            })
+                            .await
+                            .map_err(|join_err| {
+                                WsRelayError::Transport(format!(
+                                    "relay as-of checkpoint read blocking task panicked: {join_err}"
+                                ))
+                            })?;
+                            match as_of_outcome {
+                                Ok((state_hash, view_cbor)) => {
+                                    let response = WireFrame {
+                                        protocol_version: WIRE_PROTOCOL_VERSION,
+                                        frame_type: FrameType::ReadResponse,
+                                        session_id,
+                                        document_id: self.document_id,
+                                        scope_id: Some(self.scope_id),
+                                        request_id: frame.request_id,
+                                        payload: FramePayload::ReadResponse(ReadResponse {
+                                            state_hash,
+                                            view_bytes: view_cbor.clone(),
+                                            ingest_cursor: None,
+                                            log_id: None,
+                                            global_feed_cursor: None,
+                                        }),
+                                        checksum: None,
+                                    };
+                                    session_open = self
+                                        .send_read_or_stream(
+                                            &sender,
+                                            session_id,
+                                            registration_id,
+                                            &frame,
+                                            state_hash,
+                                            &view_cbor,
+                                            &response,
+                                            (None, None, None),
+                                        )
+                                        .await?;
+                                    idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                                }
+                                Err(error) => {
+                                    let nack = self.relay_error_nack_frame(&frame, &error);
+                                    session_open = self
+                                        .enqueue_control(&sender, session_id, registration_id, &nack)
+                                        .await?;
+                                }
+                            }
+                            continue;
+                        }
                         // Strict lock order: shared `self.room.read_owned()` FIRST, then
                         // global `blocking_permits`, then offload onto `spawn_blocking` so
                         // concurrent reads proceed in parallel without stalling Tokio workers.
@@ -3419,12 +7168,31 @@ where
                         let read_outcome = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             let room = room;
-                            match req {
+                            let read_result = match req {
                                 ReadRequest::Query { query_bytes } => {
                                     room.thin_read(session_id, &query_bytes)
                                 }
                                 ReadRequest::RegistryKeys => room.thin_registry_keys(session_id),
-                            }
+                                ReadRequest::BudgetReport => room.thin_budget_report(session_id),
+                                ReadRequest::AsOf { .. } => unreachable!("handled above"),
+                            }?;
+                            let ingest_cursor = Some(room.recovered_cursor().unwrap_or(0));
+                            let log_id = Some(
+                                room.provider()
+                                    .scope_log_id(room.document_id(), room.scope_id())
+                                    .map_err(RelayError::Provider)?,
+                            );
+                            let global_feed_cursor = Some(
+                                room.provider()
+                                    .latest_global_feed_cursor()
+                                    .map_err(RelayError::Provider)?,
+                            );
+                            Ok::<_, RelayError>((
+                                read_result,
+                                ingest_cursor,
+                                log_id,
+                                global_feed_cursor,
+                            ))
                         })
                         .await
                         .map_err(|join_err| {
@@ -3433,7 +7201,7 @@ where
                             ))
                         })?;
                         match read_outcome {
-                            Ok(read_result) => {
+                            Ok((read_result, ingest_cursor, log_id, global_feed_cursor)) => {
                                 let response = WireFrame {
                                     protocol_version: WIRE_PROTOCOL_VERSION,
                                     frame_type: FrameType::ReadResponse,
@@ -3443,18 +7211,26 @@ where
                                     request_id: frame.request_id,
                                     payload: FramePayload::ReadResponse(ReadResponse {
                                         state_hash: read_result.state_hash,
-                                        view_bytes: read_result.view_cbor,
+                                        view_bytes: read_result.view_cbor.clone(),
+                                        ingest_cursor,
+                                        log_id,
+                                        global_feed_cursor,
                                     }),
                                     checksum: None,
                                 };
                                 session_open = self
-                                    .enqueue_control(
+                                    .send_read_or_stream(
                                         &sender,
                                         session_id,
                                         registration_id,
+                                        &frame,
+                                        read_result.state_hash,
+                                        &read_result.view_cbor,
                                         &response,
+                                        (ingest_cursor, log_id, global_feed_cursor),
                                     )
                                     .await?;
+                                idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
                             }
                             Err(error) => {
                                 let nack = self.relay_error_nack_frame(&frame, &error);
@@ -3473,16 +7249,9 @@ where
                                 continue;
                             }
                         }
-                        let now = tokio::time::Instant::now();
-                        let elapsed = now.duration_since(presence_last_refill).as_secs_f64();
-                        presence_last_refill = now;
-                        presence_tokens = (presence_tokens
-                            + elapsed * f64::from(self.presence_per_second))
-                        .min(f64::from(self.presence_burst));
-                        if presence_tokens < 1.0 {
+                        if !presence_bucket.take_at(tokio::time::Instant::now()) {
                             continue;
                         }
-                        presence_tokens -= 1.0;
 
                         match self.record_presence_if_owner(
                             session_id,
@@ -3695,6 +7464,10 @@ where
                         }
                         let successor_document_id = req.successor_document_id;
                         let successor_scope_id = req.successor_scope_id;
+                        let seal_preconditions = collab_relay::SealPreconditions {
+                            expected_state_hash: req.expected_state_hash,
+                            expected_cursor: req.expected_cursor,
+                        };
                         if (successor_document_id, successor_scope_id)
                             == (self.document_id, self.scope_id)
                         {
@@ -3709,7 +7482,9 @@ where
                         // the successor slot, then acquire global `blocking_permits` right
                         // before `spawn_blocking`.
                         let room = Arc::clone(&self.room).write_owned().await;
-                        if !self.is_session_owner(session_id, registration_id)? {
+                        let write_guard = self.in_flight_writes.acquire();
+                        if !self.is_session_owner_for_write(session_id, registration_id)? {
+                            drop(write_guard);
                             drop(room);
                             break;
                         }
@@ -3742,6 +7517,7 @@ where
                         let succ_loading_guard = match succ_reservation {
                             Ok(guard) => guard,
                             Err(()) => {
+                                drop(write_guard);
                                 drop(room);
                                 let nack = self.nack_for(
                                     &frame,
@@ -3757,6 +7533,7 @@ where
                         let permit = match self.blocking_permits.clone().try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
+                                drop(write_guard);
                                 drop(succ_loading_guard);
                                 drop(room);
                                 let nack = self.nack_for(
@@ -3775,12 +7552,14 @@ where
                         let sender_for_task = sender.clone();
                         let request_meta = request_header_stub(&frame);
                         let seal_task = tokio::spawn(async move {
+                            let _write_guard = write_guard;
                             let seal_outcome = tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
                                 let mut room = room;
-                                room.seal_and_seed_successor(
+                                room.seal_and_seed_successor_outcome_with_preconditions(
                                     successor_document_id,
                                     successor_scope_id,
+                                    seal_preconditions,
                                 )
                             })
                             .await
@@ -3791,7 +7570,15 @@ where
                             })?;
                             drop(succ_loading_guard);
                             match seal_outcome {
-                                Ok(lineage) => {
+                                Ok(outcome) => {
+                                    if !was_already_sealed {
+                                        relay.global_feed_notify.notify_waiters();
+                                    }
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::Seal,
+                                        CommitMetricOutcome::Ok,
+                                    );
+                                    let lineage = outcome.lineage;
                                     let pred_link = lineage.predecessor.as_ref().map(
                                         collab_provider::ScopePredecessorRecord::to_predecessor_link,
                                     );
@@ -3799,26 +7586,49 @@ where
                                         .seal
                                         .as_ref()
                                         .map(collab_provider::ScopeSealRecord::to_document_seal);
-                                    let response = WireFrame::scope_lineage(
-                                        session_id,
-                                        relay.document_id,
-                                        relay.scope_id,
-                                        request_meta.request_id,
-                                        pred_link.clone(),
-                                        seal_link.clone(),
-                                    );
-                                    let prepared =
-                                        relay.try_enqueue_control_sync(&sender_for_task, &response);
-                                    if !was_already_sealed {
-                                        let push = WireFrame::scope_lineage(
+                                    let id_map_opt = (!outcome.successor_id_map_cbor.is_empty())
+                                        .then_some(outcome.successor_id_map_cbor);
+                                    let response_with_map = id_map_opt.as_ref().map(|map_bytes| {
+                                        WireFrame::scope_lineage_with_id_map(
                                             session_id,
                                             relay.document_id,
                                             relay.scope_id,
-                                            None,
-                                            pred_link,
-                                            seal_link,
-                                        );
-                                        relay.broadcast_except(session_id, push, true).await?;
+                                            request_meta.request_id,
+                                            pred_link.clone(),
+                                            seal_link.clone(),
+                                            Some(map_bytes.clone()),
+                                        )
+                                    });
+                                    let response = match response_with_map {
+                                        Some(ref candidate)
+                                            if candidate
+                                                .encode()
+                                                .is_ok_and(|b| {
+                                                    b.len() <= sender_for_task.peer_max_frame_bytes
+                                                }) =>
+                                        {
+                                            candidate.clone()
+                                        }
+                                        _ => WireFrame::scope_lineage(
+                                            session_id,
+                                            relay.document_id,
+                                            relay.scope_id,
+                                            request_meta.request_id,
+                                            pred_link.clone(),
+                                            seal_link.clone(),
+                                        ),
+                                    };
+                                    let prepared =
+                                        relay.try_enqueue_control_sync(&sender_for_task, &response);
+                                    if !was_already_sealed {
+                                        relay
+                                            .broadcast_scope_lineage_except(
+                                                session_id,
+                                                pred_link,
+                                                seal_link,
+                                                id_map_opt,
+                                            )
+                                            .await?;
                                     }
                                     let prepared = prepared?;
                                     relay
@@ -3830,7 +7640,50 @@ where
                                         .await
                                 }
                                 Err(error) => {
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::Seal,
+                                        CommitMetricOutcome::Nack,
+                                    );
                                     let nack = relay.relay_error_nack_frame(&request_meta, &error);
+                                    if error.is_scope_purged() {
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Policy,
+                                                    reason: "scope has been purged".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.evict_room_purged().await;
+                                        return Ok(false);
+                                    }
+                                    if error.is_lease_lost() {
+                                        relay.ops.metrics.record_lease_renewal_lost(1);
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Away,
+                                                    reason: "room ownership lease lost".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.self_fence_room("room ownership lease lost").await;
+                                        return Ok(false);
+                                    }
                                     relay
                                         .enqueue_control(
                                             &sender_for_task,
@@ -3843,6 +7696,10 @@ where
                             }
                         });
                         session_open = seal_task.await.map_err(|join_err| {
+                            self.ops.metrics.record_commit(
+                                CommitMetricKind::Seal,
+                                CommitMetricOutcome::Error,
+                            );
                             WsRelayError::Transport(format!(
                                 "relay seal task panicked: {join_err}"
                             ))
@@ -3885,9 +7742,14 @@ where
                                 .await?;
                             continue;
                         }
-                        let (pred_link, seal_link) = {
+                        let (pred_link, seal_link, id_map_opt) = {
                             let room = self.room.read().await;
                             let lineage = room.lineage();
+                            let id_map = lineage
+                                .seal
+                                .as_ref()
+                                .and_then(|s| s.successor_id_map.clone())
+                                .filter(|b| !b.is_empty());
                             (
                                 lineage.predecessor.as_ref().map(
                                     collab_provider::ScopePredecessorRecord::to_predecessor_link,
@@ -3896,19 +7758,1235 @@ where
                                     .seal
                                     .as_ref()
                                     .map(collab_provider::ScopeSealRecord::to_document_seal),
+                                id_map,
                             )
                         };
-                        let response = WireFrame::scope_lineage(
+                        let response = self.build_scope_lineage_frame(
                             session_id,
-                            self.document_id,
-                            self.scope_id,
                             frame.request_id,
                             pred_link,
                             seal_link,
+                            id_map_opt,
+                            sender.peer_max_frame_bytes,
                         );
                         session_open = self
                             .enqueue_control(&sender, session_id, registration_id, &response)
                             .await?;
+                    }
+                    FramePayload::SuccessorIdMapRequest => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.read {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks read permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        let Some(request_id) = frame.request_id else {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "SuccessorIdMapRequest requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        };
+                        let room = Arc::clone(&self.room).read_owned().await;
+                        let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                drop(room);
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "BlockingCapacityExhausted",
+                                    "relay blocking capacity is exhausted; retry after \
+                                     in-flight submissions drain",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let lookup = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let room = room;
+                            room.read_successor_id_map()
+                        })
+                        .await
+                        .map_err(|join_err| {
+                            WsRelayError::Transport(format!(
+                                "relay read_successor_id_map blocking task panicked: {join_err}"
+                            ))
+                        })?;
+                        match lookup {
+                            Ok(Some((seal, map_bytes))) => {
+                                let response = WireFrame::successor_id_map_response(
+                                    session_id,
+                                    self.document_id,
+                                    self.scope_id,
+                                    request_id,
+                                    seal.sealed_state_hash,
+                                    seal.successor_document_id,
+                                    seal.successor_scope_id,
+                                    map_bytes.clone(),
+                                );
+                                session_open = self
+                                    .send_read_or_stream(
+                                        &sender,
+                                        session_id,
+                                        registration_id,
+                                        &frame,
+                                        seal.sealed_state_hash,
+                                        &map_bytes,
+                                        &response,
+                                        (None, None, None),
+                                    )
+                                    .await?;
+                                idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                            }
+                            Ok(None) => {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Rejected",
+                                    "scope is not sealed or has no successor_id_map",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                            }
+                            Err(error) => {
+                                let nack = self.relay_error_nack_frame(&frame, &error);
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                            }
+                        }
+                    }
+                    FramePayload::BulkCommandStart(start) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.write && !ticket.permissions.comment {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks permission for bulk command",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if !is_thin {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "BulkCommandStart is not valid on an embedded session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "BulkCommandStart requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if active_upload.is_some() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "Rejected",
+                                "reason=concurrent_upload_active;",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let total_bytes = usize::try_from(start.total_bytes).unwrap_or(usize::MAX);
+                        if total_bytes == 0
+                            || total_bytes > collab_history::MAX_BULK_HOST_COMMAND_BYTES
+                        {
+                            let diag = format!(
+                                "limit={};actual={};maximum={}",
+                                LimitKind::CborInputBytes.registry_name(),
+                                start.total_bytes,
+                                collab_history::MAX_BULK_HOST_COMMAND_BYTES
+                            );
+                            let nack = self.nack_for(&frame, "LimitExceeded", &diag);
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        active_upload = Some(ActiveUpload::BulkCommand {
+                            upload_id: start.upload_id,
+                            total_bytes,
+                            sha256: start.sha256,
+                            undoable: start.undoable,
+                            undo_group: start.undo_group.take(),
+                            buf: Vec::with_capacity(total_bytes.min(64 * 1024)),
+                            done: false,
+                        });
+                    }
+                    FramePayload::BulkCommandChunk(chunk) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.write && !ticket.permissions.comment {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks permission for bulk command",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if !is_thin {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "BulkCommandChunk is not valid on an embedded session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "BulkCommandChunk requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let err_reason: Option<&'static str> = match &mut active_upload {
+                            Some(ActiveUpload::BulkCommand {
+                                upload_id,
+                                total_bytes,
+                                buf,
+                                done,
+                                ..
+                            }) if *upload_id == chunk.upload_id => {
+                                if *done {
+                                    Some("reason=upload_already_complete;")
+                                } else if chunk.offset != buf.len() as u64 {
+                                    Some("reason=chunk_offset_mismatch;")
+                                } else if buf.len().saturating_add(chunk.data.len()) > *total_bytes
+                                {
+                                    Some("reason=chunk_exceeds_total_bytes;")
+                                } else {
+                                    buf.extend_from_slice(&chunk.data);
+                                    if chunk.done {
+                                        if buf.len() != *total_bytes {
+                                            Some("reason=truncated_upload;")
+                                        } else {
+                                            *done = true;
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                            _ => Some("reason=unknown_upload;"),
+                        };
+                        if let Some(reason) = err_reason {
+                            if reason != "reason=unknown_upload;" {
+                                active_upload = None;
+                            }
+                            let nack = self.nack_for(&frame, "Rejected", reason);
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                        }
+                    }
+                    FramePayload::BulkCommandCommit(commit) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.write && !ticket.permissions.comment {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks permission for bulk command",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if !is_thin {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "BulkCommandCommit is not valid on an embedded session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "BulkCommandCommit requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let decode_permit = match self.blocking_permits.clone().try_acquire_owned()
+                        {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "BlockingCapacityExhausted",
+                                    "relay blocking capacity is exhausted; retry after \
+                                     in-flight submissions drain",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let (command_bytes, expected_sha256, undoable, undo_group) =
+                            match active_upload.take() {
+                                Some(ActiveUpload::BulkCommand {
+                                    upload_id,
+                                    total_bytes,
+                                    sha256,
+                                    undoable,
+                                    undo_group,
+                                    buf,
+                                    done,
+                                }) if upload_id == commit.upload_id => {
+                                    if !done || buf.len() != total_bytes {
+                                        drop(decode_permit);
+                                        let nack = self.nack_for(
+                                            &frame,
+                                            "Rejected",
+                                            "reason=incomplete_upload;",
+                                        );
+                                        session_open = self
+                                            .enqueue_control(
+                                                &sender,
+                                                session_id,
+                                                registration_id,
+                                                &nack,
+                                            )
+                                            .await?;
+                                        continue;
+                                    }
+                                    (buf, sha256, undoable, undo_group)
+                                }
+                                other => {
+                                    drop(decode_permit);
+                                    active_upload = other;
+                                    let nack = self.nack_for(
+                                        &frame,
+                                        "Rejected",
+                                        "reason=unknown_upload;",
+                                    );
+                                    session_open = self
+                                        .enqueue_control(&sender, session_id, registration_id, &nack)
+                                        .await?;
+                                    continue;
+                                }
+                            };
+                        // Stage 1 (M4): verify SHA-256, decode up to 16 MiB / 65,536-op CBOR
+                        // ONCE, and run SPEC-013 step-command authorization off the Tokio async
+                        // reactor under a blocking permit and without holding `self.room`.
+                        enum BulkPrepError {
+                            Nack(&'static str, &'static str),
+                            Decode(CollabError),
+                        }
+                        let ticket_for_prep = auth_ticket.clone();
+                        let decoded_command = tokio::task::spawn_blocking(move || {
+                            let _permit = decode_permit;
+                            if collab_history::sha256_bytes(&command_bytes) != expected_sha256 {
+                                return Err(BulkPrepError::Nack(
+                                    "Rejected",
+                                    "reason=checksum_mismatch;",
+                                ));
+                            }
+                            let decoded = collab_history::decode_bulk_host_command(&command_bytes);
+                            if let Some(ref ticket) = ticket_for_prep {
+                                if let Err((code, diag)) = authorize_decoded_bulk_command(
+                                    decoded.as_ref(),
+                                    ticket,
+                                    auth_clock_skew_secs,
+                                ) {
+                                    return Err(BulkPrepError::Nack(code, diag));
+                                }
+                            }
+                            decoded.map_err(BulkPrepError::Decode)
+                        })
+                        .await
+                        .map_err(|join_err| {
+                            WsRelayError::Transport(format!(
+                                "relay bulk command decode task panicked: {join_err}"
+                            ))
+                        })?;
+                        let decoded_command = match decoded_command {
+                            Ok(cmd) => cmd,
+                            Err(BulkPrepError::Nack(code, diag)) => {
+                                let nack = self.nack_for(&frame, code, diag);
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            Err(BulkPrepError::Decode(err)) => {
+                                let relay_err = if let Some(seal) =
+                                    self.room.read().await.lineage().seal.clone()
+                                {
+                                    RelayError::DocumentSealed {
+                                        seal: Box::new(seal),
+                                    }
+                                } else {
+                                    RelayError::CommandRejected(err)
+                                };
+                                let nack = relay_error_nack_for_target(
+                                    &frame,
+                                    self.document_id,
+                                    Some(self.scope_id),
+                                    &relay_err,
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let room = Arc::clone(&self.room).write_owned().await;
+                        let thin_order = Arc::clone(&self.thin_order_lock).lock_owned().await;
+                        let write_guard = self.in_flight_writes.acquire();
+                        if !self.is_session_owner_for_write(session_id, registration_id)? {
+                            drop(write_guard);
+                            drop(thin_order);
+                            drop(room);
+                            break;
+                        }
+                        let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                drop(write_guard);
+                                drop(thin_order);
+                                drop(room);
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "BlockingCapacityExhausted",
+                                    "relay blocking capacity is exhausted; retry after \
+                                     in-flight submissions drain",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let privileges = auth_ticket.as_ref().map_or(
+                            collab_types::AuthoringPrivileges::structural(),
+                            |ticket| ticket.permissions.authoring_privileges(),
+                        );
+                        let relay = self.clone();
+                        let sender_for_task = sender.clone();
+                        let request_meta = request_header_stub(&frame);
+                        let commit_task = tokio::spawn(async move {
+                            let _write_guard = write_guard;
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let (mut deferred, provider_for_snap) = {
+                                    let mut room = room;
+                                    let deferred = match room
+                                        .execute_thin_bulk_command_decoded_deferred_with_privileges(
+                                            session_id,
+                                            decoded_command,
+                                            undoable,
+                                            undo_group,
+                                            privileges,
+                                        ) {
+                                        Ok(d) => d,
+                                        Err(error) => {
+                                            let detail =
+                                                room.last_error_message().map(str::to_owned);
+                                            return Err(Box::new((error, detail)));
+                                        }
+                                    };
+                                    let provider = deferred
+                                        .pending_snapshot
+                                        .as_ref()
+                                        .map(|_| room.provider().clone());
+                                    (deferred, provider)
+                                };
+                                let pending_snapshot = deferred.pending_snapshot.take();
+                                let resolved = deferred
+                                    .into_bulk_command_result()
+                                    .map(|(res, _)| res);
+                                Ok::<_, Box<(RelayError, Option<String>)>>((
+                                    resolved,
+                                    pending_snapshot,
+                                    provider_for_snap,
+                                ))
+                            })
+                            .await
+                            .map_err(|join_err| {
+                                WsRelayError::Transport(format!(
+                                    "relay bulk command blocking task panicked: {join_err}"
+                                ))
+                            })?;
+                            match outcome {
+                                Ok((resolved, pending_snapshot, provider_for_snap)) => {
+                                    if matches!(&resolved, Ok(r) if !r.change_ids.is_empty()) {
+                                        relay.commit_seq.fetch_add(1, Ordering::Release);
+                                    }
+                                    if let (Some(pending), Some(provider)) =
+                                        (pending_snapshot, provider_for_snap)
+                                    {
+                                        relay.spawn_background_snapshot(pending, provider);
+                                    }
+                                    match resolved {
+                                        Ok(result) => {
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::ThinCommand,
+                                                CommitMetricOutcome::Ok,
+                                            );
+                                            relay
+                                                .deliver_thin_bulk_command_result(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &request_meta,
+                                                    result,
+                                                    Some(thin_order),
+                                                )
+                                                .await
+                                        }
+                                        Err(error) => {
+                                            drop(thin_order);
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::ThinCommand,
+                                                CommitMetricOutcome::Nack,
+                                            );
+                                            let nack =
+                                                relay.relay_error_nack_frame(&request_meta, &error);
+                                            relay
+                                                .enqueue_control(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await
+                                        }
+                                    }
+                                }
+                                Err(boxed_err) => {
+                                    let (error, detail) = *boxed_err;
+                                    drop(thin_order);
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::ThinCommand,
+                                        CommitMetricOutcome::Nack,
+                                    );
+                                    let nack = relay.relay_error_nack_frame_with_detail(
+                                        &request_meta,
+                                        &error,
+                                        detail.as_deref(),
+                                    );
+                                    if error.is_scope_purged() {
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Policy,
+                                                    reason: "scope has been purged".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.evict_room_purged().await;
+                                        return Ok(false);
+                                    }
+                                    if error.is_lease_lost() {
+                                        relay.ops.metrics.record_lease_renewal_lost(1);
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Away,
+                                                    reason: "room ownership lease lost".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.self_fence_room("room ownership lease lost").await;
+                                        return Ok(false);
+                                    }
+                                    relay
+                                        .enqueue_control(
+                                            &sender_for_task,
+                                            session_id,
+                                            registration_id,
+                                            &nack,
+                                        )
+                                        .await
+                                }
+                            }
+                        });
+                        session_open = commit_task.await.map_err(|join_err| {
+                            self.ops.metrics.record_commit(
+                                CommitMetricKind::ThinCommand,
+                                CommitMetricOutcome::Error,
+                            );
+                            WsRelayError::Transport(format!(
+                                "relay bulk command commit task panicked: {join_err}"
+                            ))
+                        })??;
+                    }
+                    FramePayload::ChangeGroupStart(start) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.write {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks write permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if is_thin {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "ChangeGroupStart is not valid on a thin session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "ChangeGroupStart requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if active_upload.is_some() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "Rejected",
+                                "reason=concurrent_upload_active;",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let total_bytes = usize::try_from(start.total_bytes).unwrap_or(usize::MAX);
+                        let total_changes =
+                            usize::try_from(start.total_changes).unwrap_or(usize::MAX);
+                        if total_bytes == 0
+                            || total_bytes > collab_history::MAX_BULK_HOST_COMMAND_BYTES
+                        {
+                            let diag = format!(
+                                "limit={};actual={};maximum={}",
+                                LimitKind::CborInputBytes.registry_name(),
+                                start.total_bytes,
+                                collab_history::MAX_BULK_HOST_COMMAND_BYTES
+                            );
+                            let nack = self.nack_for(&frame, "LimitExceeded", &diag);
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if total_changes == 0
+                            || total_changes > collab_history::MAX_BULK_HOST_COMMAND_OPS
+                        {
+                            let diag = format!(
+                                "limit={};actual={};maximum={}",
+                                LimitKind::CborArrayEntries.registry_name(),
+                                start.total_changes,
+                                collab_history::MAX_BULK_HOST_COMMAND_OPS
+                            );
+                            let nack = self.nack_for(&frame, "LimitExceeded", &diag);
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if let Some(ref preconditions) = start.preconditions {
+                            if preconditions.is_empty() {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "InvalidFrame",
+                                    "change-group-start preconditions must not be empty",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS {
+                                let diag = format!(
+                                    "limit={};actual={};maximum={}",
+                                    LimitKind::CborArrayEntries.registry_name(),
+                                    preconditions.len(),
+                                    collab_history::MAX_HOST_PRECONDITIONS
+                                );
+                                let nack = self.nack_for(&frame, "LimitExceeded", &diag);
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        active_upload = Some(ActiveUpload::ChangeGroup {
+                            group_id: start.group_id,
+                            total_changes,
+                            total_bytes,
+                            next_index: 0,
+                            accumulated_bytes: 0,
+                            changes: Vec::with_capacity(total_changes.min(64)),
+                            preconditions: start.preconditions.take(),
+                            client_operation_id: start.client_operation_id.take(),
+                            done: false,
+                        });
+                    }
+                    FramePayload::ChangeGroupChunk(chunk) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.write {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks write permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if is_thin {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "ChangeGroupChunk is not valid on a thin session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "ChangeGroupChunk requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let err_reason: Option<&'static str> = match &mut active_upload {
+                            Some(ActiveUpload::ChangeGroup {
+                                group_id,
+                                total_changes,
+                                total_bytes,
+                                next_index,
+                                accumulated_bytes,
+                                changes,
+                                preconditions: _,
+                                client_operation_id: _,
+                                done,
+                            }) if *group_id == chunk.group_id => {
+                                let chunk_bytes: usize = chunk.changes.iter().map(Vec::len).sum();
+                                if *done {
+                                    Some("reason=upload_already_complete;")
+                                } else if chunk.index != *next_index {
+                                    Some("reason=chunk_index_mismatch;")
+                                } else if changes.len().saturating_add(chunk.changes.len())
+                                    > *total_changes
+                                {
+                                    Some("reason=chunk_exceeds_total_changes;")
+                                } else if accumulated_bytes.saturating_add(chunk_bytes)
+                                    > *total_bytes
+                                {
+                                    Some("reason=chunk_exceeds_total_bytes;")
+                                } else {
+                                    *next_index = next_index.saturating_add(1);
+                                    *accumulated_bytes += chunk_bytes;
+                                    changes.extend(std::mem::take(&mut chunk.changes));
+                                    if chunk.done {
+                                        if changes.len() != *total_changes
+                                            || *accumulated_bytes != *total_bytes
+                                        {
+                                            Some("reason=truncated_upload;")
+                                        } else {
+                                            *done = true;
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                            _ => Some("reason=unknown_upload;"),
+                        };
+                        if let Some(reason) = err_reason {
+                            if reason != "reason=unknown_upload;" {
+                                active_upload = None;
+                            }
+                            let nack = self.nack_for(&frame, "Rejected", reason);
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                        }
+                    }
+                    FramePayload::ChangeGroupCommit(commit) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.write {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks write permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if is_thin {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "ChangeGroupCommit is not valid on a thin session",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "ChangeGroupCommit requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let (changes, preconditions, client_operation_id) = match active_upload.take() {
+                            Some(ActiveUpload::ChangeGroup {
+                                group_id,
+                                total_changes,
+                                total_bytes,
+                                accumulated_bytes,
+                                changes,
+                                preconditions,
+                                client_operation_id,
+                                done,
+                                ..
+                            }) if group_id == commit.group_id => {
+                                if !done
+                                    || changes.len() != total_changes
+                                    || accumulated_bytes != total_bytes
+                                {
+                                    let nack = self.nack_for(
+                                        &frame,
+                                        "Rejected",
+                                        "reason=incomplete_upload;",
+                                    );
+                                    session_open = self
+                                        .enqueue_control(&sender, session_id, registration_id, &nack)
+                                        .await?;
+                                    continue;
+                                }
+                                (changes, preconditions, client_operation_id)
+                            }
+                            other => {
+                                active_upload = other;
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Rejected",
+                                    "reason=unknown_upload;",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let room = Arc::clone(&self.room).write_owned().await;
+                        let has_feed_subscribers = self.has_feed_subscribers();
+                        let thin_order = if room.thin_session_count() > 0 || has_feed_subscribers {
+                            Some(Arc::clone(&self.thin_order_lock).lock_owned().await)
+                        } else {
+                            None
+                        };
+                        let write_guard = self.in_flight_writes.acquire();
+                        if !self.is_session_owner_for_write(session_id, registration_id)? {
+                            drop(write_guard);
+                            drop(thin_order);
+                            drop(room);
+                            break;
+                        }
+                        let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                drop(write_guard);
+                                drop(thin_order);
+                                drop(room);
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "BlockingCapacityExhausted",
+                                    "relay blocking capacity is exhausted; retry after \
+                                     in-flight submissions drain",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let privileges = auth_ticket.as_ref().map_or(
+                            collab_types::AuthoringPrivileges::structural(),
+                            |ticket| ticket.permissions.authoring_privileges(),
+                        );
+                        let ticket_attribution = auth_ticket.as_ref().map(|ticket| {
+                            (
+                                ticket.subject.clone(),
+                                ticket.origin.clone(),
+                                ticket.allowed_origins.clone(),
+                                ticket.acting_for.clone(),
+                            )
+                        });
+                        let allow_unattributed = self.allow_unattributed_embedded;
+                        let relay = self.clone();
+                        let sender_for_task = sender.clone();
+                        let request_meta = request_header_stub(&frame);
+                        let commit_task = tokio::spawn(async move {
+                            let _write_guard = write_guard;
+                            let submit = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let principal_policy = ticket_attribution.as_ref().map(
+                                    |(subject, origin, allowed_origins, acting_for)| {
+                                        collab_relay::EmbeddedPrincipalPolicy {
+                                            expected_subject: subject.as_str(),
+                                            allow_unattributed,
+                                            expected_origin: origin.as_deref(),
+                                            allowed_origins: allowed_origins.as_deref(),
+                                            expected_acting_for: acting_for.as_deref(),
+                                        }
+                                    },
+                                );
+                                let (mut deferred, provider_for_snap, feed_state_snapshot) = {
+                                    let mut room = room;
+                                    let deferred = room
+                                        .submit_conditional_change_group_deferred_with_options(
+                                            &changes,
+                                            preconditions.as_deref(),
+                                            privileges,
+                                            principal_policy,
+                                            client_operation_id.as_deref(),
+                                        )?;
+                                    let provider = deferred
+                                        .pending_snapshot
+                                        .as_ref()
+                                        .map(|_| room.provider().clone());
+                                    let feed_snap = if deferred.thin_state_snapshot.is_none()
+                                        && !deferred.fanout_changes.is_empty()
+                                        && has_feed_subscribers
+                                    {
+                                        Some(room.runtime().capture_snapshot_unencoded())
+                                    } else {
+                                        None
+                                    };
+                                    (deferred, provider, feed_snap)
+                                };
+                                let pending_snapshot = deferred.pending_snapshot.take();
+                                let thin_fanout = match deferred.thin_state_snapshot.as_ref() {
+                                    Some(snapshot) => snapshot
+                                        .state_hash()
+                                        .and_then(|state_hash| {
+                                            collab_types::Patch::encode_list_v1(&deferred.patches)
+                                                .map(|patches_cbor| {
+                                                    Some((state_hash, patches_cbor))
+                                                })
+                                        })
+                                        .map_err(RelayError::InvalidChange),
+                                    None => Ok(None),
+                                };
+                                let feed_state_hash = match (&thin_fanout, feed_state_snapshot.as_ref()) {
+                                    (Ok(Some((state_hash, _))), _) => Ok(Some(*state_hash)),
+                                    (_, Some(snapshot)) => snapshot
+                                        .state_hash()
+                                        .map(Some)
+                                        .map_err(RelayError::InvalidChange),
+                                    _ => Ok(None),
+                                };
+                                Ok::<_, RelayError>((
+                                    deferred,
+                                    pending_snapshot,
+                                    provider_for_snap,
+                                    thin_fanout,
+                                    feed_state_hash,
+                                ))
+                            })
+                            .await
+                            .map_err(|join_err| {
+                                WsRelayError::Transport(format!(
+                                    "relay change group blocking task panicked: {join_err}"
+                                ))
+                            })?;
+                            match submit {
+                                Ok((
+                                    deferred,
+                                    pending_snapshot,
+                                    provider_for_snap,
+                                    thin_fanout,
+                                    feed_state_hash,
+                                )) => {
+                                    if !deferred.durable_ids.is_empty() {
+                                        relay.commit_seq.fetch_add(1, Ordering::Release);
+                                    }
+                                    if let (Some(pending), Some(provider)) =
+                                        (pending_snapshot, provider_for_snap)
+                                    {
+                                        relay.spawn_background_snapshot(pending, provider);
+                                    }
+                                    match (thin_fanout, feed_state_hash) {
+                                        (Ok(thin_fanout), Ok(feed_state_hash)) => {
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::Batch,
+                                                CommitMetricOutcome::Ok,
+                                            );
+                                            relay
+                                                .deliver_deferred_submit_result(
+                                                    &sender_for_task,
+                                                    (session_id, registration_id),
+                                                    &request_meta,
+                                                    deferred,
+                                                    thin_fanout,
+                                                    feed_state_hash,
+                                                    thin_order,
+                                                )
+                                                .await
+                                        }
+                                        (Err(error), _) | (_, Err(error)) => {
+                                            drop(thin_order);
+                                            relay.ops.metrics.record_commit(
+                                                CommitMetricKind::Batch,
+                                                CommitMetricOutcome::Nack,
+                                            );
+                                            let nack =
+                                                relay.relay_error_nack_frame(&request_meta, &error);
+                                            relay
+                                                .enqueue_control(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    drop(thin_order);
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::Batch,
+                                        CommitMetricOutcome::Nack,
+                                    );
+                                    let nack = relay.relay_error_nack_frame(&request_meta, &error);
+                                    if error.is_scope_purged() {
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Policy,
+                                                    reason: "scope has been purged".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.evict_room_purged().await;
+                                        return Ok(false);
+                                    }
+                                    if error.is_lease_lost() {
+                                        relay.ops.metrics.record_lease_renewal_lost(1);
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Away,
+                                                    reason: "room ownership lease lost".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.self_fence_room("room ownership lease lost").await;
+                                        return Ok(false);
+                                    }
+                                    relay
+                                        .enqueue_control(
+                                            &sender_for_task,
+                                            session_id,
+                                            registration_id,
+                                            &nack,
+                                        )
+                                        .await
+                                }
+                            }
+                        });
+                        session_open = commit_task.await.map_err(|join_err| {
+                            self.ops.metrics.record_commit(
+                                CommitMetricKind::Batch,
+                                CommitMetricOutcome::Error,
+                            );
+                            WsRelayError::Transport(format!(
+                                "relay change group commit task panicked: {join_err}"
+                            ))
+                        })??;
                     }
                     FramePayload::PlanReapplyRequest(req) => {
                         if let Some(ref ticket) = auth_ticket {
@@ -4029,6 +9107,839 @@ where
                             }
                         }
                     }
+                    FramePayload::FeedSubscribe(req) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.read {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks read permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        let Some(request_id) = frame.request_id else {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "FeedSubscribe requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        };
+                        let req = *req;
+                        if req.max_batch_changes == 0
+                            || req.max_batch_changes > MAX_FEED_BATCH_CHANGES
+                        {
+                            let nack = self.nack_for(
+                                &frame,
+                                "InvalidFrame",
+                                "reason=invalid_feed_batch_size;",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        session_open = self
+                            .handle_feed_subscribe(
+                                &sender,
+                                session_id,
+                                registration_id,
+                                &frame,
+                                request_id,
+                                req,
+                            )
+                            .await?;
+                        if session_open {
+                            idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                        }
+                    }
+                    FramePayload::FeedUnsubscribe => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.read {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks read permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        let Some(request_id) = frame.request_id else {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "FeedUnsubscribe requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        };
+                        // Remove active subscription BEFORE enqueueing the echoed barrier so
+                        // no subsequent live FeedBatch can be enqueued after FeedUnsubscribe.
+                        {
+                            let mut subs = lock_sync(&self.feed_subscribers)?;
+                            if subs
+                                .get(&session_id)
+                                .is_some_and(|sub| sub.registration_id == registration_id)
+                            {
+                                subs.remove(&session_id);
+                            }
+                        }
+                        let barrier = WireFrame::feed_unsubscribe(
+                            session_id,
+                            self.document_id,
+                            self.scope_id,
+                            request_id,
+                        );
+                        session_open = self
+                            .enqueue_control(&sender, session_id, registration_id, &barrier)
+                            .await?;
+                        if session_open {
+                            idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                        }
+                    }
+                    FramePayload::CheckpointRequest(req) => {
+                        let req = std::mem::replace(req, CheckpointRequest::List);
+                        if let Some(ref ticket) = auth_ticket {
+                            let allowed = match req {
+                                CheckpointRequest::List => ticket.permissions.read,
+                                CheckpointRequest::Create { .. }
+                                | CheckpointRequest::Delete { .. } => ticket.permissions.seal,
+                            };
+                            if !allowed {
+                                let detail = match req {
+                                    CheckpointRequest::List => "ticket lacks read permission",
+                                    CheckpointRequest::Create { .. }
+                                    | CheckpointRequest::Delete { .. } => {
+                                        "ticket lacks seal permission"
+                                    }
+                                };
+                                let nack = self.nack_for(&frame, "Forbidden", detail);
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        let Some(request_id) = frame.request_id else {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "CheckpointRequest requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        };
+                        match req {
+                            CheckpointRequest::List => {
+                                let permit =
+                                    match self.blocking_permits.clone().try_acquire_owned() {
+                                        Ok(permit) => permit,
+                                        Err(_) => {
+                                            let nack = self.nack_for(
+                                                &frame,
+                                                "BlockingCapacityExhausted",
+                                                "relay blocking capacity is exhausted; retry after \
+                                                 in-flight submissions drain",
+                                            );
+                                            session_open = self
+                                                .enqueue_control(
+                                                    &sender,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await?;
+                                            continue;
+                                        }
+                                    };
+                                let provider = self.provider.clone();
+                                let doc = self.document_id;
+                                let scope = self.scope_id;
+                                let list_outcome = tokio::task::spawn_blocking(move || {
+                                    let _permit = permit;
+                                    provider.list_checkpoints(doc, scope)
+                                })
+                                .await
+                                .map_err(|join_err| {
+                                    WsRelayError::Transport(format!(
+                                        "relay list_checkpoints blocking task panicked: {join_err}"
+                                    ))
+                                })?;
+                                match list_outcome {
+                                    Ok(records) => {
+                                        let response = WireFrame::checkpoint_response(
+                                            session_id,
+                                            self.document_id,
+                                            self.scope_id,
+                                            request_id,
+                                            CheckpointResponse::Listed(
+                                                records
+                                                    .into_iter()
+                                                    .map(CheckpointMetadata::from)
+                                                    .collect(),
+                                            ),
+                                        );
+                                        session_open = self
+                                            .enqueue_control(
+                                                &sender,
+                                                session_id,
+                                                registration_id,
+                                                &response,
+                                            )
+                                            .await?;
+                                        if session_open {
+                                            idle_deadline =
+                                                tokio::time::Instant::now() + self.idle_timeout;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let relay_err = RelayError::Provider(err);
+                                        let nack = self.relay_error_nack_frame(&frame, &relay_err);
+                                        session_open = self
+                                            .enqueue_control(
+                                                &sender,
+                                                session_id,
+                                                registration_id,
+                                                &nack,
+                                            )
+                                            .await?;
+                                    }
+                                }
+                            }
+                            CheckpointRequest::Create { label } => {
+                                if label.len() > MAX_CHECKPOINT_LABEL_BYTES {
+                                    let nack = self.nack_for(
+                                        &frame,
+                                        "InvalidFrame",
+                                        "reason=checkpoint_label_too_long;",
+                                    );
+                                    session_open = self
+                                        .enqueue_control(
+                                            &sender,
+                                            session_id,
+                                            registration_id,
+                                            &nack,
+                                        )
+                                        .await?;
+                                    continue;
+                                }
+                                let created_by = auth_ticket.as_ref().map(|t| t.subject.clone());
+                                // Drain any in-flight cadence background snapshot for this room
+                                // before acquiring `self.room.write_owned()` so checkpoint creation
+                                // reuses the just-persisted generation or CASes cleanly at gen + 1.
+                                self.in_flight_room_bg_tasks.wait_until_zero().await;
+                                let room = Arc::clone(&self.room).write_owned().await;
+                                let write_guard = self.in_flight_writes.acquire();
+                                if !self.is_session_owner_for_write(session_id, registration_id)? {
+                                    drop(write_guard);
+                                    drop(room);
+                                    break;
+                                }
+                                let permit =
+                                    match self.blocking_permits.clone().try_acquire_owned() {
+                                        Ok(permit) => permit,
+                                        Err(_) => {
+                                            drop(write_guard);
+                                            drop(room);
+                                            let nack = self.nack_for(
+                                                &frame,
+                                                "BlockingCapacityExhausted",
+                                                "relay blocking capacity is exhausted; retry after \
+                                                 in-flight submissions drain",
+                                            );
+                                            session_open = self
+                                                .enqueue_control(
+                                                    &sender,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await?;
+                                            continue;
+                                        }
+                                    };
+                                let relay = self.clone();
+                                let sender_for_task = sender.clone();
+                                let request_meta = request_header_stub(&frame);
+                                let ckpt_task = tokio::spawn(async move {
+                                    let _write_guard = write_guard;
+                                    let outcome = tokio::task::spawn_blocking(move || {
+                                        let _permit = permit;
+                                        let mut room = room;
+                                        room.create_checkpoint(label, created_by)
+                                    })
+                                    .await
+                                    .map_err(|join_err| {
+                                        WsRelayError::Transport(format!(
+                                            "relay create_checkpoint task panicked: {join_err}"
+                                        ))
+                                    })?;
+                                    match outcome {
+                                        Ok(record) => {
+                                            let response = WireFrame::checkpoint_response(
+                                                session_id,
+                                                relay.document_id,
+                                                relay.scope_id,
+                                                request_id,
+                                                CheckpointResponse::Created(
+                                                    CheckpointMetadata::from(record),
+                                                ),
+                                            );
+                                            relay
+                                                .enqueue_control(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &response,
+                                                )
+                                                .await
+                                        }
+                                        Err(error) => {
+                                            let nack =
+                                                relay.relay_error_nack_frame(&request_meta, &error);
+                                            if error.is_scope_purged() {
+                                                let frames = vec![
+                                                    Arc::new(nack.encode()?),
+                                                    Arc::new(relay.close_for(session_id).encode()?),
+                                                ];
+                                                relay
+                                                    .terminate_session_with_signal(
+                                                        session_id,
+                                                        registration_id,
+                                                        frames,
+                                                        Some(CloseFrame {
+                                                            code: CloseCode::Policy,
+                                                            reason: "scope has been purged".into(),
+                                                        }),
+                                                    )
+                                                    .await;
+                                                relay.evict_room_purged().await;
+                                                return Ok(false);
+                                            }
+                                            if error.is_lease_lost() {
+                                                relay.ops.metrics.record_lease_renewal_lost(1);
+                                                let frames = vec![
+                                                    Arc::new(nack.encode()?),
+                                                    Arc::new(relay.close_for(session_id).encode()?),
+                                                ];
+                                                relay
+                                                    .terminate_session_with_signal(
+                                                        session_id,
+                                                        registration_id,
+                                                        frames,
+                                                        Some(CloseFrame {
+                                                            code: CloseCode::Away,
+                                                            reason: "room ownership lease lost"
+                                                                .into(),
+                                                        }),
+                                                    )
+                                                    .await;
+                                                relay
+                                                    .self_fence_room("room ownership lease lost")
+                                                    .await;
+                                                return Ok(false);
+                                            }
+                                            relay
+                                                .enqueue_control(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await
+                                        }
+                                    }
+                                });
+                                session_open = ckpt_task.await.map_err(|join_err| {
+                                    WsRelayError::Transport(format!(
+                                        "relay checkpoint task panicked: {join_err}"
+                                    ))
+                                })??;
+                                if session_open {
+                                    idle_deadline =
+                                        tokio::time::Instant::now() + self.idle_timeout;
+                                }
+                            }
+                            CheckpointRequest::Delete { checkpoint_id } => {
+                                let room = Arc::clone(&self.room).write_owned().await;
+                                let write_guard = self.in_flight_writes.acquire();
+                                if !self.is_session_owner_for_write(session_id, registration_id)? {
+                                    drop(write_guard);
+                                    drop(room);
+                                    break;
+                                }
+                                let permit =
+                                    match self.blocking_permits.clone().try_acquire_owned() {
+                                        Ok(permit) => permit,
+                                        Err(_) => {
+                                            drop(write_guard);
+                                            drop(room);
+                                            let nack = self.nack_for(
+                                                &frame,
+                                                "BlockingCapacityExhausted",
+                                                "relay blocking capacity is exhausted; retry after \
+                                                 in-flight submissions drain",
+                                            );
+                                            session_open = self
+                                                .enqueue_control(
+                                                    &sender,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await?;
+                                            continue;
+                                        }
+                                    };
+                                let relay = self.clone();
+                                let sender_for_task = sender.clone();
+                                let request_meta = request_header_stub(&frame);
+                                let del_task = tokio::spawn(async move {
+                                    let _write_guard = write_guard;
+                                    let outcome = tokio::task::spawn_blocking(move || {
+                                        let _permit = permit;
+                                        let mut room = room;
+                                        room.delete_checkpoint(checkpoint_id)
+                                    })
+                                    .await
+                                    .map_err(|join_err| {
+                                        WsRelayError::Transport(format!(
+                                            "relay delete_checkpoint task panicked: {join_err}"
+                                        ))
+                                    })?;
+                                    match outcome {
+                                        Ok(deleted) => {
+                                            let response = WireFrame::checkpoint_response(
+                                                session_id,
+                                                relay.document_id,
+                                                relay.scope_id,
+                                                request_id,
+                                                CheckpointResponse::Deleted {
+                                                    checkpoint_id,
+                                                    deleted,
+                                                },
+                                            );
+                                            relay
+                                                .enqueue_control(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &response,
+                                                )
+                                                .await
+                                        }
+                                        Err(error) => {
+                                            let nack =
+                                                relay.relay_error_nack_frame(&request_meta, &error);
+                                            if error.is_scope_purged() {
+                                                let frames = vec![
+                                                    Arc::new(nack.encode()?),
+                                                    Arc::new(relay.close_for(session_id).encode()?),
+                                                ];
+                                                relay
+                                                    .terminate_session_with_signal(
+                                                        session_id,
+                                                        registration_id,
+                                                        frames,
+                                                        Some(CloseFrame {
+                                                            code: CloseCode::Policy,
+                                                            reason: "scope has been purged".into(),
+                                                        }),
+                                                    )
+                                                    .await;
+                                                relay.evict_room_purged().await;
+                                                return Ok(false);
+                                            }
+                                            if error.is_lease_lost() {
+                                                relay.ops.metrics.record_lease_renewal_lost(1);
+                                                let frames = vec![
+                                                    Arc::new(nack.encode()?),
+                                                    Arc::new(relay.close_for(session_id).encode()?),
+                                                ];
+                                                relay
+                                                    .terminate_session_with_signal(
+                                                        session_id,
+                                                        registration_id,
+                                                        frames,
+                                                        Some(CloseFrame {
+                                                            code: CloseCode::Away,
+                                                            reason: "room ownership lease lost"
+                                                                .into(),
+                                                        }),
+                                                    )
+                                                    .await;
+                                                relay
+                                                    .self_fence_room("room ownership lease lost")
+                                                    .await;
+                                                return Ok(false);
+                                            }
+                                            relay
+                                                .enqueue_control(
+                                                    &sender_for_task,
+                                                    session_id,
+                                                    registration_id,
+                                                    &nack,
+                                                )
+                                                .await
+                                        }
+                                    }
+                                });
+                                session_open = del_task.await.map_err(|join_err| {
+                                    WsRelayError::Transport(format!(
+                                        "relay checkpoint delete task panicked: {join_err}"
+                                    ))
+                                })??;
+                                if session_open {
+                                    idle_deadline =
+                                        tokio::time::Instant::now() + self.idle_timeout;
+                                }
+                            }
+                        }
+                    }
+                    FramePayload::SealFromCheckpointRequest(req) => {
+                        if let Some(ref ticket) = auth_ticket {
+                            if !ticket.permissions.seal {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket lacks seal permission",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if ticket.is_expired_at(auth::current_unix_secs(), auth_clock_skew_secs)
+                            {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "TokenExpired",
+                                    "room ticket has expired",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                            if req.successor_document_id != ticket.document_id {
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Forbidden",
+                                    "ticket does not authorize target successor document",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        }
+                        if frame.request_id.is_none() {
+                            let nack = self.nack_for(
+                                &frame,
+                                "UnexpectedFrame",
+                                "SealFromCheckpointRequest requires a non-null request_id",
+                            );
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let checkpoint_id = req.checkpoint_id;
+                        let successor_document_id = req.successor_document_id;
+                        let successor_scope_id = req.successor_scope_id;
+                        let seal_options = collab_relay::SealFromCheckpointOptions {
+                            expected_state_hash: req.expected_state_hash,
+                            expected_cursor: req.expected_cursor,
+                            source_scope_id: req.source_scope_id,
+                        };
+                        if (successor_document_id, successor_scope_id)
+                            == (self.document_id, self.scope_id)
+                        {
+                            let err = RelayError::InvalidChange(CollabError::InvalidRange);
+                            let nack = self.relay_error_nack_frame(&frame, &err);
+                            session_open = self
+                                .enqueue_control(&sender, session_id, registration_id, &nack)
+                                .await?;
+                            continue;
+                        }
+                        let room = Arc::clone(&self.room).write_owned().await;
+                        let write_guard = self.in_flight_writes.acquire();
+                        if !self.is_session_owner_for_write(session_id, registration_id)? {
+                            drop(write_guard);
+                            drop(room);
+                            break;
+                        }
+                        let was_already_sealed = room.lineage().seal.is_some();
+                        let succ_reservation = if !was_already_sealed {
+                            match &self.multi_room_slots {
+                                Some(slots) => {
+                                    let succ_key = (successor_document_id, successor_scope_id);
+                                    let mut map = lock_sync(slots)?;
+                                    if let std::collections::btree_map::Entry::Vacant(vacant) =
+                                        map.entry(succ_key)
+                                    {
+                                        let notify = Arc::new(Notify::new());
+                                        vacant.insert(RoomSlotEntry::Loading(Arc::clone(&notify)));
+                                        Ok(Some(LoadingRoomGuard {
+                                            rooms: Arc::clone(slots),
+                                            key: succ_key,
+                                            notify,
+                                            completed: false,
+                                        }))
+                                    } else {
+                                        Err(())
+                                    }
+                                }
+                                None => Ok(None),
+                            }
+                        } else {
+                            Ok(None)
+                        };
+                        let succ_loading_guard = match succ_reservation {
+                            Ok(guard) => guard,
+                            Err(()) => {
+                                drop(write_guard);
+                                drop(room);
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "Rejected",
+                                    "successor scope is already active",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                drop(write_guard);
+                                drop(succ_loading_guard);
+                                drop(room);
+                                let nack = self.nack_for(
+                                    &frame,
+                                    "BlockingCapacityExhausted",
+                                    "relay blocking capacity is exhausted; retry after \
+                                     in-flight submissions drain",
+                                );
+                                session_open = self
+                                    .enqueue_control(&sender, session_id, registration_id, &nack)
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        let relay = self.clone();
+                        let sender_for_task = sender.clone();
+                        let request_meta = request_header_stub(&frame);
+                        let seal_task = tokio::spawn(async move {
+                            let _write_guard = write_guard;
+                            let seal_outcome = tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let mut room = room;
+                                room.seal_from_checkpoint_outcome_with_options(
+                                    checkpoint_id,
+                                    successor_document_id,
+                                    successor_scope_id,
+                                    seal_options,
+                                )
+                            })
+                            .await
+                            .map_err(|join_err| {
+                                WsRelayError::Transport(format!(
+                                    "relay seal_from_checkpoint blocking task panicked: {join_err}"
+                                ))
+                            })?;
+                            drop(succ_loading_guard);
+                            match seal_outcome {
+                                Ok(outcome) => {
+                                    if !was_already_sealed {
+                                        relay.global_feed_notify.notify_waiters();
+                                    }
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::Seal,
+                                        CommitMetricOutcome::Ok,
+                                    );
+                                    let lineage = outcome.lineage;
+                                    let pred_link = lineage.predecessor.as_ref().map(
+                                        collab_provider::ScopePredecessorRecord::to_predecessor_link,
+                                    );
+                                    let seal_link = lineage
+                                        .seal
+                                        .as_ref()
+                                        .map(collab_provider::ScopeSealRecord::to_document_seal);
+                                    let id_map_opt = (!outcome.successor_id_map_cbor.is_empty())
+                                        .then_some(outcome.successor_id_map_cbor);
+                                    let response_with_map = id_map_opt.as_ref().map(|map_bytes| {
+                                        WireFrame::scope_lineage_with_id_map(
+                                            session_id,
+                                            relay.document_id,
+                                            relay.scope_id,
+                                            request_meta.request_id,
+                                            pred_link.clone(),
+                                            seal_link.clone(),
+                                            Some(map_bytes.clone()),
+                                        )
+                                    });
+                                    let response = match response_with_map {
+                                        Some(ref candidate)
+                                            if candidate
+                                                .encode()
+                                                .is_ok_and(|b| {
+                                                    b.len() <= sender_for_task.peer_max_frame_bytes
+                                                }) =>
+                                        {
+                                            candidate.clone()
+                                        }
+                                        _ => WireFrame::scope_lineage(
+                                            session_id,
+                                            relay.document_id,
+                                            relay.scope_id,
+                                            request_meta.request_id,
+                                            pred_link.clone(),
+                                            seal_link.clone(),
+                                        ),
+                                    };
+                                    let prepared =
+                                        relay.try_enqueue_control_sync(&sender_for_task, &response);
+                                    if !was_already_sealed {
+                                        relay
+                                            .broadcast_scope_lineage_except(
+                                                session_id,
+                                                pred_link,
+                                                seal_link,
+                                                id_map_opt,
+                                            )
+                                            .await?;
+                                    }
+                                    let prepared = prepared?;
+                                    relay
+                                        .finish_prepared_control(
+                                            session_id,
+                                            registration_id,
+                                            prepared,
+                                        )
+                                        .await
+                                }
+                                Err(error) => {
+                                    relay.ops.metrics.record_commit(
+                                        CommitMetricKind::Seal,
+                                        CommitMetricOutcome::Nack,
+                                    );
+                                    let nack = relay.relay_error_nack_frame(&request_meta, &error);
+                                    if error.is_scope_purged() {
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Policy,
+                                                    reason: "scope has been purged".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.evict_room_purged().await;
+                                        return Ok(false);
+                                    }
+                                    if error.is_lease_lost() {
+                                        relay.ops.metrics.record_lease_renewal_lost(1);
+                                        let frames = vec![
+                                            Arc::new(nack.encode()?),
+                                            Arc::new(relay.close_for(session_id).encode()?),
+                                        ];
+                                        relay
+                                            .terminate_session_with_signal(
+                                                session_id,
+                                                registration_id,
+                                                frames,
+                                                Some(CloseFrame {
+                                                    code: CloseCode::Away,
+                                                    reason: "room ownership lease lost".into(),
+                                                }),
+                                            )
+                                            .await;
+                                        relay.self_fence_room("room ownership lease lost").await;
+                                        return Ok(false);
+                                    }
+                                    relay
+                                        .enqueue_control(
+                                            &sender_for_task,
+                                            session_id,
+                                            registration_id,
+                                            &nack,
+                                        )
+                                        .await
+                                }
+                            }
+                        });
+                        session_open = seal_task.await.map_err(|join_err| {
+                            self.ops.metrics.record_commit(
+                                CommitMetricKind::Seal,
+                                CommitMetricOutcome::Error,
+                            );
+                            WsRelayError::Transport(format!(
+                                "relay seal_from_checkpoint task panicked: {join_err}"
+                            ))
+                        })??;
+                        if session_open {
+                            idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
+                        }
+                    }
                     FramePayload::Ping => {
                         let pong = self.pong_for(&frame);
                         session_open = self
@@ -4055,27 +9966,93 @@ where
 
         let owned_entry = self.remove_session_and_presence_if_owner(session_id, registration_id);
         let was_owned = owned_entry.is_some();
-        if let Some(entry) = owned_entry {
+        let mut await_writer_flush = !was_owned;
+        if let Some(mut entry) = owned_entry {
+            if graceful_drain {
+                let ws_close = CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "relay shutting down".into(),
+                };
+                if let Ok(close_bytes) = self.close_for(session_id).encode() {
+                    let close_arc = Arc::new(close_bytes);
+                    match sender.try_send_graceful_close(
+                        vec![Arc::clone(&close_arc)],
+                        Some(ws_close.clone()),
+                    ) {
+                        Ok(()) => {
+                            await_writer_flush = true;
+                        }
+                        Err(EnqueueError::Full) => {
+                            if let Some(terminal) = entry.terminal.take() {
+                                let _ = terminal.send(TerminalSignal {
+                                    frames: vec![close_arc],
+                                    ws_close: Some(ws_close),
+                                });
+                                await_writer_flush = true;
+                            }
+                        }
+                        Err(EnqueueError::Closed) => {}
+                    }
+                }
+            }
             if entry.is_thin {
-                session_guard.needs_thin_cleanup = true;
-                self.room.write().await.close_thin_session(session_id);
-                session_guard.needs_thin_cleanup = false;
+                if graceful_drain || self.ops.is_draining() {
+                    if let Ok(mut room) = self.room.try_write() {
+                        room.close_thin_session(session_id);
+                    }
+                } else {
+                    session_guard.needs_thin_cleanup = true;
+                    self.room.write().await.close_thin_session(session_id);
+                    session_guard.needs_thin_cleanup = false;
+                }
             }
             drop(entry);
         }
         drop(sender);
+        let mut writer_flushed_close = false;
         if let Some(writer) = session_guard.writer.as_mut() {
-            if was_owned
-                || tokio::time::timeout(Duration::from_millis(250), writer)
-                    .await
-                    .is_err()
-            {
+            let flush_timeout = if graceful_drain {
+                self.ops
+                    .remaining_drain_budget()
+                    .map_or(Duration::from_millis(500), |rem| {
+                        Duration::from_millis(500)
+                            .min(rem)
+                            .max(Duration::from_millis(50))
+                    })
+            } else {
+                Duration::from_millis(250)
+            };
+            if !await_writer_flush || tokio::time::timeout(flush_timeout, writer).await.is_err() {
                 if let Some(writer) = session_guard.writer.take() {
                     writer.abort();
                     let _ = writer.await;
                 }
             } else {
                 session_guard.writer = None;
+                writer_flushed_close = true;
+            }
+        }
+        // Drain and discard any unread pipelined frames from `stream` until the peer echoes
+        // RFC 6455 Close (or EOF / error / bounded linger) BEFORE dropping `stream`. Without
+        // draining, POSIX `close(fd)` with unread bytes in the kernel recv buffer sends TCP RST,
+        // destroying the `Close/1001` frame in transit.
+        if writer_flushed_close && (graceful_drain || !was_owned) {
+            let linger = self
+                .ops
+                .remaining_drain_budget()
+                .map_or(Duration::from_millis(500), |rem| {
+                    Duration::from_millis(500).min(rem)
+                });
+            if !linger.is_zero() {
+                let _ = tokio::time::timeout(linger, async {
+                    while let Some(msg) = stream.next().await {
+                        match msg {
+                            Ok(Message::Close(_)) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                })
+                .await;
             }
         }
         drop(session_guard);
@@ -4093,23 +10070,50 @@ where
         let Some(mut entry) = entry else {
             return;
         };
-        if entry.is_thin {
-            let mut close_guard = ThinSessionOpenGuard {
-                room: Arc::clone(&self.room),
-                session_id,
-                armed: true,
-            };
-            self.room.write().await.close_thin_session(session_id);
-            close_guard.armed = false;
-        }
+        // Deliver terminal Close + cancel_reader FIRST so the writer task flushes Close/1001
+        // immediately without blocking behind any in-flight `room.write()`.
         if let Some(terminal) = entry.terminal.take() {
             let _ = terminal.send(TerminalSignal { frames, ws_close });
         }
         let _ = entry.cancel_reader.send(true);
+        if entry.is_thin {
+            if self.ops.is_draining() {
+                if let Ok(mut room) = self.room.try_write() {
+                    room.close_thin_session(session_id);
+                }
+            } else {
+                let mut close_guard = ThinSessionOpenGuard {
+                    room: Arc::clone(&self.room),
+                    session_id,
+                    armed: true,
+                };
+                self.room.write().await.close_thin_session(session_id);
+                close_guard.armed = false;
+            }
+        }
     }
 
     fn relay_error_nack_frame(&self, request: &WireFrame, error: &RelayError) -> WireFrame {
-        relay_error_nack_for_target(request, self.document_id, Some(self.scope_id), error)
+        self.relay_error_nack_frame_with_detail(request, error, None)
+    }
+
+    fn relay_error_nack_frame_with_detail(
+        &self,
+        request: &WireFrame,
+        error: &RelayError,
+        last_error_detail: Option<&str>,
+    ) -> WireFrame {
+        let frame = relay_error_nack_for_target_with_detail(
+            request,
+            self.document_id,
+            Some(self.scope_id),
+            error,
+            last_error_detail,
+        );
+        if let FramePayload::Nack(ref nack) = frame.payload {
+            self.ops.metrics.record_nack(&nack.code);
+        }
+        frame
     }
 
     /// Encode once and enqueue on the session's bounded outbound queue.
@@ -4120,22 +10124,75 @@ where
     /// enqueued; a failed Ack delivery is reported only after the fan-out.
     fn spawn_background_snapshot(&self, pending: collab_relay::PendingSnapshotWrite, provider: P) {
         let room = Arc::clone(&self.room);
+        let relay = self.clone();
+        let snap_commit_seq = self.commit_seq.load(Ordering::Acquire);
+        let room_bg_guard = self.in_flight_room_bg_tasks.acquire();
+        let ops_bg_guard = self.ops.in_flight_bg_tasks.acquire();
         tokio::spawn(async move {
+            let _room_bg_guard = room_bg_guard;
+            let _ops_bg_guard = ops_bg_guard;
             let pending_for_persist = pending.clone();
-            let persist_result =
-                match tokio::task::spawn_blocking(move || pending_for_persist.persist(&provider))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => collab_relay::SnapshotPersistResult::WriteFailed(
-                        ProviderError::Io(format!("snapshot persist task panicked: {error}")),
-                    ),
-                };
-            let mut room = room.write().await;
-            let _ = room.complete_snapshot_write(pending, persist_result);
+            let provider_for_persist = provider.clone();
+            let persist_result = match tokio::task::spawn_blocking(move || {
+                pending_for_persist.persist(&provider_for_persist)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => collab_relay::SnapshotPersistResult::WriteFailed(ProviderError::Io(
+                    format!("snapshot persist task panicked: {error}"),
+                )),
+            };
+            let lease_lost = matches!(
+                persist_result,
+                collab_relay::SnapshotPersistResult::WriteFailed(ProviderError::LeaseLost { .. })
+            );
+            let scope_purged = matches!(
+                persist_result,
+                collab_relay::SnapshotPersistResult::WriteFailed(ProviderError::ScopePurged { .. })
+            );
+            let outcome = {
+                let mut room = room.write().await;
+                room.complete_snapshot_write(pending, persist_result)
+            };
+            let persisted = matches!(
+                outcome,
+                collab_relay::SnapshotWriteOutcome::Persisted { .. }
+            );
+            relay.ops.metrics.record_snapshot(persisted);
+            if persisted {
+                relay
+                    .last_snapshotted_commit_seq
+                    .fetch_max(snap_commit_seq, Ordering::Release);
+            }
+            if scope_purged {
+                relay.evict_room_purged().await;
+                return;
+            }
+            if lease_lost {
+                relay.ops.metrics.record_lease_renewal_lost(1);
+                relay.self_fence_room("room ownership lease lost").await;
+                return;
+            }
+            if persisted && relay.prune_changes_policy != PruneChangesPolicy::Never {
+                let policy = relay.prune_changes_policy;
+                let doc_id = relay.document_id;
+                let scope_id = relay.scope_id;
+                let _ = tokio::task::spawn_blocking(move || {
+                    collab_relay::prune_scope_changes(
+                        &provider,
+                        doc_id,
+                        scope_id,
+                        policy,
+                        DEFAULT_PRUNE_CHANGES_CHUNK_SIZE,
+                    )
+                })
+                .await;
+            }
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_deferred_submit_result(
         &self,
         sender: &SessionSender,
@@ -4143,9 +10200,18 @@ where
         request: &WireFrame,
         result: collab_relay::DeferredSubmitResult,
         thin_fanout: Option<(KernelStateHash, Vec<u8>)>,
+        feed_state_hash: Option<KernelStateHash>,
         mut thin_order: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> WsResult<bool> {
         let patch_push_change_ids = result.durable_ids.clone();
+        if !result.durable_ids.is_empty() {
+            self.global_feed_notify.notify_waiters();
+        }
+        let inserted_cursors = result.receipt.inserted_cursors;
+        let feed_fanout = feed_state_hash
+            .or_else(|| thin_fanout.as_ref().map(|(h, _)| *h))
+            .filter(|_| !inserted_cursors.is_empty())
+            .map(|h| (h, inserted_cursors));
         let ack = self.ack_for(request, result.durable_ids, result.existing_ids);
         // The batch is already durable: never allow a closed/dropped submitter writer
         // to short-circuit peer fan-out.
@@ -4156,6 +10222,7 @@ where
                 result.fanout_changes,
                 patch_push_change_ids,
                 thin_fanout,
+                feed_fanout,
                 thin_order.take(),
             )
             .await?;
@@ -4177,6 +10244,12 @@ where
         result: collab_relay::SubmitChangesResult,
     ) -> WsResult<bool> {
         let patch_push_change_ids = result.durable_ids.clone();
+        if !result.durable_ids.is_empty() {
+            self.global_feed_notify.notify_waiters();
+        }
+        let inserted_cursors = result.receipt.inserted_cursors;
+        let feed_fanout =
+            (!inserted_cursors.is_empty()).then_some((result.state_hash, inserted_cursors));
         let ack = self.ack_for(request, result.durable_ids, result.existing_ids);
         let ack_delivery = self
             .enqueue_control(sender, session_id, registration_id, &ack)
@@ -4188,6 +10261,7 @@ where
                 result.fanout_changes,
                 patch_push_change_ids,
                 Some((result.state_hash, patches_cbor)),
+                feed_fanout,
                 None,
             )
             .await?;
@@ -4205,12 +10279,15 @@ where
         mut thin_order: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> WsResult<bool> {
         let should_fanout = result.change_id.is_some() && !result.fanout_changes.is_empty();
+        if result.change_id.is_some() {
+            self.global_feed_notify.notify_waiters();
+        }
         let fanout_patches = if should_fanout {
             result.patches_cbor.clone()
         } else {
             Vec::new()
         };
-        let response = WireFrame {
+        let mut response = WireFrame {
             protocol_version: WIRE_PROTOCOL_VERSION,
             frame_type: FrameType::CommandResponse,
             session_id,
@@ -4227,15 +10304,27 @@ where
             }),
             checksum: None,
         };
-        // The command is already durable: never allow a closed/dropped submitter writer
-        // to short-circuit peer fan-out.
-        let prepared_response = self.try_enqueue_control_sync(sender, &response);
+        // The command is already durable: never replace a committed CommandResponse with
+        // Nack("LimitExceeded") and never allow a closed/dropped submitter writer to short-circuit
+        // peer fan-out.
+        let prepared_response = self.try_enqueue_committed_control_sync(sender, &mut response);
         if let Some(change_id) = result.change_id.filter(|_| should_fanout) {
+            let push_change_ids = result
+                .receipt
+                .as_ref()
+                .filter(|r| !r.inserted_ids.is_empty())
+                .map(|r| r.inserted_ids.clone())
+                .unwrap_or_else(|| vec![change_id]);
+            let feed_fanout = result
+                .receipt
+                .filter(|r| !r.inserted_cursors.is_empty())
+                .map(|r| (result.state_hash, r.inserted_cursors));
             self.broadcast_commit_fanout(
                 session_id,
                 result.fanout_changes,
-                vec![change_id],
+                push_change_ids,
                 Some((result.state_hash, fanout_patches)),
+                feed_fanout,
                 thin_order.take(),
             )
             .await?;
@@ -4245,6 +10334,392 @@ where
         let prepared_response = prepared_response?;
         self.finish_prepared_control(session_id, registration_id, prepared_response)
             .await
+    }
+
+    async fn deliver_thin_bulk_command_result(
+        &self,
+        sender: &SessionSender,
+        session_id: ActorId,
+        registration_id: u64,
+        request: &WireFrame,
+        result: collab_relay::ThinBulkCommandResult,
+        mut thin_order: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> WsResult<bool> {
+        let last_change_id = result.change_ids.last().copied();
+        let should_fanout = !result.change_ids.is_empty() && !result.fanout_changes.is_empty();
+        if !result.change_ids.is_empty() {
+            self.global_feed_notify.notify_waiters();
+        }
+        let fanout_patches = if should_fanout {
+            result.patches_cbor.clone()
+        } else {
+            Vec::new()
+        };
+        let mut response = WireFrame {
+            protocol_version: WIRE_PROTOCOL_VERSION,
+            frame_type: FrameType::CommandResponse,
+            session_id,
+            document_id: self.document_id,
+            scope_id: Some(self.scope_id),
+            request_id: request.request_id,
+            payload: FramePayload::CommandResponse(CommandResponse {
+                change_id: last_change_id,
+                state_hash: result.state_hash,
+                patches: result.patches_cbor,
+                created: result.created_cbor,
+                can_undo: result.can_undo,
+                can_redo: result.can_redo,
+            }),
+            checksum: None,
+        };
+        let prepared_response = self.try_enqueue_committed_control_sync(sender, &mut response);
+        if should_fanout {
+            let feed_fanout = result
+                .receipt
+                .filter(|r| !r.inserted_cursors.is_empty())
+                .map(|r| (result.state_hash, r.inserted_cursors));
+            self.broadcast_commit_fanout(
+                session_id,
+                result.fanout_changes,
+                result.change_ids,
+                Some((result.state_hash, fanout_patches)),
+                feed_fanout,
+                thin_order.take(),
+            )
+            .await?;
+        } else {
+            drop(thin_order);
+        }
+        let prepared_response = prepared_response?;
+        self.finish_prepared_control(session_id, registration_id, prepared_response)
+            .await
+    }
+
+    async fn deliver_thin_undo_mark_result(
+        &self,
+        sender: &SessionSender,
+        session_id: ActorId,
+        registration_id: u64,
+        request: &WireFrame,
+        result: collab_relay::ThinUndoMarkResult,
+        mut thin_order: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> WsResult<bool> {
+        let should_fanout = !result.change_ids.is_empty() && !result.fanout_changes.is_empty();
+        if !result.change_ids.is_empty() {
+            self.global_feed_notify.notify_waiters();
+        }
+        let fanout_patches = if should_fanout {
+            result.patches_cbor.clone()
+        } else {
+            Vec::new()
+        };
+        let fanout_change_ids = if should_fanout {
+            result.change_ids.clone()
+        } else {
+            Vec::new()
+        };
+        let mut response = WireFrame::undo_mark_response(
+            session_id,
+            self.document_id,
+            self.scope_id,
+            request.request_id.unwrap_or(0),
+            result.mark_id,
+            result.undo_depth,
+            result.redo_depth,
+            result.change_ids,
+            result.state_hash,
+            result.patches_cbor,
+            result.can_undo,
+            result.can_redo,
+        );
+        let prepared_response = self.try_enqueue_committed_control_sync(sender, &mut response);
+        if should_fanout {
+            let feed_fanout = result
+                .receipt
+                .filter(|r| !r.inserted_cursors.is_empty())
+                .map(|r| (result.state_hash, r.inserted_cursors));
+            self.broadcast_commit_fanout(
+                session_id,
+                result.fanout_changes,
+                fanout_change_ids,
+                Some((result.state_hash, fanout_patches)),
+                feed_fanout,
+                thin_order.take(),
+            )
+            .await?;
+        } else {
+            drop(thin_order);
+        }
+        let prepared_response = prepared_response?;
+        self.finish_prepared_control(session_id, registration_id, prepared_response)
+            .await
+    }
+
+    /// Sends `single_frame` directly when its encoded CBOR fits `sender.peer_max_frame_bytes`;
+    /// otherwise streams `view_bytes` via `ReadStreamStart` (tag 31) + `ReadStreamChunk` (tag 32)
+    /// up to [`MAX_READ_STREAM_BYTES`] (`ADR-0029` Item 6 & Addition A).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_read_or_stream(
+        &self,
+        sender: &SessionSender,
+        session_id: ActorId,
+        registration_id: u64,
+        request: &WireFrame,
+        state_hash: KernelStateHash,
+        view_bytes: &[u8],
+        single_frame: &WireFrame,
+        read_cursors: (Option<u64>, Option<LogId>, Option<u64>),
+    ) -> WsResult<bool> {
+        let encoded_single = single_frame.encode()?;
+        if encoded_single.len() <= sender.peer_max_frame_bytes {
+            return self
+                .enqueue_control(sender, session_id, registration_id, single_frame)
+                .await;
+        }
+        if view_bytes.is_empty() || view_bytes.len() > MAX_READ_STREAM_BYTES {
+            let diag = format!(
+                "limit={};actual={};maximum={}",
+                LimitKind::CborInputBytes.registry_name(),
+                view_bytes.len(),
+                MAX_READ_STREAM_BYTES
+            );
+            let nack = self.nack_for(request, "LimitExceeded", &diag);
+            return self
+                .enqueue_control(sender, session_id, registration_id, &nack)
+                .await;
+        }
+        let Some(request_id) = request.request_id else {
+            let nack = self.nack_for(
+                request,
+                "UnexpectedFrame",
+                "streamed read requires a non-null request_id",
+            );
+            return self
+                .enqueue_control(sender, session_id, registration_id, &nack)
+                .await;
+        };
+        let view_sha256 = collab_history::sha256_bytes(view_bytes);
+        let (ingest_cursor, log_id, global_feed_cursor) = read_cursors;
+        let start_bytes = WireFrame::read_stream_start_with_cursor(
+            session_id,
+            self.document_id,
+            self.scope_id,
+            request_id,
+            state_hash,
+            view_bytes.len() as u64,
+            view_sha256,
+            ingest_cursor,
+            log_id,
+            global_feed_cursor,
+        )
+        .into_encoded()?;
+        if start_bytes.len() > sender.peer_max_frame_bytes {
+            let diag = format!(
+                "limit={};actual={};maximum={}",
+                LimitKind::CborInputBytes.registry_name(),
+                start_bytes.len(),
+                sender.peer_max_frame_bytes
+            );
+            let nack = self.nack_for(request, "LimitExceeded", &diag);
+            return self
+                .enqueue_control(sender, session_id, registration_id, &nack)
+                .await;
+        }
+        let chunks = match split_read_stream_into_chunks(
+            session_id,
+            self.document_id,
+            self.scope_id,
+            request_id,
+            view_bytes,
+            sender.peer_max_frame_bytes,
+        )? {
+            Ok(chunks) => chunks,
+            Err(actual) => {
+                let diag = format!(
+                    "limit={};actual={actual};maximum={}",
+                    LimitKind::CborInputBytes.registry_name(),
+                    sender.peer_max_frame_bytes
+                );
+                let nack = self.nack_for(request, "LimitExceeded", &diag);
+                return self
+                    .enqueue_control(sender, session_id, registration_id, &nack)
+                    .await;
+            }
+        };
+        for raw in std::iter::once(start_bytes).chain(chunks) {
+            match sender
+                .send_binary_backpressured(Arc::new(raw), self.idle_timeout)
+                .await
+            {
+                Ok(()) => {}
+                Err(EnqueueError::Full) => {
+                    self.close_slow_consumer(session_id, registration_id)
+                        .await?;
+                    return Ok(false);
+                }
+                Err(EnqueueError::Closed) => {
+                    return Err(WsRelayError::Transport("writer task is closed".into()));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn broadcast_scope_lineage_except(
+        &self,
+        origin: ActorId,
+        predecessor: Option<collab_types::PredecessorLink>,
+        seal: Option<collab_types::DocumentSeal>,
+        successor_id_map: Option<Vec<u8>>,
+    ) -> WsResult<()> {
+        let without_map_bytes: OutboundBytes = Arc::new(
+            WireFrame::scope_lineage(
+                origin,
+                self.document_id,
+                self.scope_id,
+                None,
+                predecessor.clone(),
+                seal.clone(),
+            )
+            .into_encoded()?,
+        );
+        let with_map_bytes: Option<OutboundBytes> = match successor_id_map {
+            Some(map_bytes) => Some(Arc::new(
+                WireFrame::scope_lineage_with_id_map(
+                    origin,
+                    self.document_id,
+                    self.scope_id,
+                    None,
+                    predecessor,
+                    seal,
+                    Some(map_bytes),
+                )
+                .into_encoded()?,
+            )),
+            None => None,
+        };
+        // Strict sync lock order: `self.sessions` -> `self.feed_subscribers`.
+        // Atomically coordinate lineage delivery across `SessionEntry` and `FeedSubscription` so
+        // a peer concurrently subscribing to the feed receives unsolicited `ScopeLineage` exactly
+        // once (never duplicated across `broadcast_scope_lineage_except` and post-drain delivery).
+        let recipients = {
+            let mut sessions = lock_sync(&self.sessions)?;
+            let mut subs = lock_sync(&self.feed_subscribers)?;
+            sessions
+                .iter_mut()
+                .filter_map(|(session_id, entry)| {
+                    if *session_id == origin || entry.seal_lineage_notified {
+                        return None;
+                    }
+                    entry.seal_lineage_notified = true;
+                    if let Some(sub) = subs.get_mut(session_id) {
+                        if sub.registration_id == entry.registration_id {
+                            if sub.lineage_notified {
+                                return None;
+                            }
+                            sub.lineage_notified = true;
+                        }
+                    }
+                    Some((*session_id, entry.registration_id, entry.sender.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut slow_consumers = Vec::new();
+        let mut limit_exceeded_peers = Vec::new();
+        for (session_id, registration_id, sender) in recipients {
+            let chosen = match &with_map_bytes {
+                Some(bytes) if bytes.len() <= sender.peer_max_frame_bytes => bytes,
+                _ => &without_map_bytes,
+            };
+            if chosen.len() > sender.peer_max_frame_bytes {
+                limit_exceeded_peers.push((
+                    session_id,
+                    registration_id,
+                    chosen.len(),
+                    sender.peer_max_frame_bytes,
+                ));
+                continue;
+            }
+            match sender.try_send_binary(chosen.clone()) {
+                Ok(()) => {}
+                Err(EnqueueError::Full) => slow_consumers.push((session_id, registration_id)),
+                Err(EnqueueError::Closed) => {}
+            }
+        }
+        for (peer_id, reg_id, actual, maximum) in limit_exceeded_peers {
+            let diag = format!(
+                "limit={};actual={actual};maximum={maximum}",
+                LimitKind::CborInputBytes.registry_name()
+            );
+            self.close_peer_with_nack(peer_id, reg_id, "LimitExceeded", &diag)
+                .await?;
+        }
+        for (session_id, registration_id) in slow_consumers {
+            self.close_slow_consumer(session_id, registration_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Enqueues a durably committed `CommandResponse` or `UndoMarkResponse` without ever replacing
+    /// a durable commit with `Nack("LimitExceeded")`: if the full encoded frame exceeds
+    /// `sender.peer_max_frame_bytes`, collapses `patches` to the deterministic 4-byte rule P-U
+    /// resync patch (`[[12, []]]`) so thin consumers keep `change_id`, `state_hash`, `created`,
+    /// `can_undo`, and `can_redo` and resynchronize cleanly via `readDocument()`.
+    fn try_enqueue_committed_control_sync(
+        &self,
+        sender: &SessionSender,
+        frame: &mut WireFrame,
+    ) -> WsResult<PreparedControlSend> {
+        let mut raw = frame.encode()?;
+        if raw.len() > sender.peer_max_frame_bytes {
+            let collapsed_patches = match &mut frame.payload {
+                FramePayload::CommandResponse(cr)
+                    if cr.patches.as_slice() != RESYNC_PATCH_LIST_CBOR =>
+                {
+                    cr.patches = RESYNC_PATCH_LIST_CBOR.to_vec();
+                    true
+                }
+                FramePayload::UndoMarkResponse(um)
+                    if um.patches.as_slice() != RESYNC_PATCH_LIST_CBOR =>
+                {
+                    um.patches = RESYNC_PATCH_LIST_CBOR.to_vec();
+                    true
+                }
+                _ => false,
+            };
+            if collapsed_patches {
+                raw = frame.encode()?;
+            }
+            if raw.len() > sender.peer_max_frame_bytes {
+                let collapsed_created = match &mut frame.payload {
+                    FramePayload::CommandResponse(cr) if cr.created.as_slice() != [0x80] => {
+                        cr.created = vec![0x80];
+                        true
+                    }
+                    _ => false,
+                };
+                if collapsed_created {
+                    raw = frame.encode()?;
+                }
+            }
+        }
+        if raw.len() > sender.peer_max_frame_bytes {
+            let diag = format!(
+                "limit={};actual={};maximum={}",
+                LimitKind::CborInputBytes.registry_name(),
+                raw.len(),
+                sender.peer_max_frame_bytes
+            );
+            return Ok(PreparedControlSend::CloseLimitExceeded(diag));
+        }
+        match sender.try_send_binary(Arc::new(raw)) {
+            Ok(()) => Ok(PreparedControlSend::Sent),
+            Err(EnqueueError::Full) => Ok(PreparedControlSend::CloseSlowConsumer),
+            Err(EnqueueError::Closed) => {
+                Err(WsRelayError::Transport("writer task is closed".into()))
+            }
+        }
     }
 
     fn try_enqueue_control_sync(
@@ -4399,11 +10874,12 @@ where
         Ok(())
     }
 
-    fn server_hello_with_hash(
+    fn server_hello_with_hash_and_actor(
         &self,
         session_id: ActorId,
         request_id: Option<u64>,
         state_hash: KernelStateHash,
+        assigned_actor_id: Option<ActorId>,
     ) -> WireFrame {
         let (change_body_version, canonical_state_epoch, snapshot_blob_version) =
             EXECUTABLE_ARTIFACT_TUPLE;
@@ -4423,6 +10899,7 @@ where
                 state_hash,
                 official_registry: self.registry_identity,
                 state_profiles: self.state_profiles.clone(),
+                assigned_actor_id,
             }),
             checksum: None,
         }
@@ -4463,6 +10940,7 @@ where
     }
 
     fn nack_for(&self, request: &WireFrame, code: &str, diagnostic: &str) -> WireFrame {
+        self.ops.metrics.record_nack(code);
         nack_for_target(
             request,
             self.document_id,
@@ -4473,6 +10951,7 @@ where
     }
 
     fn unsolicited_nack(&self, session_id: ActorId, code: &str, diagnostic: &str) -> WireFrame {
+        self.ops.metrics.record_nack(code);
         WireFrame {
             protocol_version: WIRE_PROTOCOL_VERSION,
             frame_type: FrameType::Nack,
@@ -4486,11 +10965,661 @@ where
     }
 
     fn hello_rejection(&self, request: &WireFrame, error: &WsRelayError) -> WireFrame {
-        hello_rejection_for_target(request, self.document_id, Some(self.scope_id), error)
+        let frame =
+            hello_rejection_for_target(request, self.document_id, Some(self.scope_id), error);
+        if let FramePayload::Nack(ref nack) = frame.payload {
+            self.ops.metrics.record_nack(&nack.code);
+        }
+        frame
     }
 
     fn close_for(&self, session_id: ActorId) -> WireFrame {
         close_for_target(session_id, self.document_id, Some(self.scope_id))
+    }
+
+    fn build_scope_lineage_frame(
+        &self,
+        session_id: ActorId,
+        request_id: Option<u64>,
+        pred_link: Option<collab_types::PredecessorLink>,
+        seal_link: Option<collab_types::DocumentSeal>,
+        id_map_opt: Option<Vec<u8>>,
+        peer_max_frame_bytes: usize,
+    ) -> WireFrame {
+        match id_map_opt {
+            Some(map_bytes) => {
+                let candidate = WireFrame::scope_lineage_with_id_map(
+                    session_id,
+                    self.document_id,
+                    self.scope_id,
+                    request_id,
+                    pred_link.clone(),
+                    seal_link.clone(),
+                    Some(map_bytes),
+                );
+                if candidate
+                    .encode()
+                    .is_ok_and(|b| b.len() <= peer_max_frame_bytes)
+                {
+                    candidate
+                } else {
+                    WireFrame::scope_lineage(
+                        session_id,
+                        self.document_id,
+                        self.scope_id,
+                        request_id,
+                        pred_link,
+                        seal_link,
+                    )
+                }
+            }
+            None => WireFrame::scope_lineage(
+                session_id,
+                self.document_id,
+                self.scope_id,
+                request_id,
+                pred_link,
+                seal_link,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_feed_subscribe(
+        &self,
+        sender: &SessionSender,
+        session_id: ActorId,
+        registration_id: u64,
+        frame: &WireFrame,
+        request_id: u64,
+        req: FeedSubscribe,
+    ) -> WsResult<bool> {
+        let max_batch_changes = req.max_batch_changes as usize;
+        let sub_id = self
+            .next_feed_subscription_id
+            .fetch_add(1, Ordering::Relaxed);
+
+        // Register subscription with `replaying = true` WHILE holding `self.room.read()` so
+        // every commit acquiring `self.room.write()` afterwards observes `has_feed_subscribers()`
+        // and buffers its live entries cleanly instead of falling into a replay-to-live gap.
+        let (live_from, live_state_hash, sealed_at_subscribe) = {
+            let room = self.room.read().await;
+            let live_from = room.recovered_cursor().unwrap_or(0);
+            let live_state_hash = match room.state_hash() {
+                Ok(hash) => hash,
+                Err(error) => {
+                    drop(room);
+                    let nack = self.relay_error_nack_frame(frame, &error);
+                    return self
+                        .enqueue_control(sender, session_id, registration_id, &nack)
+                        .await;
+                }
+            };
+            let lineage = room.lineage();
+            let sealed_at_subscribe = lineage.seal.as_ref().map(|seal| {
+                let id_map = seal.successor_id_map.clone().filter(|b| !b.is_empty());
+                (
+                    lineage
+                        .predecessor
+                        .as_ref()
+                        .map(collab_provider::ScopePredecessorRecord::to_predecessor_link),
+                    Some(seal.to_document_seal()),
+                    id_map,
+                )
+            });
+            let initial_cursor = req.after_cursor.unwrap_or(live_from);
+            // Strict sync lock order: `self.room` -> `self.sessions` -> `self.feed_subscribers`.
+            // Hold `self.sessions` while inserting into `self.feed_subscribers` so a concurrent
+            // `broadcast_scope_lineage_except` cannot interleave between checking
+            // `seal_lineage_notified` and registering `FeedSubscription`.
+            let sessions = lock_sync(&self.sessions)?;
+            let already_lineage_notified = sessions
+                .get(&session_id)
+                .is_some_and(|e| e.registration_id == registration_id && e.seal_lineage_notified);
+            let mut subs = lock_sync(&self.feed_subscribers)?;
+            subs.insert(
+                session_id,
+                FeedSubscription {
+                    registration_id,
+                    subscription_id: sub_id,
+                    sender: sender.clone(),
+                    mode: req.mode,
+                    max_batch_changes,
+                    log_id: None,
+                    replaying: true,
+                    last_sent_cursor: initial_cursor,
+                    buffered_live: Vec::new(),
+                    buffered_entry_count: 0,
+                    lineage_notified: already_lineage_notified,
+                },
+            );
+            drop(subs);
+            drop(sessions);
+            (live_from, live_state_hash, sealed_at_subscribe)
+        };
+
+        let remove_if_same = |relay: &Self| {
+            let mut subs = lock_sync_recover(&relay.feed_subscribers);
+            if subs.get(&session_id).is_some_and(|s| {
+                s.registration_id == registration_id && s.subscription_id == sub_id
+            }) {
+                subs.remove(&session_id);
+            }
+        };
+
+        let is_same_sub_active = |relay: &Self| -> WsResult<bool> {
+            let subs = lock_sync(&relay.feed_subscribers)?;
+            Ok(subs.get(&session_id).is_some_and(|s| {
+                s.registration_id == registration_id && s.subscription_id == sub_id
+            }))
+        };
+
+        let claim_post_drain_lineage = |relay: &Self| -> WsResult<bool> {
+            let mut subs = lock_sync(&relay.feed_subscribers)?;
+            let Some(sub) = subs.get_mut(&session_id) else {
+                return Ok(false);
+            };
+            if sub.registration_id != registration_id || sub.subscription_id != sub_id {
+                return Ok(false);
+            }
+            if !sub.lineage_notified {
+                sub.lineage_notified = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        };
+
+        // Fetch scope_log_id and pruned_through_cursor off-room before emitting any batch,
+        // validating `expected_log_id` (`ADR-0031` G2 / Item 6) on both live-only and replay starts.
+        let scope_meta = {
+            let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    remove_if_same(self);
+                    let nack = self.nack_for(
+                        frame,
+                        "BlockingCapacityExhausted",
+                        "relay blocking capacity is exhausted; retry after \
+                         in-flight submissions drain",
+                    );
+                    return self
+                        .enqueue_control(sender, session_id, registration_id, &nack)
+                        .await;
+                }
+            };
+            let provider = self.provider.clone();
+            let doc = self.document_id;
+            let scope = self.scope_id;
+            let need_pruned = req.after_cursor.is_some();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let log_id = provider.scope_log_id(doc, scope)?;
+                let pruned = if need_pruned {
+                    provider.pruned_through_cursor(doc, scope)?
+                } else {
+                    0
+                };
+                Ok::<_, ProviderError>((log_id, pruned))
+            })
+            .await
+            .map_err(|join_err| {
+                WsRelayError::Transport(format!(
+                    "relay scope_log_id/pruned_through_cursor task panicked: {join_err}"
+                ))
+            })?
+        };
+        let (scope_log_id, pruned_through) = match scope_meta {
+            Ok(pair) => pair,
+            Err(err) => {
+                remove_if_same(self);
+                let relay_err = RelayError::Provider(err);
+                let nack = self.relay_error_nack_frame(frame, &relay_err);
+                return self
+                    .enqueue_control(sender, session_id, registration_id, &nack)
+                    .await;
+            }
+        };
+        if let Some(expected_log_id) = req.expected_log_id {
+            if expected_log_id != scope_log_id {
+                remove_if_same(self);
+                let diag = format!(
+                    "expected={};actual={};",
+                    expected_log_id.to_hex(),
+                    scope_log_id.to_hex()
+                );
+                let nack = self.nack_for(frame, "FeedLogMismatch", &diag);
+                return self
+                    .enqueue_control(sender, session_id, registration_id, &nack)
+                    .await;
+            }
+        }
+        {
+            let mut subs = lock_sync(&self.feed_subscribers)?;
+            if let Some(sub) = subs.get_mut(&session_id) {
+                if sub.registration_id == registration_id && sub.subscription_id == sub_id {
+                    sub.log_id = Some(scope_log_id);
+                }
+            }
+        }
+
+        let Some(after_cursor) = req.after_cursor else {
+            // Live-only start (`after_cursor = null`): emit immediate empty caught-up batch and
+            // drain any live commits buffered during the brief handoff window.
+            let boundary = WireFrame::feed_batch_with_log_id(
+                session_id,
+                self.document_id,
+                self.scope_id,
+                Some(request_id),
+                Vec::new(),
+                live_from,
+                true,
+                live_state_hash,
+                Some(scope_log_id),
+            );
+            let open = self
+                .enqueue_control(sender, session_id, registration_id, &boundary)
+                .await?;
+            if !open {
+                remove_if_same(self);
+                return Ok(false);
+            }
+            let drained = self
+                .drain_feed_replay_buffer(
+                    sender,
+                    session_id,
+                    registration_id,
+                    sub_id,
+                    max_batch_changes,
+                    live_from,
+                    Some(scope_log_id),
+                )
+                .await?;
+            if drained {
+                if let Some((pred_link, seal_link, id_map_opt)) = sealed_at_subscribe {
+                    if claim_post_drain_lineage(self)? {
+                        let lineage_frame = self.build_scope_lineage_frame(
+                            session_id,
+                            None,
+                            pred_link,
+                            seal_link,
+                            id_map_opt,
+                            sender.peer_max_frame_bytes,
+                        );
+                        let lineage_open = self
+                            .enqueue_control(sender, session_id, registration_id, &lineage_frame)
+                            .await?;
+                        if !lineage_open {
+                            remove_if_same(self);
+                        }
+                        return Ok(lineage_open);
+                    }
+                }
+            }
+            return Ok(drained);
+        };
+
+        {
+            let pruned = pruned_through;
+            let behind_pruned = pruned > 0 && after_cursor < pruned;
+            let ahead_of_tip = after_cursor > live_from;
+            if behind_pruned || ahead_of_tip {
+                remove_if_same(self);
+                let (latest_cursor, latest_state_hash) = {
+                    let room = self.room.read().await;
+                    let current_cursor = room
+                        .recovered_cursor()
+                        .unwrap_or(0)
+                        .max(live_from)
+                        .max(pruned);
+                    let current_hash = room.state_hash().unwrap_or(live_state_hash);
+                    (current_cursor, current_hash)
+                };
+                let expired = WireFrame::feed_cursor_expired_with_log_id(
+                    session_id,
+                    self.document_id,
+                    self.scope_id,
+                    request_id,
+                    pruned,
+                    latest_cursor,
+                    latest_state_hash,
+                    Some(scope_log_id),
+                );
+                return self
+                    .enqueue_control(sender, session_id, registration_id, &expired)
+                    .await;
+            }
+        }
+
+        // Stream historical pages from `provider.load_after_cursor` up to `live_from`.
+        let mut last_sent_cursor = after_cursor;
+        let page_limit = max_batch_changes
+            .max(64)
+            .min(MAX_FEED_BATCH_CHANGES as usize);
+        let mut sent_caught_up = false;
+
+        loop {
+            if last_sent_cursor >= live_from {
+                break;
+            }
+            let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    remove_if_same(self);
+                    let nack = self.nack_for(
+                        frame,
+                        "BlockingCapacityExhausted",
+                        "relay blocking capacity is exhausted; retry after \
+                         in-flight submissions drain",
+                    );
+                    return self
+                        .enqueue_control(sender, session_id, registration_id, &nack)
+                        .await;
+                }
+            };
+            let provider = self.provider.clone();
+            let doc = self.document_id;
+            let scope = self.scope_id;
+            let cursor = last_sent_cursor;
+            let mode = req.mode;
+            let page_res = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let page = provider.load_after_cursor(doc, scope, Some(cursor), page_limit)?;
+                let raw_count = page.records.len();
+                let raw_last_cursor = page.records.last().map(|r| r.ingest_cursor);
+                let mut entries = Vec::with_capacity(raw_count);
+                for record in page.records {
+                    if record.ingest_cursor > live_from {
+                        break;
+                    }
+                    entries.push(feed_entry_from_stored(record, mode)?);
+                }
+                Ok::<_, ProviderError>((entries, raw_count, raw_last_cursor))
+            })
+            .await
+            .map_err(|join_err| {
+                WsRelayError::Transport(format!("relay feed replay task panicked: {join_err}"))
+            })?;
+
+            match page_res {
+                Ok((entries, raw_count, raw_last_cursor)) => {
+                    if !is_same_sub_active(self)? {
+                        return Ok(false);
+                    }
+                    let hit_end =
+                        raw_count < page_limit || raw_last_cursor.is_none_or(|c| c >= live_from);
+                    if entries.is_empty() {
+                        break;
+                    }
+                    let batch_max = entries.last().expect("non-empty").ingest_cursor;
+                    let frames = match split_feed_batch_into_frames(
+                        session_id,
+                        self.document_id,
+                        self.scope_id,
+                        Some(request_id),
+                        &entries,
+                        max_batch_changes,
+                        hit_end,
+                        live_state_hash,
+                        Some(scope_log_id),
+                        sender.peer_max_frame_bytes,
+                    )? {
+                        Ok(frames) => frames,
+                        Err(single_len) => {
+                            remove_if_same(self);
+                            let diag = format!(
+                                "limit={};actual={single_len};maximum={}",
+                                LimitKind::CborInputBytes.registry_name(),
+                                sender.peer_max_frame_bytes
+                            );
+                            let nack = self.nack_for(frame, "LimitExceeded", &diag);
+                            return self
+                                .enqueue_control(sender, session_id, registration_id, &nack)
+                                .await;
+                        }
+                    };
+                    for raw in frames {
+                        if !is_same_sub_active(self)? {
+                            return Ok(false);
+                        }
+                        match sender
+                            .send_binary_backpressured(Arc::new(raw), self.idle_timeout)
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(EnqueueError::Full) => {
+                                remove_if_same(self);
+                                self.close_slow_consumer(session_id, registration_id)
+                                    .await?;
+                                return Ok(false);
+                            }
+                            Err(EnqueueError::Closed) => {
+                                remove_if_same(self);
+                                return Err(WsRelayError::Transport(
+                                    "writer task is closed".into(),
+                                ));
+                            }
+                        }
+                    }
+                    last_sent_cursor = batch_max;
+                    if hit_end {
+                        sent_caught_up = true;
+                        break;
+                    }
+                }
+                Err(ProviderError::CursorPruned {
+                    pruned_through_cursor,
+                    ..
+                }) => {
+                    remove_if_same(self);
+                    let (latest_cursor, latest_state_hash) = {
+                        let room = self.room.read().await;
+                        let current_cursor = room
+                            .recovered_cursor()
+                            .unwrap_or(0)
+                            .max(live_from)
+                            .max(pruned_through_cursor);
+                        let current_hash = room.state_hash().unwrap_or(live_state_hash);
+                        (current_cursor, current_hash)
+                    };
+                    let expired = WireFrame::feed_cursor_expired_with_log_id(
+                        session_id,
+                        self.document_id,
+                        self.scope_id,
+                        request_id,
+                        pruned_through_cursor,
+                        latest_cursor,
+                        latest_state_hash,
+                        Some(scope_log_id),
+                    );
+                    return self
+                        .enqueue_control(sender, session_id, registration_id, &expired)
+                        .await;
+                }
+                Err(err) => {
+                    remove_if_same(self);
+                    let relay_err = RelayError::Provider(err);
+                    let nack = self.relay_error_nack_frame(frame, &relay_err);
+                    return self
+                        .enqueue_control(sender, session_id, registration_id, &nack)
+                        .await;
+                }
+            }
+        }
+
+        if !sent_caught_up {
+            if !is_same_sub_active(self)? {
+                return Ok(false);
+            }
+            let boundary_cursor = last_sent_cursor.max(live_from);
+            let boundary = WireFrame::feed_batch_with_log_id(
+                session_id,
+                self.document_id,
+                self.scope_id,
+                Some(request_id),
+                Vec::new(),
+                boundary_cursor,
+                true,
+                live_state_hash,
+                Some(scope_log_id),
+            );
+            let open = self
+                .enqueue_control(sender, session_id, registration_id, &boundary)
+                .await?;
+            if !open {
+                remove_if_same(self);
+                return Ok(false);
+            }
+            last_sent_cursor = boundary_cursor;
+        } else {
+            last_sent_cursor = last_sent_cursor.max(live_from);
+        }
+
+        let drained = self
+            .drain_feed_replay_buffer(
+                sender,
+                session_id,
+                registration_id,
+                sub_id,
+                max_batch_changes,
+                last_sent_cursor,
+                Some(scope_log_id),
+            )
+            .await?;
+        if drained {
+            if let Some((pred_link, seal_link, id_map_opt)) = sealed_at_subscribe {
+                if claim_post_drain_lineage(self)? {
+                    let lineage_frame = self.build_scope_lineage_frame(
+                        session_id,
+                        None,
+                        pred_link,
+                        seal_link,
+                        id_map_opt,
+                        sender.peer_max_frame_bytes,
+                    );
+                    let lineage_open = self
+                        .enqueue_control(sender, session_id, registration_id, &lineage_frame)
+                        .await?;
+                    if !lineage_open {
+                        remove_if_same(self);
+                    }
+                    return Ok(lineage_open);
+                }
+            }
+        }
+        Ok(drained)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_feed_replay_buffer(
+        &self,
+        sender: &SessionSender,
+        session_id: ActorId,
+        registration_id: u64,
+        subscription_id: u64,
+        max_batch_changes: usize,
+        mut last_sent_cursor: u64,
+        log_id: Option<LogId>,
+    ) -> WsResult<bool> {
+        let is_sub_active = |relay: &Self| -> WsResult<bool> {
+            let subs = lock_sync(&relay.feed_subscribers)?;
+            Ok(subs.get(&session_id).is_some_and(|s| {
+                s.registration_id == registration_id && s.subscription_id == subscription_id
+            }))
+        };
+        let remove_sub_if_same = |relay: &Self| {
+            let mut subs = lock_sync_recover(&relay.feed_subscribers);
+            if subs.get(&session_id).is_some_and(|s| {
+                s.registration_id == registration_id && s.subscription_id == subscription_id
+            }) {
+                subs.remove(&session_id);
+            }
+        };
+        loop {
+            let drained = {
+                let mut subs = lock_sync(&self.feed_subscribers)?;
+                let Some(sub) = subs.get_mut(&session_id) else {
+                    return Ok(false);
+                };
+                if sub.registration_id != registration_id || sub.subscription_id != subscription_id
+                {
+                    return Ok(false);
+                }
+                if sub.buffered_live.is_empty() {
+                    sub.replaying = false;
+                    sub.last_sent_cursor = last_sent_cursor;
+                    return Ok(true);
+                }
+                sub.buffered_entry_count = 0;
+                std::mem::take(&mut sub.buffered_live)
+            };
+            for commit in drained {
+                if !is_sub_active(self)? {
+                    return Ok(false);
+                }
+                let filtered: Vec<FeedEntry> = commit
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.ingest_cursor > last_sent_cursor)
+                    .collect();
+                if filtered.is_empty() {
+                    continue;
+                }
+                let batch_max = filtered.last().expect("non-empty").ingest_cursor;
+                let frames = match split_feed_batch_into_frames(
+                    session_id,
+                    self.document_id,
+                    self.scope_id,
+                    None,
+                    &filtered,
+                    max_batch_changes,
+                    true,
+                    commit.state_hash,
+                    log_id,
+                    sender.peer_max_frame_bytes,
+                )? {
+                    Ok(frames) => frames,
+                    Err(single_len) => {
+                        remove_sub_if_same(self);
+                        let diag = format!(
+                            "limit={};actual={single_len};maximum={}",
+                            LimitKind::CborInputBytes.registry_name(),
+                            sender.peer_max_frame_bytes
+                        );
+                        self.close_peer_with_nack(
+                            session_id,
+                            registration_id,
+                            "LimitExceeded",
+                            &diag,
+                        )
+                        .await?;
+                        return Ok(false);
+                    }
+                };
+                for raw in frames {
+                    if !is_sub_active(self)? {
+                        return Ok(false);
+                    }
+                    match sender
+                        .send_binary_backpressured(Arc::new(raw), self.idle_timeout)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(EnqueueError::Full) => {
+                            remove_sub_if_same(self);
+                            self.close_slow_consumer(session_id, registration_id)
+                                .await?;
+                            return Ok(false);
+                        }
+                        Err(EnqueueError::Closed) => {
+                            remove_sub_if_same(self);
+                            return Err(WsRelayError::Transport("writer task is closed".into()));
+                        }
+                    }
+                }
+                last_sent_cursor = batch_max;
+            }
+        }
     }
 
     async fn broadcast_commit_fanout(
@@ -4499,6 +11628,7 @@ where
         embedded_changes: Vec<Vec<u8>>,
         patch_push_change_ids: Vec<ChangeId>,
         thin_fanout: Option<(KernelStateHash, Vec<u8>)>,
+        feed_fanout: Option<(KernelStateHash, Vec<(ChangeId, u64)>)>,
         thin_order: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> WsResult<()> {
         let mut embedded_recipients = Vec::new();
@@ -4520,6 +11650,18 @@ where
 
         let mut slow_consumers = Vec::new();
         let mut limit_exceeded_peers = Vec::new();
+
+        // Build feed entries BEFORE `embedded_changes` moves into the `ChangeBatch` CBOR tree,
+        // and only when at least one active feed subscriber exists.
+        let live_feed_payload = if let Some((feed_state_hash, inserted_cursors)) =
+            feed_fanout.filter(|(_, cursors)| !cursors.is_empty() && self.has_feed_subscribers())
+        {
+            let entries = feed_entries_from_commit(&embedded_changes, &inserted_cursors)?;
+            (!entries.is_empty()).then_some((feed_state_hash, entries))
+        } else {
+            None
+        };
+
         if !embedded_recipients.is_empty() {
             // Move `embedded_changes` into the CBOR tree once (zero clones) and encode
             // from the borrowed `CborValue`. If any peer actually exceeds its negotiated
@@ -4534,6 +11676,7 @@ where
                 request_id: None,
                 payload: FramePayload::ChangeBatch {
                     changes: embedded_changes,
+                    client_operation_id: None,
                 },
                 checksum: None,
             };
@@ -4585,7 +11728,7 @@ where
         if let Some((state_hash, patches_cbor)) =
             thin_fanout.filter(|_| !thin_recipients.is_empty())
         {
-            let push_frame = WireFrame {
+            let full_frame = WireFrame {
                 protocol_version: WIRE_PROTOCOL_VERSION,
                 frame_type: FrameType::PatchPush,
                 session_id: origin,
@@ -4593,32 +11736,278 @@ where
                 scope_id: Some(self.scope_id),
                 request_id: None,
                 payload: FramePayload::PatchPush(PatchPush {
-                    change_ids: patch_push_change_ids,
+                    change_ids: patch_push_change_ids.clone(),
                     state_hash,
                     patches: patches_cbor,
                 }),
                 checksum: None,
             };
-            let bytes: OutboundBytes = Arc::new(push_frame.into_encoded()?);
+            let full_bytes: OutboundBytes = Arc::new(full_frame.into_encoded()?);
+            let mut compact_bytes: Option<OutboundBytes> = None;
+            let mut minimal_bytes: Option<OutboundBytes> = None;
             for (peer_id, reg_id, sender) in thin_recipients {
-                if bytes.len() > sender.peer_max_frame_bytes {
-                    limit_exceeded_peers.push((
-                        peer_id,
-                        reg_id,
-                        bytes.len(),
-                        sender.peer_max_frame_bytes,
-                    ));
-                    continue;
-                }
-                match sender.try_send_binary(bytes.clone()) {
+                let chosen: OutboundBytes = if full_bytes.len() <= sender.peer_max_frame_bytes {
+                    full_bytes.clone()
+                } else {
+                    let compact = match &compact_bytes {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            let built: OutboundBytes = Arc::new(
+                                WireFrame {
+                                    protocol_version: WIRE_PROTOCOL_VERSION,
+                                    frame_type: FrameType::PatchPush,
+                                    session_id: origin,
+                                    document_id: self.document_id,
+                                    scope_id: Some(self.scope_id),
+                                    request_id: None,
+                                    payload: FramePayload::PatchPush(PatchPush {
+                                        change_ids: patch_push_change_ids.clone(),
+                                        state_hash,
+                                        patches: RESYNC_PATCH_LIST_CBOR.to_vec(),
+                                    }),
+                                    checksum: None,
+                                }
+                                .into_encoded()?,
+                            );
+                            compact_bytes = Some(built.clone());
+                            built
+                        }
+                    };
+                    if compact.len() <= sender.peer_max_frame_bytes {
+                        compact
+                    } else {
+                        let minimal = match &minimal_bytes {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let tail =
+                                    patch_push_change_ids.last().copied().into_iter().collect();
+                                let built: OutboundBytes = Arc::new(
+                                    WireFrame {
+                                        protocol_version: WIRE_PROTOCOL_VERSION,
+                                        frame_type: FrameType::PatchPush,
+                                        session_id: origin,
+                                        document_id: self.document_id,
+                                        scope_id: Some(self.scope_id),
+                                        request_id: None,
+                                        payload: FramePayload::PatchPush(PatchPush {
+                                            change_ids: tail,
+                                            state_hash,
+                                            patches: RESYNC_PATCH_LIST_CBOR.to_vec(),
+                                        }),
+                                        checksum: None,
+                                    }
+                                    .into_encoded()?,
+                                );
+                                minimal_bytes = Some(built.clone());
+                                built
+                            }
+                        };
+                        if minimal.len() <= sender.peer_max_frame_bytes {
+                            minimal
+                        } else {
+                            limit_exceeded_peers.push((
+                                peer_id,
+                                reg_id,
+                                minimal.len(),
+                                sender.peer_max_frame_bytes,
+                            ));
+                            continue;
+                        }
+                    }
+                };
+                match sender.try_send_binary(chosen) {
                     Ok(()) => {}
                     Err(EnqueueError::Full) => slow_consumers.push((peer_id, reg_id)),
                     Err(EnqueueError::Closed) => {}
                 }
             }
         }
-        // Release `thin_order` once `PatchPush` has been enqueued onto all thin recipients and
-        // BEFORE any slow-consumer / limit-exceeded teardown acquires `self.room`.
+
+        // Per-scope protocol change feed live fan-out (`ADR-0030` Item 5).
+        // Delivered to EVERY feed-subscribed session (including `origin` if subscribed),
+        // strictly ordered under `thin_order` and synchronized with `FeedUnsubscribe` barrier.
+        // Any subscriber failing delivery MUST be removed from `self.feed_subscribers` BEFORE
+        // dropping `thin_order` so a subsequent commit can never be delivered after a skipped one.
+        if let Some((feed_state_hash, full_entries)) = live_feed_payload {
+            let mut live_targets = Vec::new();
+            {
+                let mut subs = lock_sync(&self.feed_subscribers)?;
+                let mut evict_now: Vec<(ActorId, u64, u64)> = Vec::new();
+                for (sub_session_id, sub) in subs.iter_mut() {
+                    let already_doomed = slow_consumers
+                        .iter()
+                        .any(|(pid, rid)| *pid == *sub_session_id && *rid == sub.registration_id)
+                        || limit_exceeded_peers.iter().any(|(pid, rid, _, _)| {
+                            *pid == *sub_session_id && *rid == sub.registration_id
+                        });
+                    if already_doomed {
+                        evict_now.push((*sub_session_id, sub.registration_id, sub.subscription_id));
+                        continue;
+                    }
+                    if sub.replaying {
+                        if sub.buffered_entry_count.saturating_add(full_entries.len())
+                            > MAX_FEED_REPLAY_BUFFER_ENTRIES
+                        {
+                            slow_consumers.push((*sub_session_id, sub.registration_id));
+                            evict_now.push((
+                                *sub_session_id,
+                                sub.registration_id,
+                                sub.subscription_id,
+                            ));
+                        } else {
+                            let projected = project_feed_entries(&full_entries, sub.mode);
+                            sub.buffered_entry_count =
+                                sub.buffered_entry_count.saturating_add(projected.len());
+                            sub.buffered_live.push(LiveFeedCommit {
+                                entries: projected,
+                                state_hash: feed_state_hash,
+                            });
+                        }
+                    } else {
+                        live_targets.push((
+                            *sub_session_id,
+                            sub.registration_id,
+                            sub.subscription_id,
+                            sub.sender.clone(),
+                            sub.mode,
+                            sub.max_batch_changes,
+                            sub.last_sent_cursor,
+                            sub.log_id,
+                        ));
+                    }
+                }
+                for (sub_session_id, reg_id, sub_id) in evict_now {
+                    if subs
+                        .get(&sub_session_id)
+                        .is_some_and(|s| s.registration_id == reg_id && s.subscription_id == sub_id)
+                    {
+                        subs.remove(&sub_session_id);
+                    }
+                }
+            }
+            let mut encoded_deliveries = Vec::with_capacity(live_targets.len());
+            let mut limit_exceeded_feed_evictions: Vec<(ActorId, u64, u64)> = Vec::new();
+            for (
+                sub_session_id,
+                reg_id,
+                sub_id,
+                sender,
+                mode,
+                max_batch_changes,
+                last_sent_cursor,
+                sub_log_id,
+            ) in live_targets
+            {
+                let filtered: Vec<FeedEntry> = full_entries
+                    .iter()
+                    .filter(|entry| entry.ingest_cursor > last_sent_cursor)
+                    .map(|entry| project_feed_entry(entry, mode))
+                    .collect();
+                if filtered.is_empty() {
+                    continue;
+                }
+                let batch_max = filtered.last().expect("non-empty").ingest_cursor;
+                match split_feed_batch_into_frames(
+                    sub_session_id,
+                    self.document_id,
+                    self.scope_id,
+                    None,
+                    &filtered,
+                    max_batch_changes,
+                    true,
+                    feed_state_hash,
+                    sub_log_id,
+                    sender.peer_max_frame_bytes,
+                )? {
+                    Ok(frames) => {
+                        encoded_deliveries.push((
+                            sub_session_id,
+                            reg_id,
+                            sub_id,
+                            sender,
+                            batch_max,
+                            frames,
+                        ));
+                    }
+                    Err(single_len) => {
+                        limit_exceeded_peers.push((
+                            sub_session_id,
+                            reg_id,
+                            single_len,
+                            sender.peer_max_frame_bytes,
+                        ));
+                        limit_exceeded_feed_evictions.push((sub_session_id, reg_id, sub_id));
+                    }
+                }
+            }
+            if !encoded_deliveries.is_empty() || !limit_exceeded_feed_evictions.is_empty() {
+                let mut subs = lock_sync(&self.feed_subscribers)?;
+                for (sub_session_id, reg_id, sub_id) in limit_exceeded_feed_evictions {
+                    if subs
+                        .get(&sub_session_id)
+                        .is_some_and(|s| s.registration_id == reg_id && s.subscription_id == sub_id)
+                    {
+                        subs.remove(&sub_session_id);
+                    }
+                }
+                for (sub_session_id, reg_id, sub_id, sender, batch_max, frames) in
+                    encoded_deliveries
+                {
+                    let Some(sub) = subs.get_mut(&sub_session_id) else {
+                        continue;
+                    };
+                    if sub.registration_id != reg_id
+                        || sub.subscription_id != sub_id
+                        || sub.replaying
+                    {
+                        continue;
+                    }
+                    let mut failed_full = false;
+                    let mut closed = false;
+                    for raw in frames {
+                        match sender.try_send_binary(Arc::new(raw)) {
+                            Ok(()) => {}
+                            Err(EnqueueError::Full) => {
+                                failed_full = true;
+                                break;
+                            }
+                            Err(EnqueueError::Closed) => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed_full {
+                        slow_consumers.push((sub_session_id, reg_id));
+                        subs.remove(&sub_session_id);
+                    } else if closed {
+                        subs.remove(&sub_session_id);
+                    } else {
+                        sub.last_sent_cursor = sub.last_sent_cursor.max(batch_max);
+                    }
+                }
+            }
+        } else if !slow_consumers.is_empty() || !limit_exceeded_peers.is_empty() {
+            let mut subs = lock_sync(&self.feed_subscribers)?;
+            for (peer_id, reg_id) in &slow_consumers {
+                if subs
+                    .get(peer_id)
+                    .is_some_and(|s| s.registration_id == *reg_id)
+                {
+                    subs.remove(peer_id);
+                }
+            }
+            for (peer_id, reg_id, _, _) in &limit_exceeded_peers {
+                if subs
+                    .get(peer_id)
+                    .is_some_and(|s| s.registration_id == *reg_id)
+                {
+                    subs.remove(peer_id);
+                }
+            }
+        }
+        // Release `thin_order` once `PatchPush` and live `FeedBatch` have been enqueued onto
+        // all recipients and BEFORE any slow-consumer / limit-exceeded teardown acquires `self.room`.
         drop(thin_order);
 
         for (peer_id, reg_id, actual, maximum) in limit_exceeded_peers {
@@ -4717,6 +12106,20 @@ pub struct MultiRoomRelayConfig {
     pub catch_up_snapshot_threshold_bytes: usize,
     pub blocking_permits: usize,
     pub auth_verifier: Option<Arc<RoomTicketVerifier>>,
+    /// Dev-only opt-out (`--allow-unattributed-embedded`, default `false` — fail-closed).
+    /// When `false`, ticketed embedded `ChangeBatch`, `ConditionalChangeBatch`, and
+    /// `ChangeGroupCommit` frames missing `ChangeMetadata.principal_id` are refused with
+    /// `Nack("Forbidden", "reason=principal_required;")`. Spoofed mismatches
+    /// (`principal_id != ticket.sub`) are ALWAYS refused regardless of this setting.
+    pub allow_unattributed_embedded: bool,
+    pub room_leases_enabled: bool,
+    pub room_lease_ttl_secs: u64,
+    pub room_lease_owner_id: Option<RoomLeaseOwnerId>,
+    pub room_lease_renew_interval: Option<Duration>,
+    pub room_lease_acquire_retry_budget: Duration,
+    pub prune_changes_policy: PruneChangesPolicy,
+    pub health_check_ttl: Duration,
+    pub health_check_timeout: Duration,
 }
 
 impl Default for MultiRoomRelayConfig {
@@ -4737,7 +12140,59 @@ impl Default for MultiRoomRelayConfig {
             catch_up_snapshot_threshold_bytes: DEFAULT_CATCH_UP_SNAPSHOT_THRESHOLD_BYTES,
             blocking_permits: DEFAULT_BLOCKING_PERMITS,
             auth_verifier: None,
+            allow_unattributed_embedded: false,
+            room_leases_enabled: false,
+            room_lease_ttl_secs: DEFAULT_ROOM_LEASE_TTL_SECS,
+            room_lease_owner_id: None,
+            room_lease_renew_interval: None,
+            room_lease_acquire_retry_budget: DEFAULT_ROOM_LEASE_ACQUIRE_RETRY_BUDGET,
+            prune_changes_policy: PruneChangesPolicy::Never,
+            health_check_ttl: DEFAULT_HEALTH_CHECK_TTL,
+            health_check_timeout: DEFAULT_HEALTH_CHECK_TIMEOUT,
         }
+    }
+}
+
+impl MultiRoomRelayConfig {
+    pub fn with_room_leases(mut self, enabled: bool) -> Self {
+        self.room_leases_enabled = enabled;
+        self
+    }
+
+    pub fn with_room_lease_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.room_lease_ttl_secs = ttl_secs.max(1);
+        self
+    }
+
+    pub fn with_room_lease_owner_id(mut self, owner_id: RoomLeaseOwnerId) -> Self {
+        self.room_lease_owner_id = Some(owner_id);
+        self
+    }
+
+    pub fn with_room_lease_renew_interval(mut self, interval: Duration) -> Self {
+        self.room_lease_renew_interval = Some(interval.max(Duration::from_millis(10)));
+        self
+    }
+
+    pub fn with_room_lease_acquire_retry_budget(mut self, budget: Duration) -> Self {
+        self.room_lease_acquire_retry_budget = budget;
+        self
+    }
+
+    pub fn with_prune_changes_policy(mut self, policy: PruneChangesPolicy) -> Self {
+        self.prune_changes_policy = policy;
+        self
+    }
+
+    pub fn with_health_check_config(mut self, ttl: Duration, timeout: Duration) -> Self {
+        self.health_check_ttl = ttl;
+        self.health_check_timeout = timeout;
+        self
+    }
+
+    pub fn with_allow_unattributed_embedded(mut self, allow: bool) -> Self {
+        self.allow_unattributed_embedded = allow;
+        self
     }
 }
 
@@ -4746,9 +12201,12 @@ type RoomSlotMap<P> = BTreeMap<RoomKey, RoomSlotEntry<P>>;
 
 enum RoomSlotEntry<P> {
     Loading(Arc<Notify>),
+    Purging(Arc<Notify>),
     Ready {
         relay: Arc<WebSocketRelay<P>>,
         active_connections: Arc<AtomicUsize>,
+        lease: Option<RoomLease>,
+        last_renewed_at: Instant,
     },
 }
 
@@ -4785,6 +12243,36 @@ impl<P> Drop for LoadingRoomGuard<P> {
     }
 }
 
+struct PurgingRoomGuard<P> {
+    rooms: Arc<SyncMutex<RoomSlotMap<P>>>,
+    key: RoomKey,
+    notify: Arc<Notify>,
+}
+
+impl<P> Drop for PurgingRoomGuard<P> {
+    fn drop(&mut self) {
+        let mut map = lock_sync_recover(&self.rooms);
+        if matches!(
+            map.get(&self.key),
+            Some(RoomSlotEntry::Purging(current)) if Arc::ptr_eq(current, &self.notify)
+        ) {
+            map.remove(&self.key);
+        }
+        drop(map);
+        self.notify.notify_waiters();
+    }
+}
+
+struct LeaseRenewalHandle {
+    stop_tx: watch::Sender<bool>,
+}
+
+impl Drop for LeaseRenewalHandle {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
 enum RoomAcquireOutcome<P> {
     Acquired {
         relay: Arc<WebSocketRelay<P>>,
@@ -4796,9 +12284,14 @@ enum RoomAcquireOutcome<P> {
 pub struct MultiRoomWebSocketRelay<P> {
     provider: P,
     config: MultiRoomRelayConfig,
+    owner_id: RoomLeaseOwnerId,
     rooms: Arc<SyncMutex<RoomSlotMap<P>>>,
+    global_feed_notify: Arc<Notify>,
     blocking_permits: Arc<Semaphore>,
     session_limiter: SessionCapacityLimiter,
+    ops: Arc<ops::RelayOpsState>,
+    lease_renewal_started: Arc<AtomicBool>,
+    lease_renewal: Arc<SyncMutex<Option<LeaseRenewalHandle>>>,
 }
 
 impl<P: Clone> Clone for MultiRoomWebSocketRelay<P> {
@@ -4806,9 +12299,14 @@ impl<P: Clone> Clone for MultiRoomWebSocketRelay<P> {
         Self {
             provider: self.provider.clone(),
             config: self.config.clone(),
+            owner_id: self.owner_id,
             rooms: Arc::clone(&self.rooms),
+            global_feed_notify: Arc::clone(&self.global_feed_notify),
             blocking_permits: Arc::clone(&self.blocking_permits),
             session_limiter: self.session_limiter.clone(),
+            ops: Arc::clone(&self.ops),
+            lease_renewal_started: Arc::clone(&self.lease_renewal_started),
+            lease_renewal: Arc::clone(&self.lease_renewal),
         }
     }
 }
@@ -4821,27 +12319,79 @@ impl<P> MultiRoomWebSocketRelay<P> {
         config.outbound_queue_bytes = config.outbound_queue_bytes.max(1);
         config.heartbeat_interval = config.heartbeat_interval.max(Duration::from_millis(1));
         config.blocking_permits = config.blocking_permits.clamp(1, Semaphore::MAX_PERMITS);
+        config.room_lease_ttl_secs = config.room_lease_ttl_secs.max(1);
+        let owner_id = config
+            .room_lease_owner_id
+            .unwrap_or_else(RoomLeaseOwnerId::random);
         let blocking_permits = Arc::new(Semaphore::new(config.blocking_permits));
         let session_limiter = SessionCapacityLimiter::new(config.max_concurrent_sessions);
+        let ops = Arc::new(ops::RelayOpsState::new(
+            config.health_check_ttl,
+            config.health_check_timeout,
+        ));
         Self {
             provider,
             config,
+            owner_id,
             rooms: Arc::new(SyncMutex::new(BTreeMap::new())),
+            global_feed_notify: Arc::new(Notify::new()),
             blocking_permits,
             session_limiter,
+            ops,
+            lease_renewal_started: Arc::new(AtomicBool::new(false)),
+            lease_renewal: Arc::new(SyncMutex::new(None)),
         }
     }
 
     pub fn websocket_config(&self) -> WebSocketConfig {
+        let transport_max = transport_max_frame_bytes(self.config.max_frame_bytes);
         WebSocketConfig {
-            max_message_size: Some(self.config.max_frame_bytes),
-            max_frame_size: Some(self.config.max_frame_bytes),
+            max_message_size: Some(transport_max),
+            max_frame_size: Some(transport_max),
             ..Default::default()
         }
     }
 
     pub async fn loaded_room_count(&self) -> usize {
-        lock_sync_recover(&self.rooms).len()
+        self.loaded_room_count_sync()
+    }
+
+    fn loaded_room_count_sync(&self) -> usize {
+        lock_sync_recover(&self.rooms)
+            .values()
+            .filter(|entry| matches!(entry, RoomSlotEntry::Ready { .. }))
+            .count()
+    }
+
+    pub fn metrics(&self) -> Arc<RelayMetrics> {
+        Arc::clone(&self.ops.metrics)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.ops.is_draining()
+    }
+
+    pub fn begin_drain(&self) {
+        self.ops.begin_drain();
+    }
+
+    pub fn room_lease_owner_id(&self) -> RoomLeaseOwnerId {
+        self.owner_id
+    }
+
+    pub fn room_lease_for(&self, document_id: DocumentId, scope_id: ScopeId) -> Option<RoomLease> {
+        let map = lock_sync_recover(&self.rooms);
+        match map.get(&(document_id, scope_id)) {
+            Some(RoomSlotEntry::Ready { lease, .. }) => *lease,
+            _ => None,
+        }
+    }
+
+    pub fn render_prometheus_metrics(&self) -> String {
+        self.ops.metrics.render_prometheus(
+            self.loaded_room_count_sync(),
+            self.blocking_permits.available_permits(),
+        )
     }
 }
 
@@ -4849,18 +12399,773 @@ impl<P> MultiRoomWebSocketRelay<P>
 where
     P: DurableDocumentStore + Clone + Send + Sync + 'static,
 {
+    fn ensure_lease_renewal_started(&self) {
+        if !self.config.room_leases_enabled {
+            return;
+        }
+        if self
+            .lease_renewal_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.lease_renewal_started.store(false, Ordering::Release);
+            return;
+        };
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        *lock_sync_recover(&self.lease_renewal) = Some(LeaseRenewalHandle { stop_tx });
+
+        let rooms_weak = Arc::downgrade(&self.rooms);
+        let ops_weak = Arc::downgrade(&self.ops);
+        let provider = self.provider.clone();
+        let owner_id = self.owner_id;
+        let ttl_secs = self.config.room_lease_ttl_secs;
+        let renew_interval = self
+            .config
+            .room_lease_renew_interval
+            .unwrap_or_else(|| Duration::from_secs(ttl_secs / 3).max(Duration::from_millis(200)));
+
+        handle.spawn(async move {
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + renew_interval,
+                renew_interval,
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let (Some(rooms_arc), Some(ops_arc)) = (rooms_weak.upgrade(), ops_weak.upgrade()) else {
+                            break;
+                        };
+                        if ops_arc.is_draining() {
+                            break;
+                        }
+                        struct RenewalEntry<P> {
+                            doc: DocumentId,
+                            scope: ScopeId,
+                            generation: u64,
+                            instance_id: u64,
+                            last_renewed: Instant,
+                            relay: Arc<WebSocketRelay<P>>,
+                        }
+                        let snapshot: Vec<RenewalEntry<P>> = {
+                            let map = lock_sync_recover(&rooms_arc);
+                            map.iter()
+                                .filter_map(|(&(doc, scope), entry)| match entry {
+                                    RoomSlotEntry::Ready {
+                                        relay,
+                                        lease: Some(lease),
+                                        last_renewed_at,
+                                        ..
+                                    } => Some(RenewalEntry {
+                                        doc,
+                                        scope,
+                                        generation: lease.fencing_generation,
+                                        instance_id: relay.room_instance_id,
+                                        last_renewed: *last_renewed_at,
+                                        relay: Arc::clone(relay),
+                                    }),
+                                    _ => None,
+                                })
+                                .collect()
+                        };
+                        if snapshot.is_empty() {
+                            continue;
+                        }
+                        let batch: Vec<(DocumentId, ScopeId, u64)> = snapshot
+                            .iter()
+                            .map(|entry| (entry.doc, entry.scope, entry.generation))
+                            .collect();
+                        let p = provider.clone();
+                        let renew_res = tokio::task::spawn_blocking(move || {
+                            p.renew_room_leases(owner_id, &batch, ttl_secs)
+                        })
+                        .await;
+                        match renew_res {
+                            Ok(Ok(renewed_pairs)) => {
+                                let renewed_set: BTreeSet<(DocumentId, ScopeId)> =
+                                    renewed_pairs.into_iter().collect();
+                                if !renewed_set.is_empty() {
+                                    ops_arc
+                                        .metrics
+                                        .record_lease_renewal_ok(renewed_set.len() as u64);
+                                }
+                                let now = Instant::now();
+                                let mut lost_relays = Vec::new();
+                                {
+                                    let mut map = lock_sync_recover(&rooms_arc);
+                                    for entry in snapshot {
+                                        let key = (entry.doc, entry.scope);
+                                        if renewed_set.contains(&key) {
+                                            if let Some(RoomSlotEntry::Ready {
+                                                relay: current_relay,
+                                                lease: Some(current_lease),
+                                                last_renewed_at,
+                                                ..
+                                            }) = map.get_mut(&key)
+                                            {
+                                                if current_relay.room_instance_id
+                                                    == entry.instance_id
+                                                    && current_lease.fencing_generation
+                                                        == entry.generation
+                                                {
+                                                    *last_renewed_at = now;
+                                                }
+                                            }
+                                        } else {
+                                            let matches_current = matches!(
+                                                map.get(&key),
+                                                Some(RoomSlotEntry::Ready {
+                                                    relay: current_relay,
+                                                    lease: Some(current_lease),
+                                                    ..
+                                                }) if current_relay.room_instance_id
+                                                    == entry.instance_id
+                                                    && current_lease.fencing_generation
+                                                        == entry.generation
+                                            );
+                                            if matches_current {
+                                                map.remove(&key);
+                                                lost_relays.push(entry.relay);
+                                            }
+                                        }
+                                    }
+                                }
+                                if !lost_relays.is_empty() {
+                                    ops_arc
+                                        .metrics
+                                        .record_lease_renewal_lost(lost_relays.len() as u64);
+                                    for relay in lost_relays {
+                                        relay
+                                            .mark_lease_lost_and_evict_going_away(
+                                                "room ownership lease lost",
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            _ => {
+                                ops_arc.metrics.record_lease_renewal_error(1);
+                                let ttl = Duration::from_secs(ttl_secs);
+                                let mut expired_relays = Vec::new();
+                                {
+                                    let mut map = lock_sync_recover(&rooms_arc);
+                                    for entry in snapshot {
+                                        if entry.last_renewed.elapsed() < ttl {
+                                            continue;
+                                        }
+                                        let key = (entry.doc, entry.scope);
+                                        let matches_current = matches!(
+                                            map.get(&key),
+                                            Some(RoomSlotEntry::Ready {
+                                                relay: current_relay,
+                                                lease: Some(current_lease),
+                                                ..
+                                            }) if current_relay.room_instance_id
+                                                == entry.instance_id
+                                                && current_lease.fencing_generation
+                                                    == entry.generation
+                                        );
+                                        if matches_current {
+                                            map.remove(&key);
+                                            expired_relays.push(entry.relay);
+                                        }
+                                    }
+                                }
+                                if !expired_relays.is_empty() {
+                                    ops_arc
+                                        .metrics
+                                        .record_lease_renewal_lost(expired_relays.len() as u64);
+                                    for relay in expired_relays {
+                                        relay
+                                            .mark_lease_lost_and_evict_going_away(
+                                                "room ownership lease expired",
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn serve_ops_stream<S>(&self, stream: S, config: &OpsServerConfig) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let relay_purge = self.clone();
+        let relay_list = self.clone();
+        let relay_purge_doc = self.clone();
+        ops::handle_ops_stream(
+            stream,
+            config,
+            &self.ops,
+            &self.provider,
+            || self.render_prometheus_metrics(),
+            move |doc, scope, mode| async move { relay_purge.purge_scope(doc, scope, mode).await },
+            move |doc| async move { relay_list.list_document_scopes(doc).await },
+            move |doc, mode| async move { relay_purge_doc.purge_document(doc, mode).await },
+        )
+        .await
+    }
+
+    pub fn spawn_ops_server(
+        &self,
+        listener: tokio::net::TcpListener,
+        config: OpsServerConfig,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let listener = self.run_ops_listener(listener, config, stop_rx);
+        let handle = tokio::spawn(async move {
+            if let Err(error) = listener.await {
+                eprintln!("operations listener failed: {error}");
+            }
+        });
+        (stop_tx, handle)
+    }
+
+    #[doc(hidden)]
+    pub fn run_ops_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+        config: OpsServerConfig,
+        stop_rx: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
+        let relay = self.clone();
+        let config = Arc::new(config);
+        ops::run_tcp_listener(
+            listener,
+            stop_rx,
+            ops::MAX_PENDING_OPS_CONNECTIONS,
+            Arc::clone(&self.ops),
+            move |stream, slot| {
+                let relay = relay.clone();
+                let config = Arc::clone(&config);
+                async move {
+                    let _slot = slot;
+                    let _ = relay.serve_ops_stream(stream, &config).await;
+                }
+            },
+        )
+    }
+
+    /// Evicts every currently idle, quiescent room (zero active connections, zero sessions,
+    /// no in-flight snapshot or write task) and releases its `14f` room lease if held.
+    pub async fn evict_idle_rooms(&self) -> usize {
+        self.evict_idle_rooms_with_lease_count().await.0
+    }
+
+    async fn evict_idle_rooms_with_lease_count(&self) -> (usize, usize) {
+        let candidates: Vec<(RoomKey, Arc<WebSocketRelay<P>>)> = {
+            let map = lock_sync_recover(&self.rooms);
+            map.iter()
+                .filter_map(|(&key, entry)| match entry {
+                    RoomSlotEntry::Ready {
+                        relay,
+                        active_connections,
+                        ..
+                    } if active_connections.load(Ordering::Acquire) == 0
+                        && relay.active_session_count() == 0
+                        && !relay.has_in_flight_tasks() =>
+                    {
+                        Some((key, Arc::clone(relay)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return (0, 0);
+        }
+        let mut quiescent = Vec::new();
+        for (key, relay) in candidates {
+            if !relay.has_in_flight_snapshot().await && !relay.has_in_flight_tasks() {
+                quiescent.push(key);
+            }
+        }
+        let mut evicted_leases = Vec::new();
+        let mut evicted_count = 0usize;
+        {
+            let mut map = lock_sync_recover(&self.rooms);
+            for key in quiescent {
+                let can_evict = match map.get(&key) {
+                    Some(RoomSlotEntry::Ready {
+                        relay,
+                        active_connections,
+                        ..
+                    }) => {
+                        active_connections.load(Ordering::Acquire) == 0
+                            && relay.active_session_count() == 0
+                            && relay.try_has_no_in_flight_snapshot()
+                            && !relay.has_in_flight_tasks()
+                    }
+                    _ => false,
+                };
+                if can_evict {
+                    evicted_count += 1;
+                    if let Some(RoomSlotEntry::Ready {
+                        lease: Some(lease), ..
+                    }) = map.remove(&key)
+                    {
+                        evicted_leases.push((key.0, key.1, lease));
+                    }
+                }
+            }
+        }
+        let mut leases_released = 0usize;
+        for (doc, scope, lease) in evicted_leases {
+            let provider = self.provider.clone();
+            if let Ok(Ok(true)) = tokio::task::spawn_blocking(move || {
+                provider.release_room_lease(doc, scope, lease.owner_id, lease.fencing_generation)
+            })
+            .await
+            {
+                leases_released += 1;
+            }
+        }
+        (evicted_count, leases_released)
+    }
+
+    /// Coordinates live-room eviction, in-flight commit/snapshot drain, and atomic provider
+    /// scope purge (`ADR-0031` Item 14c).
+    pub async fn purge_scope(
+        &self,
+        document_id: DocumentId,
+        scope_id: ScopeId,
+        mode: PurgeMode,
+    ) -> WsResult<PurgeScopeOutcome> {
+        let key = (document_id, scope_id);
+        let (loaded_relay, _purging_guard) = loop {
+            enum ReserveStep<P> {
+                Wait(Arc<Notify>),
+                Reserved(Option<Arc<WebSocketRelay<P>>>, PurgingRoomGuard<P>),
+            }
+
+            let step = {
+                let mut map = lock_sync(&self.rooms)?;
+                match map.get(&key) {
+                    Some(RoomSlotEntry::Loading(notify)) | Some(RoomSlotEntry::Purging(notify)) => {
+                        ReserveStep::Wait(Arc::clone(notify))
+                    }
+                    Some(RoomSlotEntry::Ready { .. }) => {
+                        let notify = Arc::new(Notify::new());
+                        let prev = map.insert(key, RoomSlotEntry::Purging(Arc::clone(&notify)));
+                        let prev_relay = match prev {
+                            Some(RoomSlotEntry::Ready { relay, .. }) => Some(relay),
+                            _ => None,
+                        };
+                        ReserveStep::Reserved(
+                            prev_relay,
+                            PurgingRoomGuard {
+                                rooms: Arc::clone(&self.rooms),
+                                key,
+                                notify,
+                            },
+                        )
+                    }
+                    None => {
+                        let notify = Arc::new(Notify::new());
+                        map.insert(key, RoomSlotEntry::Purging(Arc::clone(&notify)));
+                        ReserveStep::Reserved(
+                            None,
+                            PurgingRoomGuard {
+                                rooms: Arc::clone(&self.rooms),
+                                key,
+                                notify,
+                            },
+                        )
+                    }
+                }
+            };
+
+            match step {
+                ReserveStep::Wait(notify) => {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_waiting = {
+                        let map = lock_sync(&self.rooms)?;
+                        matches!(
+                            map.get(&key),
+                            Some(RoomSlotEntry::Loading(curr)) | Some(RoomSlotEntry::Purging(curr))
+                                if Arc::ptr_eq(curr, &notify)
+                        )
+                    };
+                    if still_waiting {
+                        notified.await;
+                    }
+                }
+                ReserveStep::Reserved(prev_relay, guard) => break (prev_relay, guard),
+            }
+        };
+
+        if let Some(relay) = loaded_relay {
+            relay.purged.store(true, Ordering::Release);
+            relay.evict_all_sessions_purged().await;
+            relay.in_flight_writes.wait_until_zero().await;
+            relay.in_flight_room_bg_tasks.wait_until_zero().await;
+        }
+
+        let permit = self
+            .blocking_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| WsRelayError::Transport("blocking permit semaphore closed".into()))?;
+        let provider = self.provider.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            provider.purge_scope(document_id, scope_id, mode)
+        })
+        .await
+        .map_err(|join_err| {
+            WsRelayError::Transport(format!("purge_scope blocking task panicked: {join_err}"))
+        })?
+        .map_err(|err| WsRelayError::Relay(RelayError::Provider(err)))?;
+        self.global_feed_notify.notify_waiters();
+        Ok(outcome)
+    }
+
+    /// Returns the sorted, deduplicated union of durable provider scopes and currently loaded
+    /// in-memory rooms for `document_id`, offloaded via `spawn_blocking`.
+    pub async fn list_document_scopes(&self, document_id: DocumentId) -> WsResult<Vec<ScopeId>> {
+        let permit = self
+            .blocking_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| WsRelayError::Transport("blocking permit semaphore closed".into()))?;
+        let provider = self.provider.clone();
+        let provider_scopes = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            provider.list_scopes(document_id)
+        })
+        .await
+        .map_err(|join_err| {
+            WsRelayError::Transport(format!("list_scopes blocking task panicked: {join_err}"))
+        })?
+        .map_err(|err| WsRelayError::Relay(RelayError::Provider(err)))?;
+        let mut scopes: BTreeSet<ScopeId> = provider_scopes.into_iter().collect();
+        {
+            let map = lock_sync_recover(&self.rooms);
+            for (&(doc, scope), entry) in map.iter() {
+                if doc == document_id
+                    && matches!(
+                        entry,
+                        RoomSlotEntry::Loading(_) | RoomSlotEntry::Ready { .. }
+                    )
+                    && !matches!(
+                        entry,
+                        RoomSlotEntry::Ready { relay, .. } if relay.purged.load(Ordering::Acquire)
+                    )
+                {
+                    scopes.insert(scope);
+                }
+            }
+        }
+        Ok(scopes.into_iter().collect())
+    }
+
+    /// Enumerates all scopes of `document_id` (provider union loaded rooms, sorted) and purges
+    /// every scope via [`Self::purge_scope`].
+    pub async fn purge_document(
+        &self,
+        document_id: DocumentId,
+        mode: PurgeMode,
+    ) -> WsResult<PurgeDocumentOutcome> {
+        let scopes = self.list_document_scopes(document_id).await?;
+        let mut purged_scopes = Vec::with_capacity(scopes.len());
+        let mut deleted_changes = 0u64;
+        let mut deleted_snapshots = 0u64;
+        let mut tombstoned = false;
+        for scope_id in scopes {
+            let outcome = self.purge_scope(document_id, scope_id, mode).await?;
+            purged_scopes.push(scope_id);
+            deleted_changes = deleted_changes.saturating_add(outcome.deleted_changes);
+            deleted_snapshots = deleted_snapshots.saturating_add(outcome.deleted_snapshots);
+            tombstoned |= outcome.tombstoned;
+        }
+        Ok(PurgeDocumentOutcome {
+            document_id,
+            purged_scopes,
+            deleted_changes,
+            deleted_snapshots,
+            tombstoned,
+        })
+    }
+
+    /// Executes the deterministic `ADR-0031` Item 14b graceful drain sequence.
+    pub async fn shutdown(&self, timeout: Duration, flush_snapshots: bool) -> ShutdownReport {
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Step 1: Flip draining flag (`/readyz` -> 503, new WS upgrades -> 503 Retry-After: 1).
+        self.ops.begin_drain_with_deadline(deadline);
+        // Stop background lease renewal task cleanly.
+        *lock_sync_recover(&self.lease_renewal) = None;
+
+        // Step 2: Evict idle rooms immediately and release their 14f leases (bounded by deadline).
+        let (idle_rooms_evicted, idle_leases_released) =
+            tokio::time::timeout_at(deadline, self.evict_idle_rooms_with_lease_count())
+                .await
+                .unwrap_or((0, 0));
+
+        // Step 3 & 4: Wait for active connections to finish in-flight commits and flush Close + WS 1001.
+        let mut clean = true;
+        if tokio::time::timeout_at(deadline, self.ops.active_connections.wait_until_zero())
+            .await
+            .is_err()
+        {
+            clean = false;
+            let active_relays: Vec<Arc<WebSocketRelay<P>>> = {
+                let map = lock_sync_recover(&self.rooms);
+                map.values()
+                    .filter_map(|entry| match entry {
+                        RoomSlotEntry::Ready { relay, .. } => Some(Arc::clone(relay)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                for relay in active_relays {
+                    relay
+                        .evict_all_sessions_going_away("relay shutdown timeout")
+                        .await;
+                }
+            })
+            .await;
+        }
+
+        // Await any remaining per-room in-flight commit tasks.
+        let remaining_relays: Vec<(RoomKey, Arc<WebSocketRelay<P>>)> = {
+            let map = lock_sync_recover(&self.rooms);
+            map.iter()
+                .filter_map(|(&key, entry)| match entry {
+                    RoomSlotEntry::Ready { relay, .. } => Some((key, Arc::clone(relay))),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (_, relay) in &remaining_relays {
+            if tokio::time::timeout_at(deadline, relay.in_flight_writes.wait_until_zero())
+                .await
+                .is_err()
+            {
+                clean = false;
+                break;
+            }
+        }
+
+        // Step 5: Await all tracked background snapshot + post-snapshot prune tasks.
+        if tokio::time::timeout_at(deadline, self.ops.in_flight_bg_tasks.wait_until_zero())
+            .await
+            .is_err()
+        {
+            clean = false;
+        }
+
+        let mut snapshots_flushed = 0usize;
+        if flush_snapshots && tokio::time::Instant::now() < deadline {
+            for (_, relay) in &remaining_relays {
+                if tokio::time::Instant::now() >= deadline {
+                    clean = false;
+                    break;
+                }
+                match tokio::time::timeout_at(deadline, relay.flush_snapshot_if_dirty()).await {
+                    Ok(true) => snapshots_flushed += 1,
+                    Ok(false) => {}
+                    Err(_) => {
+                        clean = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Step 6: Release all remaining 14f leases and clear the room table.
+        let leases_to_release: Vec<(DocumentId, ScopeId, RoomLease)> = {
+            let mut map = lock_sync_recover(&self.rooms);
+            let mut out = Vec::new();
+            let keys: Vec<RoomKey> = map.keys().copied().collect();
+            for key in keys {
+                if let Some(RoomSlotEntry::Ready {
+                    lease: Some(lease), ..
+                }) = map.remove(&key)
+                {
+                    out.push((key.0, key.1, lease));
+                }
+            }
+            out
+        };
+        let mut leases_released = idle_leases_released;
+        let lease_deadline = deadline.max(tokio::time::Instant::now() + Duration::from_millis(500));
+        for (doc, scope, lease) in leases_to_release {
+            if tokio::time::Instant::now() >= lease_deadline {
+                clean = false;
+                break;
+            }
+            let provider = self.provider.clone();
+            match tokio::time::timeout_at(
+                lease_deadline,
+                tokio::task::spawn_blocking(move || {
+                    provider.release_room_lease(
+                        doc,
+                        scope,
+                        lease.owner_id,
+                        lease.fencing_generation,
+                    )
+                }),
+            )
+            .await
+            {
+                Ok(Ok(Ok(true))) => leases_released += 1,
+                Ok(_) => {}
+                Err(_) => {
+                    clean = false;
+                    break;
+                }
+            }
+        }
+
+        ShutdownReport {
+            clean,
+            idle_rooms_evicted,
+            snapshots_flushed,
+            leases_released,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn run_data_listener(
+        &self,
+        listener: tokio::net::TcpListener,
+        stop_rx: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
+        let relay = self.clone();
+        ops::run_tcp_listener(
+            listener,
+            stop_rx,
+            ops::MAX_PENDING_DATA_CONNECTIONS,
+            Arc::clone(&self.ops),
+            move |stream, slot| {
+                let relay = relay.clone();
+                async move {
+                    let _ = relay.accept_socket_with_slot(stream, Some(slot)).await;
+                }
+            },
+        )
+    }
+
     pub async fn accept_socket<S>(&self, stream: S) -> WsResult<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (ws, auth_ticket) = accept_ws_with_auth(
-            stream,
-            self.websocket_config(),
-            self.config.handshake_timeout,
-            self.config.auth_verifier.as_ref(),
-        )
-        .await?;
-        self.handle_socket_with_ticket(ws, auth_ticket).await
+        self.accept_socket_with_slot(stream, None).await
+    }
+
+    async fn accept_socket_with_slot<S>(
+        &self,
+        mut stream: S,
+        pending_slot: Option<OwnedSemaphorePermit>,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.ensure_lease_renewal_started();
+        let start = Instant::now();
+        match ops::read_http_head(&mut stream, self.config.handshake_timeout).await {
+            ops::HttpHeadOutcome::WebSocketUpgrade { prefix } => {
+                if self.ops.is_draining() {
+                    self.ops
+                        .metrics
+                        .record_ws_upgrade(WsUpgradeOutcome::RejectedDraining);
+                    let _ = ops::write_draining_503(&mut stream, false).await;
+                    return Ok(());
+                }
+                let _conn_guard = self.ops.active_connections.acquire();
+                if self.ops.is_draining() {
+                    self.ops
+                        .metrics
+                        .record_ws_upgrade(WsUpgradeOutcome::RejectedDraining);
+                    let _ = ops::write_draining_503(&mut stream, false).await;
+                    return Ok(());
+                }
+                let remaining = self
+                    .config
+                    .handshake_timeout
+                    .saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    self.ops.metrics.record_ws_upgrade(WsUpgradeOutcome::Error);
+                    return Err(WsRelayError::Transport(
+                        "WebSocket upgrade handshake timed out".into(),
+                    ));
+                }
+                let prefixed = ops::PrefixedStream::new(prefix, stream);
+                let (ws, auth_ticket) = accept_ws_with_auth(
+                    prefixed,
+                    self.websocket_config(),
+                    remaining,
+                    self.config.auth_verifier.as_ref(),
+                    Some(&self.ops.metrics),
+                )
+                .await?;
+                self.handle_socket_with_ticket_and_slot(ws, auth_ticket, pending_slot)
+                    .await
+            }
+            ops::HttpHeadOutcome::HttpRequest { method, path, .. } => {
+                ops::handle_public_http_request(
+                    &mut stream,
+                    &method,
+                    &path,
+                    &self.ops,
+                    &self.provider,
+                )
+                .await
+            }
+            ops::HttpHeadOutcome::HeadersTooLarge => {
+                let _ = ops::write_http_response(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json",
+                    &[],
+                    br#"{"error":"headers_too_large"}"#,
+                    false,
+                )
+                .await;
+                Err(WsRelayError::Transport(
+                    "HTTP request headers exceeded 16 KiB limit".into(),
+                ))
+            }
+            ops::HttpHeadOutcome::Malformed => {
+                let _ = ops::write_http_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[],
+                    br#"{"error":"bad_request"}"#,
+                    false,
+                )
+                .await;
+                Err(WsRelayError::Transport("malformed HTTP/1.1 request".into()))
+            }
+            ops::HttpHeadOutcome::Closed => Err(WsRelayError::Transport(
+                "connection closed before HTTP/WebSocket handshake completed".into(),
+            )),
+            ops::HttpHeadOutcome::TimedOut => Err(WsRelayError::Transport(
+                "WebSocket upgrade handshake timed out".into(),
+            )),
+        }
     }
 
     pub async fn handle_socket<S>(&self, socket: WebSocketStream<S>) -> WsResult<()>
@@ -4872,12 +13177,36 @@ where
 
     pub async fn handle_socket_with_ticket<S>(
         &self,
-        mut socket: WebSocketStream<S>,
+        socket: WebSocketStream<S>,
         auth_ticket: Option<AuthenticatedTicket>,
     ) -> WsResult<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.handle_socket_with_ticket_and_slot(socket, auth_ticket, None)
+            .await
+    }
+
+    async fn handle_socket_with_ticket_and_slot<S>(
+        &self,
+        mut socket: WebSocketStream<S>,
+        auth_ticket: Option<AuthenticatedTicket>,
+        pending_slot: Option<OwnedSemaphorePermit>,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.ensure_lease_renewal_started();
+        let _handler_guard = self.ops.active_connections.acquire();
+        if self.ops.is_draining() {
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "relay shutting down".into(),
+                })))
+                .await;
+            return Ok(());
+        }
         if self.config.auth_verifier.is_some() && auth_ticket.is_none() {
             let _ = socket
                 .send(Message::Close(Some(CloseFrame {
@@ -4896,11 +13225,27 @@ where
             self.config.handshake_timeout,
             self.config.max_frame_bytes,
             None,
+            self.ops.subscribe_drain(),
         )
         .await?
         else {
             return Ok(());
         };
+
+        if first.frame_type == FrameType::MultiFeedSubscribe {
+            let Some(capacity_lease) = self.session_limiter.try_acquire() else {
+                self.ops
+                    .metrics
+                    .record_ws_upgrade(WsUpgradeOutcome::RejectedCapacity);
+                self.ops.metrics.record_nack("BlockingCapacityExhausted");
+                send_session_capacity_rejection(&mut sink, &first, first.document_id, None).await?;
+                return Ok(());
+            };
+            drop(pending_slot);
+            return self
+                .handle_multi_feed_socket(sink, stream, first, auth_ticket, capacity_lease)
+                .await;
+        }
 
         if let Some(ref ticket) = auth_ticket {
             if matches!(
@@ -4913,6 +13258,7 @@ where
                     .as_ref()
                     .map_or(DEFAULT_CLOCK_SKEW_SECS, |v| v.clock_skew_secs());
                 if let Err((code, diag)) = authorize_handshake(&first, ticket, clock_skew_secs) {
+                    self.ops.metrics.record_nack(code);
                     let nack =
                         nack_for_target(&first, first.document_id, first.scope_id, code, diag);
                     let close =
@@ -4947,6 +13293,9 @@ where
             Err(error) => {
                 let nack =
                     hello_rejection_for_target(&first, first.document_id, first.scope_id, &error);
+                if let FramePayload::Nack(ref n) = nack.payload {
+                    self.ops.metrics.record_nack(&n.code);
+                }
                 let close = close_for_target(first.session_id, first.document_id, first.scope_id);
                 sink.send(Message::Binary(nack.encode()?)).await?;
                 sink.send(Message::Binary(close.encode()?)).await?;
@@ -4955,10 +13304,15 @@ where
         };
 
         let Some(capacity_lease) = self.session_limiter.try_acquire() else {
+            self.ops
+                .metrics
+                .record_ws_upgrade(WsUpgradeOutcome::RejectedCapacity);
+            self.ops.metrics.record_nack("BlockingCapacityExhausted");
             send_session_capacity_rejection(&mut sink, &first, first.document_id, Some(scope_id))
                 .await?;
             return Ok(());
         };
+        drop(pending_slot);
 
         match self.acquire_or_recover_room(&first, scope_id).await? {
             RoomAcquireOutcome::Acquired { relay, _guard } => {
@@ -4969,14 +13323,30 @@ where
                         first,
                         auth_ticket,
                         Some(capacity_lease),
+                        None,
                     )
                     .await
             }
             RoomAcquireOutcome::Rejected(pair) => {
-                drop(capacity_lease);
                 let (nack, close) = *pair;
+                let is_purged_rejection = matches!(
+                    &nack.payload,
+                    FramePayload::Nack(n) if n.code == "Forbidden" && n.diagnostic == "scope has been purged"
+                );
+                if let FramePayload::Nack(ref n) = nack.payload {
+                    self.ops.metrics.record_nack(&n.code);
+                }
                 let _ = sink.send(Message::Binary(nack.encode()?)).await;
                 let _ = sink.send(Message::Binary(close.encode()?)).await;
+                if is_purged_rejection {
+                    let _ = sink
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: "scope has been purged".into(),
+                        })))
+                        .await;
+                }
+                drop(capacity_lease);
                 Ok(())
             }
         }
@@ -4989,9 +13359,23 @@ where
     ) -> WsResult<RoomAcquireOutcome<P>> {
         let key = (first.document_id, scope_id);
         loop {
+            if self.ops.is_draining() {
+                return Ok(RoomAcquireOutcome::Rejected(Box::new((
+                    nack_for_target(
+                        first,
+                        first.document_id,
+                        Some(scope_id),
+                        "ProviderUnavailable",
+                        "relay is draining for shutdown; reconnect to another instance",
+                    ),
+                    close_for_target(first.session_id, first.document_id, Some(scope_id)),
+                ))));
+            }
+
             enum LookupStep<P> {
                 Ready(Arc<WebSocketRelay<P>>, ActiveConnectionGuard),
                 Waiting,
+                Purging,
                 CheckCandidates(Vec<(RoomKey, Arc<WebSocketRelay<P>>)>),
                 Full,
                 StartLoading(LoadingRoomGuard<P>),
@@ -5005,6 +13389,7 @@ where
                     Some(RoomSlotEntry::Ready {
                         relay,
                         active_connections,
+                        ..
                     }) => {
                         active_connections.fetch_add(1, Ordering::AcqRel);
                         let guard = ActiveConnectionGuard {
@@ -5019,6 +13404,7 @@ where
                         wait_fut = Some(pinned);
                         LookupStep::Waiting
                     }
+                    Some(RoomSlotEntry::Purging(_)) => LookupStep::Purging,
                     None => {
                         if map.len() < self.config.max_loaded_rooms {
                             let notify = Arc::new(Notify::new());
@@ -5036,8 +13422,10 @@ where
                                     RoomSlotEntry::Ready {
                                         relay,
                                         active_connections,
+                                        ..
                                     } if active_connections.load(Ordering::Acquire) == 0
-                                        && relay.active_session_count() == 0 =>
+                                        && relay.active_session_count() == 0
+                                        && !relay.has_in_flight_tasks() =>
                                     {
                                         Some((*cand_key, Arc::clone(relay)))
                                     }
@@ -5067,6 +13455,18 @@ where
                     }
                     continue;
                 }
+                LookupStep::Purging => {
+                    return Ok(RoomAcquireOutcome::Rejected(Box::new((
+                        nack_for_target(
+                            first,
+                            first.document_id,
+                            Some(scope_id),
+                            "Forbidden",
+                            "scope has been purged",
+                        ),
+                        close_for_target(first.session_id, first.document_id, Some(scope_id)),
+                    ))));
+                }
                 LookupStep::Full => {
                     return Ok(RoomAcquireOutcome::Rejected(Box::new((
                         nack_for_target(
@@ -5082,7 +13482,9 @@ where
                 LookupStep::CheckCandidates(candidates) => {
                     let mut quiescent_keys = Vec::new();
                     for (cand_key, cand_relay) in candidates {
-                        if !cand_relay.has_in_flight_snapshot().await {
+                        if !cand_relay.has_in_flight_snapshot().await
+                            && !cand_relay.has_in_flight_tasks()
+                        {
                             quiescent_keys.push(cand_key);
                         }
                     }
@@ -5091,6 +13493,7 @@ where
                         Full,
                         StartLoading(LoadingRoomGuard<P>),
                     }
+                    let mut evicted_leases = Vec::new();
                     let post = {
                         let mut map = lock_sync(&self.rooms)?;
                         if map.contains_key(&key) {
@@ -5104,15 +13507,22 @@ where
                                     Some(RoomSlotEntry::Ready {
                                         relay,
                                         active_connections,
+                                        ..
                                     }) => {
                                         active_connections.load(Ordering::Acquire) == 0
                                             && relay.active_session_count() == 0
                                             && relay.try_has_no_in_flight_snapshot()
+                                            && !relay.has_in_flight_tasks()
                                     }
                                     _ => false,
                                 };
                                 if can_evict {
-                                    map.remove(&cand_key);
+                                    if let Some(RoomSlotEntry::Ready {
+                                        lease: Some(lease), ..
+                                    }) = map.remove(&cand_key)
+                                    {
+                                        evicted_leases.push((cand_key.0, cand_key.1, lease));
+                                    }
                                 }
                             }
                             if map.len() >= self.config.max_loaded_rooms {
@@ -5129,6 +13539,18 @@ where
                             }
                         }
                     };
+                    for (doc, scope, lease) in evicted_leases {
+                        let provider = self.provider.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            provider.release_room_lease(
+                                doc,
+                                scope,
+                                lease.owner_id,
+                                lease.fencing_generation,
+                            )
+                        })
+                        .await;
+                    }
                     match post {
                         PostEvictStep::Retry => continue,
                         PostEvictStep::Full => {
@@ -5153,9 +13575,124 @@ where
                 LookupStep::StartLoading(guard) => guard,
             };
 
+            let doc_id = first.document_id;
+            // Item 14f: Acquire fenced room ownership lease BEFORE `RelayRoom::recover`, retrying
+            // briefly on `LeaseHeld` to absorb a rolling-deploy peer releasing its lease.
+            let acquired_lease: Option<RoomLease> = if self.config.room_leases_enabled {
+                let retry_deadline = Instant::now() + self.config.room_lease_acquire_retry_budget;
+                let mut backoff = Duration::from_millis(50);
+                let owner_id = self.owner_id;
+                let ttl_secs = self.config.room_lease_ttl_secs;
+                loop {
+                    if self.ops.is_draining() {
+                        drop(loading_guard);
+                        return Ok(RoomAcquireOutcome::Rejected(Box::new((
+                            nack_for_target(
+                                first,
+                                first.document_id,
+                                Some(scope_id),
+                                "ProviderUnavailable",
+                                "relay is draining for shutdown; reconnect to another instance",
+                            ),
+                            close_for_target(first.session_id, first.document_id, Some(scope_id)),
+                        ))));
+                    }
+                    let permit = match self.blocking_permits.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            drop(loading_guard);
+                            return Ok(RoomAcquireOutcome::Rejected(Box::new((
+                                nack_for_target(
+                                    first,
+                                    first.document_id,
+                                    Some(scope_id),
+                                    "BlockingCapacityExhausted",
+                                    "relay blocking capacity is exhausted; retry after in-flight submissions drain",
+                                ),
+                                close_for_target(
+                                    first.session_id,
+                                    first.document_id,
+                                    Some(scope_id),
+                                ),
+                            ))));
+                        }
+                    };
+                    let provider = self.provider.clone();
+                    let lease_res = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        provider.acquire_room_lease(doc_id, scope_id, owner_id, ttl_secs)
+                    })
+                    .await
+                    .map_err(|join_err| {
+                        WsRelayError::Transport(format!(
+                            "room lease acquire blocking task panicked: {join_err}"
+                        ))
+                    })?;
+                    match lease_res {
+                        Ok(lease) => break Some(lease),
+                        Err(err @ ProviderError::LeaseHeld { .. }) => {
+                            let now = Instant::now();
+                            if now >= retry_deadline {
+                                drop(loading_guard);
+                                let relay_err = RelayError::Provider(err);
+                                return Ok(RoomAcquireOutcome::Rejected(Box::new((
+                                    relay_error_nack_for_target(
+                                        first,
+                                        first.document_id,
+                                        Some(scope_id),
+                                        &relay_err,
+                                    ),
+                                    close_for_target(
+                                        first.session_id,
+                                        first.document_id,
+                                        Some(scope_id),
+                                    ),
+                                ))));
+                            }
+                            let sleep_dur =
+                                backoff.min(retry_deadline.saturating_duration_since(now));
+                            tokio::time::sleep(sleep_dur).await;
+                            backoff = (backoff + Duration::from_millis(50))
+                                .min(Duration::from_millis(250));
+                        }
+                        Err(err) => {
+                            drop(loading_guard);
+                            let relay_err = RelayError::Provider(err);
+                            return Ok(RoomAcquireOutcome::Rejected(Box::new((
+                                relay_error_nack_for_target(
+                                    first,
+                                    first.document_id,
+                                    Some(scope_id),
+                                    &relay_err,
+                                ),
+                                close_for_target(
+                                    first.session_id,
+                                    first.document_id,
+                                    Some(scope_id),
+                                ),
+                            ))));
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
             let permit = match self.blocking_permits.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
+                    if let Some(lease) = acquired_lease {
+                        let provider = self.provider.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            provider.release_room_lease(
+                                doc_id,
+                                scope_id,
+                                lease.owner_id,
+                                lease.fencing_generation,
+                            )
+                        })
+                        .await;
+                    }
                     drop(loading_guard);
                     return Ok(RoomAcquireOutcome::Rejected(Box::new((
                         nack_for_target(
@@ -5171,12 +13708,29 @@ where
             };
 
             let provider = self.provider.clone();
-            let doc_id = first.document_id;
             let relay_actor_id = self.config.relay_actor_id;
             let room_config = self.config.room_config;
             let recover_outcome = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                RelayRoom::recover(provider, doc_id, scope_id, relay_actor_id, room_config)
+                let res = RelayRoom::recover_with_lease(
+                    provider.clone(),
+                    doc_id,
+                    scope_id,
+                    relay_actor_id,
+                    room_config,
+                    acquired_lease,
+                );
+                if res.is_err() {
+                    if let Some(lease) = acquired_lease {
+                        let _ = provider.release_room_lease(
+                            doc_id,
+                            scope_id,
+                            lease.owner_id,
+                            lease.fencing_generation,
+                        );
+                    }
+                }
+                res
             })
             .await
             .map_err(|join_err| {
@@ -5185,6 +13739,31 @@ where
 
             match recover_outcome {
                 Ok(room) => {
+                    if self.ops.is_draining() {
+                        if let Some(lease) = acquired_lease {
+                            let provider = self.provider.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                provider.release_room_lease(
+                                    doc_id,
+                                    scope_id,
+                                    lease.owner_id,
+                                    lease.fencing_generation,
+                                )
+                            })
+                            .await;
+                        }
+                        drop(loading_guard);
+                        return Ok(RoomAcquireOutcome::Rejected(Box::new((
+                            nack_for_target(
+                                first,
+                                first.document_id,
+                                Some(scope_id),
+                                "ProviderUnavailable",
+                                "relay is draining for shutdown; reconnect to another instance",
+                            ),
+                            close_for_target(first.session_id, first.document_id, Some(scope_id)),
+                        ))));
+                    }
                     let mut room_relay = WebSocketRelay::new(room)
                         .with_max_frame_bytes(self.config.max_frame_bytes)
                         .with_outbound_queue_frames(self.config.outbound_queue_frames)
@@ -5199,9 +13778,13 @@ where
                         .with_catch_up_snapshot_threshold_bytes(
                             self.config.catch_up_snapshot_threshold_bytes,
                         )
+                        .with_prune_changes_policy(self.config.prune_changes_policy)
                         .with_shared_blocking_permits(Arc::clone(&self.blocking_permits))
                         .with_shared_session_limiter(self.session_limiter.clone())
-                        .with_multi_room_slots(Arc::clone(&self.rooms));
+                        .with_ops_state(Arc::clone(&self.ops))
+                        .with_multi_room_slots(Arc::clone(&self.rooms))
+                        .with_global_feed_notify(Arc::clone(&self.global_feed_notify))
+                        .with_allow_unattributed_embedded(self.config.allow_unattributed_embedded);
                     if let Some(ref verifier) = self.config.auth_verifier {
                         room_relay = room_relay.with_auth_verifier(Arc::clone(verifier));
                     }
@@ -5218,6 +13801,8 @@ where
                             RoomSlotEntry::Ready {
                                 relay: Arc::clone(&relay),
                                 active_connections,
+                                lease: acquired_lease,
+                                last_renewed_at: Instant::now(),
                             },
                         );
                         loading_guard.completed = true;
@@ -5243,6 +13828,759 @@ where
             }
         }
     }
+
+    async fn handle_multi_feed_socket<S>(
+        &self,
+        sink: SplitSink<WebSocketStream<S>, Message>,
+        stream: SplitStream<WebSocketStream<S>>,
+        first: WireFrame,
+        auth_ticket: Option<AuthenticatedTicket>,
+        _capacity_lease: SessionCapacityLease,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let skew = self
+            .config
+            .auth_verifier
+            .as_ref()
+            .map_or(DEFAULT_CLOCK_SKEW_SECS, |v| v.clock_skew_secs());
+        let deadline = auth_ticket.as_ref().map(|ticket| FeedDeadline {
+            wake_at: ticket_deadline(Some(ticket), skew),
+            last_valid_unix_second: ticket.expires_at.saturating_add(skew),
+        });
+        let mut writer = FeedWriter {
+            sink,
+            deadline,
+            writing: false,
+        };
+        let session =
+            self.run_multi_feed_session(&mut writer, stream, &first, auth_ticket.as_ref(), skew);
+        let result = match deadline.and_then(|deadline| deadline.wake_at) {
+            Some(end) => tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(end) => Ok(()),
+                result = session => result,
+            },
+            None => session.await,
+        };
+        if !feed_expired(deadline) {
+            return result;
+        }
+        self.ops.metrics.record_nack("TokenExpired");
+        // Cancelling a pending send can leave application data in the socket's write buffer.
+        // Sending close frames on that socket would flush it after the ticket expired.
+        if !writer.writing {
+            let mut nack = nack_for_target(
+                &first,
+                first.document_id,
+                None,
+                "TokenExpired",
+                "room ticket has expired",
+            );
+            nack.request_id = None;
+            let close = close_for_target(first.session_id, first.document_id, None);
+            let signals = async {
+                writer
+                    .sink
+                    .send(Message::Binary(nack.into_encoded()?))
+                    .await?;
+                writer
+                    .sink
+                    .send(Message::Binary(close.into_encoded()?))
+                    .await?;
+                writer
+                    .sink
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: "room ticket has expired".into(),
+                    })))
+                    .await?;
+                Ok::<(), WsRelayError>(())
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(250), signals).await;
+        }
+        Ok(())
+    }
+
+    async fn run_multi_feed_session<S>(
+        &self,
+        sink: &mut FeedWriter<S>,
+        mut stream: SplitStream<WebSocketStream<S>>,
+        first: &WireFrame,
+        auth_ticket: Option<&AuthenticatedTicket>,
+        clock_skew_secs: u64,
+    ) -> WsResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let session_id = first.session_id;
+        let max_frame_bytes = self.config.max_frame_bytes;
+        let mut active_sub = None;
+        let rejected = match &first.payload {
+            FramePayload::MultiFeedSubscribe(req) if session_id != ActorId::from_bytes([0; 16]) => {
+                self.subscribe_multi_feed(
+                    sink,
+                    first,
+                    req,
+                    auth_ticket,
+                    clock_skew_secs,
+                    &mut active_sub,
+                )
+                .await?
+            }
+            _ => {
+                let (code, diagnostic) = if session_id == ActorId::from_bytes([0; 16]) {
+                    (
+                        "InvalidFrame",
+                        "MultiFeedSubscribe session_id must be non-zero",
+                    )
+                } else {
+                    (
+                        "UnexpectedFrame",
+                        "MultiFeedSubscribe frame has the wrong payload",
+                    )
+                };
+                sink.frame(nack_for_target(
+                    first,
+                    first.document_id,
+                    None,
+                    code,
+                    diagnostic,
+                ))
+                .await?;
+                true
+            }
+        };
+        if rejected {
+            sink.frame(close_for_target(session_id, first.document_id, None))
+                .await?;
+            return Ok(());
+        }
+
+        let mut drain_rx = self.ops.subscribe_drain();
+        let mut heartbeat = tokio::time::interval(self.config.heartbeat_interval);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        let mut poll_tick = tokio::time::interval(Duration::from_millis(100));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        poll_tick.tick().await;
+        let mut idle_deadline = tokio::time::Instant::now() + self.config.idle_timeout;
+
+        let mut more_live_pages = false;
+        let mut poll_deferred = false;
+        loop {
+            let notified = self.global_feed_notify.notified();
+            tokio::pin!(notified);
+            let mut should_poll = false;
+            tokio::select! {
+                changed = drain_rx.changed() => {
+                    if changed.is_err() || *drain_rx.borrow() {
+                        let close = close_for_target(session_id, first.document_id, None);
+                        let _ = sink.send(Message::Binary(close.encode()?)).await;
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Away,
+                                reason: "relay shutting down".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                }
+                () = tokio::task::yield_now(), if more_live_pages && active_sub.is_some() => {
+                    should_poll = true;
+                }
+                () = notified, if active_sub.is_some() && !poll_deferred => {
+                    should_poll = true;
+                }
+                _ = poll_tick.tick(), if active_sub.is_some() => {
+                    should_poll = true;
+                }
+                _ = heartbeat.tick() => {
+                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep_until(idle_deadline) => {
+                    let close = close_for_target(session_id, first.document_id, None);
+                    let _ = sink.send(Message::Binary(close.encode()?)).await;
+                    break;
+                }
+                inbound = stream.next() => {
+                    let Some(msg_res) = inbound else {
+                        break;
+                    };
+                    idle_deadline = tokio::time::Instant::now() + self.config.idle_timeout;
+                    let msg = match msg_res {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    };
+                    match msg {
+                        Message::Close(_) => break,
+                        Message::Ping(payload) => {
+                            if sink.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Pong(_) => {}
+                        Message::Binary(bytes) => {
+                            let frame = match decode_binary_frame_with_max(&bytes, max_frame_bytes) {
+                                Ok(f) => f,
+                                Err(err) => {
+                                    let _ = sink
+                                        .send(Message::Close(Some(close_frame_for_decode_error(&err))))
+                                        .await;
+                                    break;
+                                }
+                            };
+                            if frame.session_id != session_id {
+                                let nack = nack_for_target(
+                                    &frame,
+                                    frame.document_id,
+                                    None,
+                                    "SessionMismatch",
+                                    "frame session_id does not match the WebSocket session",
+                                );
+                                sink.send(Message::Binary(nack.encode()?)).await?;
+                                continue;
+                            }
+                            match frame.payload {
+                                FramePayload::Ping => {
+                                    let pong = WireFrame {
+                                        protocol_version: WIRE_PROTOCOL_VERSION,
+                                        frame_type: FrameType::Pong,
+                                        session_id,
+                                        document_id: frame.document_id,
+                                        scope_id: None,
+                                        request_id: frame.request_id,
+                                        payload: FramePayload::Pong,
+                                        checksum: None,
+                                    };
+                                    sink.send(Message::Binary(pong.into_encoded()?)).await?;
+                                }
+                                FramePayload::Pong => {}
+                                FramePayload::Close => break,
+                                FramePayload::MultiFeedUnsubscribe => {
+                                    active_sub = None;
+                                    more_live_pages = false;
+                                    poll_deferred = false;
+                                    let ack = WireFrame {
+                                        protocol_version: WIRE_PROTOCOL_VERSION,
+                                        frame_type: FrameType::Ack,
+                                        session_id,
+                                        document_id: frame.document_id,
+                                        scope_id: None,
+                                        request_id: frame.request_id,
+                                        payload: FramePayload::Ack {
+                                            durable_ids: Vec::new(),
+                                            existing_ids: Vec::new(),
+                                        },
+                                        checksum: None,
+                                    };
+                                    sink.send(Message::Binary(ack.into_encoded()?)).await?;
+                                }
+                                FramePayload::MultiFeedSubscribe(ref req) => {
+                                    self.subscribe_multi_feed(
+                                        sink, &frame, req, auth_ticket, clock_skew_secs,
+                                        &mut active_sub,
+                                    ).await?;
+                                    more_live_pages = false;
+                                    poll_deferred = false;
+                                }
+                                _ => {
+                                    let nack = nack_for_target(
+                                        &frame,
+                                        frame.document_id,
+                                        None,
+                                        "UnexpectedFrame",
+                                        "frame type is not valid on a multi-feed session",
+                                    );
+                                    sink.send(Message::Binary(nack.encode()?)).await?;
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            if should_poll {
+                more_live_pages = false;
+                poll_deferred = false;
+                if let Some(sub) = active_sub.as_mut() {
+                    match self.deliver_feed_page(sink, first, sub, None).await? {
+                        FeedProgress::More => more_live_pages = true,
+                        FeedProgress::Inactive => active_sub = None,
+                        FeedProgress::CaughtUp => {}
+                        FeedProgress::Deferred => poll_deferred = true,
+                    }
+                }
+                // A notification or a backlog page also satisfies this session's periodic poll.
+                poll_tick.reset();
+            }
+        }
+        Ok(())
+    }
+
+    // An invalid filter leaves an existing subscription active. After authorization, a
+    // replacement owns the session even if its metadata or replay subsequently fails.
+    async fn subscribe_multi_feed<S>(
+        &self,
+        sink: &mut FeedWriter<S>,
+        request: &WireFrame,
+        req: &MultiFeedSubscribe,
+        ticket: Option<&AuthenticatedTicket>,
+        skew: u64,
+        active: &mut Option<ActiveMultiSub>,
+    ) -> WsResult<bool>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let doc = request.document_id;
+        let filter = match (
+            request.request_id,
+            resolve_multi_feed_filter(req.document_filter.clone(), ticket, skew),
+        ) {
+            (None, _) => Err((
+                "UnexpectedFrame",
+                "MultiFeedSubscribe requires a non-null request_id",
+            )),
+            (Some(id), result) => result.map(|filter| (id, filter)),
+        };
+        let (request_id, filter) = match filter {
+            Ok(v) => v,
+            Err((code, diag)) => {
+                self.ops.metrics.record_nack(code);
+                sink.frame(nack_for_target(request, doc, None, code, diag))
+                    .await?;
+                return Ok(true);
+            }
+        };
+        *active = None;
+        let deadline = sink.deadline;
+        let metadata = self
+            .try_feed_read(deadline, move |provider| {
+                let id = provider.provider_log_id()?;
+                if feed_expired(deadline) {
+                    return Err(FeedReadError::Expired);
+                }
+                Ok((id, provider.latest_global_feed_cursor()?))
+            })
+            .await?;
+        let (log_id, head) = match metadata {
+            Ok(v) => v,
+            Err(err) => {
+                sink.frame(self.feed_read_nack(request, err)).await?;
+                return Ok(true);
+            }
+        };
+        if let Some(expected) = req.expected_log_id {
+            if expected != log_id {
+                self.ops.metrics.record_nack("FeedLogMismatch");
+                let diag = format!("expected={};actual={};", expected.to_hex(), log_id.to_hex());
+                sink.frame(nack_for_target(
+                    request,
+                    doc,
+                    None,
+                    "FeedLogMismatch",
+                    &diag,
+                ))
+                .await?;
+                return Ok(true);
+            }
+        }
+        let mut sub = ActiveMultiSub {
+            request_id,
+            mode: req.mode,
+            max_batch_events: req.max_batch_events as usize,
+            filter: filter.map(|docs| docs.into_iter().collect()),
+            cursor: req.after_cursor.unwrap_or(head),
+            log_id,
+        };
+        if sub.cursor > head {
+            sink.frame(WireFrame::multi_feed_cursor_expired(
+                request.session_id,
+                request_id,
+                0,
+                head,
+                log_id,
+            ))
+            .await?;
+        } else if req.after_cursor.is_none() {
+            sink.frame(WireFrame::multi_feed_batch(
+                request.session_id,
+                Some(request_id),
+                Vec::new(),
+                head,
+                true,
+                log_id,
+            ))
+            .await?;
+            *active = Some(sub);
+        } else {
+            loop {
+                match self
+                    .deliver_feed_page(sink, request, &mut sub, Some(head))
+                    .await?
+                {
+                    FeedProgress::More => tokio::task::yield_now().await,
+                    FeedProgress::CaughtUp => {
+                        *active = Some(sub);
+                        break;
+                    }
+                    FeedProgress::Inactive | FeedProgress::Deferred => break,
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    async fn try_feed_read<R: Send + 'static>(
+        &self,
+        deadline: Option<FeedDeadline>,
+        read: impl FnOnce(P) -> Result<R, FeedReadError> + Send + 'static,
+    ) -> WsResult<Result<R, FeedReadError>> {
+        check_feed_deadline(deadline)?;
+        let Ok(permit) = self.blocking_permits.clone().try_acquire_owned() else {
+            return Ok(Err(FeedReadError::Busy));
+        };
+        let provider = self.provider.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            check_feed_deadline(deadline)?;
+            Ok(read(provider))
+        })
+        .await
+        .map_err(|err| WsRelayError::Transport(format!("multi-feed provider task failed: {err}")))?
+    }
+
+    fn feed_read_nack(&self, request: &WireFrame, error: FeedReadError) -> WireFrame {
+        match error {
+            FeedReadError::Expired => nack_for_target(
+                request,
+                request.document_id,
+                None,
+                "TokenExpired",
+                "room ticket has expired",
+            ),
+            FeedReadError::Busy => {
+                self.ops.metrics.record_nack("BlockingCapacityExhausted");
+                nack_for_target(
+                    request,
+                    request.document_id,
+                    None,
+                    "BlockingCapacityExhausted",
+                    "relay blocking capacity is exhausted; retry after in-flight submissions drain",
+                )
+            }
+            FeedReadError::Provider(error) => relay_error_nack_for_target(
+                request,
+                request.document_id,
+                None,
+                &RelayError::Provider(error),
+            ),
+        }
+    }
+
+    async fn deliver_feed_page<S>(
+        &self,
+        sink: &mut FeedWriter<S>,
+        request: &WireFrame,
+        sub: &mut ActiveMultiSub,
+        replay_head: Option<u64>,
+    ) -> WsResult<FeedProgress>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let replay = replay_head.is_some();
+        let cursor = sub.cursor;
+        let filter = sub.filter.clone();
+        let mode = sub.mode;
+        let limit = sub
+            .max_batch_events
+            .clamp(64, MAX_FEED_BATCH_CHANGES as usize);
+        let deadline = sink.deadline;
+        let read = self
+            .try_feed_read(deadline, move |provider| {
+                match provider.load_global_feed_after_cursor(Some(cursor), filter.as_ref(), limit) {
+                    Ok(page) => {
+                        let more = page.events.len() >= limit;
+                        let next = page.next_cursor.unwrap_or(cursor);
+                        let events = page
+                            .events
+                            .into_iter()
+                            .map(|event| convert_global_feed_event(event, mode))
+                            .collect::<collab_provider::ProviderResult<Vec<_>>>()?;
+                        Ok(FeedPage::Events { events, next, more })
+                    }
+                    Err(ProviderError::CursorPruned {
+                        pruned_through_cursor,
+                        ..
+                    }) => {
+                        if feed_expired(deadline) {
+                            return Err(FeedReadError::Expired);
+                        }
+                        let latest = replay_head.unwrap_or_else(|| {
+                            provider
+                                .latest_global_feed_cursor()
+                                .unwrap_or(pruned_through_cursor)
+                        });
+                        Ok(FeedPage::Pruned {
+                            through: pruned_through_cursor,
+                            latest: latest.max(pruned_through_cursor),
+                        })
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            })
+            .await?;
+        check_feed_deadline(deadline)?;
+        let id = request.session_id;
+        let (events, next, more) = match read {
+            Ok(FeedPage::Events { events, next, more }) => (events, next, more),
+            Ok(FeedPage::Pruned { through, latest }) => {
+                sink.frame(WireFrame::multi_feed_cursor_expired(
+                    id,
+                    sub.request_id,
+                    through,
+                    latest,
+                    sub.log_id,
+                ))
+                .await?;
+                return Ok(FeedProgress::Inactive);
+            }
+            Err(err) if replay => {
+                sink.frame(self.feed_read_nack(request, err)).await?;
+                return Ok(FeedProgress::Inactive);
+            }
+            Err(_) => return Ok(FeedProgress::Deferred),
+        };
+        let request_id = replay.then_some(sub.request_id);
+        if replay || !events.is_empty() {
+            let cap = self.config.max_frame_bytes;
+            match split_multi_feed_batch_into_frames(
+                id,
+                request_id,
+                &events,
+                sub.max_batch_events,
+                !more,
+                next,
+                sub.log_id,
+                cap,
+            )? {
+                Ok(frames) => {
+                    for bytes in frames {
+                        sink.send(Message::Binary(bytes)).await?;
+                    }
+                }
+                Err(size) => {
+                    let diag = format!(
+                        "limit={};actual={size};maximum={cap}",
+                        LimitKind::CborInputBytes.registry_name()
+                    );
+                    self.ops.metrics.record_nack("LimitExceeded");
+                    let mut nack =
+                        nack_for_target(request, request.document_id, None, "LimitExceeded", &diag);
+                    nack.request_id = request_id;
+                    sink.frame(nack).await?;
+                    return Ok(FeedProgress::Inactive);
+                }
+            }
+        }
+        sub.cursor = next;
+        Ok(if more {
+            FeedProgress::More
+        } else {
+            FeedProgress::CaughtUp
+        })
+    }
+}
+
+struct ActiveMultiSub {
+    request_id: u64,
+    mode: FeedMode,
+    max_batch_events: usize,
+    filter: Option<BTreeSet<DocumentId>>,
+    cursor: u64,
+    log_id: LogId,
+}
+
+#[derive(Debug)]
+enum FeedReadError {
+    Expired,
+    Busy,
+    Provider(ProviderError),
+}
+impl From<ProviderError> for FeedReadError {
+    fn from(error: ProviderError) -> Self {
+        Self::Provider(error)
+    }
+}
+
+enum FeedPage {
+    Events {
+        events: Vec<MultiFeedEvent>,
+        next: u64,
+        more: bool,
+    },
+    Pruned {
+        through: u64,
+        latest: u64,
+    },
+}
+enum FeedProgress {
+    More,
+    CaughtUp,
+    Inactive,
+    Deferred,
+}
+
+fn ticket_deadline(
+    ticket: Option<&AuthenticatedTicket>,
+    skew: u64,
+) -> Option<tokio::time::Instant> {
+    let end = ticket?.expires_at.saturating_add(skew).saturating_add(1);
+    let expiration = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(end))?;
+    let remaining = expiration
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or(Duration::ZERO);
+    tokio::time::Instant::now().checked_add(remaining)
+}
+
+#[derive(Clone, Copy)]
+struct FeedDeadline {
+    wake_at: Option<tokio::time::Instant>,
+    last_valid_unix_second: u64,
+}
+
+fn feed_expired(deadline: Option<FeedDeadline>) -> bool {
+    deadline.is_some_and(|end| {
+        auth::current_unix_secs() > end.last_valid_unix_second
+            || end
+                .wake_at
+                .is_some_and(|wake_at| tokio::time::Instant::now() >= wake_at)
+    })
+}
+
+fn check_feed_deadline(deadline: Option<FeedDeadline>) -> WsResult<()> {
+    if feed_expired(deadline) {
+        return Err(WsRelayError::Protocol("room ticket has expired".into()));
+    }
+    Ok(())
+}
+
+struct FeedWriter<S> {
+    sink: SplitSink<WebSocketStream<S>, Message>,
+    deadline: Option<FeedDeadline>,
+    writing: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> FeedWriter<S> {
+    async fn send(&mut self, msg: Message) -> WsResult<()> {
+        use std::future::{poll_fn, Future};
+        let deadline = self.deadline;
+        check_feed_deadline(deadline)?;
+        self.writing = true;
+        let mut send = std::pin::pin!(self.sink.send(msg));
+        poll_fn(|cx| {
+            check_feed_deadline(deadline)?;
+            send.as_mut().poll(cx).map_err(WsRelayError::from)
+        })
+        .await?;
+        self.writing = false;
+        Ok(())
+    }
+
+    async fn frame(&mut self, frame: WireFrame) -> WsResult<()> {
+        self.send(Message::Binary(frame.into_encoded()?)).await
+    }
+}
+
+fn resolve_multi_feed_filter(
+    requested: Option<Vec<DocumentId>>,
+    ticket: Option<&AuthenticatedTicket>,
+    clock_skew_secs: u64,
+) -> std::result::Result<Option<Vec<DocumentId>>, (&'static str, &'static str)> {
+    let Some(ticket) = ticket else {
+        return Ok(requested);
+    };
+    if ticket.is_expired_at(auth::current_unix_secs(), clock_skew_secs) {
+        return Err(("TokenExpired", "room ticket has expired"));
+    }
+    if !ticket.allows_multi_feed() {
+        return Err(("Forbidden", "ticket lacks multi-feed permission"));
+    }
+    match &ticket.feed_scope {
+        Some(FeedScope::All) => Ok(requested),
+        Some(FeedScope::Documents(allowed)) => match requested {
+            Some(req_docs) => {
+                if req_docs.iter().any(|d| !allowed.contains(d)) {
+                    return Err((
+                        "Forbidden",
+                        "ticket does not authorize requested document filter",
+                    ));
+                }
+                Ok(Some(req_docs))
+            }
+            None => Ok(Some(allowed.clone())),
+        },
+        None => Err(("Forbidden", "ticket lacks multi-feed permission")),
+    }
+}
+
+fn convert_global_feed_event(
+    event: collab_provider::GlobalFeedEvent,
+    mode: FeedMode,
+) -> collab_provider::ProviderResult<MultiFeedEvent> {
+    let kind = match event.kind {
+        GlobalFeedEventKind::Change {
+            ingest_cursor,
+            change_id,
+            canonical_bytes,
+        } => {
+            let decoded =
+                collab_history::ChangeRecord::decode(&canonical_bytes).map_err(|err| {
+                    ProviderError::CorruptStore(format!(
+                        "global feed change failed canonical decode: {err}"
+                    ))
+                })?;
+            let body = decoded.body();
+            let attribution = collab_types::ChangeAttribution::from_metadata(body.metadata());
+            let bytes = match mode {
+                FeedMode::Changes => Some(canonical_bytes.to_vec()),
+                FeedMode::MetadataOnly => None,
+            };
+            MultiFeedEventKind::Change {
+                ingest_cursor,
+                change_id,
+                actor_id: body.actor_id(),
+                actor_sequence: body.actor_sequence(),
+                transaction_id: body.transaction_id(),
+                canonical_bytes: bytes,
+                attribution,
+            }
+        }
+        GlobalFeedEventKind::ScopeSealed {
+            sealed_ingest_cursor,
+            successor_document_id,
+            successor_scope_id,
+            sealed_state_hash,
+            is_checkpoint_restore,
+        } => MultiFeedEventKind::ScopeSealed {
+            sealed_ingest_cursor,
+            successor_document_id,
+            successor_scope_id,
+            sealed_state_hash,
+            is_checkpoint_restore,
+        },
+        GlobalFeedEventKind::ScopePurged { mode } => MultiFeedEventKind::ScopePurged { mode },
+    };
+    Ok(MultiFeedEvent {
+        global_cursor: event.global_cursor,
+        document_id: event.document_id,
+        scope_id: event.scope_id,
+        kind,
+    })
 }
 
 /// Moves the encoded `ChangeBatch` byte-string vectors back out of an assembled
@@ -5285,7 +14623,10 @@ fn chunk_change_batches_for_peer(
             document_id,
             scope_id: Some(scope_id),
             request_id: None,
-            payload: FramePayload::ChangeBatch { changes: batch },
+            payload: FramePayload::ChangeBatch {
+                changes: batch,
+                client_operation_id: None,
+            },
             checksum: None,
         }
         .into_encoded()
@@ -5396,6 +14737,19 @@ fn sanitize_collab_error_diagnostic(error: &CollabError) -> String {
             successor_document_id.to_hex(),
             successor_scope_id.to_hex()
         ),
+        CollabError::PermissionDenied { reason } => reason.clone(),
+        CollabError::PreconditionFailed { reason } => {
+            if reason.starts_with("index=") || reason.starts_with("expected_") {
+                format!("reason=precondition_failed; {reason}")
+            } else {
+                format!(
+                    "reason=precondition_failed; detail={};",
+                    collab_types::sanitize_refusal_token(reason, 160)
+                )
+            }
+        }
+        CollabError::UndoMarkEvicted => "reason=undo_mark_evicted;".into(),
+        CollabError::UndoMarkStale => "reason=undo_mark_stale;".into(),
         other => other.to_string(),
     }
 }
@@ -5442,6 +14796,44 @@ fn relay_error_nack(error: &RelayError) -> (&'static str, String) {
                 ),
             );
         }
+        RelayError::Provider(ProviderError::LeaseHeld { retry_after_ms, .. }) => {
+            return (
+                "BlockingCapacityExhausted",
+                format!(
+                    "reason=room_lease_held; retry_after_ms={retry_after_ms}; room lease is currently held by another relay instance"
+                ),
+            );
+        }
+        RelayError::Provider(ProviderError::LeaseLost { .. }) => {
+            return (
+                "ProviderUnavailable",
+                "room ownership lease lost; reconnect to recover".to_owned(),
+            );
+        }
+        RelayError::Provider(ProviderError::ScopePurged { .. }) => {
+            return ("Forbidden", "scope has been purged".to_owned());
+        }
+        RelayError::Provider(ProviderError::CursorPruned { .. }) => {
+            return (
+                "ProviderUnavailable",
+                "requested change cursor has been pruned; resync from snapshot".to_owned(),
+            );
+        }
+        RelayError::Provider(ProviderError::CheckpointNotFound { checkpoint_id, .. }) => {
+            return (
+                "CheckpointNotFound",
+                format!(
+                    "reason=checkpoint_not_found;checkpoint_id={}",
+                    checkpoint_id.to_hex()
+                ),
+            );
+        }
+        RelayError::Provider(ProviderError::SnapshotNotFound { .. }) => {
+            return (
+                "ProviderUnavailable",
+                "referenced snapshot generation is missing".to_owned(),
+            );
+        }
         RelayError::Provider(
             ProviderError::Io(_)
             | ProviderError::Database(_)
@@ -5471,6 +14863,9 @@ fn relay_error_nack(error: &RelayError) -> (&'static str, String) {
     // is not in the transient set.
     if let RelayError::PolicyRefused { code, detail } = error {
         return (code, detail.clone());
+    }
+    if let RelayError::Forbidden { detail } = error {
+        return ("Forbidden", detail.clone());
     }
     let core_error = match error {
         RelayError::InvalidChange(error)
@@ -5530,6 +14925,9 @@ fn relay_error_nack(error: &RelayError) -> (&'static str, String) {
                 CollabError::ComponentKernel(
                     collab_types::ComponentKernelError::RegistryMismatch,
                 ) => ("Rejected", sanitize_collab_error_diagnostic(error)),
+                CollabError::PermissionDenied { .. } => {
+                    ("Forbidden", sanitize_collab_error_diagnostic(error))
+                }
                 other => (other.code(), sanitize_collab_error_diagnostic(other)),
             },
             RelayError::InvalidConfig(message) => ("Rejected", (*message).to_owned()),
@@ -5583,6 +14981,7 @@ fn relay_error_nack(error: &RelayError) -> (&'static str, String) {
             ),
             RelayError::PendingDependencies { .. }
             | RelayError::PolicyRefused { .. }
+            | RelayError::Forbidden { .. }
             | RelayError::UnknownThinSession(_)
             | RelayError::DocumentSealed { .. }
             | RelayError::SealNotAllowed { .. }
@@ -5600,7 +14999,13 @@ fn relay_error_nack(error: &RelayError) -> (&'static str, String) {
                 | ProviderError::ScopeAlreadySealed(_)
                 | ProviderError::SealCursorMismatch { .. }
                 | ProviderError::PredecessorAlreadyRecorded(_)
-                | ProviderError::NonEmptySuccessorScope,
+                | ProviderError::NonEmptySuccessorScope
+                | ProviderError::LeaseHeld { .. }
+                | ProviderError::LeaseLost { .. }
+                | ProviderError::ScopePurged { .. }
+                | ProviderError::CursorPruned { .. }
+                | ProviderError::CheckpointNotFound { .. }
+                | ProviderError::SnapshotNotFound { .. },
             ) => unreachable!("handled above"),
         },
     }
@@ -5812,6 +15217,71 @@ fn chunk_catch_up_batches_for_peer(
     Ok(Ok(out))
 }
 
+fn split_read_stream_into_chunks(
+    session_id: ActorId,
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    request_id: u64,
+    view_bytes: &[u8],
+    peer_max_frame_bytes: usize,
+) -> WsResult<std::result::Result<Vec<Vec<u8>>, usize>> {
+    if view_bytes.is_empty() {
+        return Err(WsRelayError::Protocol(
+            "read stream payload must not be empty".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let max_chunk_data = peer_max_frame_bytes
+        .saturating_sub(256)
+        .clamp(1, MAX_SNAPSHOT_CHUNK_DATA_BYTES);
+    while offset < view_bytes.len() {
+        let probe_len = WireFrame::read_stream_chunk(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            offset as u64,
+            vec![0u8],
+            true,
+        )
+        .into_encoded()?
+        .len();
+        if probe_len > peer_max_frame_bytes {
+            return Ok(Err(probe_len));
+        }
+        let envelope_without_data_bstr = probe_len - 2;
+        let remaining = view_bytes.len() - offset;
+        let mut chunk_len = remaining
+            .min(max_chunk_data)
+            .min(peer_max_frame_bytes.saturating_sub(envelope_without_data_bstr + 1));
+        while chunk_len > 1
+            && envelope_without_data_bstr + cbor_bstr_header_len(chunk_len) + chunk_len
+                > peer_max_frame_bytes
+        {
+            chunk_len -= 1;
+        }
+        chunk_len = chunk_len.max(1);
+        let done = offset + chunk_len == view_bytes.len();
+        let encoded = WireFrame::read_stream_chunk(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            offset as u64,
+            view_bytes[offset..offset + chunk_len].to_vec(),
+            done,
+        )
+        .into_encoded()?;
+        if encoded.len() > peer_max_frame_bytes {
+            return Ok(Err(encoded.len()));
+        }
+        out.push(encoded);
+        offset += chunk_len;
+    }
+    Ok(Ok(out))
+}
+
 fn split_snapshot_into_chunks(
     session_id: ActorId,
     document_id: DocumentId,
@@ -5896,9 +15366,13 @@ fn load_snapshot_tail_bounded<P: DurableDocumentStore>(
     let mut tail_bytes = 0usize;
     let mut last_included_cursor = None;
     loop {
-        let page = provider
-            .load_after_cursor(document_id, scope_id, cursor, step_limit)
-            .ok()?;
+        let page = match provider.load_after_cursor(document_id, scope_id, cursor, step_limit) {
+            Ok(page) => page,
+            // Item 14e: If the requested snapshot cursor fell behind `pruned_through_cursor`,
+            // signal the caller to fall back cleanly to encoding the live `room_snapshot`
+            // (`SnapshotStart` + `SnapshotChunk`) rather than failing catch-up.
+            Err(ProviderError::CursorPruned { .. }) | Err(_) => return None,
+        };
         if page.records.is_empty() {
             break;
         }
@@ -5974,13 +15448,21 @@ fn plan_catch_up_frames<P: DurableDocumentStore>(
                 .unwrap_or(0)
                 .saturating_add(1);
             if start <= room_max {
-                let page = anchor.provider.load_actor_range(
+                let page = match anchor.provider.load_actor_range(
                     anchor.document_id,
                     anchor.scope_id,
                     *actor_id,
                     start,
                     room_max,
-                )?;
+                ) {
+                    Ok(page) => page,
+                    // Item 14e: Pruned history forces clean fallback to snapshot + tail transfer.
+                    Err(ProviderError::CursorPruned { .. }) => {
+                        delta_complete = false;
+                        break;
+                    }
+                    Err(err) => return Err(CatchUpError::from(err)),
+                };
                 let expected_len = room_max - start + 1;
                 if page.records.len() as u64 != expected_len {
                     delta_complete = false;
@@ -6151,7 +15633,687 @@ fn plan_catch_up_frames<P: DurableDocumentStore>(
     Ok(CatchUpOutcome::Frames(frames))
 }
 
-/// Consuming payload encoder. `ChangeBatch` and `PatchPush` move their
+fn validate_client_op_id_ws(op_id: &str) -> WsResult<()> {
+    if op_id.is_empty() || op_id.len() > MAX_CLIENT_OPERATION_ID_BYTES {
+        return Err(WsRelayError::Protocol(format!(
+            "client_operation_id must be 1..={MAX_CLIENT_OPERATION_ID_BYTES} UTF-8 bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn attribution_to_cbor(attr: &collab_types::ChangeAttribution) -> CborValue {
+    CborValue::Array(vec![
+        attr.principal_id
+            .as_ref()
+            .map(|s| CborValue::Text(s.clone()))
+            .unwrap_or(CborValue::Null),
+        attr.origin
+            .as_ref()
+            .map(|s| CborValue::Text(s.clone()))
+            .unwrap_or(CborValue::Null),
+        attr.acting_for
+            .as_ref()
+            .map(|s| CborValue::Text(s.clone()))
+            .unwrap_or(CborValue::Null),
+    ])
+}
+
+fn attribution_into_cbor(attr: collab_types::ChangeAttribution) -> CborValue {
+    CborValue::Array(vec![
+        attr.principal_id
+            .map(CborValue::Text)
+            .unwrap_or(CborValue::Null),
+        attr.origin.map(CborValue::Text).unwrap_or(CborValue::Null),
+        attr.acting_for
+            .map(CborValue::Text)
+            .unwrap_or(CborValue::Null),
+    ])
+}
+
+fn attribution_from_cbor(value: CborValue) -> WsResult<collab_types::ChangeAttribution> {
+    let mut items = expect_array(value, 3, "change-attribution")?.into_iter();
+    let mut next = || items.next().expect("fixed length checked");
+    let principal_id = match next() {
+        CborValue::Null => None,
+        other => Some(expect_text(other, "attribution-principal-id")?),
+    };
+    let origin = match next() {
+        CborValue::Null => None,
+        other => Some(expect_text(other, "attribution-origin")?),
+    };
+    let acting_for = match next() {
+        CborValue::Null => None,
+        other => Some(expect_text(other, "attribution-acting-for")?),
+    };
+    Ok(collab_types::ChangeAttribution {
+        principal_id,
+        origin,
+        acting_for,
+    })
+}
+
+fn project_feed_entry(entry: &FeedEntry, mode: FeedMode) -> FeedEntry {
+    match mode {
+        FeedMode::Changes => entry.clone(),
+        FeedMode::MetadataOnly => FeedEntry {
+            ingest_cursor: entry.ingest_cursor,
+            change_id: entry.change_id,
+            actor_id: entry.actor_id,
+            actor_sequence: entry.actor_sequence,
+            transaction_id: entry.transaction_id,
+            canonical_bytes: None,
+            attribution: entry.attribution.clone(),
+        },
+    }
+}
+
+fn project_feed_entries(entries: &[FeedEntry], mode: FeedMode) -> Vec<FeedEntry> {
+    entries
+        .iter()
+        .map(|entry| project_feed_entry(entry, mode))
+        .collect()
+}
+
+fn feed_entry_from_stored(
+    record: collab_provider::StoredChange,
+    mode: FeedMode,
+) -> collab_provider::ProviderResult<FeedEntry> {
+    let decoded = collab_history::ChangeRecord::decode(&record.canonical_bytes).map_err(|err| {
+        ProviderError::CorruptStore(format!("stored change failed canonical decode: {err}"))
+    })?;
+    let body = decoded.body();
+    let attr = collab_types::ChangeAttribution::from_metadata(body.metadata());
+    let attribution = (!attr.is_empty()).then_some(attr);
+    let canonical_bytes = match mode {
+        FeedMode::Changes => Some(record.canonical_bytes.to_vec()),
+        FeedMode::MetadataOnly => None,
+    };
+    Ok(FeedEntry {
+        ingest_cursor: record.ingest_cursor,
+        change_id: record.change_id,
+        actor_id: record.actor_id,
+        actor_sequence: record.actor_sequence,
+        transaction_id: body.transaction_id(),
+        canonical_bytes,
+        attribution,
+    })
+}
+
+fn feed_entries_from_commit(
+    fanout_changes: &[Vec<u8>],
+    inserted_cursors: &[(ChangeId, u64)],
+) -> WsResult<Vec<FeedEntry>> {
+    let mut by_id = BTreeMap::new();
+    for raw in fanout_changes {
+        let decoded = collab_history::ChangeRecord::decode(raw)?;
+        by_id.insert(decoded.id(), (decoded, raw.as_slice()));
+    }
+    let mut entries = Vec::with_capacity(inserted_cursors.len());
+    for &(change_id, ingest_cursor) in inserted_cursors {
+        let Some((decoded, raw)) = by_id.get(&change_id) else {
+            continue;
+        };
+        let body = decoded.body();
+        let attr = collab_types::ChangeAttribution::from_metadata(body.metadata());
+        let attribution = (!attr.is_empty()).then_some(attr);
+        entries.push(FeedEntry {
+            ingest_cursor,
+            change_id,
+            actor_id: body.actor_id(),
+            actor_sequence: body.actor_sequence(),
+            transaction_id: body.transaction_id(),
+            canonical_bytes: Some((*raw).to_vec()),
+            attribution,
+        });
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_feed_batch_into_frames(
+    session_id: ActorId,
+    document_id: DocumentId,
+    scope_id: ScopeId,
+    request_id: Option<u64>,
+    entries: &[FeedEntry],
+    max_batch_changes: usize,
+    final_caught_up: bool,
+    state_hash: KernelStateHash,
+    log_id: Option<LogId>,
+    peer_max_frame_bytes: usize,
+) -> WsResult<Result<Vec<Vec<u8>>, usize>> {
+    if entries.is_empty() {
+        return Ok(Ok(Vec::new()));
+    }
+    let max_entries = max_batch_changes.max(1);
+    let mut frames = Vec::new();
+    let mut start = 0usize;
+    while start < entries.len() {
+        let max_end = (start + max_entries).min(entries.len());
+        let is_final = max_end == entries.len();
+        let full = WireFrame::feed_batch_with_log_id(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            entries[start..max_end].to_vec(),
+            entries[max_end - 1].ingest_cursor,
+            is_final && final_caught_up,
+            state_hash,
+            log_id,
+        )
+        .into_encoded()?;
+        if full.len() <= peer_max_frame_bytes {
+            frames.push(full);
+            start = max_end;
+            continue;
+        }
+        if max_end - start == 1 {
+            return Ok(Err(full.len()));
+        }
+        let single = WireFrame::feed_batch_with_log_id(
+            session_id,
+            document_id,
+            scope_id,
+            request_id,
+            vec![entries[start].clone()],
+            entries[start].ingest_cursor,
+            false,
+            state_hash,
+            log_id,
+        )
+        .into_encoded()?;
+        if single.len() > peer_max_frame_bytes {
+            return Ok(Err(single.len()));
+        }
+        let mut best_count = 1usize;
+        let mut best_encoded = single;
+        let mut lo = 2usize;
+        let mut hi = max_end - start - 1;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = WireFrame::feed_batch_with_log_id(
+                session_id,
+                document_id,
+                scope_id,
+                request_id,
+                entries[start..start + mid].to_vec(),
+                entries[start + mid - 1].ingest_cursor,
+                false,
+                state_hash,
+                log_id,
+            )
+            .into_encoded()?;
+            if candidate.len() <= peer_max_frame_bytes {
+                best_count = mid;
+                best_encoded = candidate;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        frames.push(best_encoded);
+        start += best_count;
+    }
+    Ok(Ok(frames))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_multi_feed_batch_into_frames(
+    session_id: ActorId,
+    request_id: Option<u64>,
+    events: &[MultiFeedEvent],
+    max_batch_events: usize,
+    final_caught_up: bool,
+    final_next_cursor: u64,
+    log_id: LogId,
+    peer_max_frame_bytes: usize,
+) -> WsResult<Result<Vec<Vec<u8>>, usize>> {
+    if events.is_empty() {
+        let empty = WireFrame::multi_feed_batch(
+            session_id,
+            request_id,
+            Vec::new(),
+            final_next_cursor,
+            final_caught_up,
+            log_id,
+        )
+        .into_encoded()?;
+        return Ok(Ok(vec![empty]));
+    }
+    let max_items = max_batch_events.max(1);
+    let mut frames = Vec::new();
+    let mut start = 0usize;
+    while start < events.len() {
+        let max_end = (start + max_items).min(events.len());
+        let is_final = max_end == events.len();
+        let next_cursor = if is_final {
+            final_next_cursor.max(events[max_end - 1].global_cursor)
+        } else {
+            events[max_end - 1].global_cursor
+        };
+        let full = WireFrame::multi_feed_batch(
+            session_id,
+            request_id,
+            events[start..max_end].to_vec(),
+            next_cursor,
+            is_final && final_caught_up,
+            log_id,
+        )
+        .into_encoded()?;
+        if full.len() <= peer_max_frame_bytes {
+            frames.push(full);
+            start = max_end;
+            continue;
+        }
+        if max_end - start == 1 {
+            return Ok(Err(full.len()));
+        }
+        let single = WireFrame::multi_feed_batch(
+            session_id,
+            request_id,
+            vec![events[start].clone()],
+            events[start].global_cursor,
+            false,
+            log_id,
+        )
+        .into_encoded()?;
+        if single.len() > peer_max_frame_bytes {
+            return Ok(Err(single.len()));
+        }
+        let mut best_count = 1usize;
+        let mut best_encoded = single;
+        let mut lo = 2usize;
+        let mut hi = max_end - start - 1;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = WireFrame::multi_feed_batch(
+                session_id,
+                request_id,
+                events[start..start + mid].to_vec(),
+                events[start + mid - 1].global_cursor,
+                false,
+                log_id,
+            )
+            .into_encoded()?;
+            if candidate.len() <= peer_max_frame_bytes {
+                best_count = mid;
+                best_encoded = candidate;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        frames.push(best_encoded);
+        start += best_count;
+    }
+    Ok(Ok(frames))
+}
+
+fn feed_entry_to_cbor(entry: &FeedEntry) -> WsResult<CborValue> {
+    if entry.actor_sequence == 0 {
+        return Err(WsRelayError::Protocol(
+            "feed-entry actor_sequence must be at least 1".into(),
+        ));
+    }
+    let mut items = vec![
+        CborValue::Int(entry.ingest_cursor as i128),
+        entry.change_id.to_cbor(),
+        entry.actor_id.to_cbor(),
+        CborValue::Int(entry.actor_sequence as i128),
+        entry.transaction_id.to_cbor(),
+        entry
+            .canonical_bytes
+            .as_ref()
+            .map(|b| CborValue::Bytes(b.clone()))
+            .unwrap_or(CborValue::Null),
+    ];
+    if let Some(ref attr) = entry.attribution {
+        if !attr.is_empty() {
+            items.push(attribution_to_cbor(attr));
+        }
+    }
+    Ok(CborValue::Array(items))
+}
+
+fn feed_entry_into_cbor(entry: FeedEntry) -> WsResult<CborValue> {
+    if entry.actor_sequence == 0 {
+        return Err(WsRelayError::Protocol(
+            "feed-entry actor_sequence must be at least 1".into(),
+        ));
+    }
+    let mut items = vec![
+        CborValue::Int(entry.ingest_cursor as i128),
+        entry.change_id.to_cbor(),
+        entry.actor_id.to_cbor(),
+        CborValue::Int(entry.actor_sequence as i128),
+        entry.transaction_id.to_cbor(),
+        entry
+            .canonical_bytes
+            .map(CborValue::Bytes)
+            .unwrap_or(CborValue::Null),
+    ];
+    if let Some(attr) = entry.attribution {
+        if !attr.is_empty() {
+            items.push(attribution_into_cbor(attr));
+        }
+    }
+    Ok(CborValue::Array(items))
+}
+
+fn feed_entry_from_cbor(value: CborValue) -> WsResult<FeedEntry> {
+    let raw = expect_array_any(value, "feed-entry")?;
+    if raw.len() != 6 && raw.len() != 7 {
+        return Err(WsRelayError::Codec(format!(
+            "feed-entry expects 6 or 7 elements, got {}",
+            raw.len()
+        )));
+    }
+    let mut items = raw.into_iter();
+    let mut next = || items.next().expect("length checked");
+    let ingest_cursor = expect_u64(next(), "ingest-cursor")?;
+    let change_id = decode_ws_id(next(), "change-id")?;
+    let actor_id = decode_ws_id(next(), "actor-id")?;
+    let actor_sequence = expect_u64(next(), "actor-sequence")?;
+    if actor_sequence == 0 {
+        return Err(WsRelayError::Protocol(
+            "feed-entry actor_sequence must be at least 1".into(),
+        ));
+    }
+    let transaction_id = decode_ws_id(next(), "transaction-id")?;
+    let canonical_bytes = match next() {
+        CborValue::Null => None,
+        other => Some(expect_bytes(other, "canonical-bytes")?),
+    };
+    let attribution = match items.next() {
+        None | Some(CborValue::Null) => None,
+        Some(other) => {
+            let attr = attribution_from_cbor(other)?;
+            (!attr.is_empty()).then_some(attr)
+        }
+    };
+    Ok(FeedEntry {
+        ingest_cursor,
+        change_id,
+        actor_id,
+        actor_sequence,
+        transaction_id,
+        canonical_bytes,
+        attribution,
+    })
+}
+
+fn multi_feed_event_to_cbor(event: &MultiFeedEvent) -> WsResult<CborValue> {
+    Ok(match &event.kind {
+        MultiFeedEventKind::Change {
+            ingest_cursor,
+            change_id,
+            actor_id,
+            actor_sequence,
+            transaction_id,
+            canonical_bytes,
+            attribution,
+        } => {
+            if *actor_sequence == 0 {
+                return Err(WsRelayError::Protocol(
+                    "multi-feed-event actor_sequence must be at least 1".into(),
+                ));
+            }
+            CborValue::Array(vec![
+                CborValue::Int(0),
+                CborValue::Int(event.global_cursor as i128),
+                event.document_id.to_cbor(),
+                event.scope_id.to_cbor(),
+                CborValue::Int(*ingest_cursor as i128),
+                change_id.to_cbor(),
+                actor_id.to_cbor(),
+                CborValue::Int(*actor_sequence as i128),
+                transaction_id.to_cbor(),
+                canonical_bytes
+                    .as_ref()
+                    .map(|b| CborValue::Bytes(b.clone()))
+                    .unwrap_or(CborValue::Null),
+                attribution_to_cbor(attribution),
+            ])
+        }
+        MultiFeedEventKind::ScopeSealed {
+            sealed_ingest_cursor,
+            successor_document_id,
+            successor_scope_id,
+            sealed_state_hash,
+            is_checkpoint_restore,
+        } => CborValue::Array(vec![
+            CborValue::Int(1),
+            CborValue::Int(event.global_cursor as i128),
+            event.document_id.to_cbor(),
+            event.scope_id.to_cbor(),
+            CborValue::Int(*sealed_ingest_cursor as i128),
+            successor_document_id.to_cbor(),
+            successor_scope_id.to_cbor(),
+            sealed_state_hash
+                .map(|h| h.to_cbor())
+                .unwrap_or(CborValue::Null),
+            CborValue::Bool(*is_checkpoint_restore),
+        ]),
+        MultiFeedEventKind::ScopePurged { mode } => CborValue::Array(vec![
+            CborValue::Int(2),
+            CborValue::Int(event.global_cursor as i128),
+            event.document_id.to_cbor(),
+            event.scope_id.to_cbor(),
+            CborValue::Int(match mode {
+                PurgeMode::Tombstone => 0,
+                PurgeMode::HardDelete => 1,
+            }),
+        ]),
+    })
+}
+
+fn multi_feed_event_into_cbor(event: MultiFeedEvent) -> WsResult<CborValue> {
+    Ok(match event.kind {
+        MultiFeedEventKind::Change {
+            ingest_cursor,
+            change_id,
+            actor_id,
+            actor_sequence,
+            transaction_id,
+            canonical_bytes,
+            attribution,
+        } => {
+            if actor_sequence == 0 {
+                return Err(WsRelayError::Protocol(
+                    "multi-feed-event actor_sequence must be at least 1".into(),
+                ));
+            }
+            CborValue::Array(vec![
+                CborValue::Int(0),
+                CborValue::Int(event.global_cursor as i128),
+                event.document_id.to_cbor(),
+                event.scope_id.to_cbor(),
+                CborValue::Int(ingest_cursor as i128),
+                change_id.to_cbor(),
+                actor_id.to_cbor(),
+                CborValue::Int(actor_sequence as i128),
+                transaction_id.to_cbor(),
+                canonical_bytes
+                    .map(CborValue::Bytes)
+                    .unwrap_or(CborValue::Null),
+                attribution_into_cbor(attribution),
+            ])
+        }
+        MultiFeedEventKind::ScopeSealed {
+            sealed_ingest_cursor,
+            successor_document_id,
+            successor_scope_id,
+            sealed_state_hash,
+            is_checkpoint_restore,
+        } => CborValue::Array(vec![
+            CborValue::Int(1),
+            CborValue::Int(event.global_cursor as i128),
+            event.document_id.to_cbor(),
+            event.scope_id.to_cbor(),
+            CborValue::Int(sealed_ingest_cursor as i128),
+            successor_document_id.to_cbor(),
+            successor_scope_id.to_cbor(),
+            sealed_state_hash
+                .map(|h| h.to_cbor())
+                .unwrap_or(CborValue::Null),
+            CborValue::Bool(is_checkpoint_restore),
+        ]),
+        MultiFeedEventKind::ScopePurged { mode } => CborValue::Array(vec![
+            CborValue::Int(2),
+            CborValue::Int(event.global_cursor as i128),
+            event.document_id.to_cbor(),
+            event.scope_id.to_cbor(),
+            CborValue::Int(match mode {
+                PurgeMode::Tombstone => 0,
+                PurgeMode::HardDelete => 1,
+            }),
+        ]),
+    })
+}
+
+fn multi_feed_event_from_cbor(value: CborValue) -> WsResult<MultiFeedEvent> {
+    let raw = expect_array_any(value, "multi-feed-event")?;
+    if raw.is_empty() {
+        return Err(WsRelayError::Codec(
+            "multi-feed-event requires a discriminator".into(),
+        ));
+    }
+    let len = raw.len();
+    let mut items = raw.into_iter();
+    let mut next = || items.next().expect("length checked");
+    let kind_tag = expect_u64(next(), "multi-feed-event-kind")?;
+    match (kind_tag, len) {
+        (0, 11) => {
+            let global_cursor = expect_u64(next(), "global-cursor")?;
+            let document_id = decode_ws_id(next(), "document-id")?;
+            let scope_id = decode_ws_id(next(), "scope-id")?;
+            let ingest_cursor = expect_u64(next(), "ingest-cursor")?;
+            let change_id = decode_ws_id(next(), "change-id")?;
+            let actor_id = decode_ws_id(next(), "actor-id")?;
+            let actor_sequence = expect_u64(next(), "actor-sequence")?;
+            if actor_sequence == 0 {
+                return Err(WsRelayError::Protocol(
+                    "multi-feed-event actor_sequence must be at least 1".into(),
+                ));
+            }
+            let transaction_id = decode_ws_id(next(), "transaction-id")?;
+            let canonical_bytes = match next() {
+                CborValue::Null => None,
+                other => Some(expect_bytes(other, "canonical-bytes")?),
+            };
+            let attribution = match next() {
+                CborValue::Null => collab_types::ChangeAttribution::default(),
+                other => attribution_from_cbor(other)?,
+            };
+            Ok(MultiFeedEvent {
+                global_cursor,
+                document_id,
+                scope_id,
+                kind: MultiFeedEventKind::Change {
+                    ingest_cursor,
+                    change_id,
+                    actor_id,
+                    actor_sequence,
+                    transaction_id,
+                    canonical_bytes,
+                    attribution,
+                },
+            })
+        }
+        (1, 9) => {
+            let global_cursor = expect_u64(next(), "global-cursor")?;
+            let document_id = decode_ws_id(next(), "document-id")?;
+            let scope_id = decode_ws_id(next(), "scope-id")?;
+            let sealed_ingest_cursor = expect_u64(next(), "sealed-ingest-cursor")?;
+            let successor_document_id = decode_ws_id(next(), "successor-document-id")?;
+            let successor_scope_id = decode_ws_id(next(), "successor-scope-id")?;
+            let sealed_state_hash = match next() {
+                CborValue::Null => None,
+                other => Some(decode_ws_id(other, "sealed-state-hash")?),
+            };
+            let is_checkpoint_restore = expect_bool(next(), "is-checkpoint-restore")?;
+            Ok(MultiFeedEvent {
+                global_cursor,
+                document_id,
+                scope_id,
+                kind: MultiFeedEventKind::ScopeSealed {
+                    sealed_ingest_cursor,
+                    successor_document_id,
+                    successor_scope_id,
+                    sealed_state_hash,
+                    is_checkpoint_restore,
+                },
+            })
+        }
+        (2, 5) => {
+            let global_cursor = expect_u64(next(), "global-cursor")?;
+            let document_id = decode_ws_id(next(), "document-id")?;
+            let scope_id = decode_ws_id(next(), "scope-id")?;
+            let mode = match expect_u64(next(), "purge-mode")? {
+                0 => PurgeMode::Tombstone,
+                1 => PurgeMode::HardDelete,
+                other => {
+                    return Err(WsRelayError::Protocol(format!(
+                        "invalid multi-feed purge_mode {other}"
+                    )))
+                }
+            };
+            Ok(MultiFeedEvent {
+                global_cursor,
+                document_id,
+                scope_id,
+                kind: MultiFeedEventKind::ScopePurged { mode },
+            })
+        }
+        _ => Err(WsRelayError::Protocol(format!(
+            "invalid multi-feed-event discriminator {kind_tag} with length {len}"
+        ))),
+    }
+}
+
+fn checkpoint_metadata_to_cbor(meta: &CheckpointMetadata) -> CborValue {
+    CborValue::Array(vec![
+        CborValue::Bytes(meta.checkpoint_id.as_bytes().to_vec()),
+        CborValue::Int(meta.snapshot_generation as i128),
+        meta.state_hash.to_cbor(),
+        CborValue::Int(meta.ingest_cursor as i128),
+        CborValue::Text(meta.label.clone()),
+        meta.created_by
+            .as_ref()
+            .map(|s| CborValue::Text(s.clone()))
+            .unwrap_or(CborValue::Null),
+        CborValue::Int(meta.created_at_unix_secs as i128),
+    ])
+}
+
+fn checkpoint_metadata_from_cbor(value: CborValue) -> WsResult<CheckpointMetadata> {
+    let mut items = expect_array(value, 7, "checkpoint-metadata")?.into_iter();
+    let mut next = || items.next().expect("fixed length checked");
+    let checkpoint_id =
+        CheckpointId::from_bytes(decode_fixed_bytes::<16>(next(), "checkpoint-id")?);
+    let snapshot_generation = expect_u64(next(), "snapshot-generation")?;
+    let state_hash = decode_ws_id(next(), "state-hash")?;
+    let ingest_cursor = expect_u64(next(), "ingest-cursor")?;
+    let label = expect_text(next(), "checkpoint-label")?;
+    let created_by = match next() {
+        CborValue::Null => None,
+        other => Some(expect_text(other, "created-by")?),
+    };
+    let created_at_unix_secs = expect_u64(next(), "created-at-unix-secs")?;
+    Ok(CheckpointMetadata {
+        checkpoint_id,
+        snapshot_generation,
+        state_hash,
+        ingest_cursor,
+        label,
+        created_by,
+        created_at_unix_secs,
+    })
+}
+
+/// Consuming payload encoder. `ChangeBatch`, `PatchPush`, and `FeedBatch` move their
 /// outbound buffers into the CBOR tree instead of cloning on fan-out; every
 /// other payload delegates to the borrowing encoder so both produce identical bytes.
 fn payload_into_cbor(payload: FramePayload) -> WsResult<CborValue> {
@@ -6161,11 +16323,66 @@ fn payload_into_cbor(payload: FramePayload) -> WsResult<CborValue> {
             CborValue::Bool(batch.done),
             batch.state_hash.to_cbor(),
         ])),
-        FramePayload::ChangeBatch { changes } => Ok(CborValue::Array(
-            changes.into_iter().map(CborValue::Bytes).collect(),
-        )),
+        FramePayload::ChangeBatch {
+            changes,
+            client_operation_id,
+        } => {
+            let array = CborValue::Array(changes.into_iter().map(CborValue::Bytes).collect());
+            if let Some(op_id) = client_operation_id {
+                validate_client_op_id_ws(&op_id)?;
+                canonical_map(vec![
+                    (CborValue::Int(0), array),
+                    (CborValue::Int(1), CborValue::Text(op_id)),
+                ])
+                .map_err(WsRelayError::from)
+            } else {
+                Ok(array)
+            }
+        }
+        FramePayload::FeedBatch(batch) => {
+            let mut items = vec![
+                CborValue::Array(
+                    batch
+                        .entries
+                        .into_iter()
+                        .map(feed_entry_into_cbor)
+                        .collect::<WsResult<Vec<_>>>()?,
+                ),
+                CborValue::Int(batch.next_cursor as i128),
+                CborValue::Bool(batch.caught_up),
+                batch.state_hash.to_cbor(),
+            ];
+            if let Some(log_id) = batch.log_id {
+                items.push(CborValue::Bytes(log_id.as_bytes().to_vec()));
+            }
+            Ok(CborValue::Array(items))
+        }
+        FramePayload::MultiFeedBatch(batch) => Ok(CborValue::Array(vec![
+            CborValue::Array(
+                batch
+                    .events
+                    .into_iter()
+                    .map(multi_feed_event_into_cbor)
+                    .collect::<WsResult<Vec<_>>>()?,
+            ),
+            CborValue::Int(batch.next_cursor as i128),
+            CborValue::Bool(batch.caught_up),
+            CborValue::Bytes(batch.log_id.as_bytes().to_vec()),
+        ])),
         FramePayload::SnapshotChunk(chunk) => {
             validate_snapshot_chunk(&chunk)?;
+            Ok(CborValue::Array(vec![
+                CborValue::Int(chunk.offset as i128),
+                CborValue::Bytes(chunk.data),
+                CborValue::Bool(chunk.done),
+            ]))
+        }
+        FramePayload::ReadStreamChunk(chunk) => {
+            if chunk.data.is_empty() || chunk.data.len() > MAX_SNAPSHOT_CHUNK_DATA_BYTES {
+                return Err(WsRelayError::Protocol(
+                    "read-stream-chunk data length must be in 1..=16777216".into(),
+                ));
+            }
             Ok(CborValue::Array(vec![
                 CborValue::Int(chunk.offset as i128),
                 CborValue::Bytes(chunk.data),
@@ -6223,12 +16440,27 @@ fn payload_to_cbor(payload: &FramePayload) -> WsResult<CborValue> {
             CborValue::Bool(batch.done),
             batch.state_hash.to_cbor(),
         ]),
-        FramePayload::ChangeBatch { changes } => CborValue::Array(
-            changes
-                .iter()
-                .map(|change| CborValue::Bytes(change.clone()))
-                .collect(),
-        ),
+        FramePayload::ChangeBatch {
+            changes,
+            client_operation_id,
+        } => {
+            let array = CborValue::Array(
+                changes
+                    .iter()
+                    .map(|change| CborValue::Bytes(change.clone()))
+                    .collect(),
+            );
+            if let Some(ref op_id) = client_operation_id {
+                validate_client_op_id_ws(op_id)?;
+                canonical_map(vec![
+                    (CborValue::Int(0), array),
+                    (CborValue::Int(1), CborValue::Text(op_id.clone())),
+                ])
+                .map_err(WsRelayError::from)?
+            } else {
+                array
+            }
+        }
         FramePayload::SnapshotStart(start) => {
             validate_snapshot_start(start)?;
             CborValue::Array(vec![
@@ -6259,10 +16491,36 @@ fn payload_to_cbor(payload: &FramePayload) -> WsResult<CborValue> {
             CborValue::Bytes(body.clone()),
         ]),
         FramePayload::Ping | FramePayload::Pong | FramePayload::Close => CborValue::Null,
-        FramePayload::ClientOpen(open) => CborValue::Array(vec![
-            CborValue::Int(open.max_frame_bytes as i128),
-            CborValue::Bool(open.presence),
-        ]),
+        FramePayload::ClientOpen(open) => {
+            if let Some(ref dev) = open.device_id {
+                if dev.is_empty() || dev.len() > 128 {
+                    return Err(WsRelayError::Protocol(
+                        "client-open device_id must be 1..=128 UTF-8 bytes".into(),
+                    ));
+                }
+            }
+            if open.device_id.is_none()
+                && open.actor_mode == collab_relay::ThinActorMode::SessionActor
+            {
+                CborValue::Array(vec![
+                    CborValue::Int(open.max_frame_bytes as i128),
+                    CborValue::Bool(open.presence),
+                ])
+            } else {
+                let mut opts = Vec::new();
+                if let Some(ref dev) = open.device_id {
+                    opts.push((CborValue::Int(0), CborValue::Text(dev.clone())));
+                }
+                if open.actor_mode == collab_relay::ThinActorMode::ServiceWriter {
+                    opts.push((CborValue::Int(1), CborValue::Int(1)));
+                }
+                CborValue::Array(vec![
+                    CborValue::Int(open.max_frame_bytes as i128),
+                    CborValue::Bool(open.presence),
+                    canonical_map(opts).map_err(WsRelayError::from)?,
+                ])
+            }
+        }
         FramePayload::ServerOpen(open) => CborValue::Array(vec![
             CborValue::Int(open.max_frame_bytes as i128),
             CborValue::Bool(open.presence),
@@ -6299,6 +16557,10 @@ fn payload_to_cbor(payload: &FramePayload) -> WsResult<CborValue> {
                     .map(|group| CborValue::Text(group.clone()))
                     .unwrap_or(CborValue::Null),
             ]),
+            CommandRequest::CreateUndoMark => CborValue::Array(vec![CborValue::Int(5)]),
+            CommandRequest::UndoToMark { mark_id } => {
+                CborValue::Array(vec![CborValue::Int(6), CborValue::Int(*mark_id as i128)])
+            }
         },
         FramePayload::CommandResponse(response) => CborValue::Array(vec![
             response
@@ -6317,11 +16579,46 @@ fn payload_to_cbor(payload: &FramePayload) -> WsResult<CborValue> {
                 CborValue::Bytes(query_bytes.clone()),
             ]),
             ReadRequest::RegistryKeys => CborValue::Array(vec![CborValue::Int(1)]),
+            ReadRequest::BudgetReport => CborValue::Array(vec![CborValue::Int(2)]),
+            ReadRequest::AsOf {
+                checkpoint_id,
+                query_bytes,
+            } => CborValue::Array(vec![
+                CborValue::Int(3),
+                CborValue::Bytes(checkpoint_id.as_bytes().to_vec()),
+                CborValue::Bytes(query_bytes.clone()),
+            ]),
         },
-        FramePayload::ReadResponse(response) => CborValue::Array(vec![
-            response.state_hash.to_cbor(),
-            CborValue::Bytes(response.view_bytes.clone()),
-        ]),
+        FramePayload::ReadResponse(response) => {
+            let mut items = vec![
+                response.state_hash.to_cbor(),
+                CborValue::Bytes(response.view_bytes.clone()),
+            ];
+            if response.ingest_cursor.is_some()
+                || response.log_id.is_some()
+                || response.global_feed_cursor.is_some()
+            {
+                items.push(
+                    response
+                        .ingest_cursor
+                        .map(|c| CborValue::Int(c as i128))
+                        .unwrap_or(CborValue::Null),
+                );
+                items.push(
+                    response
+                        .log_id
+                        .map(|id| CborValue::Bytes(id.as_bytes().to_vec()))
+                        .unwrap_or(CborValue::Null),
+                );
+                items.push(
+                    response
+                        .global_feed_cursor
+                        .map(|c| CborValue::Int(c as i128))
+                        .unwrap_or(CborValue::Null),
+                );
+            }
+            CborValue::Array(items)
+        }
         FramePayload::PatchPush(push) => {
             if push.change_ids.is_empty() {
                 return Err(WsRelayError::Protocol(
@@ -6334,36 +16631,55 @@ fn payload_to_cbor(payload: &FramePayload) -> WsResult<CborValue> {
                 CborValue::Bytes(push.patches.clone()),
             ])
         }
-        FramePayload::SealRequest(req) => CborValue::Array(vec![
-            req.successor_document_id.to_cbor(),
-            req.successor_scope_id.to_cbor(),
-        ]),
+        FramePayload::SealRequest(req) => {
+            let mut items = vec![
+                req.successor_document_id.to_cbor(),
+                req.successor_scope_id.to_cbor(),
+            ];
+            if req.expected_state_hash.is_some() || req.expected_cursor.is_some() {
+                let mut opts = Vec::new();
+                if let Some(hash) = req.expected_state_hash {
+                    opts.push((CborValue::Int(0), hash.to_cbor()));
+                }
+                if let Some(cursor) = req.expected_cursor {
+                    opts.push((CborValue::Int(1), CborValue::Int(cursor as i128)));
+                }
+                items.push(canonical_map(opts).map_err(WsRelayError::from)?);
+            }
+            CborValue::Array(items)
+        }
         FramePayload::LineageRequest => CborValue::Null,
-        FramePayload::ScopeLineage(lineage) => CborValue::Array(vec![
-            match &lineage.predecessor {
-                Some(pred) => CborValue::Array(vec![
-                    pred.predecessor_document_id.to_cbor(),
-                    pred.predecessor_scope_id.to_cbor(),
-                    pred.predecessor_state_hash.to_cbor(),
-                    CborValue::Array(
-                        pred.predecessor_heads
-                            .iter()
-                            .map(ChangeId::to_cbor)
-                            .collect(),
-                    ),
-                ]),
-                None => CborValue::Null,
-            },
-            match &lineage.seal {
-                Some(seal) => CborValue::Array(vec![
-                    seal.successor_document_id.to_cbor(),
-                    seal.successor_scope_id.to_cbor(),
-                    seal.sealed_state_hash.to_cbor(),
-                    CborValue::Array(seal.sealed_heads.iter().map(ChangeId::to_cbor).collect()),
-                ]),
-                None => CborValue::Null,
-            },
-        ]),
+        FramePayload::ScopeLineage(lineage) => {
+            let mut items = vec![
+                match &lineage.predecessor {
+                    Some(pred) => CborValue::Array(vec![
+                        pred.predecessor_document_id.to_cbor(),
+                        pred.predecessor_scope_id.to_cbor(),
+                        pred.predecessor_state_hash.to_cbor(),
+                        CborValue::Array(
+                            pred.predecessor_heads
+                                .iter()
+                                .map(ChangeId::to_cbor)
+                                .collect(),
+                        ),
+                    ]),
+                    None => CborValue::Null,
+                },
+                match &lineage.seal {
+                    Some(seal) => CborValue::Array(vec![
+                        seal.successor_document_id.to_cbor(),
+                        seal.successor_scope_id.to_cbor(),
+                        seal.sealed_state_hash.to_cbor(),
+                        CborValue::Array(seal.sealed_heads.iter().map(ChangeId::to_cbor).collect()),
+                    ]),
+                    None => CborValue::Null,
+                },
+            ];
+            if let Some(ref map_bytes) = lineage.successor_id_map {
+                items.push(CborValue::Bytes(map_bytes.clone()));
+            }
+            CborValue::Array(items)
+        }
         FramePayload::PlanReapplyRequest(req) => match req {
             PlanReapplyRequest::Changes(items) => CborValue::Array(vec![
                 CborValue::Int(0),
@@ -6377,6 +16693,362 @@ fn payload_to_cbor(payload: &FramePayload) -> WsResult<CborValue> {
         FramePayload::PlanReapplyResponse(resp) => {
             CborValue::Array(vec![CborValue::Bytes(resp.plan_bytes.clone())])
         }
+        FramePayload::ConditionalChangeBatch(batch) => {
+            if batch.changes.is_empty() {
+                return Err(WsRelayError::Protocol(
+                    "conditional-change-batch changes must not be empty".into(),
+                ));
+            }
+            if batch.preconditions.is_empty() {
+                return Err(WsRelayError::Protocol(
+                    "conditional-change-batch preconditions must not be empty".into(),
+                ));
+            }
+            if batch.preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS {
+                return Err(CollabError::LimitExceeded {
+                    limit: LimitKind::CborArrayEntries,
+                    actual: batch.preconditions.len() as u64,
+                    maximum: collab_history::MAX_HOST_PRECONDITIONS as u64,
+                }
+                .into());
+            }
+            let encoded_preconditions = batch
+                .preconditions
+                .iter()
+                .map(collab_history::host_precondition_to_cbor)
+                .collect::<collab_types::Result<Vec<_>>>()?;
+            let mut items = vec![
+                CborValue::Array(
+                    batch
+                        .changes
+                        .iter()
+                        .cloned()
+                        .map(CborValue::Bytes)
+                        .collect(),
+                ),
+                CborValue::Array(encoded_preconditions),
+            ];
+            if let Some(ref op_id) = batch.client_operation_id {
+                validate_client_op_id_ws(op_id)?;
+                items.push(CborValue::Text(op_id.clone()));
+            }
+            CborValue::Array(items)
+        }
+        FramePayload::FeedSubscribe(req) => {
+            if req.max_batch_changes == 0 || req.max_batch_changes > MAX_FEED_BATCH_CHANGES {
+                return Err(WsRelayError::InvalidFeedBatchSize {
+                    actual: req.max_batch_changes,
+                });
+            }
+            let mode = match req.mode {
+                FeedMode::Changes => 0i128,
+                FeedMode::MetadataOnly => 1i128,
+            };
+            let mut items = vec![
+                req.after_cursor
+                    .map(|c| CborValue::Int(c as i128))
+                    .unwrap_or(CborValue::Null),
+                CborValue::Int(mode),
+                CborValue::Int(req.max_batch_changes as i128),
+            ];
+            if let Some(log_id) = req.expected_log_id {
+                items.push(CborValue::Bytes(log_id.as_bytes().to_vec()));
+            }
+            CborValue::Array(items)
+        }
+        FramePayload::FeedBatch(batch) => {
+            let mut items = vec![
+                CborValue::Array(
+                    batch
+                        .entries
+                        .iter()
+                        .map(feed_entry_to_cbor)
+                        .collect::<WsResult<Vec<_>>>()?,
+                ),
+                CborValue::Int(batch.next_cursor as i128),
+                CborValue::Bool(batch.caught_up),
+                batch.state_hash.to_cbor(),
+            ];
+            if let Some(log_id) = batch.log_id {
+                items.push(CborValue::Bytes(log_id.as_bytes().to_vec()));
+            }
+            CborValue::Array(items)
+        }
+        FramePayload::FeedCursorExpired(exp) => {
+            let mut items = vec![
+                CborValue::Int(exp.pruned_through_cursor as i128),
+                CborValue::Int(exp.latest_cursor as i128),
+                exp.state_hash.to_cbor(),
+            ];
+            if let Some(log_id) = exp.log_id {
+                items.push(CborValue::Bytes(log_id.as_bytes().to_vec()));
+            }
+            CborValue::Array(items)
+        }
+        FramePayload::FeedUnsubscribe => CborValue::Null,
+        FramePayload::ReadStreamStart(start) => {
+            if start.total_bytes == 0 {
+                return Err(WsRelayError::Protocol(
+                    "read-stream-start total_bytes must be at least 1".into(),
+                ));
+            }
+            let mut items = vec![
+                start.state_hash.to_cbor(),
+                CborValue::Int(start.total_bytes as i128),
+                CborValue::Bytes(start.view_sha256.to_vec()),
+            ];
+            if start.ingest_cursor.is_some()
+                || start.log_id.is_some()
+                || start.global_feed_cursor.is_some()
+            {
+                items.push(
+                    start
+                        .ingest_cursor
+                        .map(|c| CborValue::Int(c as i128))
+                        .unwrap_or(CborValue::Null),
+                );
+                items.push(
+                    start
+                        .log_id
+                        .map(|id| CborValue::Bytes(id.as_bytes().to_vec()))
+                        .unwrap_or(CborValue::Null),
+                );
+                items.push(
+                    start
+                        .global_feed_cursor
+                        .map(|c| CborValue::Int(c as i128))
+                        .unwrap_or(CborValue::Null),
+                );
+            }
+            CborValue::Array(items)
+        }
+        FramePayload::ReadStreamChunk(chunk) => {
+            if chunk.data.is_empty() || chunk.data.len() > MAX_SNAPSHOT_CHUNK_DATA_BYTES {
+                return Err(WsRelayError::Protocol(
+                    "read-stream-chunk data length must be in 1..=16777216".into(),
+                ));
+            }
+            CborValue::Array(vec![
+                CborValue::Int(chunk.offset as i128),
+                CborValue::Bytes(chunk.data.clone()),
+                CborValue::Bool(chunk.done),
+            ])
+        }
+        FramePayload::BulkCommandStart(start) => {
+            if start.total_bytes == 0 {
+                return Err(WsRelayError::Protocol(
+                    "bulk-command-start total_bytes must be at least 1".into(),
+                ));
+            }
+            CborValue::Array(vec![
+                CborValue::Int(start.upload_id as i128),
+                CborValue::Int(start.total_bytes as i128),
+                CborValue::Bytes(start.sha256.to_vec()),
+                CborValue::Bool(start.undoable),
+                start
+                    .undo_group
+                    .as_ref()
+                    .map(|g| CborValue::Text(g.clone()))
+                    .unwrap_or(CborValue::Null),
+            ])
+        }
+        FramePayload::BulkCommandChunk(chunk) => {
+            if chunk.data.is_empty() || chunk.data.len() > MAX_SNAPSHOT_CHUNK_DATA_BYTES {
+                return Err(WsRelayError::Protocol(
+                    "bulk-command-chunk data length must be in 1..=16777216".into(),
+                ));
+            }
+            CborValue::Array(vec![
+                CborValue::Int(chunk.upload_id as i128),
+                CborValue::Int(chunk.offset as i128),
+                CborValue::Bytes(chunk.data.clone()),
+                CborValue::Bool(chunk.done),
+            ])
+        }
+        FramePayload::BulkCommandCommit(commit) => {
+            CborValue::Array(vec![CborValue::Int(commit.upload_id as i128)])
+        }
+        FramePayload::ChangeGroupStart(start) => {
+            if start.total_changes == 0 || start.total_bytes == 0 {
+                return Err(WsRelayError::Protocol(
+                    "change-group-start total_changes and total_bytes must be at least 1".into(),
+                ));
+            }
+            let mut array = vec![
+                CborValue::Bytes(start.group_id.to_vec()),
+                CborValue::Int(start.total_changes as i128),
+                CborValue::Int(start.total_bytes as i128),
+            ];
+            if let Some(ref preconditions) = start.preconditions {
+                if preconditions.is_empty() {
+                    return Err(WsRelayError::Protocol(
+                        "change-group-start preconditions must not be empty".into(),
+                    ));
+                }
+                if preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS {
+                    return Err(CollabError::LimitExceeded {
+                        limit: LimitKind::CborArrayEntries,
+                        actual: preconditions.len() as u64,
+                        maximum: collab_history::MAX_HOST_PRECONDITIONS as u64,
+                    }
+                    .into());
+                }
+                let encoded_preconditions = preconditions
+                    .iter()
+                    .map(collab_history::host_precondition_to_cbor)
+                    .collect::<collab_types::Result<Vec<_>>>()?;
+                array.push(CborValue::Array(encoded_preconditions));
+            } else if start.client_operation_id.is_some() {
+                array.push(CborValue::Null);
+            }
+            if let Some(ref op_id) = start.client_operation_id {
+                validate_client_op_id_ws(op_id)?;
+                array.push(CborValue::Text(op_id.clone()));
+            }
+            CborValue::Array(array)
+        }
+        FramePayload::ChangeGroupChunk(chunk) => {
+            if chunk.changes.is_empty() {
+                return Err(WsRelayError::Protocol(
+                    "change-group-chunk changes must not be empty".into(),
+                ));
+            }
+            CborValue::Array(vec![
+                CborValue::Bytes(chunk.group_id.to_vec()),
+                CborValue::Int(chunk.index as i128),
+                CborValue::Array(
+                    chunk
+                        .changes
+                        .iter()
+                        .cloned()
+                        .map(CborValue::Bytes)
+                        .collect(),
+                ),
+                CborValue::Bool(chunk.done),
+            ])
+        }
+        FramePayload::ChangeGroupCommit(commit) => {
+            CborValue::Array(vec![CborValue::Bytes(commit.group_id.to_vec())])
+        }
+        FramePayload::CheckpointRequest(req) => match req {
+            CheckpointRequest::Create { label } => {
+                CborValue::Array(vec![CborValue::Int(0), CborValue::Text(label.clone())])
+            }
+            CheckpointRequest::List => CborValue::Array(vec![CborValue::Int(1)]),
+            CheckpointRequest::Delete { checkpoint_id } => CborValue::Array(vec![
+                CborValue::Int(2),
+                CborValue::Bytes(checkpoint_id.as_bytes().to_vec()),
+            ]),
+        },
+        FramePayload::CheckpointResponse(resp) => match resp {
+            CheckpointResponse::Created(meta) => {
+                CborValue::Array(vec![CborValue::Int(0), checkpoint_metadata_to_cbor(meta)])
+            }
+            CheckpointResponse::Listed(items) => CborValue::Array(vec![
+                CborValue::Int(1),
+                CborValue::Array(items.iter().map(checkpoint_metadata_to_cbor).collect()),
+            ]),
+            CheckpointResponse::Deleted {
+                checkpoint_id,
+                deleted,
+            } => CborValue::Array(vec![
+                CborValue::Int(2),
+                CborValue::Bytes(checkpoint_id.as_bytes().to_vec()),
+                CborValue::Bool(*deleted),
+            ]),
+        },
+        FramePayload::SealFromCheckpointRequest(req) => {
+            let mut items = vec![
+                CborValue::Bytes(req.checkpoint_id.as_bytes().to_vec()),
+                req.successor_document_id.to_cbor(),
+                req.successor_scope_id.to_cbor(),
+            ];
+            if req.expected_state_hash.is_some()
+                || req.expected_cursor.is_some()
+                || req.source_scope_id.is_some()
+            {
+                let mut opts = Vec::new();
+                if let Some(hash) = req.expected_state_hash {
+                    opts.push((CborValue::Int(0), hash.to_cbor()));
+                }
+                if let Some(cursor) = req.expected_cursor {
+                    opts.push((CborValue::Int(1), CborValue::Int(cursor as i128)));
+                }
+                if let Some(source_scope) = req.source_scope_id {
+                    opts.push((CborValue::Int(2), source_scope.to_cbor()));
+                }
+                items.push(canonical_map(opts).map_err(WsRelayError::from)?);
+            }
+            CborValue::Array(items)
+        }
+        FramePayload::UndoMarkResponse(resp) => CborValue::Array(vec![
+            CborValue::Int(resp.mark_id as i128),
+            CborValue::Int(resp.undo_depth as i128),
+            CborValue::Int(resp.redo_depth as i128),
+            change_ids_to_cbor(&resp.change_ids),
+            resp.state_hash.to_cbor(),
+            CborValue::Bytes(resp.patches.clone()),
+            CborValue::Bool(resp.can_undo),
+            CborValue::Bool(resp.can_redo),
+        ]),
+        FramePayload::SuccessorIdMapRequest => CborValue::Null,
+        FramePayload::SuccessorIdMapResponse(resp) => CborValue::Array(vec![
+            resp.sealed_state_hash.to_cbor(),
+            resp.successor_document_id.to_cbor(),
+            resp.successor_scope_id.to_cbor(),
+            CborValue::Bytes(resp.map_bytes.clone()),
+        ]),
+        FramePayload::MultiFeedSubscribe(req) => {
+            if req.max_batch_events == 0 || req.max_batch_events > MAX_FEED_BATCH_CHANGES {
+                return Err(WsRelayError::InvalidFeedBatchSize {
+                    actual: req.max_batch_events,
+                });
+            }
+            let mode = match req.mode {
+                FeedMode::Changes => 0i128,
+                FeedMode::MetadataOnly => 1i128,
+            };
+            let filter_cbor = match &req.document_filter {
+                None => CborValue::Null,
+                Some(docs) => {
+                    if docs.len() > 4096 {
+                        return Err(WsRelayError::Protocol(
+                            "multi-feed document_filter exceeds 4096 entries".into(),
+                        ));
+                    }
+                    CborValue::Array(docs.iter().map(DocumentId::to_cbor).collect())
+                }
+            };
+            CborValue::Array(vec![
+                req.after_cursor
+                    .map(|c| CborValue::Int(c as i128))
+                    .unwrap_or(CborValue::Null),
+                CborValue::Int(mode),
+                CborValue::Int(req.max_batch_events as i128),
+                req.expected_log_id
+                    .map(|id| CborValue::Bytes(id.as_bytes().to_vec()))
+                    .unwrap_or(CborValue::Null),
+                filter_cbor,
+            ])
+        }
+        FramePayload::MultiFeedBatch(batch) => CborValue::Array(vec![
+            CborValue::Array(
+                batch
+                    .events
+                    .iter()
+                    .map(multi_feed_event_to_cbor)
+                    .collect::<WsResult<Vec<_>>>()?,
+            ),
+            CborValue::Int(batch.next_cursor as i128),
+            CborValue::Bool(batch.caught_up),
+            CborValue::Bytes(batch.log_id.as_bytes().to_vec()),
+        ]),
+        FramePayload::MultiFeedCursorExpired(exp) => CborValue::Array(vec![
+            CborValue::Int(exp.pruned_through_cursor as i128),
+            CborValue::Int(exp.latest_cursor as i128),
+            CborValue::Bytes(exp.log_id.as_bytes().to_vec()),
+        ]),
+        FramePayload::MultiFeedUnsubscribe => CborValue::Null,
     })
 }
 
@@ -6433,12 +17105,55 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
                 state_hash,
             }))
         }
-        FrameType::ChangeBatch => Ok(FramePayload::ChangeBatch {
-            changes: expect_array_any(value, "change-batch")?
-                .into_iter()
-                .map(|item| expect_bytes(item, "change-bytes").map_err(WsRelayError::from))
-                .collect::<WsResult<Vec<_>>>()?,
-        }),
+        FrameType::ChangeBatch => match value {
+            CborValue::Array(items) => Ok(FramePayload::ChangeBatch {
+                changes: items
+                    .into_iter()
+                    .map(|item| expect_bytes(item, "change-bytes").map_err(WsRelayError::from))
+                    .collect::<WsResult<Vec<_>>>()?,
+                client_operation_id: None,
+            }),
+            CborValue::Map(entries) => {
+                let mut changes = None;
+                let mut client_operation_id = None;
+                for (key, val) in entries {
+                    match expect_u64(key, "change-batch-key")? {
+                        0 => {
+                            let items = expect_array_any(val, "change-batch")?;
+                            changes = Some(
+                                items
+                                    .into_iter()
+                                    .map(|item| {
+                                        expect_bytes(item, "change-bytes")
+                                            .map_err(WsRelayError::from)
+                                    })
+                                    .collect::<WsResult<Vec<_>>>()?,
+                            );
+                        }
+                        1 => {
+                            let op_id = expect_text(val, "client-operation-id")?;
+                            validate_client_op_id_ws(&op_id)?;
+                            client_operation_id = Some(op_id);
+                        }
+                        other => {
+                            return Err(WsRelayError::Codec(format!(
+                                "unknown change-batch key {other}"
+                            )));
+                        }
+                    }
+                }
+                let changes = changes.ok_or_else(|| {
+                    WsRelayError::Codec("change-batch map missing key 0 (changes)".into())
+                })?;
+                Ok(FramePayload::ChangeBatch {
+                    changes,
+                    client_operation_id,
+                })
+            }
+            _ => Err(WsRelayError::Codec(
+                "change-batch payload must be an array or map".into(),
+            )),
+        },
         FrameType::SnapshotStart => {
             let mut items = expect_array(value, 4, "snapshot-start")?.into_iter();
             let mut next = || items.next().expect("fixed length checked");
@@ -6493,11 +17208,60 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
             Ok(FramePayload::Close)
         }
         FrameType::ClientOpen => {
-            let mut items = expect_array(value, 2, "client-open")?.into_iter();
-            let mut next = || items.next().expect("fixed length checked");
+            let items = expect_array_any(value, "client-open")?;
+            if items.len() != 2 && items.len() != 3 {
+                return Err(WsRelayError::Codec(
+                    "client-open payload must have 2 or 3 elements".into(),
+                ));
+            }
+            let mut items = items.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let max_frame_bytes = expect_u64(next(), "max-frame-bytes")?;
+            let presence = expect_bool(next(), "presence")?;
+            let mut device_id = None;
+            let mut actor_mode = collab_relay::ThinActorMode::SessionActor;
+            if let Some(options_val) = items.next() {
+                let CborValue::Map(entries) = options_val else {
+                    return Err(WsRelayError::Codec(
+                        "client-open options must be a map".into(),
+                    ));
+                };
+                for (key, val) in entries {
+                    let k = expect_u64(key, "client-open-option-key")?;
+                    match k {
+                        0 => {
+                            let dev = expect_text(val, "client-device-id")?;
+                            if dev.is_empty() || dev.len() > 128 {
+                                return Err(WsRelayError::Protocol(
+                                    "client-open device_id must be 1..=128 UTF-8 bytes".into(),
+                                ));
+                            }
+                            device_id = Some(dev);
+                        }
+                        1 => {
+                            actor_mode = match expect_u64(val, "client-open-actor-mode")? {
+                                0 => collab_relay::ThinActorMode::SessionActor,
+                                1 => collab_relay::ThinActorMode::ServiceWriter,
+                                other => {
+                                    return Err(WsRelayError::Protocol(format!(
+                                        "invalid client-open actor_mode {other}"
+                                    )))
+                                }
+                            };
+                        }
+                        other => {
+                            return Err(WsRelayError::Codec(format!(
+                                "unknown client-open option key {other}"
+                            )));
+                        }
+                    }
+                }
+            }
             Ok(FramePayload::ClientOpen(ClientOpen {
-                max_frame_bytes: expect_u64(next(), "max-frame-bytes")?,
-                presence: expect_bool(next(), "presence")?,
+                max_frame_bytes,
+                presence,
+                device_id,
+                actor_mode,
             }))
         }
         FrameType::ServerOpen => {
@@ -6540,6 +17304,10 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
                         CborValue::Null => None,
                         other => Some(expect_text(other, "undo-group")?),
                     },
+                },
+                (5, 1) => CommandRequest::CreateUndoMark,
+                (6, 2) => CommandRequest::UndoToMark {
+                    mark_id: expect_u64(next(), "mark-id")?,
                 },
                 _ => {
                     return Err(WsRelayError::Protocol(format!(
@@ -6586,6 +17354,14 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
                     query_bytes: expect_bytes(next(), "query-bytes")?,
                 },
                 (1, 1) => ReadRequest::RegistryKeys,
+                (2, 1) => ReadRequest::BudgetReport,
+                (3, 3) => ReadRequest::AsOf {
+                    checkpoint_id: CheckpointId::from_bytes(decode_fixed_bytes::<16>(
+                        next(),
+                        "checkpoint-id",
+                    )?),
+                    query_bytes: expect_bytes(next(), "query-bytes")?,
+                },
                 _ => {
                     return Err(WsRelayError::Protocol(format!(
                         "invalid read-request discriminator {kind} with length {len}"
@@ -6595,11 +17371,41 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
             Ok(FramePayload::ReadRequest(request))
         }
         FrameType::ReadResponse => {
-            let mut items = expect_array(value, 2, "read-response")?.into_iter();
-            let mut next = || items.next().expect("fixed length checked");
+            let raw = expect_array_any(value, "read-response")?;
+            if raw.len() != 2 && raw.len() != 5 {
+                return Err(WsRelayError::Codec(format!(
+                    "read-response expects 2 or 5 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let state_hash = decode_ws_id(items.next().expect("length checked"), "state-hash")?;
+            let view_bytes = expect_bytes(items.next().expect("length checked"), "view-bytes")?;
+            let (ingest_cursor, log_id, global_feed_cursor) = if let Some(cur_val) = items.next() {
+                let ingest_cursor = match cur_val {
+                    CborValue::Null => None,
+                    other => Some(expect_u64(other, "ingest-cursor")?),
+                };
+                let log_id = match items.next().expect("length checked") {
+                    CborValue::Null => None,
+                    other => Some(LogId::from_bytes(decode_fixed_bytes::<16>(
+                        other, "log-id",
+                    )?)),
+                };
+                let global_feed_cursor = match items.next().expect("length checked") {
+                    CborValue::Null => None,
+                    other => Some(expect_u64(other, "global-feed-cursor")?),
+                };
+                (ingest_cursor, log_id, global_feed_cursor)
+            } else {
+                (None, None, None)
+            };
             Ok(FramePayload::ReadResponse(ReadResponse {
-                state_hash: decode_ws_id(next(), "state-hash")?,
-                view_bytes: expect_bytes(next(), "view-bytes")?,
+                state_hash,
+                view_bytes,
+                ingest_cursor,
+                log_id,
+                global_feed_cursor,
             }))
         }
         FrameType::PatchPush => {
@@ -6620,11 +17426,42 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
             }))
         }
         FrameType::SealRequest => {
-            let mut items = expect_array(value, 2, "seal-request")?.into_iter();
-            let mut next = || items.next().expect("fixed length checked");
+            let raw = expect_array_any(value, "seal-request")?;
+            if raw.len() != 2 && raw.len() != 3 {
+                return Err(WsRelayError::Codec(format!(
+                    "seal-request expects 2 or 3 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let successor_document_id = decode_ws_id(next(), "successor-document-id")?;
+            let successor_scope_id = decode_ws_id(next(), "successor-scope-id")?;
+            let mut expected_state_hash = None;
+            let mut expected_cursor = None;
+            if let Some(opts_val) = items.next() {
+                let CborValue::Map(entries) = opts_val else {
+                    return Err(WsRelayError::Codec(
+                        "seal-request options must be a map".into(),
+                    ));
+                };
+                for (key, val) in entries {
+                    match expect_u64(key, "seal-request-option-key")? {
+                        0 => expected_state_hash = Some(decode_ws_id(val, "expected-state-hash")?),
+                        1 => expected_cursor = Some(expect_u64(val, "expected-cursor")?),
+                        other => {
+                            return Err(WsRelayError::Codec(format!(
+                                "unknown seal-request option key {other}"
+                            )));
+                        }
+                    }
+                }
+            }
             Ok(FramePayload::SealRequest(SealRequest {
-                successor_document_id: decode_ws_id(next(), "successor-document-id")?,
-                successor_scope_id: decode_ws_id(next(), "successor-scope-id")?,
+                successor_document_id,
+                successor_scope_id,
+                expected_state_hash,
+                expected_cursor,
             }))
         }
         FrameType::LineageRequest => {
@@ -6632,8 +17469,14 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
             Ok(FramePayload::LineageRequest)
         }
         FrameType::ScopeLineage => {
-            let mut items = expect_array(value, 2, "scope-lineage")?.into_iter();
-            let mut next = || items.next().expect("fixed length checked");
+            let items = expect_array_any(value, "scope-lineage")?;
+            if items.len() != 2 && items.len() != 3 {
+                return Err(WsRelayError::Codec(
+                    "scope-lineage payload must have 2 or 3 elements".into(),
+                ));
+            }
+            let mut items = items.into_iter();
+            let mut next = || items.next().expect("length checked");
             let predecessor = match next() {
                 CborValue::Null => None,
                 other => {
@@ -6669,9 +17512,14 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
                     })
                 }
             };
+            let successor_id_map = match items.next() {
+                None | Some(CborValue::Null) => None,
+                Some(other) => Some(expect_bytes(other, "successor-id-map")?),
+            };
             Ok(FramePayload::ScopeLineage(ScopeLineage {
                 predecessor,
                 seal,
+                successor_id_map,
             }))
         }
         FrameType::PlanReapplyRequest => {
@@ -6714,6 +17562,597 @@ fn payload_from_cbor(frame_type: FrameType, value: CborValue) -> WsResult<FrameP
                 plan_bytes,
             }))
         }
+        FrameType::ConditionalChangeBatch => {
+            let raw = expect_array_any(value, "conditional-change-batch")?;
+            if raw.len() != 2 && raw.len() != 3 {
+                return Err(WsRelayError::Codec(format!(
+                    "conditional-change-batch expects 2 or 3 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let changes = expect_array_any(next(), "conditional-changes")?
+                .into_iter()
+                .map(|item| expect_bytes(item, "change-bytes").map_err(WsRelayError::from))
+                .collect::<WsResult<Vec<_>>>()?;
+            if changes.is_empty() {
+                return Err(WsRelayError::Protocol(
+                    "conditional-change-batch changes must not be empty".into(),
+                ));
+            }
+            let raw_preconditions = expect_array_any(next(), "conditional-preconditions")?;
+            if raw_preconditions.is_empty() {
+                return Err(WsRelayError::Protocol(
+                    "conditional-change-batch preconditions must not be empty".into(),
+                ));
+            }
+            if raw_preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS {
+                return Err(CollabError::LimitExceeded {
+                    limit: LimitKind::CborArrayEntries,
+                    actual: raw_preconditions.len() as u64,
+                    maximum: collab_history::MAX_HOST_PRECONDITIONS as u64,
+                }
+                .into());
+            }
+            let preconditions = raw_preconditions
+                .into_iter()
+                .map(collab_history::host_precondition_from_cbor)
+                .collect::<collab_types::Result<Vec<_>>>()?;
+            let client_operation_id = match items.next() {
+                None => None,
+                Some(other) => {
+                    let op_id = expect_text(other, "client-operation-id")?;
+                    validate_client_op_id_ws(&op_id)?;
+                    Some(op_id)
+                }
+            };
+            Ok(FramePayload::ConditionalChangeBatch(
+                ConditionalChangeBatch {
+                    changes,
+                    preconditions,
+                    client_operation_id,
+                },
+            ))
+        }
+        FrameType::FeedSubscribe => {
+            let raw = expect_array_any(value, "feed-subscribe")?;
+            if raw.len() != 3 && raw.len() != 4 {
+                return Err(WsRelayError::Codec(format!(
+                    "feed-subscribe expects 3 or 4 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let after_cursor = match next() {
+                CborValue::Null => None,
+                other => Some(expect_u64(other, "after-cursor")?),
+            };
+            let mode = match expect_u64(next(), "feed-mode")? {
+                0 => FeedMode::Changes,
+                1 => FeedMode::MetadataOnly,
+                other => return Err(WsRelayError::Protocol(format!("invalid feed-mode {other}"))),
+            };
+            let max_batch_changes = expect_u64(next(), "max-batch-changes")?;
+            if max_batch_changes == 0 || max_batch_changes > MAX_FEED_BATCH_CHANGES {
+                return Err(WsRelayError::InvalidFeedBatchSize {
+                    actual: max_batch_changes,
+                });
+            }
+            let expected_log_id = match items.next() {
+                None | Some(CborValue::Null) => None,
+                Some(other) => Some(LogId::from_bytes(decode_fixed_bytes::<16>(
+                    other,
+                    "expected-log-id",
+                )?)),
+            };
+            Ok(FramePayload::FeedSubscribe(FeedSubscribe {
+                after_cursor,
+                mode,
+                max_batch_changes,
+                expected_log_id,
+            }))
+        }
+        FrameType::FeedBatch => {
+            let raw = expect_array_any(value, "feed-batch")?;
+            if raw.len() != 4 && raw.len() != 5 {
+                return Err(WsRelayError::Codec(format!(
+                    "feed-batch expects 4 or 5 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let entries = expect_array_any(next(), "feed-entries")?
+                .into_iter()
+                .map(feed_entry_from_cbor)
+                .collect::<WsResult<Vec<_>>>()?;
+            let next_cursor = expect_u64(next(), "next-cursor")?;
+            let caught_up = expect_bool(next(), "caught-up")?;
+            let state_hash = decode_ws_id(next(), "state-hash")?;
+            let log_id = match items.next() {
+                None | Some(CborValue::Null) => None,
+                Some(other) => Some(LogId::from_bytes(decode_fixed_bytes::<16>(
+                    other, "log-id",
+                )?)),
+            };
+            Ok(FramePayload::FeedBatch(FeedBatch {
+                entries,
+                next_cursor,
+                caught_up,
+                state_hash,
+                log_id,
+            }))
+        }
+        FrameType::FeedCursorExpired => {
+            let raw = expect_array_any(value, "feed-cursor-expired")?;
+            if raw.len() != 3 && raw.len() != 4 {
+                return Err(WsRelayError::Codec(format!(
+                    "feed-cursor-expired expects 3 or 4 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let pruned_through_cursor = expect_u64(next(), "pruned-through-cursor")?;
+            let latest_cursor = expect_u64(next(), "latest-cursor")?;
+            let state_hash = decode_ws_id(next(), "state-hash")?;
+            let log_id = match items.next() {
+                None | Some(CborValue::Null) => None,
+                Some(other) => Some(LogId::from_bytes(decode_fixed_bytes::<16>(
+                    other, "log-id",
+                )?)),
+            };
+            Ok(FramePayload::FeedCursorExpired(FeedCursorExpired {
+                pruned_through_cursor,
+                latest_cursor,
+                state_hash,
+                log_id,
+            }))
+        }
+        FrameType::FeedUnsubscribe => {
+            expect_null_payload(value, "feed-unsubscribe-payload")?;
+            Ok(FramePayload::FeedUnsubscribe)
+        }
+        FrameType::ReadStreamStart => {
+            let raw = expect_array_any(value, "read-stream-start")?;
+            if raw.len() != 3 && raw.len() != 6 {
+                return Err(WsRelayError::Codec(format!(
+                    "read-stream-start expects 3 or 6 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let state_hash = decode_ws_id(items.next().expect("length checked"), "state-hash")?;
+            let total_bytes = expect_u64(
+                items.next().expect("length checked"),
+                "read-stream-total-bytes",
+            )?;
+            if total_bytes == 0 {
+                return Err(WsRelayError::Protocol(
+                    "read-stream-start total_bytes must be at least 1".into(),
+                ));
+            }
+            let view_sha256 =
+                decode_fixed_bytes::<32>(items.next().expect("length checked"), "view-sha256")?;
+            let (ingest_cursor, log_id, global_feed_cursor) = if let Some(cur_val) = items.next() {
+                let ingest_cursor = match cur_val {
+                    CborValue::Null => None,
+                    other => Some(expect_u64(other, "ingest-cursor")?),
+                };
+                let log_id = match items.next().expect("length checked") {
+                    CborValue::Null => None,
+                    other => Some(LogId::from_bytes(decode_fixed_bytes::<16>(
+                        other, "log-id",
+                    )?)),
+                };
+                let global_feed_cursor = match items.next().expect("length checked") {
+                    CborValue::Null => None,
+                    other => Some(expect_u64(other, "global-feed-cursor")?),
+                };
+                (ingest_cursor, log_id, global_feed_cursor)
+            } else {
+                (None, None, None)
+            };
+            Ok(FramePayload::ReadStreamStart(ReadStreamStart {
+                state_hash,
+                total_bytes,
+                view_sha256,
+                ingest_cursor,
+                log_id,
+                global_feed_cursor,
+            }))
+        }
+        FrameType::ReadStreamChunk => {
+            let mut items = expect_array(value, 3, "read-stream-chunk")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let offset = expect_u64(next(), "read-stream-offset")?;
+            let data = expect_bytes(next(), "read-stream-data")?;
+            if data.is_empty() || data.len() > MAX_SNAPSHOT_CHUNK_DATA_BYTES {
+                return Err(WsRelayError::Protocol(
+                    "read-stream-chunk data length must be in 1..=16777216".into(),
+                ));
+            }
+            let done = expect_bool(next(), "read-stream-done")?;
+            Ok(FramePayload::ReadStreamChunk(ReadStreamChunk {
+                offset,
+                data,
+                done,
+            }))
+        }
+        FrameType::BulkCommandStart => {
+            let mut items = expect_array(value, 5, "bulk-command-start")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let upload_id = expect_u64(next(), "upload-id")?;
+            let total_bytes = expect_u64(next(), "bulk-total-bytes")?;
+            if total_bytes == 0 {
+                return Err(WsRelayError::Protocol(
+                    "bulk-command-start total_bytes must be at least 1".into(),
+                ));
+            }
+            let sha256 = decode_fixed_bytes::<32>(next(), "bulk-sha256")?;
+            let undoable = expect_bool(next(), "undoable")?;
+            let undo_group = match next() {
+                CborValue::Null => None,
+                other => Some(expect_text(other, "undo-group")?),
+            };
+            Ok(FramePayload::BulkCommandStart(BulkCommandStart {
+                upload_id,
+                total_bytes,
+                sha256,
+                undoable,
+                undo_group,
+            }))
+        }
+        FrameType::BulkCommandChunk => {
+            let mut items = expect_array(value, 4, "bulk-command-chunk")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let upload_id = expect_u64(next(), "upload-id")?;
+            let offset = expect_u64(next(), "bulk-chunk-offset")?;
+            let data = expect_bytes(next(), "bulk-chunk-data")?;
+            if data.is_empty() || data.len() > MAX_SNAPSHOT_CHUNK_DATA_BYTES {
+                return Err(WsRelayError::Protocol(
+                    "bulk-command-chunk data length must be in 1..=16777216".into(),
+                ));
+            }
+            let done = expect_bool(next(), "bulk-chunk-done")?;
+            Ok(FramePayload::BulkCommandChunk(BulkCommandChunk {
+                upload_id,
+                offset,
+                data,
+                done,
+            }))
+        }
+        FrameType::BulkCommandCommit => {
+            let mut items = expect_array(value, 1, "bulk-command-commit")?.into_iter();
+            let upload_id = expect_u64(items.next().expect("fixed length checked"), "upload-id")?;
+            Ok(FramePayload::BulkCommandCommit(BulkCommandCommit {
+                upload_id,
+            }))
+        }
+        FrameType::ChangeGroupStart => {
+            let items = expect_array_any(value, "change-group-start")?;
+            if items.len() < 3 || items.len() > 5 {
+                return Err(WsRelayError::Codec(format!(
+                    "change-group-start expects 3, 4, or 5 elements, got {}",
+                    items.len()
+                )));
+            }
+            let mut items = items.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let group_id = decode_fixed_bytes::<16>(next(), "group-id")?;
+            let total_changes = expect_u64(next(), "total-changes")?;
+            let total_bytes = expect_u64(next(), "total-bytes")?;
+            if total_changes == 0 || total_bytes == 0 {
+                return Err(WsRelayError::Protocol(
+                    "change-group-start total_changes and total_bytes must be at least 1".into(),
+                ));
+            }
+            let preconditions = match items.next() {
+                None | Some(CborValue::Null) => None,
+                Some(raw_preconds_val) => {
+                    let raw_preconditions =
+                        expect_array_any(raw_preconds_val, "change-group-preconditions")?;
+                    if raw_preconditions.is_empty() {
+                        return Err(WsRelayError::Protocol(
+                            "change-group-start preconditions must not be empty".into(),
+                        ));
+                    }
+                    if raw_preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS {
+                        return Err(CollabError::LimitExceeded {
+                            limit: LimitKind::CborArrayEntries,
+                            actual: raw_preconditions.len() as u64,
+                            maximum: collab_history::MAX_HOST_PRECONDITIONS as u64,
+                        }
+                        .into());
+                    }
+                    let parsed = raw_preconditions
+                        .into_iter()
+                        .map(collab_history::host_precondition_from_cbor)
+                        .collect::<collab_types::Result<Vec<_>>>()?;
+                    Some(parsed)
+                }
+            };
+            let client_operation_id = match items.next() {
+                None => None,
+                Some(other) => {
+                    let op_id = expect_text(other, "client-operation-id")?;
+                    validate_client_op_id_ws(&op_id)?;
+                    Some(op_id)
+                }
+            };
+            Ok(FramePayload::ChangeGroupStart(ChangeGroupStart {
+                group_id,
+                total_changes,
+                total_bytes,
+                preconditions,
+                client_operation_id,
+            }))
+        }
+        FrameType::ChangeGroupChunk => {
+            let mut items = expect_array(value, 4, "change-group-chunk")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let group_id = decode_fixed_bytes::<16>(next(), "group-id")?;
+            let index = expect_u64(next(), "chunk-index")?;
+            let changes = expect_array_any(next(), "change-group-changes")?
+                .into_iter()
+                .map(|item| expect_bytes(item, "change-bytes").map_err(WsRelayError::from))
+                .collect::<WsResult<Vec<_>>>()?;
+            if changes.is_empty() {
+                return Err(WsRelayError::Protocol(
+                    "change-group-chunk changes must not be empty".into(),
+                ));
+            }
+            let done = expect_bool(next(), "chunk-done")?;
+            Ok(FramePayload::ChangeGroupChunk(ChangeGroupChunk {
+                group_id,
+                index,
+                changes,
+                done,
+            }))
+        }
+        FrameType::ChangeGroupCommit => {
+            let mut items = expect_array(value, 1, "change-group-commit")?.into_iter();
+            let group_id =
+                decode_fixed_bytes::<16>(items.next().expect("fixed length checked"), "group-id")?;
+            Ok(FramePayload::ChangeGroupCommit(ChangeGroupCommit {
+                group_id,
+            }))
+        }
+        FrameType::CheckpointRequest => {
+            let items = expect_array_any(value, "checkpoint-request")?;
+            if items.is_empty() {
+                return Err(WsRelayError::Codec(
+                    "checkpoint-request requires a discriminator".into(),
+                ));
+            }
+            let len = items.len();
+            let mut items = items.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let kind = expect_u64(next(), "checkpoint-request-kind")?;
+            let req = match (kind, len) {
+                (0, 2) => CheckpointRequest::Create {
+                    label: expect_text(next(), "checkpoint-label")?,
+                },
+                (1, 1) => CheckpointRequest::List,
+                (2, 2) => CheckpointRequest::Delete {
+                    checkpoint_id: CheckpointId::from_bytes(decode_fixed_bytes::<16>(
+                        next(),
+                        "checkpoint-id",
+                    )?),
+                },
+                _ => {
+                    return Err(WsRelayError::Protocol(format!(
+                        "invalid checkpoint-request discriminator {kind} with length {len}"
+                    )))
+                }
+            };
+            Ok(FramePayload::CheckpointRequest(req))
+        }
+        FrameType::CheckpointResponse => {
+            let items = expect_array_any(value, "checkpoint-response")?;
+            if items.is_empty() {
+                return Err(WsRelayError::Codec(
+                    "checkpoint-response requires a discriminator".into(),
+                ));
+            }
+            let len = items.len();
+            let mut items = items.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let kind = expect_u64(next(), "checkpoint-response-kind")?;
+            let resp = match (kind, len) {
+                (0, 2) => CheckpointResponse::Created(checkpoint_metadata_from_cbor(next())?),
+                (1, 2) => CheckpointResponse::Listed(
+                    expect_array_any(next(), "checkpoint-list")?
+                        .into_iter()
+                        .map(checkpoint_metadata_from_cbor)
+                        .collect::<WsResult<Vec<_>>>()?,
+                ),
+                (2, 3) => CheckpointResponse::Deleted {
+                    checkpoint_id: CheckpointId::from_bytes(decode_fixed_bytes::<16>(
+                        next(),
+                        "checkpoint-id",
+                    )?),
+                    deleted: expect_bool(next(), "checkpoint-deleted")?,
+                },
+                _ => {
+                    return Err(WsRelayError::Protocol(format!(
+                        "invalid checkpoint-response discriminator {kind} with length {len}"
+                    )))
+                }
+            };
+            Ok(FramePayload::CheckpointResponse(resp))
+        }
+        FrameType::SealFromCheckpointRequest => {
+            let raw = expect_array_any(value, "seal-from-checkpoint-request")?;
+            if raw.len() != 3 && raw.len() != 4 {
+                return Err(WsRelayError::Codec(format!(
+                    "seal-from-checkpoint-request expects 3 or 4 elements, got {}",
+                    raw.len()
+                )));
+            }
+            let mut items = raw.into_iter();
+            let mut next = || items.next().expect("length checked");
+            let checkpoint_id =
+                CheckpointId::from_bytes(decode_fixed_bytes::<16>(next(), "checkpoint-id")?);
+            let successor_document_id = decode_ws_id(next(), "successor-document-id")?;
+            let successor_scope_id = decode_ws_id(next(), "successor-scope-id")?;
+            let mut expected_state_hash = None;
+            let mut expected_cursor = None;
+            let mut source_scope_id = None;
+            if let Some(opts_val) = items.next() {
+                let CborValue::Map(entries) = opts_val else {
+                    return Err(WsRelayError::Codec(
+                        "seal-from-checkpoint-request options must be a map".into(),
+                    ));
+                };
+                for (key, val) in entries {
+                    match expect_u64(key, "seal-from-checkpoint-option-key")? {
+                        0 => expected_state_hash = Some(decode_ws_id(val, "expected-state-hash")?),
+                        1 => expected_cursor = Some(expect_u64(val, "expected-cursor")?),
+                        2 => source_scope_id = Some(decode_ws_id(val, "source-scope-id")?),
+                        other => {
+                            return Err(WsRelayError::Codec(format!(
+                                "unknown seal-from-checkpoint-request option key {other}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(FramePayload::SealFromCheckpointRequest(
+                SealFromCheckpointRequest {
+                    checkpoint_id,
+                    successor_document_id,
+                    successor_scope_id,
+                    expected_state_hash,
+                    expected_cursor,
+                    source_scope_id,
+                },
+            ))
+        }
+        FrameType::UndoMarkResponse => {
+            let mut items = expect_array(value, 8, "undo-mark-response")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let mark_id = expect_u64(next(), "mark-id")?;
+            let undo_depth = expect_u64(next(), "undo-depth")?;
+            let redo_depth = expect_u64(next(), "redo-depth")?;
+            let change_ids = change_ids_from_cbor(next())?;
+            let state_hash = decode_ws_id(next(), "state-hash")?;
+            let patches = expect_bytes(next(), "patches")?;
+            let can_undo = expect_bool(next(), "can-undo")?;
+            let can_redo = expect_bool(next(), "can-redo")?;
+            Ok(FramePayload::UndoMarkResponse(UndoMarkResponse {
+                mark_id,
+                undo_depth,
+                redo_depth,
+                change_ids,
+                state_hash,
+                patches,
+                can_undo,
+                can_redo,
+            }))
+        }
+        FrameType::SuccessorIdMapRequest => {
+            expect_null_payload(value, "successor-id-map-request-payload")?;
+            Ok(FramePayload::SuccessorIdMapRequest)
+        }
+        FrameType::SuccessorIdMapResponse => {
+            let mut items = expect_array(value, 4, "successor-id-map-response")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            Ok(FramePayload::SuccessorIdMapResponse(
+                SuccessorIdMapResponse {
+                    sealed_state_hash: decode_ws_id(next(), "sealed-state-hash")?,
+                    successor_document_id: decode_ws_id(next(), "successor-document-id")?,
+                    successor_scope_id: decode_ws_id(next(), "successor-scope-id")?,
+                    map_bytes: expect_bytes(next(), "map-bytes")?,
+                },
+            ))
+        }
+        FrameType::MultiFeedSubscribe => {
+            let mut items = expect_array(value, 5, "multi-feed-subscribe")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let after_cursor = match next() {
+                CborValue::Null => None,
+                other => Some(expect_u64(other, "after-cursor")?),
+            };
+            let mode = match expect_u64(next(), "feed-mode")? {
+                0 => FeedMode::Changes,
+                1 => FeedMode::MetadataOnly,
+                other => return Err(WsRelayError::Protocol(format!("invalid feed-mode {other}"))),
+            };
+            let max_batch_events = expect_u64(next(), "max-batch-events")?;
+            if max_batch_events == 0 || max_batch_events > MAX_FEED_BATCH_CHANGES {
+                return Err(WsRelayError::InvalidFeedBatchSize {
+                    actual: max_batch_events,
+                });
+            }
+            let expected_log_id = match next() {
+                CborValue::Null => None,
+                other => Some(LogId::from_bytes(decode_fixed_bytes::<16>(
+                    other,
+                    "expected-log-id",
+                )?)),
+            };
+            let document_filter = match next() {
+                CborValue::Null => None,
+                other => {
+                    let raw_docs = expect_array_any(other, "document-filter")?;
+                    if raw_docs.len() > 4096 {
+                        return Err(WsRelayError::Protocol(
+                            "multi-feed document_filter exceeds 4096 entries".into(),
+                        ));
+                    }
+                    let docs = raw_docs
+                        .into_iter()
+                        .map(|d| decode_ws_id(d, "document-id"))
+                        .collect::<WsResult<Vec<_>>>()?;
+                    Some(docs)
+                }
+            };
+            Ok(FramePayload::MultiFeedSubscribe(MultiFeedSubscribe {
+                after_cursor,
+                mode,
+                max_batch_events,
+                expected_log_id,
+                document_filter,
+            }))
+        }
+        FrameType::MultiFeedBatch => {
+            let mut items = expect_array(value, 4, "multi-feed-batch")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let events = expect_array_any(next(), "multi-feed-events")?
+                .into_iter()
+                .map(multi_feed_event_from_cbor)
+                .collect::<WsResult<Vec<_>>>()?;
+            let next_cursor = expect_u64(next(), "next-cursor")?;
+            let caught_up = expect_bool(next(), "caught-up")?;
+            let log_id = LogId::from_bytes(decode_fixed_bytes::<16>(next(), "log-id")?);
+            Ok(FramePayload::MultiFeedBatch(MultiFeedBatch {
+                events,
+                next_cursor,
+                caught_up,
+                log_id,
+            }))
+        }
+        FrameType::MultiFeedCursorExpired => {
+            let mut items = expect_array(value, 3, "multi-feed-cursor-expired")?.into_iter();
+            let mut next = || items.next().expect("fixed length checked");
+            let pruned_through_cursor = expect_u64(next(), "pruned-through-cursor")?;
+            let latest_cursor = expect_u64(next(), "latest-cursor")?;
+            let log_id = LogId::from_bytes(decode_fixed_bytes::<16>(next(), "log-id")?);
+            Ok(FramePayload::MultiFeedCursorExpired(
+                MultiFeedCursorExpired {
+                    pruned_through_cursor,
+                    latest_cursor,
+                    log_id,
+                },
+            ))
+        }
+        FrameType::MultiFeedUnsubscribe => {
+            expect_null_payload(value, "multi-feed-unsubscribe-payload")?;
+            Ok(FramePayload::MultiFeedUnsubscribe)
+        }
     }
 }
 
@@ -6734,6 +18173,14 @@ fn sorted_change_id_set_from_cbor(
         )));
     }
     Ok(ids.into_iter().collect())
+}
+
+fn decode_fixed_bytes<const N: usize>(value: CborValue, shape: &'static str) -> WsResult<[u8; N]> {
+    let bytes = expect_bytes(value, shape)?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| WsRelayError::Protocol(format!("{shape} must be exactly {N} bytes")))
 }
 
 fn decode_ws_id<T: CborId>(value: CborValue, shape: &'static str) -> WsResult<T> {
@@ -6829,6 +18276,414 @@ mod tests {
 
     type ClientSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+    mod multi_feed_regressions {
+        use super::*;
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{DuplexStream, ReadBuf};
+        use tokio::sync::oneshot;
+        use tokio::task::JoinHandle;
+        use tokio::time::timeout;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        type FeedSocket = WebSocketStream<DuplexStream>;
+        const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+        async fn sockets() -> (FeedSocket, FeedSocket) {
+            let (server, client) = tokio::io::duplex(4096);
+            (
+                WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+                WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            )
+        }
+
+        async fn start_feed(
+            relay: &MultiRoomWebSocketRelay<MemoryProvider>,
+            first: WireFrame,
+            ticket: Option<AuthenticatedTicket>,
+        ) -> (FeedSocket, JoinHandle<WsResult<()>>) {
+            let (server, client) = sockets().await;
+            (client, spawn_feed(relay, server, first, ticket))
+        }
+
+        fn spawn_feed<S>(
+            relay: &MultiRoomWebSocketRelay<MemoryProvider>,
+            server: WebSocketStream<S>,
+            first: WireFrame,
+            ticket: Option<AuthenticatedTicket>,
+        ) -> JoinHandle<WsResult<()>>
+        where
+            S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        {
+            let (sink, stream) = server.split();
+            let relay = relay.clone();
+            let lease = relay.session_limiter.try_acquire().unwrap();
+            tokio::spawn(async move {
+                relay
+                    .handle_multi_feed_socket(sink, stream, first, ticket, lease)
+                    .await
+            })
+        }
+
+        async fn read_feed_message(client: &mut FeedSocket) -> Message {
+            timeout(TEST_TIMEOUT, client.next())
+                .await
+                .expect("feed response timed out")
+                .expect("feed closed before responding")
+                .expect("feed transport failed")
+        }
+
+        async fn read_feed_frame(client: &mut FeedSocket) -> WireFrame {
+            let Message::Binary(bytes) = read_feed_message(client).await else {
+                panic!("expected a binary feed frame");
+            };
+            WireFrame::decode(&bytes).unwrap()
+        }
+
+        async fn finish_feed(task: JoinHandle<WsResult<()>>) {
+            timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("feed did not stop")
+                .unwrap()
+                .unwrap();
+        }
+
+        fn subscribe(request_id: u64, after_cursor: Option<u64>) -> WireFrame {
+            WireFrame::multi_feed_subscribe(
+                actor(1),
+                request_id,
+                after_cursor,
+                FeedMode::Changes,
+                1,
+                None,
+                Some(vec![document(1)]),
+            )
+        }
+
+        fn assert_capacity_nack(frame: WireFrame, request_id: u64) {
+            assert_eq!(frame.request_id, Some(request_id));
+            let FramePayload::Nack(nack) = frame.payload else {
+                panic!("expected a feed capacity Nack");
+            };
+            assert_eq!(nack.code, "BlockingCapacityExhausted");
+        }
+
+        #[tokio::test]
+        async fn initial_and_repeated_subscription_share_blocking_capacity() {
+            let relay = MultiRoomWebSocketRelay::new(
+                MemoryProvider::default(),
+                MultiRoomRelayConfig {
+                    blocking_permits: 1,
+                    ..Default::default()
+                },
+            );
+            let held = relay.blocking_permits.try_acquire().unwrap();
+            let (mut client, task) = start_feed(&relay, subscribe(1, None), None).await;
+            assert_capacity_nack(read_feed_frame(&mut client).await, 1);
+            assert_eq!(
+                read_feed_frame(&mut client).await.frame_type,
+                FrameType::Close
+            );
+            finish_feed(task).await;
+            drop(held);
+
+            let (mut client, task) = start_feed(&relay, subscribe(1, None), None).await;
+            assert_eq!(
+                read_feed_frame(&mut client).await.frame_type,
+                FrameType::MultiFeedBatch
+            );
+            let held = relay.blocking_permits.try_acquire().unwrap();
+            client
+                .send(Message::Binary(
+                    subscribe(2, Some(0)).into_encoded().unwrap(),
+                ))
+                .await
+                .unwrap();
+            assert_capacity_nack(read_feed_frame(&mut client).await, 2);
+            drop(held);
+
+            client
+                .send(Message::Binary(
+                    subscribe(3, Some(0)).into_encoded().unwrap(),
+                ))
+                .await
+                .unwrap();
+            let frame = read_feed_frame(&mut client).await;
+            assert_eq!(frame.request_id, Some(3));
+            assert_eq!(frame.frame_type, FrameType::MultiFeedBatch);
+            drop(client);
+            finish_feed(task).await;
+        }
+
+        #[tokio::test]
+        async fn replay_nacks_and_live_delivery_keeps_cursor_while_capacity_is_busy() {
+            let provider = MemoryProvider::default();
+            let doc = document(1);
+            let scope = scope(1);
+            let mut runtime = DocumentRuntime::new(doc, scope, actor(2));
+            let change = runtime.seed_root_text("feed").unwrap();
+            provider
+                .append_batch(doc, scope, &[change.outbound_change])
+                .unwrap();
+            let head = provider.latest_global_feed_cursor().unwrap();
+            let mut sub = ActiveMultiSub {
+                request_id: 1,
+                mode: FeedMode::Changes,
+                max_batch_events: 1,
+                filter: Some(BTreeSet::from([doc])),
+                cursor: 0,
+                log_id: provider.provider_log_id().unwrap(),
+            };
+            let relay = MultiRoomWebSocketRelay::new(
+                provider,
+                MultiRoomRelayConfig {
+                    blocking_permits: 1,
+                    ..Default::default()
+                },
+            );
+            let (server, mut client) = sockets().await;
+            let (sink, _stream) = server.split();
+            let mut writer = FeedWriter {
+                sink,
+                deadline: None,
+                writing: false,
+            };
+            let request = subscribe(1, Some(0));
+            let held = relay.blocking_permits.try_acquire().unwrap();
+            assert!(matches!(
+                relay
+                    .deliver_feed_page(&mut writer, &request, &mut sub, Some(head))
+                    .await
+                    .unwrap(),
+                FeedProgress::Inactive
+            ));
+            assert_capacity_nack(read_feed_frame(&mut client).await, 1);
+            assert!(matches!(
+                relay
+                    .deliver_feed_page(&mut writer, &request, &mut sub, None)
+                    .await
+                    .unwrap(),
+                FeedProgress::Deferred
+            ));
+            assert_eq!(sub.cursor, 0);
+            drop(held);
+
+            assert!(matches!(
+                relay
+                    .deliver_feed_page(&mut writer, &request, &mut sub, None)
+                    .await
+                    .unwrap(),
+                FeedProgress::CaughtUp
+            ));
+            assert_eq!(sub.cursor, head);
+            let frame = read_feed_frame(&mut client).await;
+            assert_eq!(frame.request_id, None);
+            let FramePayload::MultiFeedBatch(batch) = &frame.payload else {
+                panic!("expected one live feed batch after capacity restored");
+            };
+            assert_eq!(batch.events.len(), 1);
+            assert_eq!(batch.events[0].document_id, doc);
+
+            // A previously prepared page cannot be handed to the transport after its deadline.
+            writer.deadline = Some(FeedDeadline {
+                wake_at: Some(tokio::time::Instant::now()),
+                last_valid_unix_second: u64::MAX,
+            });
+            assert!(matches!(
+                writer.frame(frame).await,
+                Err(WsRelayError::Protocol(message)) if message == "room ticket has expired"
+            ));
+            assert!(!writer.writing);
+
+            // A forward correction to wall time also prevents starting the next provider read.
+            let elapsed = Some(FeedDeadline {
+                wake_at: tokio::time::Instant::now().checked_add(Duration::from_secs(30)),
+                last_valid_unix_second: auth::current_unix_secs().saturating_sub(1),
+            });
+            let read =
+                relay.try_feed_read::<()>(elapsed, |_| panic!("expired read reached provider"));
+            assert!(
+                matches!(read.await, Err(WsRelayError::Protocol(message)) if message == "room ticket has expired")
+            );
+        }
+
+        #[tokio::test]
+        async fn cancelled_feed_read_holds_capacity_until_blocking_work_exits() {
+            let relay = MultiRoomWebSocketRelay::new(
+                MemoryProvider::default(),
+                MultiRoomRelayConfig {
+                    blocking_permits: 1,
+                    ..Default::default()
+                },
+            );
+            let (started, worker_started) = oneshot::channel();
+            let (release, worker_released) = oneshot::channel();
+            let waiting = tokio::spawn({
+                let relay = relay.clone();
+                async move {
+                    relay
+                        .try_feed_read(None, |_| {
+                            started.send(()).unwrap();
+                            let _ = worker_released.blocking_recv();
+                            Ok(())
+                        })
+                        .await
+                }
+            });
+            timeout(TEST_TIMEOUT, worker_started)
+                .await
+                .unwrap()
+                .unwrap();
+            waiting.abort();
+            assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
+            let read =
+                relay.try_feed_read::<()>(None, |_| panic!("provider read exceeded capacity"));
+            assert!(matches!(read.await, Ok(Err(FeedReadError::Busy))));
+
+            release.send(()).unwrap();
+            let _permit = timeout(TEST_TIMEOUT, relay.blocking_permits.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        fn filtered_feed_fixture() -> (MultiRoomWebSocketRelay<MemoryProvider>, AuthenticatedTicket)
+        {
+            let verifier =
+                RoomTicketVerifier::new(vec![VerificationKey::hs256(None, vec![1; 32]).unwrap()])
+                    .unwrap()
+                    .with_clock_skew_secs(0)
+                    .unwrap();
+            let relay = MultiRoomWebSocketRelay::new(
+                MemoryProvider::default(),
+                MultiRoomRelayConfig {
+                    auth_verifier: Some(Arc::new(verifier)),
+                    ..Default::default()
+                },
+            );
+            let ticket = AuthenticatedTicket {
+                subject: "feed-reader".into(),
+                document_id: document(0),
+                scope_id: scope(0),
+                permissions: TicketPermissions {
+                    read: true,
+                    ..Default::default()
+                },
+                expires_at: auth::current_unix_secs() + 1,
+                token_id: None,
+                acting_for: None,
+                origin: None,
+                allowed_origins: None,
+                feed_scope: Some(FeedScope::Documents(vec![document(1)])),
+            };
+            (relay, ticket)
+        }
+
+        #[tokio::test]
+        async fn idle_filtered_feed_expires_after_unsubscribe() {
+            let (relay, ticket) = filtered_feed_fixture();
+            let (mut client, task) = start_feed(&relay, subscribe(1, None), Some(ticket)).await;
+            assert_eq!(
+                read_feed_frame(&mut client).await.frame_type,
+                FrameType::MultiFeedBatch
+            );
+            client
+                .send(Message::Binary(
+                    WireFrame::multi_feed_unsubscribe(actor(1), 2)
+                        .into_encoded()
+                        .unwrap(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                read_feed_frame(&mut client).await.frame_type,
+                FrameType::Ack
+            );
+
+            let frame = read_feed_frame(&mut client).await;
+            assert_eq!(frame.request_id, None);
+            let FramePayload::Nack(nack) = frame.payload else {
+                panic!("expired feed did not send a terminal Nack");
+            };
+            assert_eq!(nack.code, "TokenExpired");
+            assert_eq!(
+                read_feed_frame(&mut client).await.frame_type,
+                FrameType::Close
+            );
+            let Message::Close(Some(close)) = read_feed_message(&mut client).await else {
+                panic!("expected a policy WebSocket close");
+            };
+            assert_eq!(close.code, CloseCode::Policy);
+            finish_feed(task).await;
+        }
+
+        struct BackpressuredFeedIo {
+            write_started: Option<oneshot::Sender<()>>,
+            expires_at: u64,
+            writes_after_expiry: Arc<AtomicUsize>,
+        }
+
+        impl AsyncRead for BackpressuredFeedIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for BackpressuredFeedIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if auth::current_unix_secs() > self.expires_at {
+                    self.writes_after_expiry.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(started) = self.write_started.take() {
+                    let _ = started.send(());
+                }
+                Poll::Pending
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[tokio::test]
+        async fn expired_feed_drops_a_backpressured_send_without_flushing_it() {
+            let (relay, ticket) = filtered_feed_fixture();
+            let (doc, scope) = (document(1), scope(1));
+            let mut runtime = DocumentRuntime::new(doc, scope, actor(2));
+            let change = runtime.seed_root_text("feed").unwrap();
+            relay
+                .provider
+                .append_batch(doc, scope, &[change.outbound_change])
+                .unwrap();
+            let (started, write_started) = oneshot::channel();
+            let writes_after_expiry = Arc::new(AtomicUsize::new(0));
+            let io = BackpressuredFeedIo {
+                write_started: Some(started),
+                expires_at: ticket.expires_at,
+                writes_after_expiry: Arc::clone(&writes_after_expiry),
+            };
+            let server = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+            let task = spawn_feed(&relay, server, subscribe(1, Some(0)), Some(ticket));
+            timeout(TEST_TIMEOUT, write_started).await.unwrap().unwrap();
+
+            finish_feed(task).await;
+            assert_eq!(writes_after_expiry.load(Ordering::Relaxed), 0);
+        }
+    }
+
     #[tokio::test]
     async fn websocket_submit_returns_durable_ack_and_fans_out_after_persist() {
         let document_id = document(1);
@@ -6864,7 +18719,7 @@ mod tests {
 
         let fanout = read_frame(&mut client_b).await;
         assert_eq!(fanout.frame_type, FrameType::ChangeBatch);
-        let FramePayload::ChangeBatch { changes } = fanout.payload else {
+        let FramePayload::ChangeBatch { changes, .. } = fanout.payload else {
             panic!("expected ChangeBatch payload");
         };
         assert_eq!(changes, vec![seed.outbound_change.clone()]);
@@ -7174,6 +19029,7 @@ mod tests {
             request_id: None,
             payload: FramePayload::ChangeBatch {
                 changes: vec![b"opaque-change".to_vec()],
+                client_operation_id: None,
             },
             checksum: None,
         };
@@ -7244,7 +19100,7 @@ mod tests {
 
         assert!(matches!(delivered, Err(WsRelayError::Transport(_))));
         let fanout = WireFrame::decode(&peer_receiver.try_recv().unwrap()).unwrap();
-        let FramePayload::ChangeBatch { changes } = fanout.payload else {
+        let FramePayload::ChangeBatch { changes, .. } = fanout.payload else {
             panic!("expected ChangeBatch payload");
         };
         assert_eq!(changes, vec![seed.outbound_change]);
@@ -7281,6 +19137,7 @@ mod tests {
                 state_hash: KernelStateHash::from_bytes([7; 32]),
                 official_registry: official_registry(),
                 state_profiles: negotiation::supported_state_profiles(),
+                assigned_actor_id: None,
             }),
             checksum: None,
         };
@@ -7448,6 +19305,7 @@ mod tests {
                     state_hash: KernelStateHash::from_bytes([3; 32]),
                     official_registry: registry,
                     state_profiles: negotiation::supported_state_profiles(),
+                    assigned_actor_id: None,
                 }),
                 checksum: None,
             },
@@ -7972,7 +19830,7 @@ mod tests {
         })
         .await
         .expect("fan-out must reach the presence peer");
-        let FramePayload::ChangeBatch { changes } = fanout.payload else {
+        let FramePayload::ChangeBatch { changes, .. } = fanout.payload else {
             panic!("expected ChangeBatch payload");
         };
         assert_eq!(changes, vec![seed.outbound_change.clone()]);
@@ -8412,7 +20270,7 @@ mod tests {
         );
         let fanout = read_frame(&mut peer).await;
         assert_eq!(fanout.protocol_version, WIRE_PROTOCOL_VERSION);
-        let FramePayload::ChangeBatch { changes } = fanout.payload else {
+        let FramePayload::ChangeBatch { changes, .. } = fanout.payload else {
             panic!("expected ChangeBatch payload");
         };
         let mut replica = DocumentRuntime::new(document_id, scope_id, actor(74));
@@ -8599,6 +20457,7 @@ mod tests {
                 state_hash: KernelStateHash::default(),
                 official_registry: registry,
                 state_profiles: vec![open.clone()],
+                assigned_actor_id: None,
             }),
             checksum: None,
         };
@@ -8678,6 +20537,7 @@ mod tests {
             state_hash: KernelStateHash::default(),
             official_registry: registry,
             state_profiles: negotiation::supported_state_profiles(),
+            assigned_actor_id: None,
         });
         selected.validate_server_hello(&hello).unwrap();
         // Rule H5: a room profile that the client does not execute is refused client-side.
@@ -8775,7 +20635,7 @@ mod tests {
         .await;
         assert_eq!(read_frame(&mut sender).await.frame_type, FrameType::Ack);
         let fanout = read_frame(&mut peer).await;
-        let FramePayload::ChangeBatch { changes } = fanout.payload else {
+        let FramePayload::ChangeBatch { changes, .. } = fanout.payload else {
             panic!("expected ChangeBatch payload");
         };
         let mut replica = DocumentRuntime::new(document_id, scope_id, actor(99));
@@ -8933,7 +20793,8 @@ mod tests {
                 WIRE_PROTOCOL_FRAME_TAGS,
                 &[
                     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25
+                    23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+                    43, 44, 45, 46, 47, 48
                 ]
             );
             let doc = document(1);
@@ -9048,6 +20909,9 @@ mod tests {
                         payload: FramePayload::ReadResponse(ReadResponse {
                             state_hash,
                             view_bytes: view_bytes.clone(),
+                            ingest_cursor: None,
+                            log_id: None,
+                            global_feed_cursor: None,
                         }),
                         checksum: None,
                     },
@@ -9069,6 +20933,93 @@ mod tests {
                         checksum: None,
                     },
                 ),
+                (
+                    45,
+                    WireFrame::multi_feed_subscribe(
+                        session,
+                        77,
+                        Some(12),
+                        FeedMode::Changes,
+                        64,
+                        Some(collab_provider::LogId::from_bytes([0xab; 16])),
+                        Some(vec![doc]),
+                    ),
+                ),
+                (
+                    46,
+                    WireFrame {
+                        protocol_version: WIRE_PROTOCOL_VERSION,
+                        frame_type: FrameType::MultiFeedBatch,
+                        session_id: session,
+                        document_id: DocumentId::from_bytes([0u8; 16]),
+                        scope_id: None,
+                        request_id: Some(77),
+                        payload: FramePayload::MultiFeedBatch(MultiFeedBatch {
+                            events: vec![
+                                MultiFeedEvent {
+                                    global_cursor: 13,
+                                    document_id: doc,
+                                    scope_id: sc,
+                                    kind: MultiFeedEventKind::Change {
+                                        ingest_cursor: 1,
+                                        change_id,
+                                        actor_id: actor(3),
+                                        actor_sequence: 1,
+                                        transaction_id: TransactionId::from_bytes([0x55; 16]),
+                                        canonical_bytes: Some(vec![0xa0]),
+                                        attribution: collab_types::ChangeAttribution {
+                                            principal_id: Some("svc:writer".into()),
+                                            origin: Some("service-writer".into()),
+                                            acting_for: Some("user:42".into()),
+                                        },
+                                    },
+                                },
+                                MultiFeedEvent {
+                                    global_cursor: 14,
+                                    document_id: doc,
+                                    scope_id: sc,
+                                    kind: MultiFeedEventKind::ScopeSealed {
+                                        sealed_ingest_cursor: 1,
+                                        successor_document_id: doc,
+                                        successor_scope_id: scope(3),
+                                        sealed_state_hash: Some(state_hash),
+                                        is_checkpoint_restore: true,
+                                    },
+                                },
+                                MultiFeedEvent {
+                                    global_cursor: 15,
+                                    document_id: doc,
+                                    scope_id: sc,
+                                    kind: MultiFeedEventKind::ScopePurged {
+                                        mode: collab_provider::PurgeMode::Tombstone,
+                                    },
+                                },
+                            ],
+                            next_cursor: 15,
+                            caught_up: true,
+                            log_id: collab_provider::LogId::from_bytes([0xab; 16]),
+                        }),
+                        checksum: None,
+                    },
+                ),
+                (
+                    47,
+                    WireFrame {
+                        protocol_version: WIRE_PROTOCOL_VERSION,
+                        frame_type: FrameType::MultiFeedCursorExpired,
+                        session_id: session,
+                        document_id: DocumentId::from_bytes([0u8; 16]),
+                        scope_id: None,
+                        request_id: Some(77),
+                        payload: FramePayload::MultiFeedCursorExpired(MultiFeedCursorExpired {
+                            pruned_through_cursor: 10,
+                            latest_cursor: 15,
+                            log_id: collab_provider::LogId::from_bytes([0xab; 16]),
+                        }),
+                        checksum: None,
+                    },
+                ),
+                (48, WireFrame::multi_feed_unsubscribe(session, 78)),
             ];
 
             for (expected_tag, frame) in valid_frames {
@@ -9085,6 +21036,8 @@ mod tests {
                 FramePayload::ClientOpen(ClientOpen {
                     max_frame_bytes: 1024,
                     presence: true,
+                    device_id: None,
+                    actor_mode: collab_relay::ThinActorMode::SessionActor,
                 })
             );
             assert_eq!(
@@ -9165,8 +21118,8 @@ mod tests {
                         CborValue::Bool(false),
                     ]),
                 ),
-                // ReadRequest with discriminator 2
-                build_raw_frame_cbor(18, CborValue::Array(vec![CborValue::Int(2)])),
+                // ReadRequest with unknown discriminator 3
+                build_raw_frame_cbor(18, CborValue::Array(vec![CborValue::Int(3)])),
                 // ReadRequest RegistryKeys with extra arg [1, h'00']
                 build_raw_frame_cbor(
                     18,
@@ -9601,7 +21554,7 @@ mod tests {
 
             let e1_batch_1 = read_frame(&mut e1).await;
             assert_eq!(e1_batch_1.session_id, t1_id);
-            let FramePayload::ChangeBatch { changes } = e1_batch_1.payload else {
+            let FramePayload::ChangeBatch { changes, .. } = e1_batch_1.payload else {
                 panic!("expected ChangeBatch on E1");
             };
             for bytes in &changes {
@@ -9648,7 +21601,7 @@ mod tests {
 
             let e1_batch_2 = read_frame(&mut e1).await;
             assert_eq!(e1_batch_2.session_id, t1_id);
-            let FramePayload::ChangeBatch { changes } = e1_batch_2.payload else {
+            let FramePayload::ChangeBatch { changes, .. } = e1_batch_2.payload else {
                 panic!("expected ChangeBatch on E1");
             };
             for bytes in &changes {
@@ -9704,7 +21657,7 @@ mod tests {
 
             let e1_batch_3 = read_frame(&mut e1).await;
             assert_eq!(e1_batch_3.session_id, t1_id);
-            let FramePayload::ChangeBatch { changes } = e1_batch_3.payload else {
+            let FramePayload::ChangeBatch { changes, .. } = e1_batch_3.payload else {
                 panic!("expected ChangeBatch on E1");
             };
             for bytes in &changes {
@@ -9784,7 +21737,7 @@ mod tests {
             assert_eq!(undo_push.state_hash, undo_1.state_hash);
 
             let e1_undo_batch = read_frame(&mut e1).await;
-            let FramePayload::ChangeBatch { changes } = e1_undo_batch.payload else {
+            let FramePayload::ChangeBatch { changes, .. } = e1_undo_batch.payload else {
                 panic!("expected ChangeBatch on E1");
             };
             for bytes in &changes {
@@ -10909,6 +22862,152 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn pending_socket_slot_transfers_to_the_session_budget_in_both_modes() {
+            let document_id = document(191);
+            let scope_id = scope(191);
+            let slots = Arc::new(Semaphore::new(1));
+
+            for multi_room in [false, true] {
+                let (client, socket) = tokio::io::duplex(8192);
+                let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+                let handler = if multi_room {
+                    let relay = MultiRoomWebSocketRelay::new(
+                        MemoryProvider::default(),
+                        MultiRoomRelayConfig::default(),
+                    );
+                    tokio::spawn(
+                        async move { relay.accept_socket_with_slot(socket, Some(slot)).await },
+                    )
+                } else {
+                    let relay = test_relay(document_id, scope_id).await;
+                    tokio::spawn(
+                        async move { relay.accept_socket_with_slot(socket, Some(slot)).await },
+                    )
+                };
+                let (mut client, _) = tokio_tungstenite::client_async("ws://relay/", client)
+                    .await
+                    .unwrap();
+                assert_eq!(slots.available_permits(), 0);
+                let hello = WireFrame::client_hello(
+                    actor(191),
+                    document_id,
+                    scope_id,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry(),
+                );
+                client
+                    .send(Message::Binary(hello.encode().unwrap()))
+                    .await
+                    .unwrap();
+                let server_hello = tokio::time::timeout(Duration::from_secs(2), client.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let Message::Binary(bytes) = server_hello else {
+                    panic!("expected binary ServerHello");
+                };
+                assert_eq!(
+                    WireFrame::decode(&bytes).unwrap().frame_type,
+                    FrameType::ServerHello
+                );
+                assert_eq!(slots.available_permits(), 1);
+                assert!(!handler.is_finished());
+                drop(client);
+                let _ = tokio::time::timeout(Duration::from_secs(2), handler)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            let (client, socket) = tokio::io::duplex(16);
+            drop(client);
+            let relay = test_relay(document_id, scope_id).await;
+            let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+            assert!(relay
+                .accept_socket_with_slot(socket, Some(slot))
+                .await
+                .is_err());
+            assert_eq!(slots.available_permits(), 1);
+        }
+
+        #[tokio::test]
+        async fn pending_slot_is_available_while_an_admitted_socket_waits_for_room_recovery() {
+            use tokio_tungstenite::tungstenite::protocol::Role;
+
+            let document_id = document(191);
+            let scope_id = scope(191);
+            let relay = MultiRoomWebSocketRelay::new(
+                MemoryProvider::default(),
+                MultiRoomRelayConfig {
+                    max_concurrent_sessions: 1,
+                    ..MultiRoomRelayConfig::default()
+                },
+            );
+            relay.rooms.lock().unwrap().insert(
+                (document_id, scope_id),
+                RoomSlotEntry::Loading(Arc::new(Notify::new())),
+            );
+            let pending = Arc::new(Semaphore::new(1));
+            let slot = Arc::clone(&pending).try_acquire_owned().unwrap();
+            let (client, server) = tokio::io::duplex(8192);
+            let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let hello = WireFrame::client_hello(
+                actor(191),
+                document_id,
+                scope_id,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                official_registry(),
+            );
+            client
+                .send(Message::Binary(hello.encode().unwrap()))
+                .await
+                .unwrap();
+
+            let mut handler =
+                Box::pin(relay.handle_socket_with_ticket_and_slot(server, None, Some(slot)));
+            assert!(futures_util::poll!(handler.as_mut()).is_pending());
+            assert!(relay.session_limiter.try_acquire().is_none());
+            assert_eq!(pending.available_permits(), 1);
+
+            drop(handler);
+            assert!(relay.session_limiter.try_acquire().is_some());
+        }
+
+        #[tokio::test]
+        async fn rejected_registration_returns_the_socket_capacity_lease() {
+            let relay = test_relay(document(191), scope(191))
+                .await
+                .with_max_concurrent_sessions(1);
+            relay.purged.store(true, Ordering::Release);
+            let (sender, _receiver) = SessionSender::channel(
+                DEFAULT_OUTBOUND_QUEUE_FRAMES,
+                DEFAULT_OUTBOUND_QUEUE_BYTES,
+                DEFAULT_MAX_FRAME_BYTES,
+            );
+            let (terminal, _terminal_rx) = oneshot::channel();
+            let (cancel_reader, _cancel_rx) = watch::channel(false);
+            let lease = relay.session_limiter.try_acquire().unwrap();
+            let (error, lease) = relay
+                .register_session_with_lease(
+                    actor(191),
+                    sender,
+                    terminal,
+                    cancel_reader,
+                    false,
+                    false,
+                    None,
+                    lease,
+                )
+                .unwrap_err();
+            assert!(matches!(error, RegisterSessionError::ScopePurged));
+            assert!(relay.session_limiter.try_acquire().is_none());
+            drop(lease);
+            assert!(relay.session_limiter.try_acquire().is_some());
+        }
+
+        #[tokio::test]
         async fn websocket_control_frames_heartbeats_pong_tolerance_and_idle_timeout_evict_zombie_sessions(
         ) {
             let document_id = document(192);
@@ -11190,7 +23289,7 @@ mod tests {
                     raw.len()
                 );
                 let decoded = WireFrame::decode(&raw).unwrap();
-                let FramePayload::ChangeBatch { changes } = decoded.payload else {
+                let FramePayload::ChangeBatch { changes, .. } = decoded.payload else {
                     panic!("expected ChangeBatch");
                 };
                 batch_frames += 1;
@@ -11271,17 +23370,41 @@ mod tests {
             )
             .await;
             let Some(Ok(Message::Binary(resp_raw))) = thin2.next().await else {
-                panic!("expected binary Nack response");
+                panic!("expected binary ReadStreamStart response");
             };
             assert!(resp_raw.len() <= 4096);
             let resp_frame = WireFrame::decode(&resp_raw).unwrap();
             assert_eq!(resp_frame.request_id, Some(11));
-            let FramePayload::Nack(limit_nack) = resp_frame.payload else {
+            let FramePayload::ReadStreamStart(stream_start) = resp_frame.payload else {
                 panic!(
-                    "expected LimitExceeded Nack when ReadResponse exceeds peer max_frame_bytes"
+                    "expected ReadStreamStart when ReadResponse exceeds peer max_frame_bytes (ADR-0029 Item 6)"
                 );
             };
-            assert_eq!(limit_nack.code, "LimitExceeded");
+            let mut streamed = Vec::with_capacity(stream_start.total_bytes as usize);
+            loop {
+                let Some(Ok(Message::Binary(chunk_raw))) = thin2.next().await else {
+                    panic!("expected binary ReadStreamChunk");
+                };
+                assert!(
+                    chunk_raw.len() <= 4096,
+                    "every ReadStreamChunk must fit within peer max_frame_bytes"
+                );
+                let chunk_frame = WireFrame::decode(&chunk_raw).unwrap();
+                assert_eq!(chunk_frame.request_id, Some(11));
+                let FramePayload::ReadStreamChunk(chunk) = chunk_frame.payload else {
+                    panic!("expected ReadStreamChunk");
+                };
+                assert_eq!(chunk.offset, streamed.len() as u64);
+                streamed.extend_from_slice(&chunk.data);
+                if chunk.done {
+                    break;
+                }
+            }
+            assert_eq!(streamed.len() as u64, stream_start.total_bytes);
+            assert_eq!(
+                collab_history::sha256_bytes(&streamed),
+                stream_start.view_sha256
+            );
 
             // Part C: Byte-bounded outbound queue (256 frame slots, 500-byte cap) drops stalled peer
             // via SlowConsumer while presence frames are dropped harmlessly and RAII frees bytes.
@@ -11356,6 +23479,7 @@ mod tests {
                             request_id: None,
                             payload: FramePayload::ChangeBatch {
                                 changes: vec![vec![b'x'; 200]],
+                                client_operation_id: None,
                             },
                             checksum: None,
                         },
@@ -11379,13 +23503,31 @@ mod tests {
             srv2.abort();
         }
 
+        #[test]
+        fn presence_bucket_accounts_for_refill_and_saturation() {
+            let start = tokio::time::Instant::now();
+            let mut bucket = PresenceBucket::new(3, 1, start);
+            for _ in 0..3 {
+                assert!(bucket.take_at(start));
+            }
+            assert!(!bucket.take_at(start));
+            assert!(!bucket.take_at(start + Duration::from_millis(999)));
+            assert!(bucket.take_at(start + Duration::from_secs(1)));
+            assert!(!bucket.take_at(start + Duration::from_secs(1)));
+            let saturated = start + Duration::from_secs(100);
+            for _ in 0..3 {
+                assert!(bucket.take_at(saturated));
+            }
+            assert!(!bucket.take_at(saturated));
+        }
+
         #[tokio::test]
-        async fn presence_token_bucket_drops_excess_updates_without_disconnecting_and_refills() {
+        async fn presence_token_bucket_drops_excess_updates_without_disconnecting() {
             let document_id = document(197);
             let scope_id = scope(197);
             let relay = test_relay(document_id, scope_id)
                 .await
-                .with_presence_rate_limit(3, 25);
+                .with_presence_rate_limit(3, 0);
             let (server, url) = serve_two_connections(relay.clone()).await;
             let mut sender = connect_client(&url, actor(197), document_id, scope_id).await;
             let mut receiver = connect_client(&url, actor(198), document_id, scope_id).await;
@@ -11403,7 +23545,19 @@ mod tests {
                 )
                 .await;
             }
+            write_frame(
+                &mut sender,
+                &WireFrame::ping(actor(197), document_id, scope_id),
+            )
+            .await;
+            assert_eq!(read_frame(&mut sender).await.frame_type, FrameType::Pong);
+            assert_eq!(relay.presence_for(actor(197)).await.unwrap().sequence, 3);
 
+            write_frame(
+                &mut receiver,
+                &WireFrame::ping(actor(198), document_id, scope_id),
+            )
+            .await;
             for expected_seq in 1..=3 {
                 let frame = read_frame(&mut receiver).await;
                 let FramePayload::PresenceUpdate { sequence, .. } = frame.payload else {
@@ -11411,26 +23565,7 @@ mod tests {
                 };
                 assert_eq!(sequence, expected_seq);
             }
-            assert!(
-                tokio::time::timeout(Duration::from_millis(25), receiver.next())
-                    .await
-                    .is_err(),
-                "burst-exceeding presence updates 4..=6 must be rate-limited"
-            );
-            assert_eq!(relay.presence_for(actor(197)).await.unwrap().sequence, 3);
-
-            // Sender session remains alive and after token refill (~60ms at 25/sec) seq 7 is accepted!
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            write_frame(
-                &mut sender,
-                &WireFrame::presence_update(actor(197), document_id, scope_id, 7, b"p7".to_vec()),
-            )
-            .await;
-            let refilled = read_frame(&mut receiver).await;
-            let FramePayload::PresenceUpdate { sequence, .. } = refilled.payload else {
-                panic!("expected PresenceUpdate after token refill");
-            };
-            assert_eq!(sequence, 7);
+            assert_eq!(read_frame(&mut receiver).await.frame_type, FrameType::Pong);
             server.abort();
         }
 
@@ -11463,7 +23598,45 @@ mod tests {
                     known: cid,
                     attempted: ChangeId::from_bytes([0xcd; 32]),
                 }),
+                RelayError::Forbidden {
+                    detail: "operation 132 requires structural permission".into(),
+                },
+                RelayError::PolicyRefused {
+                    code: "PolicyRefused",
+                    detail: "policy=DuplicateSiblingKey; duplicate section_key".into(),
+                },
+                RelayError::CommandRejected(CollabError::PermissionDenied {
+                    reason: "creating protected component requires structural privilege".into(),
+                }),
             ];
+
+            assert_eq!(
+                relay_error_nack(&RelayError::Forbidden {
+                    detail: "operation 132 requires structural permission".into(),
+                }),
+                (
+                    "Forbidden",
+                    "operation 132 requires structural permission".into(),
+                )
+            );
+            assert_eq!(
+                relay_error_nack(&RelayError::PolicyRefused {
+                    code: "PolicyRefused",
+                    detail: "policy=DuplicateSiblingKey; duplicate section_key".into(),
+                }),
+                (
+                    "PolicyRefused",
+                    "policy=DuplicateSiblingKey; duplicate section_key".into(),
+                )
+            );
+            assert_eq!(
+                relay_error_nack(&RelayError::CommandRejected(
+                    CollabError::PermissionDenied {
+                        reason: "structural required".into(),
+                    }
+                )),
+                ("Forbidden", "structural required".into())
+            );
 
             for err in &relay_errors {
                 let (_, diag) = relay_error_nack(err);
@@ -11612,7 +23785,8 @@ mod tests {
                 WIRE_PROTOCOL_FRAME_TAGS,
                 &[
                     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25
+                    23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+                    43, 44, 45, 46, 47, 48
                 ]
             );
             assert_eq!(FrameType::VersionSummary.tag(), 3);
@@ -12557,7 +24731,7 @@ mod tests {
                 let mut round_commits: Vec<(ChangeId, KernelStateHash)> = Vec::new();
                 while round_commits.len() < 2 {
                     let f = read_frame(&mut embedded_observer).await;
-                    let FramePayload::ChangeBatch { changes } = f.payload else {
+                    let FramePayload::ChangeBatch { changes, .. } = f.payload else {
                         continue;
                     };
                     for ch in changes {
@@ -12938,7 +25112,7 @@ mod tests {
                 (batch_a.frame_type, batch_a.document_id, batch_a.scope_id),
                 (FrameType::ChangeBatch, doc_a, Some(scope_a))
             );
-            let FramePayload::ChangeBatch { changes } = batch_a.payload else {
+            let FramePayload::ChangeBatch { changes, .. } = batch_a.payload else {
                 panic!("expected ChangeBatch");
             };
             for ch in changes {
@@ -12972,7 +25146,7 @@ mod tests {
                 read_frame(&mut thin_a2).await.frame_type,
                 FrameType::PatchPush
             );
-            let FramePayload::ChangeBatch { changes } = read_frame(&mut emb_ws_a).await.payload
+            let FramePayload::ChangeBatch { changes, .. } = read_frame(&mut emb_ws_a).await.payload
             else {
                 panic!("expected ChangeBatch");
             };
@@ -13103,7 +25277,7 @@ mod tests {
                 read_frame(&mut thin_a2).await.frame_type,
                 FrameType::PatchPush
             );
-            let FramePayload::ChangeBatch { changes } = read_frame(&mut emb_ws_a).await.payload
+            let FramePayload::ChangeBatch { changes, .. } = read_frame(&mut emb_ws_a).await.payload
             else {
                 panic!("expected ChangeBatch for undo");
             };
@@ -13126,7 +25300,7 @@ mod tests {
                 read_frame(&mut thin_a2).await.frame_type,
                 FrameType::PatchPush
             );
-            let FramePayload::ChangeBatch { changes } = read_frame(&mut emb_ws_a).await.payload
+            let FramePayload::ChangeBatch { changes, .. } = read_frame(&mut emb_ws_a).await.payload
             else {
                 panic!("expected ChangeBatch for redo");
             };
@@ -13401,6 +25575,7 @@ mod tests {
                         Some(RoomSlotEntry::Ready {
                             relay: r,
                             active_connections,
+                            ..
                         }) => {
                             active_connections.load(Ordering::Acquire) == 0
                                 && r.active_session_count() == 0
@@ -13458,6 +25633,7 @@ mod tests {
                         Some(RoomSlotEntry::Ready {
                             relay: r,
                             active_connections,
+                            ..
                         }) => {
                             active_connections.load(Ordering::Acquire) == 0
                                 && r.active_session_count() == 0
@@ -13878,6 +26054,7 @@ mod tests {
                         Some(RoomSlotEntry::Ready {
                             relay: r,
                             active_connections,
+                            ..
                         }) => {
                             active_connections.load(Ordering::Acquire) == 0
                                 && r.active_session_count() == 0
@@ -13896,6 +26073,7 @@ mod tests {
                     Some(RoomSlotEntry::Ready {
                         relay: r,
                         active_connections,
+                        ..
                     }) => {
                         assert_eq!(active_connections.load(Ordering::Acquire), 0);
                         assert_eq!(r.active_session_count(), 0);
@@ -13988,6 +26166,7 @@ mod tests {
                         Some(RoomSlotEntry::Ready {
                             relay: r,
                             active_connections,
+                            ..
                         }) => {
                             active_connections.load(Ordering::Acquire) == 0
                                 && r.active_session_count() == 0
@@ -14020,7 +26199,7 @@ mod tests {
         #[test]
         fn wire_frames_21_to_25_and_command_execute_reapply_plan_round_trip_and_reject_malformed_cbor(
         ) {
-            let expected_tags: Vec<u64> = (1..=25).collect();
+            let expected_tags: Vec<u64> = (1..=48).collect();
             assert_eq!(WIRE_PROTOCOL_FRAME_TAGS, expected_tags.as_slice());
 
             let sess = actor(31);
@@ -14209,6 +26388,7 @@ mod tests {
                 FramePayload::ScopeLineage(ScopeLineage {
                     predecessor: None,
                     seal: None,
+                    successor_id_map: None,
                 })
             );
 
@@ -14648,8 +26828,9 @@ mod tests {
                 read_frame(&mut ws_t2).await.frame_type,
                 FrameType::PatchPush
             );
-            let FramePayload::ChangeBatch { changes: prep_ch } =
-                read_frame(&mut ws_a2).await.payload
+            let FramePayload::ChangeBatch {
+                changes: prep_ch, ..
+            } = read_frame(&mut ws_a2).await.payload
             else {
                 panic!("expected ChangeBatch on ws_a2");
             };
@@ -14709,7 +26890,8 @@ mod tests {
                 read_frame(&mut ws_t3).await.frame_type,
                 FrameType::PatchPush
             );
-            let FramePayload::ChangeBatch { changes: t2_ch } = read_frame(&mut ws_a2).await.payload
+            let FramePayload::ChangeBatch { changes: t2_ch, .. } =
+                read_frame(&mut ws_a2).await.payload
             else {
                 panic!("expected ChangeBatch on ws_a2");
             };
@@ -14737,7 +26919,8 @@ mod tests {
             };
             assert!(undo_resp.can_redo);
             let _ = read_frame(&mut ws_t3).await;
-            if let FramePayload::ChangeBatch { changes } = read_frame(&mut ws_a2).await.payload {
+            if let FramePayload::ChangeBatch { changes, .. } = read_frame(&mut ws_a2).await.payload
+            {
                 for ch in changes {
                     emb_succ_runtime.apply_change(&ch).unwrap();
                 }
@@ -14753,7 +26936,8 @@ mod tests {
             .await;
             let _ = read_frame(&mut ws_t2).await;
             let _ = read_frame(&mut ws_t3).await;
-            if let FramePayload::ChangeBatch { changes } = read_frame(&mut ws_a2).await.payload {
+            if let FramePayload::ChangeBatch { changes, .. } = read_frame(&mut ws_a2).await.payload
+            {
                 for ch in changes {
                     emb_succ_runtime.apply_change(&ch).unwrap();
                 }
@@ -14857,6 +27041,7 @@ mod tests {
             );
             let FramePayload::ChangeBatch {
                 changes: post_b2_ch,
+                ..
             } = read_frame(&mut ws_a2).await.payload
             else {
                 panic!("expected ChangeBatch on ws_a2 after valid post-B2 command");
@@ -15405,7 +27590,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), read_frame(&mut small_peer_ws))
                     .await
                     .expect("small fanout ChangeBatch timed out");
-            let FramePayload::ChangeBatch { changes } = small_fanout.payload else {
+            let FramePayload::ChangeBatch { changes, .. } = small_fanout.payload else {
                 panic!("expected ChangeBatch fan-out for small frame");
             };
             assert_eq!(changes, vec![c1.outbound_change]);
@@ -15448,7 +27633,7 @@ mod tests {
                     tokio::time::timeout(Duration::from_secs(5), read_frame(&mut small_peer_ws))
                         .await
                         .expect("chunked ChangeBatch frame must arrive");
-                let FramePayload::ChangeBatch { changes } = frame.payload else {
+                let FramePayload::ChangeBatch { changes, .. } = frame.payload else {
                     panic!("expected chunked ChangeBatch, got {:?}", frame.payload);
                 };
                 assert!(!changes.is_empty());
@@ -16253,7 +28438,7 @@ mod tests {
                 .await
                 .expect("live peer must receive fan-out after submitter future is cancelled");
             assert_eq!(fanout.frame_type, FrameType::ChangeBatch);
-            let FramePayload::ChangeBatch { changes } = fanout.payload else {
+            let FramePayload::ChangeBatch { changes, .. } = fanout.payload else {
                 panic!("expected ChangeBatch fan-out, got {:?}", fanout.payload);
             };
             assert_eq!(changes, vec![seed.outbound_change]);
@@ -16750,6 +28935,6671 @@ mod tests {
             let retained = relay.presence_for(actor(1)).await.unwrap();
             assert_eq!(retained.sequence, 1);
             assert_eq!(retained.body, b"reg2-fresh");
+        }
+
+        #[tokio::test]
+        async fn purge_scope_toctou_race_on_already_fetched_relay_rejects_and_never_resurrects_hard_delete(
+        ) {
+            let provider = MemoryProvider::default();
+            let doc = document(240);
+            let scp = scope(240);
+            let multi =
+                MultiRoomWebSocketRelay::new(provider.clone(), MultiRoomRelayConfig::default());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+            let m_srv = multi.clone();
+            let server_handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = m_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            // 1. Connect Client 1 and persist a durable change so the room is loaded.
+            let mut client1 = connect_client(&ws_url, actor(1), doc, scp).await;
+            let mut rt1 = DocumentRuntime::new(doc, scp, actor(1));
+            let c1 = rt1.seed_root_text("before-purge").unwrap().outbound_change;
+            write_frame(
+                &mut client1,
+                &WireFrame::change_batch(actor(1), doc, scp, 1, vec![c1]),
+            )
+            .await;
+            assert_eq!(read_frame(&mut client1).await.frame_type, FrameType::Ack);
+            assert_eq!(provider.latest_ingest_cursor(doc, scp).unwrap(), Some(1));
+
+            // 2. Grab the already-fetched Arc<WebSocketRelay> exactly as a racing connection holds
+            //    it after `acquire_or_recover_room` returns `Ready` and before `register_session_with_lease`.
+            let fetched_relay: Arc<WebSocketRelay<MemoryProvider>> = {
+                let map = lock_sync_recover(&multi.rooms);
+                match map.get(&(doc, scp)) {
+                    Some(RoomSlotEntry::Ready { relay, .. }) => Arc::clone(relay),
+                    _ => panic!("expected Ready room slot"),
+                }
+            };
+
+            // 3. Purge the scope with HardDelete (no tombstone in provider!).
+            let outcome = multi
+                .purge_scope(doc, scp, PurgeMode::HardDelete)
+                .await
+                .unwrap();
+            assert_eq!(outcome.deleted_changes, 1);
+            assert_eq!(provider.latest_ingest_cursor(doc, scp).unwrap(), Some(0));
+
+            // Client 1 was evicted with Forbidden + Close + WS 1008.
+            let c1_nack = read_frame(&mut client1).await;
+            assert!(matches!(
+                c1_nack.payload,
+                FramePayload::Nack(ref n) if n.code == "Forbidden"
+            ));
+            drop(client1);
+
+            // 4. Racing Client 2 (ClientHello) enters `handle_socket_after_first_frame` on the
+            //    already-fetched Arc<WebSocketRelay> after purge_scope completed!
+            {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let raced = Arc::clone(&fetched_relay);
+                let hello = WireFrame::client_hello(
+                    actor(2),
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry(),
+                );
+                let hello_for_srv = hello.clone();
+                let srv = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let (sink, ws_stream) = ws.split();
+                    let _ = raced
+                        .handle_socket_after_first_frame(sink, ws_stream, hello_for_srv, None)
+                        .await;
+                });
+
+                let (mut ws2, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+                let first_resp = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut ws2))
+                    .await
+                    .expect("racing ClientHello must receive Forbidden Nack");
+                let FramePayload::Nack(nack) = first_resp.payload else {
+                    panic!(
+                        "racing ClientHello on purged room must receive Nack(Forbidden), got {first_resp:?}"
+                    );
+                };
+                assert_eq!(nack.code, "Forbidden");
+                assert_eq!(nack.diagnostic, "scope has been purged");
+                assert_eq!(read_frame(&mut ws2).await.frame_type, FrameType::Close);
+                let ws_close = tokio::time::timeout(Duration::from_secs(2), ws2.next())
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    ws_close,
+                    Some(Ok(Message::Close(Some(cf)))) if cf.code == CloseCode::Policy
+                ));
+                let _ = srv.await;
+            }
+
+            // 5. Racing Client 3 (ClientOpen / thin) on the same already-fetched Arc<WebSocketRelay>
+            //    must also be rejected with Forbidden + Close + WS 1008 and never resurrect data!
+            {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let raced = Arc::clone(&fetched_relay);
+                let open =
+                    WireFrame::client_open(doc, scp, 7, DEFAULT_MAX_FRAME_BYTES as u64, false);
+                let srv = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let (sink, ws_stream) = ws.split();
+                    let _ = raced
+                        .handle_socket_after_first_frame(sink, ws_stream, open, None)
+                        .await;
+                });
+
+                let (mut ws3, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+                let first_resp = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut ws3))
+                    .await
+                    .expect("racing ClientOpen must receive Forbidden Nack");
+                let FramePayload::Nack(nack) = first_resp.payload else {
+                    panic!(
+                        "racing ClientOpen on purged room must receive Nack(Forbidden), got {first_resp:?}"
+                    );
+                };
+                assert_eq!(nack.code, "Forbidden");
+                assert_eq!(nack.diagnostic, "scope has been purged");
+                assert_eq!(read_frame(&mut ws3).await.frame_type, FrameType::Close);
+                let ws_close = tokio::time::timeout(Duration::from_secs(2), ws3.next())
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    ws_close,
+                    Some(Ok(Message::Close(Some(cf)))) if cf.code == CloseCode::Policy
+                ));
+                let _ = srv.await;
+            }
+
+            // Direct register_session on purged relay MUST fail closed under self.sessions lock.
+            let (tx, _rx) =
+                SessionSender::channel(1, DEFAULT_OUTBOUND_QUEUE_BYTES, DEFAULT_MAX_FRAME_BYTES);
+            let (term, _term_rx) = oneshot::channel();
+            assert!(
+                fetched_relay
+                    .register_session(actor(9), tx, term, false, false)
+                    .is_err(),
+                "register_session must reject purged room"
+            );
+            assert_eq!(
+                provider.latest_ingest_cursor(doc, scp).unwrap(),
+                Some(0),
+                "HardDelete scope must have zero resurrected data"
+            );
+            server_handle.abort();
+        }
+    }
+
+    mod adr0029_wave3_tests {
+        use super::*;
+        use collab_relay::SealPolicy;
+        use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+        use collab_snapshot::Snapshot;
+        use collab_types::{
+            BlockRef, Command, CreatedIdentity, PinnedDefinitionKey, PlacementTarget,
+            TransactionMetadata, TransactionPrecondition,
+        };
+
+        async fn start_single_room_relay(
+            doc: DocumentId,
+            scp: ScopeId,
+            seal_policy: SealPolicy,
+        ) -> (
+            Arc<WebSocketRelay<MemoryProvider>>,
+            String,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let provider = MemoryProvider::default();
+            let room = RelayRoom::recover(
+                provider,
+                doc,
+                scp,
+                actor(250),
+                RelayRoomConfig {
+                    seal_policy,
+                    ..RelayRoomConfig::default()
+                },
+            )
+            .unwrap();
+            let relay = Arc::new(WebSocketRelay::new(room));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let relay_srv = Arc::clone(&relay);
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = Arc::clone(&relay_srv);
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+            (relay, format!("ws://{addr}"), handle)
+        }
+
+        async fn open_thin_with_opts(
+            url: &str,
+            doc: DocumentId,
+            scp: ScopeId,
+            max_frame_bytes: u64,
+            device_id: Option<String>,
+            actor_mode: ThinActorMode,
+        ) -> (ClientSocket, ActorId, ServerOpen) {
+            let (mut socket, _) = connect_async(url).await.unwrap();
+            let open = WireFrame::client_open_with_options(
+                doc,
+                scp,
+                1,
+                max_frame_bytes,
+                true,
+                device_id,
+                actor_mode,
+            );
+            write_frame(&mut socket, &open).await;
+            let resp = read_frame(&mut socket).await;
+            assert_eq!(resp.frame_type, FrameType::ServerOpen, "got {resp:?}");
+            let FramePayload::ServerOpen(so) = resp.payload else {
+                panic!("expected ServerOpen");
+            };
+            (socket, resp.session_id, so)
+        }
+
+        async fn read_stream_to_bytes(
+            socket: &mut ClientSocket,
+            expected_req_id: u64,
+        ) -> (KernelStateHash, Vec<u8>) {
+            let first = read_frame(socket).await;
+            assert_eq!(first.request_id, Some(expected_req_id));
+            match first.payload {
+                FramePayload::ReadResponse(rr) => (rr.state_hash, rr.view_bytes),
+                FramePayload::ReadStreamStart(start) => {
+                    let mut buf = Vec::with_capacity(start.total_bytes as usize);
+                    loop {
+                        let chunk_frame = read_frame(socket).await;
+                        assert_eq!(chunk_frame.frame_type, FrameType::ReadStreamChunk);
+                        assert_eq!(chunk_frame.request_id, Some(expected_req_id));
+                        let FramePayload::ReadStreamChunk(chunk) = chunk_frame.payload else {
+                            unreachable!()
+                        };
+                        assert_eq!(chunk.offset, buf.len() as u64);
+                        buf.extend_from_slice(&chunk.data);
+                        if chunk.done {
+                            break;
+                        }
+                    }
+                    assert_eq!(buf.len() as u64, start.total_bytes);
+                    assert_eq!(collab_history::sha256_bytes(&buf), start.view_sha256);
+                    (start.state_hash, buf)
+                }
+                other => panic!("expected ReadResponse or ReadStreamStart, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn adr0029_wire_codec_round_trip_and_20k_actor_version_summary() {
+            let doc = document(21);
+            let scp = scope(21);
+            let sid = actor(21);
+
+            // 2-elem ClientOpen stays 2-elem on the wire; 3-elem options round-trips.
+            let open2 = WireFrame::client_open(doc, scp, 1, 1024, true);
+            let raw2 = open2.encode().unwrap();
+            let decoded2 = decode_canonical_with_limits(&raw2, DecodeLimits::frame(4096)).unwrap();
+            if let CborValue::Map(entries) = decoded2 {
+                let (_, payload) = entries
+                    .into_iter()
+                    .find(|(k, _)| k == &CborValue::Text("payload".into()))
+                    .unwrap();
+                assert!(matches!(payload, CborValue::Array(ref a) if a.len() == 2));
+            }
+            let open3 = WireFrame::client_open_with_options(
+                doc,
+                scp,
+                2,
+                1024,
+                false,
+                Some("ipad-1".into()),
+                ThinActorMode::ServiceWriter,
+            );
+            let raw3 = open3.encode().unwrap();
+            assert_eq!(open3.clone().into_encoded().unwrap(), raw3);
+            assert_eq!(WireFrame::decode(&raw3).unwrap(), open3);
+
+            // VersionSummary with 20,000 actors (>16,384 frame array limit) decodes cleanly!
+            let actor_max: Vec<(ActorId, u64)> = (1_u32..=20_000)
+                .map(|i| {
+                    let mut b = [0u8; 16];
+                    b[12..16].copy_from_slice(&i.to_be_bytes());
+                    (ActorId::from_bytes(b), 1)
+                })
+                .collect();
+            let vs = WireFrame::version_summary(
+                sid,
+                doc,
+                scp,
+                9,
+                CatchUpMode::Auto,
+                actor_max,
+                Vec::new(),
+            );
+            let vs_bytes = vs.encode().unwrap();
+            assert!(vs_bytes.len() < DEFAULT_MAX_FRAME_BYTES);
+            let decoded_vs = WireFrame::decode_with_max_bytes(&vs_bytes, DEFAULT_MAX_FRAME_BYTES)
+                .expect("20k-actor VersionSummary must decode");
+            assert_eq!(decoded_vs, vs);
+        }
+
+        #[tokio::test]
+        async fn adr0029_bulk_reads_streaming_over_1mib_and_budget_report() {
+            let doc = document(22);
+            let scp = scope(22);
+            let (_relay, url, srv) = start_single_room_relay(doc, scp, SealPolicy::Anytime).await;
+            let (mut sock, sid, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+
+            // Create paragraph component + insert >1.1 MiB text (auto-split by collab-runtime!).
+            let para_pin = {
+                let official = ComponentRegistry::official();
+                let def = official
+                    .definition(&ComponentDefinitionKey {
+                        type_id: "core.paragraph".into(),
+                        schema_version: 1,
+                    })
+                    .unwrap();
+                PinnedDefinitionKey {
+                    type_id: "core.paragraph".into(),
+                    schema_version: 1,
+                    definition_hash: def.hash(),
+                }
+            };
+            let create_cmd = collab_history::encode_host_step(&Command::CreateComponent {
+                definition: para_pin,
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            })
+            .unwrap();
+            write_frame(
+                &mut sock,
+                &WireFrame::command_execute(sid, doc, scp, 10, create_cmd, true, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr) = read_frame(&mut sock).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            let created = collab_history::decode_created_identities(&cr.created).unwrap();
+            let comp_id = match created[0] {
+                CreatedIdentity::Component(id) => id,
+                _ => panic!("expected component"),
+            };
+            let text_id = match created[1] {
+                CreatedIdentity::Text(id) => id,
+                _ => panic!("expected owned text"),
+            };
+
+            // Attach paragraph at ScopeRoot and insert 6 * 200 KiB = 1.2 MiB text.
+            let attach_cmd = collab_history::encode_host_step(&Command::AttachComponent {
+                component_id: comp_id,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            })
+            .unwrap();
+            write_frame(
+                &mut sock,
+                &WireFrame::command_execute(sid, doc, scp, 11, attach_cmd, true, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut sock).await.frame_type,
+                FrameType::CommandResponse
+            );
+
+            let chunk_str = "A".repeat(200 * 1024);
+            for i in 0..6_u64 {
+                let ins = collab_history::encode_host_step(&Command::InsertText {
+                    text_id,
+                    scalar_index: (i as usize) * 200 * 1024,
+                    text: chunk_str.clone(),
+                })
+                .unwrap();
+                write_frame(
+                    &mut sock,
+                    &WireFrame::command_execute(sid, doc, scp, 20 + i, ins, false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut sock).await.frame_type,
+                    FrameType::CommandResponse
+                );
+            }
+
+            // 1. SubtreeRead (>1.2 MiB!) MUST stream via ReadStreamStart (31) + ReadStreamChunk (32)!
+            let sub_q =
+                collab_history::encode_read_query(&collab_history::ReadQuery::SubtreeRead {
+                    component_id: comp_id,
+                    include_texts: true,
+                    include_comments: true,
+                    max_depth: None,
+                })
+                .unwrap();
+            write_frame(&mut sock, &WireFrame::read_query(sid, doc, scp, 30, sub_q)).await;
+            let first = read_frame(&mut sock).await;
+            assert_eq!(
+                first.frame_type,
+                FrameType::ReadStreamStart,
+                ">1.2 MiB SubtreeRead must stream via ReadStreamStart"
+            );
+            let FramePayload::ReadStreamStart(start) = first.payload else {
+                unreachable!()
+            };
+            assert!(start.total_bytes > DEFAULT_MAX_FRAME_BYTES as u64);
+            let mut streamed = Vec::with_capacity(start.total_bytes as usize);
+            let mut chunk_count = 0usize;
+            loop {
+                let cf = read_frame(&mut sock).await;
+                assert_eq!(cf.frame_type, FrameType::ReadStreamChunk);
+                let FramePayload::ReadStreamChunk(c) = cf.payload else {
+                    unreachable!()
+                };
+                assert_eq!(c.offset, streamed.len() as u64);
+                streamed.extend_from_slice(&c.data);
+                chunk_count += 1;
+                if c.done {
+                    break;
+                }
+            }
+            assert!(chunk_count >= 2);
+            assert_eq!(collab_history::sha256_bytes(&streamed), start.view_sha256);
+            let sub_view = collab_history::decode_subtree_view(&streamed).unwrap();
+            assert_eq!(sub_view.root, comp_id);
+            assert_eq!(sub_view.texts.len(), 1);
+            assert_eq!(sub_view.texts[0].visible.len(), 6 * 200 * 1024);
+
+            // 2. DocumentRead (include_texts=false) fits inline as ReadResponse (19).
+            let doc_q =
+                collab_history::encode_read_query(&collab_history::ReadQuery::DocumentRead {
+                    include_texts: false,
+                    include_comments: false,
+                    include_detached: false,
+                    include_registry: false,
+                })
+                .unwrap();
+            write_frame(&mut sock, &WireFrame::read_query(sid, doc, scp, 31, doc_q)).await;
+            let (_, doc_bytes) = read_stream_to_bytes(&mut sock, 31).await;
+            let doc_view = collab_history::decode_document_view(&doc_bytes).unwrap();
+            assert_eq!(doc_view.root_children, vec![comp_id]);
+            assert!(doc_view.texts.is_empty());
+
+            // 3. ReadBatch (tag 12) + PlacementDiagnostics (tag 13) + BudgetReport (ReadRequest [2]).
+            let batch_q =
+                collab_history::encode_read_query(&collab_history::ReadQuery::ReadBatch {
+                    queries: vec![
+                        collab_history::ReadQuery::RootTexts,
+                        collab_history::ReadQuery::PlacementDiagnostics,
+                    ],
+                })
+                .unwrap();
+            write_frame(
+                &mut sock,
+                &WireFrame::read_query(sid, doc, scp, 32, batch_q),
+            )
+            .await;
+            let (_, batch_bytes) = read_stream_to_bytes(&mut sock, 32).await;
+            let batch_view = collab_history::decode_read_batch_view(&batch_bytes).unwrap();
+            assert_eq!(batch_view.0.len(), 2);
+
+            write_frame(&mut sock, &WireFrame::read_budget_report(sid, doc, scp, 33)).await;
+            let (_, budget_bytes) = read_stream_to_bytes(&mut sock, 33).await;
+            let budget_view = collab_history::decode_budget_report_view(&budget_bytes).unwrap();
+            assert_eq!(
+                budget_view.version,
+                collab_history::BUDGET_REPORT_VIEW_VERSION
+            );
+            assert!(!budget_view.dimensions.is_empty());
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0029_conditional_writes_undo_marks_and_sanitized_refusal_nack() {
+            let doc = document(23);
+            let scp = scope(23);
+            let (relay, url, srv) = start_single_room_relay(doc, scp, SealPolicy::Anytime).await;
+            let (mut thin_a, sid_a, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            let (mut thin_b, _sid_b, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+
+            // Create two paragraphs A and B.
+            let para_pin = {
+                let official = ComponentRegistry::official();
+                let def = official
+                    .definition(&ComponentDefinitionKey {
+                        type_id: "core.paragraph".into(),
+                        schema_version: 1,
+                    })
+                    .unwrap();
+                PinnedDefinitionKey {
+                    type_id: "core.paragraph".into(),
+                    schema_version: 1,
+                    definition_hash: def.hash(),
+                }
+            };
+            let create_cmd = collab_history::encode_host_step(&Command::CreateComponent {
+                definition: para_pin,
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            })
+            .unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 10, create_cmd.clone(), true, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr_a) = read_frame(&mut thin_a).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 11, create_cmd, true, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr_b) = read_frame(&mut thin_a).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+
+            let created_a = collab_history::decode_created_identities(&cr_a.created).unwrap();
+            let created_b = collab_history::decode_created_identities(&cr_b.created).unwrap();
+            let comp_a = match created_a[0] {
+                CreatedIdentity::Component(id) => id,
+                _ => panic!(),
+            };
+            let text_a = match created_a[1] {
+                CreatedIdentity::Text(id) => id,
+                _ => panic!(),
+            };
+            let comp_b = match created_b[0] {
+                CreatedIdentity::Component(id) => id,
+                _ => panic!(),
+            };
+            let text_b = match created_b[1] {
+                CreatedIdentity::Text(id) => id,
+                _ => panic!(),
+            };
+
+            // Read subtree hash of A, then edit B, then conditional-edit A using SubtreeHashEquals(A)!
+            let hash_a = {
+                let r = relay.room.read().await;
+                r.runtime().subtree_hash(comp_a, true, true, None).unwrap()
+            };
+            let edit_b = collab_history::encode_host_step(&Command::InsertText {
+                text_id: text_b,
+                scalar_index: 0,
+                text: "B".into(),
+            })
+            .unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 12, edit_b, true, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_a).await.frame_type,
+                FrameType::CommandResponse
+            );
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+
+            let cond_a = collab_history::encode_host_conditional_transaction(
+                &[TransactionPrecondition::SubtreeHashEquals {
+                    component_id: comp_a,
+                    include_texts: true,
+                    include_comments: true,
+                    max_depth: None,
+                    expected_subtree_sha256: hash_a,
+                }],
+                &[Command::InsertText {
+                    text_id: text_a,
+                    scalar_index: 0,
+                    text: "A".into(),
+                }],
+            )
+            .unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 13, cond_a.clone(), true, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_a).await.frame_type,
+                FrameType::CommandResponse
+            );
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+
+            // Stale conditional transaction returns Nack("PreconditionFailed") and keeps session alive!
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 14, cond_a, true, None),
+            )
+            .await;
+            let nack_frame = read_frame(&mut thin_a).await;
+            assert!(matches!(
+                nack_frame.payload,
+                FramePayload::Nack(ref n) if n.code == "PreconditionFailed"
+            ));
+
+            // CreateUndoMark (kind 5) -> 2 edits -> UndoToMark (kind 6) -> UndoMarkResponse (42) + 1 PatchPush!
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_close_undo_group(sid_a, doc, scp, 150),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_a).await.frame_type,
+                FrameType::CommandResponse
+            );
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_create_undo_mark(sid_a, doc, scp, 15),
+            )
+            .await;
+            let FramePayload::UndoMarkResponse(mark_resp) = read_frame(&mut thin_a).await.payload
+            else {
+                panic!("expected UndoMarkResponse");
+            };
+            assert!(mark_resp.change_ids.is_empty());
+            for (idx, ch) in [(16_u64, "1"), (17, "2")] {
+                let cmd = collab_history::encode_host_step(&Command::InsertText {
+                    text_id: text_a,
+                    scalar_index: 1 + (idx as usize - 16),
+                    text: ch.into(),
+                })
+                .unwrap();
+                write_frame(
+                    &mut thin_a,
+                    &WireFrame::command_execute(sid_a, doc, scp, idx, cmd, true, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut thin_a).await.frame_type,
+                    FrameType::CommandResponse
+                );
+                assert_eq!(
+                    read_frame(&mut thin_b).await.frame_type,
+                    FrameType::PatchPush
+                );
+                write_frame(
+                    &mut thin_a,
+                    &WireFrame::command_close_undo_group(sid_a, doc, scp, 150 + idx),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut thin_a).await.frame_type,
+                    FrameType::CommandResponse
+                );
+            }
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_undo_to_mark(sid_a, doc, scp, 18, mark_resp.mark_id),
+            )
+            .await;
+            let FramePayload::UndoMarkResponse(undo_resp) = read_frame(&mut thin_a).await.payload
+            else {
+                panic!("expected UndoMarkResponse");
+            };
+            assert_eq!(undo_resp.change_ids.len(), 2);
+            assert_eq!(undo_resp.undo_depth, mark_resp.undo_depth);
+            let push = read_frame(&mut thin_b).await;
+            assert_eq!(push.frame_type, FrameType::PatchPush);
+            if let FramePayload::PatchPush(pp) = push.payload {
+                assert_eq!(pp.change_ids.len(), 2);
+            }
+
+            // Stale mark returns Nack("UndoMarkStale").
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_undo_to_mark(sid_a, doc, scp, 19, mark_resp.mark_id + 50),
+            )
+            .await;
+            assert!(matches!(
+                read_frame(&mut thin_a).await.payload,
+                FramePayload::Nack(ref n) if n.code == "UndoMarkStale"
+            ));
+
+            // Invalid placement produces structured key=value; Nack diagnostic!
+            let bad_place = collab_history::encode_host_step(&Command::AttachComponent {
+                component_id: comp_b,
+                target: PlacementTarget::ComponentSlot {
+                    parent: comp_a,
+                    slot: "missing_slot".into(),
+                },
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            })
+            .unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 20, bad_place, true, None),
+            )
+            .await;
+            let FramePayload::Nack(refusal_nack) = read_frame(&mut thin_a).await.payload else {
+                panic!("expected Nack on invalid placement");
+            };
+            assert!(
+                refusal_nack.diagnostic.contains('='),
+                "expected structured refusal detail in Nack, got {:?}",
+                refusal_nack.diagnostic
+            );
+
+            // Embedded ConditionalChangeBatch (frame 26): stale -> PreconditionFailed, matching -> Ack!
+            let mut emb_sock = connect_client(&url, actor(33), doc, scp).await;
+            let (snap_bytes, cur_hash) = {
+                let r = relay.room.read().await;
+                (
+                    r.runtime()
+                        .current_snapshot()
+                        .snapshot_blob_bytes()
+                        .unwrap(),
+                    r.state_hash().unwrap(),
+                )
+            };
+            let snap = Snapshot::decode_canonical(&snap_bytes).unwrap();
+            let mut emb_rt = DocumentRuntime::from_snapshot(snap, actor(33)).unwrap();
+            let emb_commit = emb_rt
+                .transact(
+                    TransactionMetadata::default(),
+                    &[Command::InsertText {
+                        text_id: text_b,
+                        scalar_index: 1,
+                        text: "!".into(),
+                    }],
+                )
+                .unwrap();
+            write_frame(
+                &mut emb_sock,
+                &WireFrame::conditional_change_batch(
+                    actor(33),
+                    doc,
+                    scp,
+                    1,
+                    vec![emb_commit.outbound_change.clone()],
+                    vec![TransactionPrecondition::StateHashEquals(
+                        KernelStateHash::from_bytes([0xee; 32]),
+                    )],
+                ),
+            )
+            .await;
+            assert!(matches!(
+                read_frame(&mut emb_sock).await.payload,
+                FramePayload::Nack(ref n) if n.code == "PreconditionFailed"
+            ));
+            write_frame(
+                &mut emb_sock,
+                &WireFrame::conditional_change_batch(
+                    actor(33),
+                    doc,
+                    scp,
+                    2,
+                    vec![emb_commit.outbound_change],
+                    vec![TransactionPrecondition::StateHashEquals(cur_hash)],
+                ),
+            )
+            .await;
+            assert_eq!(read_frame(&mut emb_sock).await.frame_type, FrameType::Ack);
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0029_seal_successor_id_map_live_offline_and_chunked_fallback() {
+            let doc_1 = document(24);
+            let scp_1 = scope(24);
+            let doc_2 = document(25);
+            let scp_2 = scope(25);
+            let (_relay, url, srv) =
+                start_single_room_relay(doc_1, scp_1, SealPolicy::Anytime).await;
+
+            let (mut sock_a, sid_a, _) = open_thin_with_opts(
+                &url,
+                doc_1,
+                scp_1,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+
+            // Create 60 root texts so SuccessorIdMap exceeds 2,048 bytes (tests chunked fallback under 2 KiB max_frame_bytes while ServerOpen fits!).
+            let create_root = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+            let mut old_texts = Vec::new();
+            for i in 0..60_u64 {
+                write_frame(
+                    &mut sock_a,
+                    &WireFrame::command_execute(
+                        sid_a,
+                        doc_1,
+                        scp_1,
+                        10 + i,
+                        create_root.clone(),
+                        false,
+                        None,
+                    ),
+                )
+                .await;
+                let FramePayload::CommandResponse(cr) = read_frame(&mut sock_a).await.payload
+                else {
+                    panic!();
+                };
+                if let CreatedIdentity::RootText(tid) =
+                    collab_history::decode_created_identities(&cr.created).unwrap()[0]
+                {
+                    old_texts.push(tid);
+                }
+            }
+
+            // Seal scope -> connected client receives ScopeLineage with inline successor_id_map!
+            write_frame(
+                &mut sock_a,
+                &WireFrame::seal_request(sid_a, doc_1, scp_1, 200, doc_2, scp_2),
+            )
+            .await;
+            let seal_resp = read_frame(&mut sock_a).await;
+            assert_eq!(seal_resp.frame_type, FrameType::ScopeLineage);
+            let FramePayload::ScopeLineage(lin) = seal_resp.payload else {
+                panic!();
+            };
+            let seal_link = lin.seal.expect("seal link present");
+            let inline_map_bytes = lin
+                .successor_id_map
+                .expect("connected peer receives inline successor_id_map");
+            let decoded = collab_history::decode_successor_id_map(&inline_map_bytes).unwrap();
+            for tid in &old_texts {
+                assert!(decoded.texts.contains_key(tid));
+            }
+
+            // Offline client B connects AFTER seal -> queries SuccessorIdMapRequest (43) -> SuccessorIdMapResponse (44)!
+            let (mut sock_b, sid_b, _) = open_thin_with_opts(
+                &url,
+                doc_1,
+                scp_1,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            write_frame(
+                &mut sock_b,
+                &WireFrame::successor_id_map_request(sid_b, doc_1, scp_1, 60),
+            )
+            .await;
+            let map_resp = read_frame(&mut sock_b).await;
+            assert_eq!(map_resp.frame_type, FrameType::SuccessorIdMapResponse);
+            let FramePayload::SuccessorIdMapResponse(r) = map_resp.payload else {
+                panic!();
+            };
+            assert_eq!(r.sealed_state_hash, seal_link.sealed_state_hash);
+            assert_eq!(r.successor_document_id, doc_2);
+            assert_eq!(r.successor_scope_id, scp_2);
+            assert_eq!(r.map_bytes, inline_map_bytes);
+
+            // Offline client C with small max_frame_bytes (2 KiB > ServerOpen, < SuccessorIdMap) -> falls back to ReadStreamStart/Chunk!
+            let (mut sock_c, sid_c, _) =
+                open_thin_with_opts(&url, doc_1, scp_1, 2048, None, ThinActorMode::SessionActor)
+                    .await;
+            write_frame(
+                &mut sock_c,
+                &WireFrame::successor_id_map_request(sid_c, doc_1, scp_1, 61),
+            )
+            .await;
+            let first_c = read_frame(&mut sock_c).await;
+            assert_eq!(
+                first_c.frame_type,
+                FrameType::ReadStreamStart,
+                "oversized SuccessorIdMapResponse must fall back to ReadStreamStart"
+            );
+            let FramePayload::ReadStreamStart(start) = first_c.payload else {
+                unreachable!()
+            };
+            let mut reassembled = Vec::new();
+            loop {
+                let cf = read_frame(&mut sock_c).await;
+                assert_eq!(cf.frame_type, FrameType::ReadStreamChunk);
+                let FramePayload::ReadStreamChunk(ch) = cf.payload else {
+                    unreachable!()
+                };
+                assert_eq!(ch.offset, reassembled.len() as u64);
+                reassembled.extend_from_slice(&ch.data);
+                if ch.done {
+                    break;
+                }
+            }
+            assert_eq!(
+                collab_history::sha256_bytes(&reassembled),
+                start.view_sha256
+            );
+            assert_eq!(reassembled, inline_map_bytes);
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0029_service_writer_device_slots_and_20k_actor_sync_over_ws() {
+            let doc = document(26);
+            let scp = scope(26);
+            let (relay, url, srv) = start_single_room_relay(doc, scp, SealPolicy::Anytime).await;
+
+            // Create root text via ServiceWriter.
+            let (mut sw0, sw0_id, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::ServiceWriter,
+            )
+            .await;
+            let create_root = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+            write_frame(
+                &mut sw0,
+                &WireFrame::command_execute(sw0_id, doc, scp, 1, create_root, true, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr) = read_frame(&mut sw0).await.payload else {
+                panic!();
+            };
+            assert!(!cr.can_undo);
+            let CreatedIdentity::RootText(text_id) =
+                collab_history::decode_created_identities(&cr.created).unwrap()[0]
+            else {
+                panic!();
+            };
+            drop(sw0);
+
+            // 49 more ServiceWriter connections -> 1 writer actor!
+            let ins_a = collab_history::encode_host_step(&Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "s".into(),
+            })
+            .unwrap();
+            for _ in 0..49 {
+                let (mut s, sid, _) = open_thin_with_opts(
+                    &url,
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    None,
+                    ThinActorMode::ServiceWriter,
+                )
+                .await;
+                write_frame(
+                    &mut s,
+                    &WireFrame::command_execute(sid, doc, scp, 2, ins_a.clone(), false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut s).await.frame_type,
+                    FrameType::CommandResponse
+                );
+                write_frame(&mut s, &WireFrame::close(sid, doc, scp)).await;
+                drop(s);
+            }
+            {
+                let r = relay.room.read().await;
+                assert_eq!(r.runtime().current_snapshot().version().actor_max.len(), 1);
+            }
+
+            // 200 sequential device_id sessions + 2 concurrent device_id sessions -> <= 2 device actors!
+            for _ in 0..200 {
+                let (mut s, sid, _) = open_thin_with_opts(
+                    &url,
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    Some("dev-mac".into()),
+                    ThinActorMode::SessionActor,
+                )
+                .await;
+                write_frame(
+                    &mut s,
+                    &WireFrame::command_execute(sid, doc, scp, 2, ins_a.clone(), true, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut s).await.frame_type,
+                    FrameType::CommandResponse
+                );
+                write_frame(&mut s, &WireFrame::close(sid, doc, scp)).await;
+                // Wait for relay cleanup on Close so slot 0 is released before next iteration!
+                let _ = tokio::time::timeout(Duration::from_millis(200), s.next()).await;
+            }
+            let (mut d1, d1_id, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                Some("dev-mac".into()),
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            let (mut d2, d2_id, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                Some("dev-mac".into()),
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            assert_ne!(d1_id, d2_id);
+            write_frame(
+                &mut d1,
+                &WireFrame::command_execute(d1_id, doc, scp, 3, ins_a.clone(), true, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut d1).await.frame_type,
+                FrameType::CommandResponse
+            );
+            write_frame(
+                &mut d2,
+                &WireFrame::command_execute(d2_id, doc, scp, 3, ins_a, true, None),
+            )
+            .await;
+            // Drain possible PatchPush before CommandResponse on d2.
+            loop {
+                let f = read_frame(&mut d2).await;
+                if f.frame_type == FrameType::CommandResponse {
+                    break;
+                }
+            }
+            {
+                let r = relay.room.read().await;
+                let actor_count = r.runtime().current_snapshot().version().actor_max.len();
+                assert!(
+                    actor_count <= 3,
+                    "expected <= 3 actors (1 service writer + <= 2 device slots), got {actor_count}"
+                );
+                assert!(r.runtime().graph().quarantined().is_empty());
+            }
+
+            // Embedded peer sends 20,000-actor VersionSummary over real WebSocket -> synced cleanly!
+            let mut emb = connect_client(&url, actor(99), doc, scp).await;
+            let big_actor_max: Vec<(ActorId, u64)> = (1_u32..=20_000)
+                .map(|i| {
+                    let mut b = [0u8; 16];
+                    b[0] = 0x90;
+                    b[12..16].copy_from_slice(&i.to_be_bytes());
+                    (ActorId::from_bytes(b), 1)
+                })
+                .collect();
+            write_frame(
+                &mut emb,
+                &WireFrame::version_summary(
+                    actor(99),
+                    doc,
+                    scp,
+                    7,
+                    CatchUpMode::Auto,
+                    big_actor_max,
+                    Vec::new(),
+                ),
+            )
+            .await;
+            let reply = read_frame(&mut emb).await;
+            assert_eq!(
+                reply.frame_type,
+                FrameType::CatchUpBatch,
+                "20k-actor VersionSummary over WS must answer with CatchUpBatch, got {reply:?}"
+            );
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0029_bulk_command_and_change_group_streamed_uploads() {
+            let doc = document(27);
+            let scp = scope(27);
+            let (relay, url, srv) = start_single_room_relay(doc, scp, SealPolicy::Anytime).await;
+            let (mut thin_a, sid_a, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            let (mut thin_b, _sid_b, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            let mut emb_c = connect_client(&url, actor(77), doc, scp).await;
+
+            // Create a root text first.
+            let create_root = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 1, create_root, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr) = read_frame(&mut thin_a).await.payload else {
+                panic!();
+            };
+            let CreatedIdentity::RootText(text_id) =
+                collab_history::decode_created_identities(&cr.created).unwrap()[0]
+            else {
+                panic!();
+            };
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+            assert_eq!(
+                read_frame(&mut emb_c).await.frame_type,
+                FrameType::ChangeBatch
+            );
+
+            // 1. Streamed BulkCommandStart/Chunk/Commit (33..35) with 5,100 ops (>5,000 ops)!
+            let bulk_ops: Vec<Command> = (0..5_100)
+                .map(|_| Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: "z".into(),
+                })
+                .collect();
+            let bulk_bytes = collab_history::encode_host_transaction(&bulk_ops).unwrap();
+            let bulk_sha = collab_history::sha256_bytes(&bulk_bytes);
+            write_frame(
+                &mut thin_a,
+                &WireFrame::bulk_command_start(
+                    sid_a,
+                    doc,
+                    scp,
+                    10,
+                    1,
+                    bulk_bytes.len() as u64,
+                    bulk_sha,
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            let chunk_size = 32 * 1024;
+            let mut offset = 0usize;
+            while offset < bulk_bytes.len() {
+                let end = (offset + chunk_size).min(bulk_bytes.len());
+                let done = end == bulk_bytes.len();
+                write_frame(
+                    &mut thin_a,
+                    &WireFrame::bulk_command_chunk(
+                        sid_a,
+                        doc,
+                        scp,
+                        11,
+                        1,
+                        offset as u64,
+                        bulk_bytes[offset..end].to_vec(),
+                        done,
+                    ),
+                )
+                .await;
+                offset = end;
+            }
+            write_frame(
+                &mut thin_a,
+                &WireFrame::bulk_command_commit(sid_a, doc, scp, 12, 1),
+            )
+            .await;
+            let resp = read_frame(&mut thin_a).await;
+            assert_eq!(resp.frame_type, FrameType::CommandResponse);
+            assert_eq!(resp.request_id, Some(12));
+            // Subscriber thin_b receives ONE PatchPush containing all chunk change_ids!
+            let push = read_frame(&mut thin_b).await;
+            assert_eq!(push.frame_type, FrameType::PatchPush);
+            let FramePayload::PatchPush(pp) = push.payload else {
+                unreachable!()
+            };
+            assert!(pp.change_ids.len() >= 3);
+            // Embedded subscriber emb_c receives all chunks via ChangeBatch!
+            let mut emb_received = 0usize;
+            while emb_received < pp.change_ids.len() {
+                let cb = read_frame(&mut emb_c).await;
+                assert_eq!(cb.frame_type, FrameType::ChangeBatch);
+                let FramePayload::ChangeBatch { changes: chs, .. } = cb.payload else {
+                    unreachable!()
+                };
+                emb_received += chs.len();
+            }
+
+            // 2. Failing BulkCommand rolls back cleanly and clears upload slot!
+            let hash_before = relay.room.read().await.state_hash().unwrap();
+            let bad_bulk = collab_history::encode_host_transaction(&[
+                Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: "nope".into(),
+                },
+                Command::DeleteText {
+                    text_id,
+                    start_scalar: 999_999,
+                    end_scalar: 1_000_000,
+                },
+            ])
+            .unwrap();
+            let bad_sha = collab_history::sha256_bytes(&bad_bulk);
+            write_frame(
+                &mut thin_a,
+                &WireFrame::bulk_command_start(
+                    sid_a,
+                    doc,
+                    scp,
+                    13,
+                    2,
+                    bad_bulk.len() as u64,
+                    bad_sha,
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            write_frame(
+                &mut thin_a,
+                &WireFrame::bulk_command_chunk(sid_a, doc, scp, 14, 2, 0, bad_bulk, true),
+            )
+            .await;
+            write_frame(
+                &mut thin_a,
+                &WireFrame::bulk_command_commit(sid_a, doc, scp, 15, 2),
+            )
+            .await;
+            assert_eq!(read_frame(&mut thin_a).await.frame_type, FrameType::Nack);
+            assert_eq!(relay.room.read().await.state_hash().unwrap(), hash_before);
+
+            // 3. Embedded ChangeGroupStart/Chunk/Commit (36..38) commits atomically & rolls back on error!
+            let snap_bytes = relay
+                .room
+                .read()
+                .await
+                .runtime()
+                .current_snapshot()
+                .snapshot_blob_bytes()
+                .unwrap();
+            let snap = Snapshot::decode_canonical(&snap_bytes).unwrap();
+            let mut emb_rt = DocumentRuntime::from_snapshot(snap, actor(77)).unwrap();
+            let mut grp_changes = Vec::new();
+            for s in ["a", "b", "c"] {
+                grp_changes.push(
+                    emb_rt
+                        .transact(
+                            TransactionMetadata::default(),
+                            &[Command::InsertText {
+                                text_id,
+                                scalar_index: 0,
+                                text: s.into(),
+                            }],
+                        )
+                        .unwrap()
+                        .outbound_change,
+                );
+            }
+            let total_bytes: u64 = grp_changes.iter().map(|c| c.len() as u64).sum();
+            let gid = [0x42; 16];
+            write_frame(
+                &mut emb_c,
+                &WireFrame::change_group_start(actor(77), doc, scp, 20, gid, 3, total_bytes),
+            )
+            .await;
+            write_frame(
+                &mut emb_c,
+                &WireFrame::change_group_chunk(
+                    actor(77),
+                    doc,
+                    scp,
+                    21,
+                    gid,
+                    0,
+                    vec![grp_changes[0].clone(), grp_changes[1].clone()],
+                    false,
+                ),
+            )
+            .await;
+            write_frame(
+                &mut emb_c,
+                &WireFrame::change_group_chunk(
+                    actor(77),
+                    doc,
+                    scp,
+                    22,
+                    gid,
+                    1,
+                    vec![grp_changes[2].clone()],
+                    true,
+                ),
+            )
+            .await;
+            write_frame(
+                &mut emb_c,
+                &WireFrame::change_group_commit(actor(77), doc, scp, 23, gid),
+            )
+            .await;
+            let ack = read_frame(&mut emb_c).await;
+            assert_eq!(ack.frame_type, FrameType::Ack);
+            let FramePayload::Ack { durable_ids, .. } = ack.payload else {
+                unreachable!()
+            };
+            assert_eq!(durable_ids.len(), 3);
+            let push2 = read_frame(&mut thin_b).await;
+            assert_eq!(push2.frame_type, FrameType::PatchPush);
+            if let FramePayload::PatchPush(pp2) = push2.payload {
+                assert_eq!(pp2.change_ids.len(), 3);
+            }
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn wave3_m2_no_cross_session_stale_last_error_leak() {
+            let doc = document(42);
+            let scp = scope(42);
+            let (relay, url, srv) = start_single_room_relay(doc, scp, SealPolicy::Anytime).await;
+            let (mut thin_a, sid_a, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            let (mut thin_svc, sid_svc, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::ServiceWriter,
+            )
+            .await;
+            let mut emb_b = connect_client(&url, actor(88), doc, scp).await;
+
+            // Session A creates a paragraph component and a root text.
+            let official = collab_snapshot::kernel::ComponentRegistry::official();
+            let para_def = official
+                .definition(&collab_snapshot::kernel::ComponentDefinitionKey {
+                    type_id: "core.paragraph".into(),
+                    schema_version: 1,
+                })
+                .unwrap();
+            let para_pin = collab_types::PinnedDefinitionKey {
+                type_id: "core.paragraph".into(),
+                schema_version: 1,
+                definition_hash: para_def.hash(),
+            };
+            let setup_cmd = collab_history::encode_host_transaction(&[
+                Command::CreateRootText,
+                Command::CreateComponent {
+                    definition: para_pin,
+                    initial_fields: std::collections::BTreeMap::new(),
+                    references: std::collections::BTreeMap::new(),
+                },
+            ])
+            .unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 1, setup_cmd, true, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr) = read_frame(&mut thin_a).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            let created = collab_history::decode_created_identities(&cr.created).unwrap();
+            let root_text = created
+                .iter()
+                .find_map(|c| match c {
+                    CreatedIdentity::RootText(tid) => Some(*tid),
+                    _ => None,
+                })
+                .unwrap();
+            let para_id = created
+                .iter()
+                .find_map(|c| match c {
+                    CreatedIdentity::Component(cid) => Some(*cid),
+                    _ => None,
+                })
+                .unwrap();
+            let para_hex = para_id.to_hex();
+            // Drain fanout on thin_svc and emb_b.
+            let _ = read_frame(&mut thin_svc).await;
+            let _ = read_frame(&mut emb_b).await;
+
+            let bad_place = collab_history::encode_host_step(&Command::AttachComponent {
+                component_id: para_id,
+                target: collab_types::PlacementTarget::ComponentSlot {
+                    parent: para_id,
+                    slot: "secret_slot_session_a".into(),
+                },
+                before: collab_types::BlockRef::Start,
+                after: collab_types::BlockRef::End,
+            })
+            .unwrap();
+
+            // 1. Session A triggers InvalidPlacement refusal -> populates room last_error_detail.
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 2, bad_place.clone(), true, None),
+            )
+            .await;
+            let FramePayload::Nack(nack_a) = read_frame(&mut thin_a).await.payload else {
+                panic!("expected Nack for Session A");
+            };
+            assert!(
+                nack_a.diagnostic.contains("secret_slot_session_a")
+                    && nack_a.diagnostic.contains(&para_hex),
+                "Session A diagnostic should carry its own placement refusal, got {:?}",
+                nack_a.diagnostic
+            );
+
+            // 2. Session B (ServiceWriter) sends Undo -> MUST get service_writer_no_undo,
+            //    NEVER Session A's component/slot IDs!
+            write_frame(
+                &mut thin_svc,
+                &WireFrame::command_undo(sid_svc, doc, scp, 10),
+            )
+            .await;
+            let FramePayload::Nack(nack_svc) = read_frame(&mut thin_svc).await.payload else {
+                panic!("expected Nack for ServiceWriter Undo");
+            };
+            assert_eq!(nack_svc.code, "Rejected");
+            assert!(
+                nack_svc.diagnostic.contains("service_writer_no_undo"),
+                "ServiceWriter Nack lost its own diagnostic: {:?}",
+                nack_svc.diagnostic
+            );
+            assert!(
+                !nack_svc.diagnostic.contains("secret_slot_session_a")
+                    && !nack_svc.diagnostic.contains(&para_hex),
+                "ServiceWriter Nack leaked Session A's placement detail: {:?}",
+                nack_svc.diagnostic
+            );
+
+            // 3. Session A triggers InvalidPlacement again; then embedded Session B sends a
+            //    ConditionalChangeBatch whose precondition fails -> MUST get precondition_failed,
+            //    NEVER Session A's component/slot IDs!
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 3, bad_place.clone(), true, None),
+            )
+            .await;
+            assert_eq!(read_frame(&mut thin_a).await.frame_type, FrameType::Nack);
+
+            let snap_bytes = relay
+                .room
+                .read()
+                .await
+                .runtime()
+                .current_snapshot()
+                .snapshot_blob_bytes()
+                .unwrap();
+            let snap = Snapshot::decode_canonical(&snap_bytes).unwrap();
+            let mut emb_rt = DocumentRuntime::from_snapshot(snap, actor(88)).unwrap();
+            let change = emb_rt
+                .transact(
+                    TransactionMetadata::default(),
+                    &[Command::InsertText {
+                        text_id: root_text,
+                        scalar_index: 0,
+                        text: "hello".into(),
+                    }],
+                )
+                .unwrap()
+                .outbound_change;
+            write_frame(
+                &mut emb_b,
+                &WireFrame::conditional_change_batch(
+                    actor(88),
+                    doc,
+                    scp,
+                    20,
+                    vec![change],
+                    vec![collab_types::TransactionPrecondition::TextEquals {
+                        text_id: root_text,
+                        expected: "wrong-expected-text".into(),
+                    }],
+                ),
+            )
+            .await;
+            let FramePayload::Nack(nack_cond) = read_frame(&mut emb_b).await.payload else {
+                panic!("expected Nack for ConditionalChangeBatch");
+            };
+            assert_eq!(nack_cond.code, "PreconditionFailed");
+            assert!(
+                nack_cond.diagnostic.contains("precondition_failed"),
+                "ConditionalChangeBatch Nack lost precondition_failed: {:?}",
+                nack_cond.diagnostic
+            );
+            assert!(
+                !nack_cond.diagnostic.contains("secret_slot_session_a")
+                    && !nack_cond.diagnostic.contains(&para_hex),
+                "ConditionalChangeBatch Nack leaked Session A's placement detail: {:?}",
+                nack_cond.diagnostic
+            );
+
+            // 4. Session A triggers InvalidPlacement again; then ServiceWriter sends malformed
+            //    CBOR -> MUST NOT leak Session A's placement detail!
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 4, bad_place, true, None),
+            )
+            .await;
+            assert_eq!(read_frame(&mut thin_a).await.frame_type, FrameType::Nack);
+
+            write_frame(
+                &mut thin_svc,
+                &WireFrame::command_execute(sid_svc, doc, scp, 11, vec![0xff, 0xff], false, None),
+            )
+            .await;
+            let FramePayload::Nack(nack_cbor) = read_frame(&mut thin_svc).await.payload else {
+                panic!("expected Nack for malformed CBOR");
+            };
+            assert!(
+                !nack_cbor.diagnostic.contains("secret_slot_session_a")
+                    && !nack_cbor.diagnostic.contains(&para_hex),
+                "CBOR decode Nack leaked Session A's placement detail: {:?}",
+                nack_cbor.diagnostic
+            );
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn wave3_b2_large_committed_writes_collapse_patches_without_limit_exceeded_or_disconnect(
+        ) {
+            let doc = document(43);
+            let scp = scope(43);
+            let (relay, url, srv) = start_single_room_relay(doc, scp, SealPolicy::Anytime).await;
+            let (mut thin_a, sid_a, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+            let (mut thin_b, sid_b, _) = open_thin_with_opts(
+                &url,
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                None,
+                ThinActorMode::SessionActor,
+            )
+            .await;
+
+            // Create a root text first.
+            let create_root = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 1, create_root, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr0) = read_frame(&mut thin_a).await.payload else {
+                panic!("expected CommandResponse for CreateRootText");
+            };
+            let CreatedIdentity::RootText(text_id) =
+                collab_history::decode_created_identities(&cr0.created).unwrap()[0]
+            else {
+                panic!("expected RootText identity");
+            };
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+
+            // 1. BulkCommand inserting 1.2 MiB text (undoable = true) exceeds 1 MiB Patch::TextInserted.
+            let big_text = "A".repeat(1_200 * 1024);
+            let bulk_bytes = collab_history::encode_host_step(&Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: big_text.clone(),
+            })
+            .unwrap();
+            let bulk_sha = collab_history::sha256_bytes(&bulk_bytes);
+            write_frame(
+                &mut thin_a,
+                &WireFrame::bulk_command_start(
+                    sid_a,
+                    doc,
+                    scp,
+                    10,
+                    1,
+                    bulk_bytes.len() as u64,
+                    bulk_sha,
+                    true,
+                    None,
+                ),
+            )
+            .await;
+            let chunk_size = 256 * 1024;
+            let mut offset = 0usize;
+            while offset < bulk_bytes.len() {
+                let end = (offset + chunk_size).min(bulk_bytes.len());
+                let done = end == bulk_bytes.len();
+                write_frame(
+                    &mut thin_a,
+                    &WireFrame::bulk_command_chunk(
+                        sid_a,
+                        doc,
+                        scp,
+                        11,
+                        1,
+                        offset as u64,
+                        bulk_bytes[offset..end].to_vec(),
+                        done,
+                    ),
+                )
+                .await;
+                offset = end;
+            }
+            write_frame(
+                &mut thin_a,
+                &WireFrame::bulk_command_commit(sid_a, doc, scp, 12, 1),
+            )
+            .await;
+
+            // Caller MUST receive CommandResponse (NOT Nack("LimitExceeded")) with compact rule P-U resync patch.
+            let resp = read_frame(&mut thin_a).await;
+            assert_eq!(
+                resp.frame_type,
+                FrameType::CommandResponse,
+                "1.2 MiB committed BulkCommand must return CommandResponse, got {resp:?}"
+            );
+            let FramePayload::CommandResponse(cr_big) = resp.payload else {
+                unreachable!()
+            };
+            assert!(cr_big.change_id.is_some());
+            assert!(cr_big.can_undo);
+            assert_eq!(
+                cr_big.state_hash,
+                relay.room.read().await.state_hash().unwrap()
+            );
+            let decoded_patches = collab_types::Patch::decode_list_v1(&cr_big.patches).unwrap();
+            assert!(
+                matches!(
+                    decoded_patches.as_slice(),
+                    [collab_types::Patch::Unrecognized {
+                        kind: 12,
+                        target: collab_types::PatchTarget::Document,
+                        ..
+                    }]
+                ),
+                "oversized CommandResponse patches must collapse to rule P-U [[12, []]], got {decoded_patches:?}"
+            );
+
+            // Thin observer thin_b MUST receive compact PatchPush and stay connected (zero LimitExceeded disconnect!).
+            let push = read_frame(&mut thin_b).await;
+            assert_eq!(
+                push.frame_type,
+                FrameType::PatchPush,
+                "thin observer must receive compact PatchPush instead of LimitExceeded disconnect, got {push:?}"
+            );
+            let FramePayload::PatchPush(pp) = push.payload else {
+                unreachable!()
+            };
+            assert!(pp.change_ids.len() >= 3);
+            assert_eq!(pp.state_hash, cr_big.state_hash);
+            let push_patches = collab_types::Patch::decode_list_v1(&pp.patches).unwrap();
+            assert!(matches!(
+                push_patches.as_slice(),
+                [collab_types::Patch::Unrecognized {
+                    kind: 12,
+                    target: collab_types::PatchTarget::Document,
+                    ..
+                }]
+            ));
+
+            // Confirm thin_b is still connected by sending Ping -> Pong.
+            write_frame(&mut thin_b, &WireFrame::ping(sid_b, doc, scp)).await;
+            assert_eq!(read_frame(&mut thin_b).await.frame_type, FrameType::Pong);
+
+            // 2. Delete all 1.2 MiB, then thin Undo (CommandResponse >1 MiB) and UndoToMark (UndoMarkResponse >1 MiB).
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_create_undo_mark(sid_a, doc, scp, 20),
+            )
+            .await;
+            let FramePayload::UndoMarkResponse(um0) = read_frame(&mut thin_a).await.payload else {
+                panic!("expected UndoMarkResponse");
+            };
+            let mark_with_1_2m = um0.mark_id;
+
+            let del_cmd = collab_history::encode_host_step(&Command::DeleteText {
+                text_id,
+                start_scalar: 0,
+                end_scalar: big_text.len(),
+            })
+            .unwrap();
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 21, del_cmd.clone(), true, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_a).await.frame_type,
+                FrameType::CommandResponse
+            );
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+
+            // Single-step thin Undo restores 1.2 MiB (tests M1 thin chunked undo + B2 CommandResponse collapse).
+            write_frame(&mut thin_a, &WireFrame::command_undo(sid_a, doc, scp, 22)).await;
+            let undo_resp = read_frame(&mut thin_a).await;
+            assert_eq!(
+                undo_resp.frame_type,
+                FrameType::CommandResponse,
+                "1.2 MiB thin Undo must return CommandResponse, got {undo_resp:?}"
+            );
+            let undo_push = read_frame(&mut thin_b).await;
+            assert_eq!(undo_push.frame_type, FrameType::PatchPush);
+            assert_eq!(
+                relay
+                    .room
+                    .read()
+                    .await
+                    .runtime()
+                    .visible_text(text_id)
+                    .len(),
+                big_text.len()
+            );
+
+            // Delete again and call UndoToMark(mark_with_1_2m) -> restores 1.2 MiB in UndoMarkResponse!
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_execute(sid_a, doc, scp, 23, del_cmd, true, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_a).await.frame_type,
+                FrameType::CommandResponse
+            );
+            assert_eq!(
+                read_frame(&mut thin_b).await.frame_type,
+                FrameType::PatchPush
+            );
+
+            write_frame(
+                &mut thin_a,
+                &WireFrame::command_undo_to_mark(sid_a, doc, scp, 24, mark_with_1_2m),
+            )
+            .await;
+            let mark_resp = read_frame(&mut thin_a).await;
+            assert_eq!(
+                mark_resp.frame_type,
+                FrameType::UndoMarkResponse,
+                "1.2 MiB UndoToMark must return UndoMarkResponse, got {mark_resp:?}"
+            );
+            let FramePayload::UndoMarkResponse(um1) = mark_resp.payload else {
+                unreachable!()
+            };
+            let um_patches = collab_types::Patch::decode_list_v1(&um1.patches).unwrap();
+            assert!(matches!(
+                um_patches.as_slice(),
+                [collab_types::Patch::Unrecognized {
+                    kind: 12,
+                    target: collab_types::PatchTarget::Document,
+                    ..
+                }]
+            ));
+            let mark_push = read_frame(&mut thin_b).await;
+            assert_eq!(mark_push.frame_type, FrameType::PatchPush);
+            write_frame(&mut thin_b, &WireFrame::ping(sid_b, doc, scp)).await;
+            assert_eq!(read_frame(&mut thin_b).await.frame_type, FrameType::Pong);
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn wave3_b3_websocket_config_allows_over_1mib_version_summary_and_rejects_over_1mib_change_batch(
+        ) {
+            let doc = document(44);
+            let scp = scope(44);
+            let (relay, url, srv) = start_single_room_relay(doc, scp, SealPolicy::Anytime).await;
+
+            // Both single-room and multi-room websocket_config must permit up to MAX_VERSION_SUMMARY_BYTES.
+            let single_cfg = relay.websocket_config();
+            assert_eq!(single_cfg.max_message_size, Some(MAX_VERSION_SUMMARY_BYTES));
+            assert_eq!(single_cfg.max_frame_size, Some(MAX_VERSION_SUMMARY_BYTES));
+            let multi = MultiRoomWebSocketRelay::new(
+                MemoryProvider::default(),
+                MultiRoomRelayConfig::default(),
+            );
+            let multi_cfg = multi.websocket_config();
+            assert_eq!(multi_cfg.max_message_size, Some(MAX_VERSION_SUMMARY_BYTES));
+            assert_eq!(multi_cfg.max_frame_size, Some(MAX_VERSION_SUMMARY_BYTES));
+
+            // 1. Send a >1 MiB VersionSummary (~60,000 actors) over a real loopback WebSocket.
+            let client_cfg = WebSocketConfig {
+                max_message_size: Some(MAX_VERSION_SUMMARY_BYTES),
+                max_frame_size: Some(MAX_VERSION_SUMMARY_BYTES),
+                ..Default::default()
+            };
+            let (mut emb, _) =
+                tokio_tungstenite::connect_async_with_config(&url, Some(client_cfg), false)
+                    .await
+                    .unwrap();
+            let hello = WireFrame::client_hello(
+                actor(90),
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                official_registry_identity(),
+            );
+            write_frame(&mut emb, &hello).await;
+            assert_eq!(
+                read_frame(&mut emb).await.frame_type,
+                FrameType::ServerHello
+            );
+
+            let mut big_actor_max = Vec::with_capacity(60_000);
+            for i in 1u64..=60_000 {
+                let mut raw = [0u8; 16];
+                raw[8..].copy_from_slice(&i.to_be_bytes());
+                big_actor_max.push((ActorId::from_bytes(raw), 1));
+            }
+            let summary = WireFrame::version_summary(
+                actor(90),
+                doc,
+                scp,
+                2,
+                CatchUpMode::Auto,
+                big_actor_max,
+                Vec::new(),
+            );
+            let encoded_summary = summary.encode().unwrap();
+            assert!(
+                encoded_summary.len() > DEFAULT_MAX_FRAME_BYTES,
+                "60,000-actor VersionSummary must exceed 1 MiB, got {}",
+                encoded_summary.len()
+            );
+            emb.send(Message::Binary(encoded_summary)).await.unwrap();
+            let reply = read_frame(&mut emb).await;
+            assert_eq!(
+                reply.frame_type,
+                FrameType::CatchUpBatch,
+                ">1 MiB VersionSummary must be accepted over WebSocket, got {reply:?}"
+            );
+
+            // 2. A >1 MiB ChangeBatch over the same loopback WebSocket must still be rejected with Nack("LimitExceeded").
+            let (mut emb2, _) =
+                tokio_tungstenite::connect_async_with_config(&url, Some(client_cfg), false)
+                    .await
+                    .unwrap();
+            let hello2 = WireFrame::client_hello(
+                actor(91),
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                official_registry_identity(),
+            );
+            write_frame(&mut emb2, &hello2).await;
+            assert_eq!(
+                read_frame(&mut emb2).await.frame_type,
+                FrameType::ServerHello
+            );
+            let oversized_batch =
+                WireFrame::change_batch(actor(91), doc, scp, 3, vec![vec![0xab; 1_200 * 1024]]);
+            let encoded_batch = oversized_batch.encode().unwrap();
+            assert!(encoded_batch.len() > DEFAULT_MAX_FRAME_BYTES);
+            emb2.send(Message::Binary(encoded_batch)).await.unwrap();
+            let reject = read_frame(&mut emb2).await;
+            assert_eq!(
+                reject.frame_type,
+                FrameType::Nack,
+                ">1 MiB ChangeBatch must be rejected with Nack(LimitExceeded), got {reject:?}"
+            );
+            let FramePayload::Nack(nack) = reject.payload else {
+                unreachable!()
+            };
+            assert_eq!(nack.code, "LimitExceeded");
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn wave3_m1_m2_conditional_request_id_and_chunk_ticket_auth() {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+            let doc = document(45);
+            let scp = scope(45);
+            let secret = b"wave3-m1-m2-hs256-secret-key-at-least-32-bytes!!";
+            let verifier = Arc::new(
+                crate::auth::RoomTicketVerifier::new(vec![crate::auth::VerificationKey::hs256(
+                    Some("k-w3".into()),
+                    secret.to_vec(),
+                )
+                .unwrap()])
+                .unwrap()
+                .with_issuer("https://auth.test")
+                .with_audience("arcanine-relay")
+                .with_clock_skew_secs(0)
+                .unwrap(),
+            );
+            let room = RelayRoom::recover(
+                MemoryProvider::default(),
+                doc,
+                scp,
+                actor(250),
+                RelayRoomConfig::default(),
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room).with_auth_verifier(verifier);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            let mint = |perms: crate::auth::TicketPermissions, exp: u64| {
+                let claims = crate::auth::RoomTicketClaims {
+                    subject: "user-m2".into(),
+                    document_id: doc,
+                    scope_id: scp,
+                    permissions: perms,
+                    expires_at: exp,
+                    not_before: None,
+                    issued_at: None,
+                    issuer: Some("https://auth.test".into()),
+                    audience: Some("arcanine-relay".into()),
+                    token_id: Some("jti-m2".into()),
+                    acting_for: None,
+                    origin: None,
+                    allowed_origins: None,
+                    feed_scope: None,
+                };
+                crate::auth::sign_room_ticket_hs256(&claims, secret, Some("k-w3")).unwrap()
+            };
+            let connect_with_ticket = |url: String, token: String| async move {
+                let mut req = url.into_client_request().unwrap();
+                let proto = format!(
+                    "{}, {}{}",
+                    crate::auth::ARCANINE_WS_SUBPROTOCOL,
+                    crate::auth::ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
+                    token
+                );
+                req.headers_mut().insert(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_str(&proto).unwrap(),
+                );
+                let (ws, _) = connect_async(req).await.unwrap();
+                ws
+            };
+
+            let now = crate::auth::current_unix_secs();
+
+            // 1. [m1] ConditionalChangeBatch with request_id = None -> Nack("InvalidFrame").
+            let rw_token = mint(
+                crate::auth::TicketPermissions {
+                    read: true,
+                    write: true,
+                    comment: true,
+                    presence: true,
+                    seal: false,
+                    structural: false,
+                },
+                now + 300,
+            );
+            let mut emb_rw = connect_with_ticket(url.clone(), rw_token).await;
+            write_frame(
+                &mut emb_rw,
+                &WireFrame::client_hello(
+                    actor(101),
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry_identity(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut emb_rw).await.frame_type,
+                FrameType::ServerHello
+            );
+            let mut cond_no_req = WireFrame::conditional_change_batch(
+                actor(101),
+                doc,
+                scp,
+                1,
+                vec![vec![0xa0]],
+                vec![collab_types::TransactionPrecondition::FrontierEquals(
+                    std::collections::BTreeSet::new(),
+                )],
+            );
+            cond_no_req.request_id = None;
+            write_frame(&mut emb_rw, &cond_no_req).await;
+            let FramePayload::Nack(nack_m1) = read_frame(&mut emb_rw).await.payload else {
+                panic!("expected Nack for ConditionalChangeBatch with request_id=None");
+            };
+            assert_eq!(nack_m1.code, "InvalidFrame");
+
+            // 2. [m2] Read-only ticket sending BulkCommandChunk (thin) and ChangeGroupChunk (embedded) -> Forbidden.
+            let ro_token = mint(
+                crate::auth::TicketPermissions {
+                    read: true,
+                    write: false,
+                    comment: false,
+                    presence: false,
+                    seal: false,
+                    structural: false,
+                },
+                now + 300,
+            );
+            let mut thin_ro = connect_with_ticket(url.clone(), ro_token.clone()).await;
+            write_frame(
+                &mut thin_ro,
+                &WireFrame::client_open(doc, scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let open_ro = read_frame(&mut thin_ro).await;
+            assert_eq!(open_ro.frame_type, FrameType::ServerOpen);
+            let sid_ro = open_ro.session_id;
+            write_frame(
+                &mut thin_ro,
+                &WireFrame::bulk_command_chunk(sid_ro, doc, scp, 2, 1, 0, vec![0x01], true),
+            )
+            .await;
+            let FramePayload::Nack(nack_bc) = read_frame(&mut thin_ro).await.payload else {
+                panic!("expected Nack for read-only BulkCommandChunk");
+            };
+            assert_eq!(
+                nack_bc.code, "Forbidden",
+                "read-only BulkCommandChunk must fail with Forbidden, got {nack_bc:?}"
+            );
+
+            let mut emb_ro = connect_with_ticket(url.clone(), ro_token).await;
+            let mut emb_ro_hello = WireFrame::client_hello(
+                actor(102),
+                doc,
+                scp,
+                DEFAULT_MAX_FRAME_BYTES as u64,
+                official_registry_identity(),
+            );
+            if let FramePayload::ClientHello(ref mut ch) = emb_ro_hello.payload {
+                ch.presence = false;
+            }
+            write_frame(&mut emb_ro, &emb_ro_hello).await;
+            assert_eq!(
+                read_frame(&mut emb_ro).await.frame_type,
+                FrameType::ServerHello
+            );
+            write_frame(
+                &mut emb_ro,
+                &WireFrame::change_group_chunk(
+                    actor(102),
+                    doc,
+                    scp,
+                    2,
+                    [0x55; 16],
+                    0,
+                    vec![vec![0x01]],
+                    true,
+                ),
+            )
+            .await;
+            let FramePayload::Nack(nack_cg) = read_frame(&mut emb_ro).await.payload else {
+                panic!("expected Nack for read-only ChangeGroupChunk");
+            };
+            assert_eq!(
+                nack_cg.code, "Forbidden",
+                "read-only ChangeGroupChunk must fail with Forbidden, got {nack_cg:?}"
+            );
+
+            // 3. [m2] Short-lived write ticket that expires mid-upload -> TokenExpired on Chunk!
+            let short_token = mint(
+                crate::auth::TicketPermissions {
+                    read: true,
+                    write: true,
+                    comment: true,
+                    presence: true,
+                    seal: false,
+                    structural: false,
+                },
+                crate::auth::current_unix_secs() + 1,
+            );
+            let mut thin_exp = connect_with_ticket(url.clone(), short_token.clone()).await;
+            write_frame(
+                &mut thin_exp,
+                &WireFrame::client_open(doc, scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let sid_exp = read_frame(&mut thin_exp).await.session_id;
+            let mut emb_exp = connect_with_ticket(url.clone(), short_token).await;
+            write_frame(
+                &mut emb_exp,
+                &WireFrame::client_hello(
+                    actor(103),
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry_identity(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut emb_exp).await.frame_type,
+                FrameType::ServerHello
+            );
+            // Wait for ticket expiry (clock_skew = 0).
+            tokio::time::sleep(Duration::from_millis(2_100)).await;
+            write_frame(
+                &mut thin_exp,
+                &WireFrame::bulk_command_chunk(sid_exp, doc, scp, 3, 1, 0, vec![0x01], true),
+            )
+            .await;
+            let FramePayload::Nack(nack_bc_exp) = read_frame(&mut thin_exp).await.payload else {
+                panic!("expected Nack for expired BulkCommandChunk");
+            };
+            assert_eq!(
+                nack_bc_exp.code, "TokenExpired",
+                "expired BulkCommandChunk must fail with TokenExpired, got {nack_bc_exp:?}"
+            );
+            write_frame(
+                &mut emb_exp,
+                &WireFrame::change_group_chunk(
+                    actor(103),
+                    doc,
+                    scp,
+                    3,
+                    [0x66; 16],
+                    0,
+                    vec![vec![0x01]],
+                    true,
+                ),
+            )
+            .await;
+            let FramePayload::Nack(nack_cg_exp) = read_frame(&mut emb_exp).await.payload else {
+                panic!("expected Nack for expired ChangeGroupChunk");
+            };
+            assert_eq!(
+                nack_cg_exp.code, "TokenExpired",
+                "expired ChangeGroupChunk must fail with TokenExpired, got {nack_cg_exp:?}"
+            );
+
+            srv.abort();
+        }
+    }
+
+    mod adr0030_wave4_tests {
+        use super::*;
+        use collab_provider::{PruneChangesPolicy, SnapshotRetention};
+        use collab_relay::SealPolicy;
+        use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+        use collab_snapshot::Snapshot;
+        use collab_types::{
+            BlockRef, Command, CreatedIdentity, DefinitionKey, PinnedDefinitionKey,
+            PlacementTarget, ScopePolicyV1, ScopeRootPolicy, TransactionMetadata,
+            TransactionPrecondition,
+        };
+        use std::num::NonZeroUsize;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        fn encode_step(cmd: Command) -> Vec<u8> {
+            collab_history::encode_host_step(&cmd).unwrap()
+        }
+
+        fn paragraph_pin() -> PinnedDefinitionKey {
+            let official = ComponentRegistry::official();
+            let def = official
+                .definition(&ComponentDefinitionKey {
+                    type_id: "core.paragraph".into(),
+                    schema_version: 1,
+                })
+                .unwrap();
+            PinnedDefinitionKey {
+                type_id: "core.paragraph".into(),
+                schema_version: 1,
+                definition_hash: def.hash(),
+            }
+        }
+
+        async fn start_relay_with_provider(
+            provider: MemoryProvider,
+            doc: DocumentId,
+            scp: ScopeId,
+            room_config: RelayRoomConfig,
+            outbound_queue_frames: Option<usize>,
+        ) -> (
+            Arc<WebSocketRelay<MemoryProvider>>,
+            String,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let room = RelayRoom::recover(provider, doc, scp, actor(250), room_config).unwrap();
+            let mut relay = WebSocketRelay::new(room);
+            if let Some(cap) = outbound_queue_frames {
+                relay = relay.with_outbound_queue_frames(cap);
+            }
+            let relay = Arc::new(relay);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let relay_srv = Arc::clone(&relay);
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = Arc::clone(&relay_srv);
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+            (relay, format!("ws://{addr}"), handle)
+        }
+
+        async fn open_thin_socket(
+            url: &str,
+            doc: DocumentId,
+            scp: ScopeId,
+            max_frame_bytes: u64,
+        ) -> (ClientSocket, ActorId, ServerOpen) {
+            let (mut socket, _) = connect_async(url).await.unwrap();
+            write_frame(
+                &mut socket,
+                &WireFrame::client_open(doc, scp, 1, max_frame_bytes, false),
+            )
+            .await;
+            let resp = read_frame(&mut socket).await;
+            assert_eq!(resp.frame_type, FrameType::ServerOpen, "got {resp:?}");
+            let FramePayload::ServerOpen(so) = resp.payload else {
+                unreachable!()
+            };
+            (socket, resp.session_id, so)
+        }
+
+        async fn read_maybe_streamed(
+            socket: &mut ClientSocket,
+            expected_req_id: u64,
+        ) -> (KernelStateHash, Vec<u8>, bool) {
+            let first = read_frame(socket).await;
+            assert_eq!(first.request_id, Some(expected_req_id));
+            match first.payload {
+                FramePayload::ReadResponse(rr) => (rr.state_hash, rr.view_bytes, false),
+                FramePayload::ReadStreamStart(start) => {
+                    let mut buf = Vec::with_capacity(start.total_bytes as usize);
+                    loop {
+                        let chunk_frame = read_frame(socket).await;
+                        assert_eq!(chunk_frame.frame_type, FrameType::ReadStreamChunk);
+                        assert_eq!(chunk_frame.request_id, Some(expected_req_id));
+                        let FramePayload::ReadStreamChunk(chunk) = chunk_frame.payload else {
+                            unreachable!()
+                        };
+                        assert_eq!(chunk.offset, buf.len() as u64);
+                        buf.extend_from_slice(&chunk.data);
+                        if chunk.done {
+                            break;
+                        }
+                    }
+                    assert_eq!(buf.len() as u64, start.total_bytes);
+                    assert_eq!(collab_history::sha256_bytes(&buf), start.view_sha256);
+                    (start.state_hash, buf, true)
+                }
+                other => panic!("expected ReadResponse or ReadStreamStart, got {other:?}"),
+            }
+        }
+
+        async fn write_frame_any<S: AsyncRead + AsyncWrite + Unpin>(
+            socket: &mut WebSocketStream<S>,
+            frame: &WireFrame,
+        ) {
+            socket
+                .send(Message::Binary(frame.encode().unwrap()))
+                .await
+                .unwrap();
+        }
+
+        async fn read_frame_any<S: AsyncRead + AsyncWrite + Unpin>(
+            socket: &mut WebSocketStream<S>,
+        ) -> WireFrame {
+            let msg = socket.next().await.unwrap().unwrap();
+            let Message::Binary(bytes) = msg else {
+                panic!("expected binary frame, got {msg:?}");
+            };
+            WireFrame::decode(&bytes).unwrap()
+        }
+
+        async fn next_feed_batch<S: AsyncRead + AsyncWrite + Unpin>(
+            socket: &mut WebSocketStream<S>,
+        ) -> (Option<u64>, FeedBatch) {
+            loop {
+                let frame = read_frame_any(socket).await;
+                match frame.payload {
+                    FramePayload::FeedBatch(batch) => return (frame.request_id, batch),
+                    FramePayload::ChangeBatch { .. } | FramePayload::PatchPush(_) => continue,
+                    other => panic!("expected FeedBatch, got {other:?}"),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn item5_change_feed_replay_live_handoff_modes_unsubscribe_and_all_commit_types() {
+            let doc = document(90);
+            let scp = scope(90);
+            let (relay, url, srv) = start_relay_with_provider(
+                MemoryProvider::default(),
+                doc,
+                scp,
+                RelayRoomConfig::default(),
+                None,
+            )
+            .await;
+
+            // Commit 3 historical changes before any feed subscriber joins:
+            // #1 & #2 via embedded ChangeBatch, #3 via thin CommandRequest::Execute.
+            let mut emb_writer = connect_client(&url, actor(10), doc, scp).await;
+            let mut rt_emb = DocumentRuntime::new(doc, scp, actor(100));
+            let c1 = rt_emb.seed_root_text("alpha").unwrap();
+            let text_id = root_text_id(&c1);
+            let c2 = rt_emb
+                .transact(
+                    TransactionMetadata::default(),
+                    &[Command::InsertText {
+                        text_id,
+                        scalar_index: 5,
+                        text: " beta".into(),
+                    }],
+                )
+                .unwrap();
+            write_frame(
+                &mut emb_writer,
+                &WireFrame::change_batch(
+                    actor(10),
+                    doc,
+                    scp,
+                    1,
+                    vec![c1.outbound_change.clone(), c2.outbound_change.clone()],
+                ),
+            )
+            .await;
+            assert_eq!(read_frame(&mut emb_writer).await.frame_type, FrameType::Ack);
+
+            let (mut thin_writer, thin_id, _) =
+                open_thin_socket(&url, doc, scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            let c3_cmd = encode_step(Command::InsertText {
+                text_id,
+                scalar_index: 10,
+                text: " gamma".into(),
+            });
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::command_execute(thin_id, doc, scp, 2, c3_cmd, true, None),
+            )
+            .await;
+            let c3_resp = read_frame(&mut thin_writer).await;
+            assert_eq!(c3_resp.frame_type, FrameType::CommandResponse);
+            // Drain ChangeBatch fan-out on emb_writer from thin commit.
+            assert_eq!(
+                read_frame(&mut emb_writer).await.frame_type,
+                FrameType::ChangeBatch
+            );
+
+            // 1. Embedded feed subscriber with `after_cursor = Some(0)`, `FeedMode::Changes`, `max_batch_changes = 2`.
+            let mut feed_changes = connect_client(&url, actor(20), doc, scp).await;
+            write_frame(
+                &mut feed_changes,
+                &WireFrame::feed_subscribe(actor(20), doc, scp, 10, Some(0), FeedMode::Changes, 2),
+            )
+            .await;
+            let (rid1, b1) = next_feed_batch(&mut feed_changes).await;
+            assert_eq!(rid1, Some(10));
+            assert!(!b1.caught_up);
+            assert_eq!(b1.entries.len(), 2);
+            assert_eq!(b1.entries[0].ingest_cursor, 1);
+            assert_eq!(b1.entries[1].ingest_cursor, 2);
+            assert_eq!(b1.next_cursor, 2);
+            assert_eq!(
+                b1.entries[0].canonical_bytes.as_deref(),
+                Some(c1.outbound_change.as_slice())
+            );
+            assert_eq!(
+                b1.entries[1].canonical_bytes.as_deref(),
+                Some(c2.outbound_change.as_slice())
+            );
+            let rec1 = collab_history::ChangeRecord::decode(&c1.outbound_change).unwrap();
+            assert_eq!(b1.entries[0].transaction_id, rec1.body().transaction_id());
+
+            let (rid2, b2) = next_feed_batch(&mut feed_changes).await;
+            assert_eq!(rid2, Some(10));
+            assert!(b2.caught_up);
+            assert_eq!(b2.entries.len(), 1);
+            assert_eq!(b2.entries[0].ingest_cursor, 3);
+            assert_eq!(b2.next_cursor, 3);
+            assert!(b2.entries[0].canonical_bytes.is_some());
+
+            // 2. Thin feed subscriber with `FeedMode::MetadataOnly` (canonical_bytes == None).
+            let (mut feed_meta, feed_meta_id, _) =
+                open_thin_socket(&url, doc, scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            write_frame(
+                &mut feed_meta,
+                &WireFrame::feed_subscribe(
+                    feed_meta_id,
+                    doc,
+                    scp,
+                    11,
+                    Some(0),
+                    FeedMode::MetadataOnly,
+                    16,
+                ),
+            )
+            .await;
+            let (m_rid, mb) = next_feed_batch(&mut feed_meta).await;
+            assert_eq!(m_rid, Some(11));
+            assert!(mb.caught_up);
+            assert_eq!(mb.entries.len(), 3);
+            assert!(mb.entries.iter().all(|e| e.canonical_bytes.is_none()));
+            assert_eq!(
+                mb.entries
+                    .iter()
+                    .map(|e| e.ingest_cursor)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+
+            // 3. Live-tip subscriber (`after_cursor = None`) receives immediate empty caught_up batch at cursor 3.
+            let mut feed_tip = connect_client(&url, actor(21), doc, scp).await;
+            write_frame(
+                &mut feed_tip,
+                &WireFrame::feed_subscribe(actor(21), doc, scp, 12, None, FeedMode::Changes, 16),
+            )
+            .await;
+            let (tip_rid, tip_b) = next_feed_batch(&mut feed_tip).await;
+            assert_eq!(tip_rid, Some(12));
+            assert!(tip_b.caught_up);
+            assert!(tip_b.entries.is_empty());
+            assert_eq!(tip_b.next_cursor, 3);
+
+            // 4. Drive live commits through ALL remaining commit types and verify strictly ascending cursors!
+            let mut expected_cursor = 3u64;
+
+            // (a) ConditionalChangeBatch (embedded)
+            let snap_now = Snapshot::decode_canonical(
+                &relay
+                    .room
+                    .read()
+                    .await
+                    .runtime()
+                    .current_snapshot()
+                    .snapshot_blob_bytes()
+                    .unwrap(),
+            )
+            .unwrap();
+            let cur_hash = snap_now.state_hash().unwrap();
+            let mut rt_cond = DocumentRuntime::from_snapshot(snap_now, actor(101)).unwrap();
+            let c4 = rt_cond
+                .transact(
+                    TransactionMetadata::default(),
+                    &[Command::InsertText {
+                        text_id,
+                        scalar_index: 0,
+                        text: "cond ".into(),
+                    }],
+                )
+                .unwrap();
+            write_frame(
+                &mut emb_writer,
+                &WireFrame::conditional_change_batch(
+                    actor(10),
+                    doc,
+                    scp,
+                    3,
+                    vec![c4.outbound_change.clone()],
+                    vec![TransactionPrecondition::StateHashEquals(cur_hash)],
+                ),
+            )
+            .await;
+            assert_eq!(read_frame(&mut emb_writer).await.frame_type, FrameType::Ack);
+            expected_cursor += 1;
+
+            let (l_rid, lb) = next_feed_batch(&mut feed_changes).await;
+            assert_eq!(l_rid, None);
+            assert!(lb.caught_up);
+            assert_eq!(lb.entries.len(), 1);
+            assert_eq!(lb.entries[0].ingest_cursor, expected_cursor);
+            assert_eq!(lb.entries[0].change_id, c4.change_id);
+
+            let (tip_l_rid, tip_lb) = next_feed_batch(&mut feed_tip).await;
+            assert_eq!(tip_l_rid, None);
+            assert_eq!(tip_lb.entries[0].ingest_cursor, expected_cursor);
+
+            let (_, meta_lb) = next_feed_batch(&mut feed_meta).await;
+            assert_eq!(meta_lb.entries[0].ingest_cursor, expected_cursor);
+            assert!(meta_lb.entries[0].canonical_bytes.is_none());
+
+            // Drain PatchPush from c4 on thin_writer before sending BulkCommandStart.
+            assert_eq!(
+                read_frame(&mut thin_writer).await.frame_type,
+                FrameType::PatchPush
+            );
+
+            // (b) BulkCommandStart / Chunk / Commit (thin)
+            let bulk_cmd = encode_step(Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "bulk ".into(),
+            });
+            let bulk_sha = collab_history::sha256_bytes(&bulk_cmd);
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::bulk_command_start(
+                    thin_id,
+                    doc,
+                    scp,
+                    4,
+                    1,
+                    bulk_cmd.len() as u64,
+                    bulk_sha,
+                    true,
+                    None,
+                ),
+            )
+            .await;
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::bulk_command_chunk(thin_id, doc, scp, 5, 1, 0, bulk_cmd, true),
+            )
+            .await;
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::bulk_command_commit(thin_id, doc, scp, 6, 1),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_writer).await.frame_type,
+                FrameType::CommandResponse
+            );
+            expected_cursor += 1;
+            let (_, lb_bulk) = next_feed_batch(&mut feed_changes).await;
+            assert_eq!(lb_bulk.entries[0].ingest_cursor, expected_cursor);
+            let (_, tip_bulk) = next_feed_batch(&mut feed_tip).await;
+            assert_eq!(tip_bulk.entries[0].ingest_cursor, expected_cursor);
+
+            // (c) CreateUndoMark + Execute + UndoToMark (thin)
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::command_create_undo_mark(thin_id, doc, scp, 7),
+            )
+            .await;
+            let mark_frame = read_frame(&mut thin_writer).await;
+            let FramePayload::UndoMarkResponse(mark_resp) = mark_frame.payload else {
+                panic!("expected UndoMarkResponse, got {mark_frame:?}");
+            };
+            let mark_id = mark_resp.mark_id;
+
+            let tmp_cmd = encode_step(Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "temp ".into(),
+            });
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::command_execute(thin_id, doc, scp, 8, tmp_cmd, true, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_writer).await.frame_type,
+                FrameType::CommandResponse
+            );
+            expected_cursor += 1;
+            let (_, lb_tmp) = next_feed_batch(&mut feed_changes).await;
+            assert_eq!(lb_tmp.entries[0].ingest_cursor, expected_cursor);
+            let _ = next_feed_batch(&mut feed_tip).await;
+
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::command_undo_to_mark(thin_id, doc, scp, 9, mark_id),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_writer).await.frame_type,
+                FrameType::UndoMarkResponse
+            );
+            expected_cursor += 1;
+            let (_, lb_undo) = next_feed_batch(&mut feed_changes).await;
+            assert_eq!(lb_undo.entries[0].ingest_cursor, expected_cursor);
+            let (_, tip_undo) = next_feed_batch(&mut feed_tip).await;
+            assert_eq!(tip_undo.entries[0].ingest_cursor, expected_cursor);
+
+            // 5. `FeedUnsubscribe` echoes barrier and stops pushes WITHOUT closing socket!
+            write_frame(
+                &mut feed_tip,
+                &WireFrame::feed_unsubscribe(actor(21), doc, scp, 55),
+            )
+            .await;
+            loop {
+                let f = read_frame(&mut feed_tip).await;
+                if f.frame_type == FrameType::FeedUnsubscribe {
+                    assert_eq!(f.request_id, Some(55));
+                    break;
+                }
+            }
+            // Subsequent commit reaches `feed_changes` but NEVER `feed_tip`!
+            let after_unsub_cmd = encode_step(Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "after-unsub ".into(),
+            });
+            write_frame(
+                &mut thin_writer,
+                &WireFrame::command_execute(thin_id, doc, scp, 10, after_unsub_cmd, false, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin_writer).await.frame_type,
+                FrameType::CommandResponse
+            );
+            expected_cursor += 1;
+            let (_, lb_after) = next_feed_batch(&mut feed_changes).await;
+            assert_eq!(lb_after.entries[0].ingest_cursor, expected_cursor);
+
+            // Ping on `feed_tip` gets Pong with NO intervening FeedBatch (only ChangeBatch because embedded).
+            write_frame(&mut feed_tip, &WireFrame::ping(actor(21), doc, scp)).await;
+            loop {
+                let f = read_frame(&mut feed_tip).await;
+                match f.frame_type {
+                    FrameType::Pong => break,
+                    FrameType::ChangeBatch => continue,
+                    FrameType::FeedBatch => {
+                        panic!("unsubscribed socket must never receive FeedBatch after barrier")
+                    }
+                    other => panic!("unexpected frame after FeedUnsubscribe: {other:?}"),
+                }
+            }
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn item5_change_feed_cursor_expired_invalid_batch_size_and_slow_consumer() {
+            let doc = document(91);
+            let scp = scope(91);
+            let provider = MemoryProvider::default();
+            let (relay, url, srv) = start_relay_with_provider(
+                provider.clone(),
+                doc,
+                scp,
+                RelayRoomConfig {
+                    snapshot_every_changes: 1,
+                    ..RelayRoomConfig::default()
+                },
+                Some(2),
+            )
+            .await;
+
+            // Commit 3 changes so a snapshot covers cursors 1..=3, then prune through cursor 3!
+            let (mut writer, writer_id, _) =
+                open_thin_socket(&url, doc, scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            let create_cmd = encode_step(Command::CreateRootText);
+            write_frame(
+                &mut writer,
+                &WireFrame::command_execute(writer_id, doc, scp, 1, create_cmd, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr) = read_frame(&mut writer).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            let CreatedIdentity::RootText(text_id) =
+                collab_history::decode_created_identities(&cr.created).unwrap()[0]
+            else {
+                panic!("expected RootText");
+            };
+            for i in 0..2u64 {
+                let cmd = encode_step(Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: format!("p{i}"),
+                });
+                write_frame(
+                    &mut writer,
+                    &WireFrame::command_execute(writer_id, doc, scp, 2 + i, cmd, false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut writer).await.frame_type,
+                    FrameType::CommandResponse
+                );
+            }
+            // Wait for any background snapshot to finish, then persist a covering snapshot synchronously
+            // and prune changes through cursor 3 (14e).
+            relay.in_flight_room_bg_tasks.wait_until_zero().await;
+            assert!(matches!(
+                relay.room.write().await.persist_snapshot(),
+                collab_relay::SnapshotWriteOutcome::Persisted { .. }
+            ));
+            let report = collab_relay::prune_scope_changes(
+                &provider,
+                doc,
+                scp,
+                PruneChangesPolicy::SnapshotAge {
+                    min_age_secs: 0,
+                    retain_tail: 0,
+                },
+                64,
+            )
+            .unwrap();
+            assert!(report.pruned_through_cursor >= 3);
+
+            // 1. FeedSubscribe(after_cursor=Some(0)) receives FeedCursorExpired and leaves NO dangling subscription!
+            let (mut consumer, consumer_id, _) =
+                open_thin_socket(&url, doc, scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            write_frame(
+                &mut consumer,
+                &WireFrame::feed_subscribe(
+                    consumer_id,
+                    doc,
+                    scp,
+                    10,
+                    Some(0),
+                    FeedMode::Changes,
+                    10,
+                ),
+            )
+            .await;
+            let exp_frame = read_frame(&mut consumer).await;
+            assert_eq!(exp_frame.frame_type, FrameType::FeedCursorExpired);
+            assert_eq!(exp_frame.request_id, Some(10));
+            let FramePayload::FeedCursorExpired(exp) = exp_frame.payload else {
+                unreachable!()
+            };
+            assert_eq!(exp.pruned_through_cursor, report.pruned_through_cursor);
+            assert!(exp.latest_cursor >= report.pruned_through_cursor);
+
+            // Commit a new change and verify consumer has NO dangling subscription!
+            let post_cmd = encode_step(Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "post ".into(),
+            });
+            write_frame(
+                &mut writer,
+                &WireFrame::command_execute(writer_id, doc, scp, 20, post_cmd, false, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut writer).await.frame_type,
+                FrameType::CommandResponse
+            );
+            write_frame(&mut consumer, &WireFrame::ping(consumer_id, doc, scp)).await;
+            loop {
+                let f = read_frame(&mut consumer).await;
+                match f.frame_type {
+                    FrameType::Pong => break,
+                    FrameType::PatchPush => continue,
+                    FrameType::FeedBatch => {
+                        panic!("expired FeedSubscribe must not leave a dangling subscription")
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+
+            // 2. Invalid max_batch_changes (0 and 1025) get non-closing Nack("InvalidFrame", "reason=invalid_feed_batch_size;").
+            for (req_id, bad_size) in [(30u64, 0i128), (31u64, 1025i128)] {
+                let raw_bad = encode(
+                    &canonical_map(vec![
+                        (
+                            CborValue::Text("protocol_version".into()),
+                            CborValue::Int(i128::from(WIRE_PROTOCOL_VERSION)),
+                        ),
+                        (CborValue::Text("frame_type".into()), CborValue::Int(27)),
+                        (CborValue::Text("session_id".into()), consumer_id.to_cbor()),
+                        (CborValue::Text("document_id".into()), doc.to_cbor()),
+                        (CborValue::Text("scope_id".into()), scp.to_cbor()),
+                        (
+                            CborValue::Text("request_id".into()),
+                            CborValue::Int(i128::from(req_id)),
+                        ),
+                        (
+                            CborValue::Text("payload".into()),
+                            CborValue::Array(vec![
+                                CborValue::Null,
+                                CborValue::Int(0),
+                                CborValue::Int(bad_size),
+                            ]),
+                        ),
+                        (CborValue::Text("checksum".into()), CborValue::Null),
+                    ])
+                    .unwrap(),
+                )
+                .unwrap();
+                consumer.send(Message::Binary(raw_bad)).await.unwrap();
+                let nack_frame = read_frame(&mut consumer).await;
+                assert_eq!(nack_frame.request_id, Some(req_id));
+                let FramePayload::Nack(nack) = nack_frame.payload else {
+                    panic!("expected Nack for max_batch_changes={bad_size}, got {nack_frame:?}");
+                };
+                assert_eq!(nack.code, "InvalidFrame");
+                assert_eq!(nack.diagnostic, "reason=invalid_feed_batch_size;");
+            }
+            // Socket survives invalid batch size!
+            write_frame(&mut consumer, &WireFrame::ping(consumer_id, doc, scp)).await;
+            assert_eq!(read_frame(&mut consumer).await.frame_type, FrameType::Pong);
+
+            // 3. Client-sent FeedBatch (28) / FeedCursorExpired (29) / CheckpointResponse (40) -> non-closing UnexpectedFrame.
+            let dummy_hash = KernelStateHash::from_bytes([1; 32]);
+            write_frame(
+                &mut consumer,
+                &WireFrame::feed_cursor_expired(consumer_id, doc, scp, 32, 1, 2, dummy_hash),
+            )
+            .await;
+            let FramePayload::Nack(unexp) = read_frame(&mut consumer).await.payload else {
+                panic!("expected Nack for client-sent FeedCursorExpired");
+            };
+            assert_eq!(unexp.code, "UnexpectedFrame");
+
+            // 4. SlowConsumer eviction on overflowing feed subscriber outbound queue (duplex + 2-slot cap)!
+            let slow_relay = WebSocketRelay::new(
+                RelayRoom::recover(
+                    MemoryProvider::default(),
+                    doc,
+                    scope(191),
+                    actor(250),
+                    RelayRoomConfig::default(),
+                )
+                .unwrap(),
+            )
+            .with_outbound_queue_frames(2)
+            .with_outbound_queue_bytes(32 * 1024);
+            let (client_io, server_io) = tokio::io::duplex(128);
+            let slow_r = slow_relay.clone();
+            let stalled_srv = tokio::spawn(async move { slow_r.accept_socket(server_io).await });
+            let (mut slow_sub, _) = tokio_tungstenite::client_async("ws://localhost/", client_io)
+                .await
+                .unwrap();
+            write_frame_any(
+                &mut slow_sub,
+                &WireFrame::client_hello(
+                    actor(191),
+                    doc,
+                    scope(191),
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry_identity(),
+                ),
+            )
+            .await;
+            let open_slow = read_frame_any(&mut slow_sub).await;
+            assert_eq!(open_slow.frame_type, FrameType::ServerHello);
+            let slow_id = actor(191);
+            write_frame_any(
+                &mut slow_sub,
+                &WireFrame::feed_subscribe(
+                    slow_id,
+                    doc,
+                    scope(191),
+                    40,
+                    None,
+                    FeedMode::Changes,
+                    1,
+                ),
+            )
+            .await;
+            let _ = next_feed_batch(&mut slow_sub).await;
+
+            // Connect a second socket on duplex to author commits while `slow_sub` stops reading!
+            let (w_client_io, w_server_io) = tokio::io::duplex(64 * 1024);
+            let slow_r2 = slow_relay.clone();
+            let writer_srv = tokio::spawn(async move { slow_r2.accept_socket(w_server_io).await });
+            let (mut slow_writer, _) =
+                tokio_tungstenite::client_async("ws://localhost/", w_client_io)
+                    .await
+                    .unwrap();
+            write_frame_any(
+                &mut slow_writer,
+                &WireFrame::client_open(doc, scope(191), 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let w_open = read_frame_any(&mut slow_writer).await;
+            let w_id = w_open.session_id;
+            let cr_cmd = encode_step(Command::CreateRootText);
+            write_frame_any(
+                &mut slow_writer,
+                &WireFrame::command_execute(w_id, doc, scope(191), 2, cr_cmd, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(cr_slow) =
+                read_frame_any(&mut slow_writer).await.payload
+            else {
+                panic!("expected CommandResponse");
+            };
+            let CreatedIdentity::RootText(slow_text_id) =
+                collab_history::decode_created_identities(&cr_slow.created).unwrap()[0]
+            else {
+                panic!("expected RootText");
+            };
+            for i in 0..8u64 {
+                let cmd = encode_step(Command::InsertText {
+                    text_id: slow_text_id,
+                    scalar_index: 0,
+                    text: "S".repeat(2048),
+                });
+                write_frame_any(
+                    &mut slow_writer,
+                    &WireFrame::command_execute(w_id, doc, scope(191), 100 + i, cmd, false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame_any(&mut slow_writer).await.frame_type,
+                    FrameType::CommandResponse
+                );
+            }
+            // Drain `slow_sub` and assert it received Nack("SlowConsumer")!
+            let mut saw_slow_consumer = false;
+            while let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_secs(2), slow_sub.next()).await
+            {
+                if let Message::Binary(raw) = msg {
+                    if let Ok(frame) = WireFrame::decode(&raw) {
+                        if let FramePayload::Nack(nack) = frame.payload {
+                            if nack.code == "SlowConsumer" {
+                                saw_slow_consumer = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_slow_consumer,
+                "overflowing feed subscriber must receive SlowConsumer Nack"
+            );
+            stalled_srv.abort();
+            writer_srv.abort();
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn item9_checkpoints_as_of_read_streamed_retention_pinning_and_negative_cases() {
+            let doc = document(92);
+            let scp = scope(92);
+            let provider = MemoryProvider::default().with_snapshot_retention(
+                SnapshotRetention::KeepLatest(NonZeroUsize::new(2).unwrap()),
+            );
+            let (relay, url, srv) = start_relay_with_provider(
+                provider.clone(),
+                doc,
+                scp,
+                RelayRoomConfig {
+                    snapshot_every_changes: 1,
+                    ..RelayRoomConfig::default()
+                },
+                None,
+            )
+            .await;
+
+            let (mut thin, thin_id, _) =
+                open_thin_socket(&url, doc, scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            let mut embedded = connect_client(&url, actor(31), doc, scp).await;
+
+            // Create a paragraph component with owned text = "v1-pinned-content".
+            let create_p = encode_step(Command::CreateComponent {
+                definition: paragraph_pin(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            });
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(thin_id, doc, scp, 1, create_p, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(p_resp) = read_frame(&mut thin).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            let created_ids = collab_history::decode_created_identities(&p_resp.created).unwrap();
+            let CreatedIdentity::Component(para_id) = created_ids[0] else {
+                panic!("expected Component");
+            };
+            let CreatedIdentity::Text(text_id) = created_ids[1] else {
+                panic!("expected Text");
+            };
+            let attach_and_ins = collab_history::encode_host_transaction(&[
+                Command::AttachComponent {
+                    component_id: para_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                },
+                Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: "v1-pinned-content".into(),
+                },
+            ])
+            .unwrap();
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(thin_id, doc, scp, 2, attach_and_ins, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(v1_resp) = read_frame(&mut thin).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            let v1_hash = v1_resp.state_hash;
+
+            // Create checkpoint #1 ("v1-release").
+            write_frame(
+                &mut thin,
+                &WireFrame::checkpoint_create(thin_id, doc, scp, 3, "v1-release".into()),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Created(ckpt1)) =
+                read_frame(&mut thin).await.payload
+            else {
+                panic!("expected CheckpointResponse::Created");
+            };
+            assert_eq!(ckpt1.label, "v1-release");
+            assert_eq!(ckpt1.state_hash, v1_hash);
+
+            // Insert a large body (> 8 KiB) and create checkpoint #2 ("v2-large").
+            let big_text = "L".repeat(8 * 1024);
+            let ins_big = encode_step(Command::InsertText {
+                text_id,
+                scalar_index: 17,
+                text: big_text,
+            });
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(thin_id, doc, scp, 4, ins_big, false, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin).await.frame_type,
+                FrameType::CommandResponse
+            );
+            write_frame(
+                &mut thin,
+                &WireFrame::checkpoint_create(thin_id, doc, scp, 5, "v2-large".into()),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Created(ckpt2)) =
+                read_frame(&mut thin).await.payload
+            else {
+                panic!("expected CheckpointResponse::Created");
+            };
+
+            // Apply 4 more edits + explicit snapshots so KeepLatest(2) advances far past ckpt1!
+            for i in 0..4u64 {
+                let cmd = encode_step(Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: format!("later-{i} "),
+                });
+                write_frame(
+                    &mut thin,
+                    &WireFrame::command_execute(thin_id, doc, scp, 10 + i, cmd, false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut thin).await.frame_type,
+                    FrameType::CommandResponse
+                );
+                relay.in_flight_room_bg_tasks.wait_until_zero().await;
+                assert!(matches!(
+                    relay.room.write().await.persist_snapshot(),
+                    collab_relay::SnapshotWriteOutcome::Persisted { .. }
+                ));
+            }
+            let live_hash = relay.room.read().await.state_hash().unwrap();
+            assert_ne!(live_hash, v1_hash);
+
+            // ListCheckpoints returns both checkpoints ascending by generation.
+            write_frame(
+                &mut thin,
+                &WireFrame::checkpoint_list(thin_id, doc, scp, 20),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Listed(listed)) =
+                read_frame(&mut thin).await.payload
+            else {
+                panic!("expected CheckpointResponse::Listed");
+            };
+            assert_eq!(listed, vec![ckpt1.clone(), ckpt2.clone()]);
+
+            // As-Of DocumentRead AND SubtreeRead against ckpt1 return v1 without mutating live room!
+            let doc_query =
+                collab_history::encode_read_query(&collab_history::ReadQuery::DocumentRead {
+                    include_texts: true,
+                    include_comments: false,
+                    include_detached: false,
+                    include_registry: false,
+                })
+                .unwrap();
+            write_frame(
+                &mut thin,
+                &WireFrame::read_as_of(thin_id, doc, scp, 21, ckpt1.checkpoint_id, doc_query),
+            )
+            .await;
+            let (as_of_doc_hash, as_of_doc_bytes, streamed) =
+                read_maybe_streamed(&mut thin, 21).await;
+            assert!(!streamed);
+            assert_eq!(as_of_doc_hash, v1_hash);
+            let doc_view = collab_history::decode_document_view(&as_of_doc_bytes).unwrap();
+            assert_eq!(doc_view.root_children, vec![para_id]);
+            assert_eq!(doc_view.texts[0].visible, "v1-pinned-content");
+            assert_eq!(relay.room.read().await.state_hash().unwrap(), live_hash);
+
+            // As-Of SubtreeRead ALSO works on an embedded session!
+            // Drain embedded ChangeBatch pushes first.
+            let subtree_query =
+                collab_history::encode_read_query(&collab_history::ReadQuery::SubtreeRead {
+                    component_id: para_id,
+                    include_texts: true,
+                    include_comments: false,
+                    max_depth: None,
+                })
+                .unwrap();
+            write_frame(
+                &mut embedded,
+                &WireFrame::read_as_of(
+                    actor(31),
+                    doc,
+                    scp,
+                    22,
+                    ckpt1.checkpoint_id,
+                    subtree_query.clone(),
+                ),
+            )
+            .await;
+            loop {
+                let f = read_frame(&mut embedded).await;
+                if f.frame_type == FrameType::ChangeBatch {
+                    continue;
+                }
+                assert_eq!(f.frame_type, FrameType::ReadResponse);
+                assert_eq!(f.request_id, Some(22));
+                let FramePayload::ReadResponse(rr) = f.payload else {
+                    unreachable!()
+                };
+                assert_eq!(rr.state_hash, v1_hash);
+                let sub = collab_history::decode_subtree_view(&rr.view_bytes).unwrap();
+                assert_eq!(sub.texts[0].visible, "v1-pinned-content");
+                break;
+            }
+
+            // Streamed As-Of Read (`31..=32`): open a thin session with small `max_frame_bytes = 2048`
+            // and read ckpt2 (> 8 KiB) -> streams via ReadStreamStart + ReadStreamChunk!
+            let (mut small_thin, small_id, _) = open_thin_socket(&url, doc, scp, 2048).await;
+            write_frame(
+                &mut small_thin,
+                &WireFrame::read_as_of(small_id, doc, scp, 23, ckpt2.checkpoint_id, subtree_query),
+            )
+            .await;
+            let (stream_hash, stream_bytes, was_streamed) =
+                read_maybe_streamed(&mut small_thin, 23).await;
+            assert!(
+                was_streamed,
+                "as-of read > peer_max_frame_bytes must stream via 31..=32"
+            );
+            assert_eq!(stream_hash, ckpt2.state_hash);
+            let stream_sub = collab_history::decode_subtree_view(&stream_bytes).unwrap();
+            assert!(stream_sub.texts[0].visible.len() > 8000);
+
+            // Negative cases:
+            // (a) label > 256 bytes -> non-closing Nack("InvalidFrame", "reason=checkpoint_label_too_long;")
+            write_frame(
+                &mut thin,
+                &WireFrame::checkpoint_create(thin_id, doc, scp, 30, "a".repeat(257)),
+            )
+            .await;
+            let FramePayload::Nack(long_nack) = read_frame(&mut thin).await.payload else {
+                panic!("expected Nack for overlong label");
+            };
+            assert_eq!(long_nack.code, "InvalidFrame");
+            assert_eq!(long_nack.diagnostic, "reason=checkpoint_label_too_long;");
+
+            // (b) Unknown checkpoint on ReadRequest [3] and SealFromCheckpointRequest -> CheckpointNotFound
+            let missing_id = CheckpointId::from_bytes([0xde; 16]);
+            let expected_diag = format!(
+                "reason=checkpoint_not_found;checkpoint_id={}",
+                missing_id.to_hex()
+            );
+            let root_q =
+                collab_history::encode_read_query(&collab_history::ReadQuery::RootTexts).unwrap();
+            write_frame(
+                &mut thin,
+                &WireFrame::read_as_of(thin_id, doc, scp, 31, missing_id, root_q),
+            )
+            .await;
+            let FramePayload::Nack(missing_read) = read_frame(&mut thin).await.payload else {
+                panic!("expected Nack for unknown checkpoint as-of read");
+            };
+            assert_eq!(missing_read.code, "CheckpointNotFound");
+            assert_eq!(missing_read.diagnostic, expected_diag);
+
+            write_frame(
+                &mut thin,
+                &WireFrame::seal_from_checkpoint_request(
+                    thin_id,
+                    doc,
+                    scp,
+                    32,
+                    missing_id,
+                    doc,
+                    scope(99),
+                ),
+            )
+            .await;
+            let FramePayload::Nack(missing_seal) = read_frame(&mut thin).await.payload else {
+                panic!("expected Nack for unknown checkpoint seal");
+            };
+            assert_eq!(missing_seal.code, "CheckpointNotFound");
+            assert_eq!(missing_seal.diagnostic, expected_diag);
+
+            // (c) DeleteCheckpoint returns true once, then idempotent false!
+            write_frame(
+                &mut thin,
+                &WireFrame::checkpoint_delete(thin_id, doc, scp, 33, ckpt2.checkpoint_id),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Deleted {
+                checkpoint_id,
+                deleted,
+            }) = read_frame(&mut thin).await.payload
+            else {
+                panic!("expected CheckpointResponse::Deleted");
+            };
+            assert_eq!(checkpoint_id, ckpt2.checkpoint_id);
+            assert!(deleted);
+
+            write_frame(
+                &mut thin,
+                &WireFrame::checkpoint_delete(thin_id, doc, scp, 34, ckpt2.checkpoint_id),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Deleted { deleted, .. }) =
+                read_frame(&mut thin).await.payload
+            else {
+                panic!("expected CheckpointResponse::Deleted");
+            };
+            assert!(!deleted);
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn item9_seal_from_checkpoint_restore_lineage_reapply_refusal_and_offline_id_map() {
+            let doc = document(93);
+            let old_scp = scope(93);
+            let succ_scp = scope(94);
+            let provider = MemoryProvider::default();
+            let multi = MultiRoomWebSocketRelay::new(
+                provider.clone(),
+                MultiRoomRelayConfig {
+                    room_config: RelayRoomConfig {
+                        seal_policy: SealPolicy::TriggeredByLimit,
+                        ..RelayRoomConfig::default()
+                    },
+                    ..MultiRoomRelayConfig::default()
+                },
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let multi_srv = multi.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let m = multi_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = m.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            // 1. Set ScopePolicy op 132, create paragraph with "clean-v1", create checkpoint.
+            let (mut admin, admin_id, _) =
+                open_thin_socket(&url, doc, old_scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            let policy = ScopePolicyV1 {
+                scope_root: Some(ScopeRootPolicy {
+                    allowed_definitions: vec![DefinitionKey {
+                        type_id: "core.paragraph".into(),
+                        schema_version: 1,
+                    }],
+                    allowed_capabilities: Vec::new(),
+                    max: None,
+                    leading: None,
+                }),
+                protected_definitions: Vec::new(),
+                text_policy_overrides: Vec::new(),
+            };
+            let set_pol = encode_step(Command::SetScopePolicy(policy.clone()));
+            write_frame(
+                &mut admin,
+                &WireFrame::command_execute(admin_id, doc, old_scp, 1, set_pol, false, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut admin).await.frame_type,
+                FrameType::CommandResponse
+            );
+
+            let create_p = encode_step(Command::CreateComponent {
+                definition: paragraph_pin(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            });
+            write_frame(
+                &mut admin,
+                &WireFrame::command_execute(admin_id, doc, old_scp, 2, create_p, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(p_cr) = read_frame(&mut admin).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            let created = collab_history::decode_created_identities(&p_cr.created).unwrap();
+            let CreatedIdentity::Component(old_para_id) = created[0] else {
+                panic!("expected Component");
+            };
+            let CreatedIdentity::Text(old_text_id) = created[1] else {
+                panic!("expected Text");
+            };
+            let ins_clean = collab_history::encode_host_transaction(&[
+                Command::AttachComponent {
+                    component_id: old_para_id,
+                    target: PlacementTarget::ScopeRoot,
+                    before: BlockRef::Start,
+                    after: BlockRef::End,
+                },
+                Command::InsertText {
+                    text_id: old_text_id,
+                    scalar_index: 0,
+                    text: "clean-v1".into(),
+                },
+            ])
+            .unwrap();
+            write_frame(
+                &mut admin,
+                &WireFrame::command_execute(admin_id, doc, old_scp, 3, ins_clean, false, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut admin).await.frame_type,
+                FrameType::CommandResponse
+            );
+
+            write_frame(
+                &mut admin,
+                &WireFrame::checkpoint_create(admin_id, doc, old_scp, 4, "clean-v1".into()),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Created(ckpt)) =
+                read_frame(&mut admin).await.payload
+            else {
+                panic!("expected CheckpointResponse::Created");
+            };
+
+            // 2. Apply destructive edit + attach a feed subscriber so we verify ScopeLineage reaches it!
+            let ins_bad = encode_step(Command::InsertText {
+                text_id: old_text_id,
+                scalar_index: 8,
+                text: " + CORRUPTED".into(),
+            });
+            write_frame(
+                &mut admin,
+                &WireFrame::command_execute(admin_id, doc, old_scp, 5, ins_bad, false, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut admin).await.frame_type,
+                FrameType::CommandResponse
+            );
+
+            let (mut feed_peer, feed_peer_id, _) =
+                open_thin_socket(&url, doc, old_scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            write_frame(
+                &mut feed_peer,
+                &WireFrame::feed_subscribe(
+                    feed_peer_id,
+                    doc,
+                    old_scp,
+                    1,
+                    None,
+                    FeedMode::MetadataOnly,
+                    16,
+                ),
+            )
+            .await;
+            let _ = next_feed_batch(&mut feed_peer).await;
+
+            // 3. SealFromCheckpointRequest succeeds even under TriggeredByLimit!
+            write_frame(
+                &mut admin,
+                &WireFrame::seal_from_checkpoint_request(
+                    admin_id,
+                    doc,
+                    old_scp,
+                    6,
+                    ckpt.checkpoint_id,
+                    doc,
+                    succ_scp,
+                ),
+            )
+            .await;
+            let lineage_reply = read_frame(&mut admin).await;
+            assert_eq!(lineage_reply.frame_type, FrameType::ScopeLineage);
+            assert_eq!(lineage_reply.request_id, Some(6));
+            let FramePayload::ScopeLineage(lineage) = lineage_reply.payload else {
+                unreachable!()
+            };
+            let seal = lineage.seal.expect("must carry DocumentSeal");
+            assert_eq!(seal.successor_document_id, doc);
+            assert_eq!(seal.successor_scope_id, succ_scp);
+            let inline_map_bytes = lineage
+                .successor_id_map
+                .expect("small SuccessorIdMap must arrive inline on ScopeLineage");
+            let id_map = collab_history::decode_successor_id_map(&inline_map_bytes).unwrap();
+            let new_para_id = *id_map.components.get(&old_para_id).unwrap();
+            let new_text_id = *id_map.texts.get(&old_text_id).unwrap();
+
+            // Feed-subscribed peer receives unsolicited ScopeLineage (`request_id = None`)!
+            let peer_lineage = read_frame(&mut feed_peer).await;
+            assert_eq!(peer_lineage.frame_type, FrameType::ScopeLineage);
+            assert_eq!(peer_lineage.request_id, None);
+
+            // 4. Pre-restore offline writes to old scope are blocked with DocumentSealed,
+            //    and PlanReapplyRequest is refused with Nack("PolicyRefused", "reason=checkpoint_restore_blocks_reapply")!
+            let late_cmd = encode_step(Command::InsertText {
+                text_id: old_text_id,
+                scalar_index: 0,
+                text: "offline-edit".into(),
+            });
+            write_frame(
+                &mut admin,
+                &WireFrame::command_execute(
+                    admin_id,
+                    doc,
+                    old_scp,
+                    7,
+                    late_cmd.clone(),
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            let FramePayload::Nack(sealed_nack) = read_frame(&mut admin).await.payload else {
+                panic!("expected DocumentSealed Nack");
+            };
+            assert_eq!(sealed_nack.code, "DocumentSealed");
+
+            write_frame(
+                &mut admin,
+                &WireFrame::plan_reapply_commands(admin_id, doc, old_scp, 8, vec![late_cmd]),
+            )
+            .await;
+            let FramePayload::Nack(reapply_nack) = read_frame(&mut admin).await.payload else {
+                panic!("expected PolicyRefused Nack on PlanReapplyRequest");
+            };
+            assert_eq!(reapply_nack.code, "PolicyRefused");
+            assert_eq!(
+                reapply_nack.diagnostic,
+                "reason=checkpoint_restore_blocks_reapply"
+            );
+
+            // 5. Offline host reconnects to old sealed scope and fetches SuccessorIdMap via 43..=44!
+            let (mut reconnector, recon_id, _) =
+                open_thin_socket(&url, doc, old_scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            write_frame(
+                &mut reconnector,
+                &WireFrame::successor_id_map_request(recon_id, doc, old_scp, 1),
+            )
+            .await;
+            let map_resp_frame = read_frame(&mut reconnector).await;
+            assert_eq!(map_resp_frame.frame_type, FrameType::SuccessorIdMapResponse);
+            let FramePayload::SuccessorIdMapResponse(map_resp) = map_resp_frame.payload else {
+                unreachable!()
+            };
+            assert_eq!(map_resp.successor_document_id, doc);
+            assert_eq!(map_resp.successor_scope_id, succ_scp);
+            assert_eq!(map_resp.map_bytes, inline_map_bytes);
+
+            // 6. Open successor scope via MultiRoomWebSocketRelay: verify restored content + ScopePolicy + restore metadata!
+            let (mut succ_ws, succ_id, _) =
+                open_thin_socket(&url, doc, succ_scp, DEFAULT_MAX_FRAME_BYTES as u64).await;
+            let succ_q =
+                collab_history::encode_read_query(&collab_history::ReadQuery::SubtreeRead {
+                    component_id: new_para_id,
+                    include_texts: true,
+                    include_comments: false,
+                    max_depth: None,
+                })
+                .unwrap();
+            write_frame(
+                &mut succ_ws,
+                &WireFrame::read_query(succ_id, doc, succ_scp, 2, succ_q),
+            )
+            .await;
+            let (_, sub_bytes, _) = read_maybe_streamed(&mut succ_ws, 2).await;
+            let sub_view = collab_history::decode_subtree_view(&sub_bytes).unwrap();
+            assert_eq!(sub_view.texts[0].text_id, new_text_id);
+            assert_eq!(sub_view.texts[0].visible, "clean-v1");
+
+            let pol_q =
+                collab_history::encode_read_query(&collab_history::ReadQuery::ScopePolicy).unwrap();
+            write_frame(
+                &mut succ_ws,
+                &WireFrame::read_query(succ_id, doc, succ_scp, 3, pol_q),
+            )
+            .await;
+            let (_, pol_bytes, _) = read_maybe_streamed(&mut succ_ws, 3).await;
+            assert_eq!(
+                collab_history::decode_scope_policy_view(&pol_bytes)
+                    .unwrap()
+                    .and_then(|s| s.effective().cloned()),
+                Some(policy)
+            );
+
+            // Verify successor genesis carries `arcanine.checkpoint-restore.v1` attestation!
+            let seed_page = provider.load_after_cursor(doc, succ_scp, None, 64).unwrap();
+            assert!(!seed_page.records.is_empty());
+            let mut replayed_succ = DocumentRuntime::new(doc, succ_scp, actor(252));
+            for stored in &seed_page.records {
+                replayed_succ.apply_change(&stored.canonical_bytes).unwrap();
+            }
+            assert_eq!(
+                replayed_succ.genesis_checkpoint_restore(),
+                Some(collab_runtime::CheckpointRestoreExtension {
+                    checkpoint_id: *ckpt.checkpoint_id.as_bytes(),
+                    restored_state_hash: ckpt.state_hash,
+                })
+            );
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0030_room_ticket_auth_matrix_for_feed_checkpoints_and_restore() {
+            let doc = document(95);
+            let other_doc = document(96);
+            let scp = scope(95);
+            let secret = b"wave4-adr0030-hs256-secret-key-at-least-32-bytes!";
+            let verifier = Arc::new(
+                crate::auth::RoomTicketVerifier::new(vec![crate::auth::VerificationKey::hs256(
+                    Some("k-w4".into()),
+                    secret.to_vec(),
+                )
+                .unwrap()])
+                .unwrap()
+                .with_issuer("https://auth.test")
+                .with_audience("arcanine-relay")
+                .with_clock_skew_secs(0)
+                .unwrap(),
+            );
+            let room = RelayRoom::recover(
+                MemoryProvider::default(),
+                doc,
+                scp,
+                actor(250),
+                RelayRoomConfig::default(),
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room).with_auth_verifier(verifier);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            let now = crate::auth::current_unix_secs();
+            let mint = |subject: &str, perms: crate::auth::TicketPermissions| {
+                let claims = crate::auth::RoomTicketClaims {
+                    subject: subject.into(),
+                    document_id: doc,
+                    scope_id: scp,
+                    permissions: perms,
+                    expires_at: now + 300,
+                    not_before: None,
+                    issued_at: None,
+                    issuer: Some("https://auth.test".into()),
+                    audience: Some("arcanine-relay".into()),
+                    token_id: Some(format!("jti-{subject}")),
+                    acting_for: None,
+                    origin: None,
+                    allowed_origins: None,
+                    feed_scope: None,
+                };
+                crate::auth::sign_room_ticket_hs256(&claims, secret, Some("k-w4")).unwrap()
+            };
+            let connect_thin_with_ticket = |url: String, token: String| async move {
+                let mut req = url.into_client_request().unwrap();
+                let proto = format!(
+                    "{}, {}{}",
+                    crate::auth::ARCANINE_WS_SUBPROTOCOL,
+                    crate::auth::ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
+                    token
+                );
+                req.headers_mut().insert(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_str(&proto).unwrap(),
+                );
+                let (mut ws, _) = connect_async(req).await.unwrap();
+                write_frame(
+                    &mut ws,
+                    &WireFrame::client_open(doc, scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+                )
+                .await;
+                let open = read_frame(&mut ws).await;
+                assert_eq!(open.frame_type, FrameType::ServerOpen);
+                (ws, open.session_id)
+            };
+
+            // 1. Seal ticket creates checkpoints (records `created_by = "svc:sealer"`) and
+            //    deletes checkpoints, while refusing cross-document SealFromCheckpointRequest.
+            let sealer_token = mint(
+                "svc:sealer",
+                crate::auth::TicketPermissions {
+                    read: true,
+                    write: false,
+                    comment: false,
+                    seal: true,
+                    presence: false,
+                    structural: false,
+                },
+            );
+            let (mut sealer_ws, sealer_id) =
+                connect_thin_with_ticket(url.clone(), sealer_token).await;
+            write_frame(
+                &mut sealer_ws,
+                &WireFrame::checkpoint_create(sealer_id, doc, scp, 1, "auth-ckpt".into()),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Created(ckpt)) =
+                read_frame(&mut sealer_ws).await.payload
+            else {
+                panic!("expected CheckpointResponse::Created for seal ticket");
+            };
+            assert_eq!(ckpt.created_by.as_deref(), Some("svc:sealer"));
+
+            // Create and immediately delete a disposable checkpoint with the seal ticket.
+            write_frame(
+                &mut sealer_ws,
+                &WireFrame::checkpoint_create(sealer_id, doc, scp, 2, "auth-ckpt-del".into()),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Created(ckpt_del)) =
+                read_frame(&mut sealer_ws).await.payload
+            else {
+                panic!("expected CheckpointResponse::Created for disposable checkpoint");
+            };
+            write_frame(
+                &mut sealer_ws,
+                &WireFrame::checkpoint_delete(sealer_id, doc, scp, 3, ckpt_del.checkpoint_id),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Deleted {
+                checkpoint_id: deleted_id,
+                deleted,
+            }) = read_frame(&mut sealer_ws).await.payload
+            else {
+                panic!("expected CheckpointResponse::Deleted for seal ticket");
+            };
+            assert_eq!(deleted_id, ckpt_del.checkpoint_id);
+            assert!(deleted);
+
+            // 2. Write-only ticket (read + write, NO seal): FORBIDDEN from CreateCheckpoint,
+            //    DeleteCheckpoint, and SealFromCheckpointRequest (Decision D4 / SPEC-013).
+            let writer_token = mint(
+                "user:writer",
+                crate::auth::TicketPermissions {
+                    read: true,
+                    write: true,
+                    comment: false,
+                    seal: false,
+                    presence: false,
+                    structural: false,
+                },
+            );
+            let (mut writer_ws, writer_id) =
+                connect_thin_with_ticket(url.clone(), writer_token).await;
+            write_frame(
+                &mut writer_ws,
+                &WireFrame::checkpoint_create(writer_id, doc, scp, 2, "writer-denied".into()),
+            )
+            .await;
+            let FramePayload::Nack(nack_create_no_seal) = read_frame(&mut writer_ws).await.payload
+            else {
+                panic!("expected Forbidden Nack for writer CreateCheckpoint without seal perm");
+            };
+            assert_eq!(nack_create_no_seal.code, "Forbidden");
+
+            write_frame(
+                &mut writer_ws,
+                &WireFrame::checkpoint_delete(writer_id, doc, scp, 3, ckpt.checkpoint_id),
+            )
+            .await;
+            let FramePayload::Nack(nack_delete_no_seal) = read_frame(&mut writer_ws).await.payload
+            else {
+                panic!("expected Forbidden Nack for writer DeleteCheckpoint without seal perm");
+            };
+            assert_eq!(nack_delete_no_seal.code, "Forbidden");
+
+            write_frame(
+                &mut writer_ws,
+                &WireFrame::seal_from_checkpoint_request(
+                    writer_id,
+                    doc,
+                    scp,
+                    4,
+                    ckpt.checkpoint_id,
+                    doc,
+                    scope(98),
+                ),
+            )
+            .await;
+            let FramePayload::Nack(nack_no_seal) = read_frame(&mut writer_ws).await.payload else {
+                panic!("expected Forbidden Nack for writer without seal perm");
+            };
+            assert_eq!(nack_no_seal.code, "Forbidden");
+
+            // 3. Read-only ticket: allowed for FeedSubscribe, FeedUnsubscribe, ListCheckpoints, ReadRequest [3];
+            //    FORBIDDEN for CreateCheckpoint, DeleteCheckpoint, SealFromCheckpointRequest.
+            let reader_token = mint(
+                "svc:indexer",
+                crate::auth::TicketPermissions {
+                    read: true,
+                    write: false,
+                    comment: false,
+                    seal: false,
+                    presence: false,
+                    structural: false,
+                },
+            );
+            let (mut reader_ws, reader_id) =
+                connect_thin_with_ticket(url.clone(), reader_token).await;
+
+            write_frame(
+                &mut reader_ws,
+                &WireFrame::feed_subscribe(
+                    reader_id,
+                    doc,
+                    scp,
+                    10,
+                    None,
+                    FeedMode::MetadataOnly,
+                    16,
+                ),
+            )
+            .await;
+            let (fb_rid, fb) = next_feed_batch(&mut reader_ws).await;
+            assert_eq!(fb_rid, Some(10));
+            assert!(fb.caught_up);
+            write_frame(
+                &mut reader_ws,
+                &WireFrame::feed_unsubscribe(reader_id, doc, scp, 11),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut reader_ws).await.frame_type,
+                FrameType::FeedUnsubscribe
+            );
+
+            write_frame(
+                &mut reader_ws,
+                &WireFrame::checkpoint_list(reader_id, doc, scp, 12),
+            )
+            .await;
+            let FramePayload::CheckpointResponse(CheckpointResponse::Listed(list)) =
+                read_frame(&mut reader_ws).await.payload
+            else {
+                panic!("expected CheckpointResponse::Listed");
+            };
+            assert_eq!(list.len(), 1);
+
+            let root_q =
+                collab_history::encode_read_query(&collab_history::ReadQuery::RootTexts).unwrap();
+            write_frame(
+                &mut reader_ws,
+                &WireFrame::read_as_of(reader_id, doc, scp, 13, ckpt.checkpoint_id, root_q),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut reader_ws).await.frame_type,
+                FrameType::ReadResponse
+            );
+
+            write_frame(
+                &mut reader_ws,
+                &WireFrame::checkpoint_create(reader_id, doc, scp, 14, "nope".into()),
+            )
+            .await;
+            let FramePayload::Nack(n1) = read_frame(&mut reader_ws).await.payload else {
+                panic!("expected Forbidden");
+            };
+            assert_eq!(n1.code, "Forbidden");
+
+            write_frame(
+                &mut reader_ws,
+                &WireFrame::checkpoint_delete(reader_id, doc, scp, 15, ckpt.checkpoint_id),
+            )
+            .await;
+            let FramePayload::Nack(n2) = read_frame(&mut reader_ws).await.payload else {
+                panic!("expected Forbidden");
+            };
+            assert_eq!(n2.code, "Forbidden");
+
+            write_frame(
+                &mut reader_ws,
+                &WireFrame::seal_from_checkpoint_request(
+                    reader_id,
+                    doc,
+                    scp,
+                    16,
+                    ckpt.checkpoint_id,
+                    doc,
+                    scope(98),
+                ),
+            )
+            .await;
+            let FramePayload::Nack(n3) = read_frame(&mut reader_ws).await.payload else {
+                panic!("expected Forbidden");
+            };
+            assert_eq!(n3.code, "Forbidden");
+
+            // 4. Seal ticket targeting a DIFFERENT document is FORBIDDEN (cross-document guard!).
+            write_frame(
+                &mut sealer_ws,
+                &WireFrame::seal_from_checkpoint_request(
+                    sealer_id,
+                    doc,
+                    scp,
+                    20,
+                    ckpt.checkpoint_id,
+                    other_doc,
+                    scope(98),
+                ),
+            )
+            .await;
+            let FramePayload::Nack(cross_doc) = read_frame(&mut sealer_ws).await.payload else {
+                panic!("expected Forbidden on cross-document SealFromCheckpointRequest");
+            };
+            assert_eq!(cross_doc.code, "Forbidden");
+
+            // Same-document SealFromCheckpointRequest with seal ticket succeeds!
+            write_frame(
+                &mut sealer_ws,
+                &WireFrame::seal_from_checkpoint_request(
+                    sealer_id,
+                    doc,
+                    scp,
+                    21,
+                    ckpt.checkpoint_id,
+                    doc,
+                    scope(98),
+                ),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut sealer_ws).await.frame_type,
+                FrameType::ScopeLineage
+            );
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0030_feed_eviction_before_thin_order_drop_prevents_cursor_skip() {
+            let doc = document(97);
+            let scp = scope(97);
+            let origin = actor(240);
+            let mut author_rt = DocumentRuntime::new(doc, scp, origin);
+            let c0_text = author_rt
+                .transact(
+                    collab_types::TransactionMetadata::default(),
+                    &[collab_types::Command::CreateRootText],
+                )
+                .unwrap();
+            let CreatedIdentity::RootText(text_id) = c0_text.created[0] else {
+                panic!("expected RootText");
+            };
+            let c1 = author_rt
+                .transact(
+                    collab_types::TransactionMetadata::default(),
+                    &[collab_types::Command::InsertText {
+                        text_id,
+                        scalar_index: 0,
+                        text: "X".repeat(1200),
+                    }],
+                )
+                .unwrap();
+            let c2 = author_rt
+                .transact(
+                    collab_types::TransactionMetadata::default(),
+                    &[collab_types::Command::InsertText {
+                        text_id,
+                        scalar_index: 1200,
+                        text: "ok".into(),
+                    }],
+                )
+                .unwrap();
+            let hash1 = KernelStateHash::from_bytes([0x11; 32]);
+            let hash2 = KernelStateHash::from_bytes([0x22; 32]);
+
+            // Sub-case A: Oversized live entry (`LimitExceeded`) on C100 must evict `sub_s`
+            // from `feed_subscribers` BEFORE `thin_order` is dropped so smaller C101 can NEVER
+            // be delivered ahead of `LimitExceeded` + `Close`.
+            {
+                let room = RelayRoom::recover(
+                    MemoryProvider::default(),
+                    doc,
+                    scp,
+                    actor(250),
+                    RelayRoomConfig::default(),
+                )
+                .unwrap();
+                let relay = WebSocketRelay::new(room);
+
+                let peer_a = actor(1);
+                let sub_s = actor(2);
+                let (sender_a, _rx_a) = SessionSender::channel(16, 64 * 1024, 512);
+                let (term_a_tx, _term_a_rx) = oneshot::channel();
+                let reg_a = relay
+                    .register_session(peer_a, sender_a.clone(), term_a_tx, false, true)
+                    .unwrap();
+
+                let (sender_s, mut rx_s) = SessionSender::channel(16, 64 * 1024, 512);
+                let (term_s_tx, mut term_s_rx) = oneshot::channel();
+                let reg_s = relay
+                    .register_session(sub_s, sender_s.clone(), term_s_tx, false, true)
+                    .unwrap();
+
+                {
+                    let mut subs = lock_sync(&relay.feed_subscribers).unwrap();
+                    subs.insert(
+                        peer_a,
+                        FeedSubscription {
+                            registration_id: reg_a,
+                            subscription_id: 1,
+                            sender: sender_a,
+                            mode: FeedMode::Changes,
+                            max_batch_changes: 64,
+                            log_id: None,
+                            replaying: false,
+                            last_sent_cursor: 0,
+                            buffered_live: Vec::new(),
+                            buffered_entry_count: 0,
+                            lineage_notified: false,
+                        },
+                    );
+                    subs.insert(
+                        sub_s,
+                        FeedSubscription {
+                            registration_id: reg_s,
+                            subscription_id: 2,
+                            sender: sender_s,
+                            mode: FeedMode::Changes,
+                            max_batch_changes: 64,
+                            log_id: None,
+                            replaying: false,
+                            last_sent_cursor: 0,
+                            buffered_live: Vec::new(),
+                            buffered_entry_count: 0,
+                            lineage_notified: false,
+                        },
+                    );
+                }
+
+                // Hold `room.read()` so `close_peer_with_nack(peer_a)` pauses on `room.write()`
+                // right after `drop(thin_order)`, opening the exact race window before
+                // `close_peer_with_nack(sub_s)` executes.
+                let room_read = relay.room.read().await;
+                let thin_order_1 = Arc::clone(&relay.thin_order_lock).lock_owned().await;
+                let relay_c1 = relay.clone();
+                let c1_bytes = c1.outbound_change.clone();
+                let c1_id = c1.change_id;
+                let c1_task = tokio::spawn(async move {
+                    relay_c1
+                        .broadcast_commit_fanout(
+                            origin,
+                            vec![c1_bytes],
+                            vec![c1_id],
+                            None,
+                            Some((hash1, vec![(c1_id, 100)])),
+                            Some(thin_order_1),
+                        )
+                        .await
+                        .unwrap();
+                });
+
+                // Acquire `thin_order_2` as soon as C100 drops `thin_order_1`.
+                let thin_order_2 = Arc::clone(&relay.thin_order_lock).lock_owned().await;
+                relay
+                    .broadcast_commit_fanout(
+                        origin,
+                        vec![c2.outbound_change.clone()],
+                        vec![c2.change_id],
+                        None,
+                        Some((hash2, vec![(c2.change_id, 101)])),
+                        Some(thin_order_2),
+                    )
+                    .await
+                    .unwrap();
+
+                drop(room_read);
+                c1_task.await.unwrap();
+
+                let mut delivered_feed_cursors = Vec::new();
+                while let Ok(item) = rx_s.rx.try_recv() {
+                    if let WriterPayload::Binary(bytes) = item.payload {
+                        let frame = WireFrame::decode(&bytes).unwrap();
+                        if let FramePayload::FeedBatch(batch) = frame.payload {
+                            delivered_feed_cursors
+                                .extend(batch.entries.into_iter().map(|entry| entry.ingest_cursor));
+                        }
+                    }
+                }
+                assert!(
+                    delivered_feed_cursors.is_empty(),
+                    "sub_s failing on oversized C100 must NEVER receive C101: got cursors {delivered_feed_cursors:?}"
+                );
+                let terminal = term_s_rx
+                    .try_recv()
+                    .expect("terminal signal for LimitExceeded");
+                let nack_frame = WireFrame::decode(&terminal.frames[0]).unwrap();
+                let FramePayload::Nack(nack) = nack_frame.payload else {
+                    panic!("expected LimitExceeded Nack");
+                };
+                assert_eq!(nack.code, "LimitExceeded");
+            }
+
+            // Sub-case B: Outbound queue full (`EnqueueError::Full`) on C100 must evict `sub_s`
+            // from `feed_subscribers` BEFORE `thin_order` is dropped so C101 cannot sneak in if
+            // a queue slot frees up before `close_slow_consumer` runs.
+            {
+                let room = RelayRoom::recover(
+                    MemoryProvider::default(),
+                    doc,
+                    scp,
+                    actor(250),
+                    RelayRoomConfig::default(),
+                )
+                .unwrap();
+                let relay = WebSocketRelay::new(room);
+
+                let peer_a = actor(11);
+                let sub_s = actor(12);
+                let (sender_a, _rx_a) = SessionSender::channel(1, 64 * 1024, 64 * 1024);
+                let (term_a_tx, _term_a_rx) = oneshot::channel();
+                let reg_a = relay
+                    .register_session(peer_a, sender_a.clone(), term_a_tx, false, true)
+                    .unwrap();
+
+                let (sender_s, mut rx_s) = SessionSender::channel(1, 64 * 1024, 64 * 1024);
+                let (term_s_tx, mut term_s_rx) = oneshot::channel();
+                let reg_s = relay
+                    .register_session(sub_s, sender_s.clone(), term_s_tx, false, true)
+                    .unwrap();
+
+                // Saturate the 1-frame outbound queues so C100 hits `EnqueueError::Full`.
+                sender_a.try_send_binary(Arc::new(vec![0u8; 4])).unwrap();
+                sender_s.try_send_binary(Arc::new(vec![0u8; 4])).unwrap();
+
+                {
+                    let mut subs = lock_sync(&relay.feed_subscribers).unwrap();
+                    subs.insert(
+                        peer_a,
+                        FeedSubscription {
+                            registration_id: reg_a,
+                            subscription_id: 11,
+                            sender: sender_a,
+                            mode: FeedMode::MetadataOnly,
+                            max_batch_changes: 64,
+                            log_id: None,
+                            replaying: false,
+                            last_sent_cursor: 0,
+                            buffered_live: Vec::new(),
+                            buffered_entry_count: 0,
+                            lineage_notified: false,
+                        },
+                    );
+                    subs.insert(
+                        sub_s,
+                        FeedSubscription {
+                            registration_id: reg_s,
+                            subscription_id: 12,
+                            sender: sender_s,
+                            mode: FeedMode::MetadataOnly,
+                            max_batch_changes: 64,
+                            log_id: None,
+                            replaying: false,
+                            last_sent_cursor: 0,
+                            buffered_live: Vec::new(),
+                            buffered_entry_count: 0,
+                            lineage_notified: false,
+                        },
+                    );
+                }
+
+                let room_read = relay.room.read().await;
+                let thin_order_1 = Arc::clone(&relay.thin_order_lock).lock_owned().await;
+                let relay_c1 = relay.clone();
+                let c1_bytes = c1.outbound_change.clone();
+                let c1_id = c1.change_id;
+                let c1_task = tokio::spawn(async move {
+                    relay_c1
+                        .broadcast_commit_fanout(
+                            origin,
+                            vec![c1_bytes],
+                            vec![c1_id],
+                            None,
+                            Some((hash1, vec![(c1_id, 100)])),
+                            Some(thin_order_1),
+                        )
+                        .await
+                        .unwrap();
+                });
+
+                let thin_order_2 = Arc::clone(&relay.thin_order_lock).lock_owned().await;
+                // Drain the single dummy frame so `sub_s`'s queue now has capacity for C101.
+                assert!(rx_s.rx.try_recv().is_ok());
+                relay
+                    .broadcast_commit_fanout(
+                        origin,
+                        vec![c2.outbound_change.clone()],
+                        vec![c2.change_id],
+                        None,
+                        Some((hash2, vec![(c2.change_id, 101)])),
+                        Some(thin_order_2),
+                    )
+                    .await
+                    .unwrap();
+
+                drop(room_read);
+                c1_task.await.unwrap();
+
+                let mut delivered_feed_cursors = Vec::new();
+                while let Ok(item) = rx_s.rx.try_recv() {
+                    if let WriterPayload::Binary(bytes) = item.payload {
+                        let frame = WireFrame::decode(&bytes).unwrap();
+                        if let FramePayload::FeedBatch(batch) = frame.payload {
+                            delivered_feed_cursors
+                                .extend(batch.entries.into_iter().map(|entry| entry.ingest_cursor));
+                        }
+                    }
+                }
+                assert!(
+                    delivered_feed_cursors.is_empty(),
+                    "sub_s failing with SlowConsumer on C100 must NEVER receive C101: got cursors {delivered_feed_cursors:?}"
+                );
+                let terminal = term_s_rx
+                    .try_recv()
+                    .expect("terminal signal for SlowConsumer");
+                let nack_frame = WireFrame::decode(&terminal.frames[0]).unwrap();
+                let FramePayload::Nack(nack) = nack_frame.payload else {
+                    panic!("expected SlowConsumer Nack");
+                };
+                assert_eq!(nack.code, "SlowConsumer");
+            }
+
+            // Sub-case C: Replay-buffer overflow (`> MAX_FEED_REPLAY_BUFFER_ENTRIES`) must evict
+            // `sub_r` before `thin_order` drops, AND `drain_feed_replay_buffer` must return
+            // `Ok(false)` cleanly when evicted mid-drain.
+            {
+                let room = RelayRoom::recover(
+                    MemoryProvider::default(),
+                    doc,
+                    scp,
+                    actor(250),
+                    RelayRoomConfig::default(),
+                )
+                .unwrap();
+                let relay = WebSocketRelay::new(room);
+
+                let peer_a = actor(21);
+                let sub_r = actor(22);
+                let (sender_a, _rx_a) = SessionSender::channel(16, 64 * 1024, 64 * 1024);
+                let (term_a_tx, _term_a_rx) = oneshot::channel();
+                let reg_a = relay
+                    .register_session(peer_a, sender_a.clone(), term_a_tx, false, true)
+                    .unwrap();
+
+                let (sender_r, mut rx_r) = SessionSender::channel(16, 64 * 1024, 64 * 1024);
+                let (term_r_tx, mut term_r_rx) = oneshot::channel();
+                let reg_r = relay
+                    .register_session(sub_r, sender_r.clone(), term_r_tx, false, true)
+                    .unwrap();
+
+                {
+                    let mut subs = lock_sync(&relay.feed_subscribers).unwrap();
+                    subs.insert(
+                        peer_a,
+                        FeedSubscription {
+                            registration_id: reg_a,
+                            subscription_id: 21,
+                            sender: sender_a,
+                            mode: FeedMode::MetadataOnly,
+                            max_batch_changes: 64,
+                            log_id: None,
+                            replaying: true,
+                            last_sent_cursor: 0,
+                            buffered_live: Vec::new(),
+                            buffered_entry_count: MAX_FEED_REPLAY_BUFFER_ENTRIES,
+                            lineage_notified: false,
+                        },
+                    );
+                    subs.insert(
+                        sub_r,
+                        FeedSubscription {
+                            registration_id: reg_r,
+                            subscription_id: 22,
+                            sender: sender_r.clone(),
+                            mode: FeedMode::MetadataOnly,
+                            max_batch_changes: 64,
+                            log_id: None,
+                            replaying: true,
+                            last_sent_cursor: 0,
+                            buffered_live: Vec::new(),
+                            buffered_entry_count: MAX_FEED_REPLAY_BUFFER_ENTRIES,
+                            lineage_notified: false,
+                        },
+                    );
+                }
+
+                let room_read = relay.room.read().await;
+                let thin_order_1 = Arc::clone(&relay.thin_order_lock).lock_owned().await;
+                let relay_c1 = relay.clone();
+                let c1_bytes = c1.outbound_change.clone();
+                let c1_id = c1.change_id;
+                let c1_task = tokio::spawn(async move {
+                    relay_c1
+                        .broadcast_commit_fanout(
+                            origin,
+                            vec![c1_bytes],
+                            vec![c1_id],
+                            None,
+                            Some((hash1, vec![(c1_id, 100)])),
+                            Some(thin_order_1),
+                        )
+                        .await
+                        .unwrap();
+                });
+
+                let thin_order_2 = Arc::clone(&relay.thin_order_lock).lock_owned().await;
+                // Immediately after `thin_order_1` is dropped and BEFORE `close_slow_consumer(sub_r)`
+                // runs, `sub_r` must already be absent from `feed_subscribers`.
+                assert!(
+                    !lock_sync(&relay.feed_subscribers)
+                        .unwrap()
+                        .contains_key(&sub_r),
+                    "overflowed replaying subscriber must be removed before thin_order is dropped"
+                );
+                // `drain_feed_replay_buffer` must detect eviction and return Ok(false).
+                let still_open = relay
+                    .drain_feed_replay_buffer(&sender_r, sub_r, reg_r, 22, 64, 0, None)
+                    .await
+                    .unwrap();
+                assert!(
+                    !still_open,
+                    "drain_feed_replay_buffer must return Ok(false) when evicted mid-drain"
+                );
+                relay
+                    .broadcast_commit_fanout(
+                        origin,
+                        vec![c2.outbound_change.clone()],
+                        vec![c2.change_id],
+                        None,
+                        Some((hash2, vec![(c2.change_id, 101)])),
+                        Some(thin_order_2),
+                    )
+                    .await
+                    .unwrap();
+
+                drop(room_read);
+                c1_task.await.unwrap();
+                assert!(rx_r.rx.try_recv().is_err());
+                let terminal = term_r_rx
+                    .try_recv()
+                    .expect("terminal signal for replay overflow");
+                let nack_frame = WireFrame::decode(&terminal.frames[0]).unwrap();
+                let FramePayload::Nack(nack) = nack_frame.payload else {
+                    panic!("expected SlowConsumer Nack");
+                };
+                assert_eq!(nack.code, "SlowConsumer");
+            }
+        }
+
+        #[test]
+        fn adr0030_feed_entry_rejects_zero_actor_sequence() {
+            let doc = document(98);
+            let scp = scope(98);
+            let sid = actor(1);
+            let bad_entry = FeedEntry {
+                ingest_cursor: 1,
+                change_id: ChangeId::from_bytes([0x11; 32]),
+                actor_id: actor(2),
+                actor_sequence: 0,
+                transaction_id: TransactionId::from_bytes([0x22; 16]),
+                canonical_bytes: None,
+                attribution: None,
+            };
+            let frame = WireFrame::feed_batch(
+                sid,
+                doc,
+                scp,
+                Some(1),
+                vec![bad_entry],
+                1,
+                true,
+                KernelStateHash::from_bytes([0x33; 32]),
+            );
+            assert!(
+                frame.encode().is_err(),
+                "WireFrame::encode must reject feed-entry with actor_sequence == 0"
+            );
+            assert!(
+                frame.clone().into_encoded().is_err(),
+                "WireFrame::into_encoded must reject feed-entry with actor_sequence == 0"
+            );
+
+            // Craft raw canonical CBOR tag 28 frame with actor_sequence = 0 and verify decode rejects it.
+            let raw_cbor = collab_codec::canonical_map(vec![
+                (
+                    CborValue::Text("protocol_version".into()),
+                    CborValue::Int(WIRE_PROTOCOL_VERSION as i128),
+                ),
+                (CborValue::Text("frame_type".into()), CborValue::Int(28)),
+                (CborValue::Text("session_id".into()), sid.to_cbor()),
+                (CborValue::Text("document_id".into()), doc.to_cbor()),
+                (CborValue::Text("scope_id".into()), scp.to_cbor()),
+                (CborValue::Text("request_id".into()), CborValue::Int(1)),
+                (
+                    CborValue::Text("payload".into()),
+                    CborValue::Array(vec![
+                        CborValue::Array(vec![CborValue::Array(vec![
+                            CborValue::Int(1),
+                            ChangeId::from_bytes([0x11; 32]).to_cbor(),
+                            actor(2).to_cbor(),
+                            CborValue::Int(0),
+                            TransactionId::from_bytes([0x22; 16]).to_cbor(),
+                            CborValue::Null,
+                        ])]),
+                        CborValue::Int(1),
+                        CborValue::Bool(true),
+                        KernelStateHash::from_bytes([0x33; 32]).to_cbor(),
+                    ]),
+                ),
+                (CborValue::Text("checksum".into()), CborValue::Null),
+            ])
+            .unwrap();
+            let raw_bytes = encode(&raw_cbor).unwrap();
+            assert!(
+                WireFrame::decode(&raw_bytes).is_err(),
+                "WireFrame::decode must reject feed-entry with actor_sequence == 0"
+            );
+        }
+
+        #[tokio::test]
+        async fn wave_b_item5_feed_subscribe_ahead_of_tip_emits_cursor_expired_and_recovers() {
+            let doc = document(99);
+            let scp = scope(99);
+            let provider = MemoryProvider::default();
+            let room =
+                RelayRoom::recover(provider, doc, scp, actor(250), RelayRoomConfig::default())
+                    .unwrap();
+            let relay = WebSocketRelay::new(room);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            let (mut writer, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::client_open(doc, scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let writer_sid = read_frame(&mut writer).await.session_id;
+
+            let (mut reader, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut reader,
+                &WireFrame::client_open(doc, scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let reader_sid = read_frame(&mut reader).await.session_id;
+
+            // Edge case 1: empty scope (tip = 0), after_cursor = Some(0) -> caught_up: true, next_cursor: 0.
+            write_frame(
+                &mut reader,
+                &WireFrame::feed_subscribe(
+                    reader_sid,
+                    doc,
+                    scp,
+                    10,
+                    Some(0),
+                    FeedMode::Changes,
+                    64,
+                ),
+            )
+            .await;
+            let f0 = read_frame(&mut reader).await;
+            let FramePayload::FeedBatch(b0) = f0.payload else {
+                panic!("expected FeedBatch for after_cursor=0 on empty scope, got {f0:?}");
+            };
+            assert!(b0.entries.is_empty());
+            assert_eq!(b0.next_cursor, 0);
+            assert!(b0.caught_up);
+
+            // Edge case 2: empty scope (tip = 0), after_cursor = Some(1) -> FeedCursorExpired { pruned: 0, latest: 0 }.
+            write_frame(
+                &mut reader,
+                &WireFrame::feed_subscribe(
+                    reader_sid,
+                    doc,
+                    scp,
+                    11,
+                    Some(1),
+                    FeedMode::Changes,
+                    64,
+                ),
+            )
+            .await;
+            let f1 = read_frame(&mut reader).await;
+            let FramePayload::FeedCursorExpired(e1) = f1.payload else {
+                panic!("expected FeedCursorExpired for after_cursor=1 on empty scope, got {f1:?}");
+            };
+            assert_eq!(f1.request_id, Some(11));
+            assert_eq!(e1.pruned_through_cursor, 0);
+            assert_eq!(e1.latest_cursor, 0);
+
+            // Commit 3 changes -> scope tip is now cursor 3 (mirrors Irrumpe 01b-feed-cursor-ahead.ts).
+            let create_root = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::command_execute(writer_sid, doc, scp, 1, create_root, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(c1) = read_frame(&mut writer).await.payload else {
+                panic!("expected CommandResponse for CreateRootText");
+            };
+            let text_id = match &collab_history::decode_created_identities(&c1.created).unwrap()[0]
+            {
+                CreatedIdentity::RootText(id) => *id,
+                other => panic!("expected RootText, got {other:?}"),
+            };
+            for (idx, ch) in [(2u64, "a"), (3u64, "b")] {
+                let ins = collab_history::encode_host_step(&Command::InsertText {
+                    text_id,
+                    scalar_index: (idx - 2) as usize,
+                    text: ch.into(),
+                })
+                .unwrap();
+                write_frame(
+                    &mut writer,
+                    &WireFrame::command_execute(writer_sid, doc, scp, idx, ins, false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut writer).await.frame_type,
+                    FrameType::CommandResponse
+                );
+            }
+
+            // Edge case 3: tip = 3, after_cursor = Some(50) -> FeedCursorExpired { pruned: 0, latest: 3 }.
+            write_frame(
+                &mut reader,
+                &WireFrame::feed_subscribe(
+                    reader_sid,
+                    doc,
+                    scp,
+                    12,
+                    Some(50),
+                    FeedMode::Changes,
+                    64,
+                ),
+            )
+            .await;
+            let f2 = loop {
+                let frame = read_frame(&mut reader).await;
+                if frame.request_id == Some(12) {
+                    break frame;
+                }
+            };
+            let FramePayload::FeedCursorExpired(e2) = f2.payload else {
+                panic!("expected FeedCursorExpired for after_cursor=50 on tip=3, got {f2:?}");
+            };
+            assert_eq!(e2.pruned_through_cursor, 0);
+            assert_eq!(e2.latest_cursor, 3);
+
+            // Re-subscribe at latest_cursor = 3 and verify subsequent commits 4..=6 are NOT dropped!
+            write_frame(
+                &mut reader,
+                &WireFrame::feed_subscribe(
+                    reader_sid,
+                    doc,
+                    scp,
+                    13,
+                    Some(e2.latest_cursor),
+                    FeedMode::Changes,
+                    64,
+                ),
+            )
+            .await;
+            let f3 = loop {
+                let frame = read_frame(&mut reader).await;
+                if frame.request_id == Some(13) {
+                    break frame;
+                }
+            };
+            let FramePayload::FeedBatch(b3) = f3.payload else {
+                panic!("expected caught-up FeedBatch at cursor 3, got {f3:?}");
+            };
+            assert!(b3.caught_up);
+            assert_eq!(b3.next_cursor, 3);
+
+            for (idx, ch) in [(4u64, "c"), (5u64, "d"), (6u64, "e")] {
+                let ins = collab_history::encode_host_step(&Command::InsertText {
+                    text_id,
+                    scalar_index: (idx - 2) as usize,
+                    text: ch.into(),
+                })
+                .unwrap();
+                write_frame(
+                    &mut writer,
+                    &WireFrame::command_execute(writer_sid, doc, scp, idx, ins, false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut writer).await.frame_type,
+                    FrameType::CommandResponse
+                );
+            }
+
+            let mut received_cursors = Vec::new();
+            while received_cursors.len() < 3 {
+                let frame = read_frame(&mut reader).await;
+                if let FramePayload::FeedBatch(batch) = frame.payload {
+                    for entry in batch.entries {
+                        received_cursors.push(entry.ingest_cursor);
+                    }
+                }
+            }
+            assert_eq!(received_cursors, vec![4, 5, 6]);
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn item5_feed_subscribe_ahead_of_tip_with_concurrent_commit_emits_fresh_cursor_expired(
+        ) {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{mpsc, Mutex};
+
+            #[derive(Clone)]
+            struct GatedPrunedCursorProvider {
+                inner: MemoryProvider,
+                gate_enabled: Arc<AtomicBool>,
+                entered_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+                release_rx: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+            }
+
+            impl DurableDocumentStore for GatedPrunedCursorProvider {
+                fn append_batch(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    changes: &[Vec<u8>],
+                ) -> collab_provider::ProviderResult<collab_provider::AppendReceipt>
+                {
+                    self.inner.append_batch(document_id, scope_id, changes)
+                }
+
+                fn append_validated_batch(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    changes: &[Arc<collab_history::ChangeRecord>],
+                ) -> collab_provider::ProviderResult<collab_provider::AppendReceipt>
+                {
+                    self.inner
+                        .append_validated_batch(document_id, scope_id, changes)
+                }
+
+                fn load_actor_range(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    actor_id: ActorId,
+                    start_sequence: u64,
+                    end_sequence: u64,
+                ) -> collab_provider::ProviderResult<collab_provider::ChangePage> {
+                    self.inner.load_actor_range(
+                        document_id,
+                        scope_id,
+                        actor_id,
+                        start_sequence,
+                        end_sequence,
+                    )
+                }
+
+                fn load_by_ids(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    change_ids: &[ChangeId],
+                ) -> collab_provider::ProviderResult<Vec<collab_provider::StoredChange>>
+                {
+                    self.inner.load_by_ids(document_id, scope_id, change_ids)
+                }
+
+                fn load_after_cursor(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    cursor: Option<u64>,
+                    limit: usize,
+                ) -> collab_provider::ProviderResult<collab_provider::ChangePage> {
+                    self.inner
+                        .load_after_cursor(document_id, scope_id, cursor, limit)
+                }
+
+                fn read_latest_snapshot(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                ) -> collab_provider::ProviderResult<Option<collab_provider::SnapshotRecord>>
+                {
+                    self.inner.read_latest_snapshot(document_id, scope_id)
+                }
+
+                fn compare_and_swap_snapshot(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    expected_generation: u64,
+                    snapshot: collab_provider::SnapshotRecord,
+                ) -> collab_provider::ProviderResult<bool> {
+                    self.inner.compare_and_swap_snapshot(
+                        document_id,
+                        scope_id,
+                        expected_generation,
+                        snapshot,
+                    )
+                }
+
+                fn list_scopes(
+                    &self,
+                    document_id: DocumentId,
+                ) -> collab_provider::ProviderResult<Vec<ScopeId>> {
+                    self.inner.list_scopes(document_id)
+                }
+
+                fn health_check(
+                    &self,
+                ) -> collab_provider::ProviderResult<collab_provider::ProviderHealth>
+                {
+                    self.inner.health_check()
+                }
+
+                fn read_scope_lineage(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                ) -> collab_provider::ProviderResult<collab_provider::ScopeLineage>
+                {
+                    self.inner.read_scope_lineage(document_id, scope_id)
+                }
+
+                fn record_scope_predecessor(
+                    &self,
+                    record: collab_provider::ScopePredecessorRecord,
+                ) -> collab_provider::ProviderResult<()> {
+                    self.inner.record_scope_predecessor(record)
+                }
+
+                fn seal_scope(
+                    &self,
+                    record: collab_provider::ScopeSealRecord,
+                ) -> collab_provider::ProviderResult<()> {
+                    self.inner.seal_scope(record)
+                }
+
+                fn pruned_through_cursor(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                ) -> collab_provider::ProviderResult<u64> {
+                    if self.gate_enabled.swap(false, Ordering::SeqCst) {
+                        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                    self.inner.pruned_through_cursor(document_id, scope_id)
+                }
+            }
+
+            let doc = DocumentId::from_bytes([0x93; 16]);
+            let scp = ScopeId::from_bytes([0x94; 16]);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let gate_enabled = Arc::new(AtomicBool::new(false));
+            let provider = GatedPrunedCursorProvider {
+                inner: MemoryProvider::default(),
+                gate_enabled: gate_enabled.clone(),
+                entered_tx: Arc::new(Mutex::new(Some(entered_tx))),
+                release_rx: Arc::new(Mutex::new(Some(release_rx))),
+            };
+            let room = RelayRoom::recover(
+                provider,
+                doc,
+                scp,
+                ActorId::from_bytes([0x95; 16]),
+                RelayRoomConfig::default(),
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            let (mut writer, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::client_open(doc, scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let writer_sid = read_frame(&mut writer).await.session_id;
+
+            let (mut reader, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut reader,
+                &WireFrame::client_open(doc, scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let reader_sid = read_frame(&mut reader).await.session_id;
+
+            // Advance scope tip to cursor 3.
+            let create_root = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::command_execute(writer_sid, doc, scp, 1, create_root, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(c1) = read_frame(&mut writer).await.payload else {
+                panic!("expected CommandResponse for CreateRootText");
+            };
+            let text_id = match &collab_history::decode_created_identities(&c1.created).unwrap()[0]
+            {
+                CreatedIdentity::RootText(id) => *id,
+                other => panic!("expected RootText, got {other:?}"),
+            };
+            for (idx, ch) in [(2u64, "a"), (3u64, "b")] {
+                let ins = collab_history::encode_host_step(&Command::InsertText {
+                    text_id,
+                    scalar_index: (idx - 2) as usize,
+                    text: ch.into(),
+                })
+                .unwrap();
+                write_frame(
+                    &mut writer,
+                    &WireFrame::command_execute(writer_sid, doc, scp, idx, ins, false, None),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut writer).await.frame_type,
+                    FrameType::CommandResponse
+                );
+            }
+
+            // Pause reader's FeedSubscribe(after_cursor=Some(4)) inside `pruned_through_cursor`,
+            // after it has registered at live_from = 3 / H3.
+            gate_enabled.store(true, Ordering::SeqCst);
+            write_frame(
+                &mut reader,
+                &WireFrame::feed_subscribe(
+                    reader_sid,
+                    doc,
+                    scp,
+                    20,
+                    Some(4),
+                    FeedMode::Changes,
+                    64,
+                ),
+            )
+            .await;
+            tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("FeedSubscribe must enter pruned_through_cursor");
+
+            // While FeedSubscribe is paused, commit cursor 4 and capture its fresh state_hash H4.
+            let ins4 = collab_history::encode_host_step(&Command::InsertText {
+                text_id,
+                scalar_index: 2,
+                text: "c".into(),
+            })
+            .unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::command_execute(writer_sid, doc, scp, 4, ins4, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(c4) = read_frame(&mut writer).await.payload else {
+                panic!("expected CommandResponse for commit 4");
+            };
+            let h4 = c4.state_hash;
+
+            // Release pruned_through_cursor: reader MUST receive FeedCursorExpired with fresh (4, H4),
+            // NEVER a caught-up FeedBatch pairing next_cursor=4 with stale H3!
+            let _ = release_tx.send(());
+            let resp = loop {
+                let frame = read_frame(&mut reader).await;
+                if frame.request_id == Some(20) {
+                    break frame;
+                }
+            };
+            let FramePayload::FeedCursorExpired(exp) = resp.payload else {
+                panic!(
+                    "expected FeedCursorExpired when after_cursor=4 exceeded live_from=3 during concurrent commit 4, got {resp:?}"
+                );
+            };
+            assert_eq!(exp.pruned_through_cursor, 0);
+            assert_eq!(exp.latest_cursor, 4);
+            assert_eq!(exp.state_hash, h4);
+            assert_eq!(
+                lock_sync(&relay.feed_subscribers).unwrap().len(),
+                0,
+                "expired FeedSubscribe must clean up its FeedSubscription"
+            );
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0030_feed_subscribe_on_already_sealed_scope_delivers_unsolicited_lineage() {
+            let doc = document(112);
+            let old_scp = scope(112);
+            let new_scp = scope(113);
+            let room = RelayRoom::recover(
+                MemoryProvider::default(),
+                doc,
+                old_scp,
+                actor(242),
+                RelayRoomConfig {
+                    seal_policy: collab_relay::SealPolicy::Anytime,
+                    ..RelayRoomConfig::default()
+                },
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            // Author two commits, then seal the scope into `new_scp`.
+            let (mut writer, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let writer_sid = read_frame(&mut writer).await.session_id;
+            let create_bytes = collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::command_execute(writer_sid, doc, old_scp, 2, create_bytes, false, None),
+            )
+            .await;
+            let FramePayload::CommandResponse(c1) = read_frame(&mut writer).await.payload else {
+                panic!("expected CommandResponse");
+            };
+            let CreatedIdentity::RootText(text_id) =
+                collab_history::decode_created_identities(&c1.created).unwrap()[0]
+            else {
+                panic!("expected RootText");
+            };
+            let ins_bytes = collab_history::encode_host_step(&Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: "sealed history".into(),
+            })
+            .unwrap();
+            write_frame(
+                &mut writer,
+                &WireFrame::command_execute(writer_sid, doc, old_scp, 3, ins_bytes, false, None),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut writer).await.frame_type,
+                FrameType::CommandResponse
+            );
+
+            write_frame(
+                &mut writer,
+                &WireFrame::seal_request(writer_sid, doc, old_scp, 4, doc, new_scp),
+            )
+            .await;
+            let seal_resp = read_frame(&mut writer).await;
+            let FramePayload::ScopeLineage(expected_lineage) = seal_resp.payload else {
+                panic!("expected ScopeLineage on SealRequest, got {seal_resp:?}");
+            };
+            let expected_seal = expected_lineage.seal.expect("expected seal link");
+            assert_eq!(expected_seal.successor_scope_id, new_scp);
+            assert!(expected_lineage.successor_id_map.is_some());
+
+            // Case 1: Fresh feed subscriber with `after_cursor = Some(0)` receives historical
+            // FeedBatch entries first (`caught_up = true`), then unsolicited ScopeLineage
+            // (`request_id: None`) carrying `seal` and inline `successor_id_map`.
+            let (mut sub_hist, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut sub_hist,
+                &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let sub_hist_sid = read_frame(&mut sub_hist).await.session_id;
+            write_frame(
+                &mut sub_hist,
+                &WireFrame::feed_subscribe(
+                    sub_hist_sid,
+                    doc,
+                    old_scp,
+                    10,
+                    Some(0),
+                    FeedMode::MetadataOnly,
+                    64,
+                ),
+            )
+            .await;
+            let first_batch = read_frame(&mut sub_hist).await;
+            assert_eq!(first_batch.request_id, Some(10));
+            let FramePayload::FeedBatch(batch) = first_batch.payload else {
+                panic!("expected FeedBatch first, got {first_batch:?}");
+            };
+            assert!(batch.caught_up);
+            assert_eq!(batch.entries.len(), 2);
+            assert_eq!(batch.next_cursor, 2);
+
+            let lineage_after_hist = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_frame(&mut sub_hist),
+            )
+            .await
+            .expect("expected unsolicited ScopeLineage after replay drain (after_cursor=Some(0))");
+            assert_eq!(lineage_after_hist.request_id, None);
+            let FramePayload::ScopeLineage(hist_lin) = lineage_after_hist.payload else {
+                panic!("expected ScopeLineage, got {lineage_after_hist:?}");
+            };
+            assert_eq!(hist_lin.seal.as_ref(), Some(&expected_seal));
+            assert_eq!(hist_lin.successor_id_map, expected_lineage.successor_id_map);
+
+            // Case 2: Fresh feed subscriber with `after_cursor = None` receives empty caught-up
+            // FeedBatch first, then unsolicited ScopeLineage (`request_id: None`) with inline map.
+            let (mut sub_live, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut sub_live,
+                &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+            )
+            .await;
+            let sub_live_sid = read_frame(&mut sub_live).await.session_id;
+            write_frame(
+                &mut sub_live,
+                &WireFrame::feed_subscribe(
+                    sub_live_sid,
+                    doc,
+                    old_scp,
+                    20,
+                    None,
+                    FeedMode::MetadataOnly,
+                    64,
+                ),
+            )
+            .await;
+            let live_boundary = read_frame(&mut sub_live).await;
+            assert_eq!(live_boundary.request_id, Some(20));
+            let FramePayload::FeedBatch(boundary) = live_boundary.payload else {
+                panic!("expected FeedBatch boundary, got {live_boundary:?}");
+            };
+            assert!(boundary.caught_up);
+            assert!(boundary.entries.is_empty());
+            assert_eq!(boundary.next_cursor, 2);
+
+            let lineage_after_live = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_frame(&mut sub_live),
+            )
+            .await
+            .expect(
+                "expected unsolicited ScopeLineage after live-only subscribe (after_cursor=None)",
+            );
+            assert_eq!(lineage_after_live.request_id, None);
+            let FramePayload::ScopeLineage(live_lin) = lineage_after_live.payload else {
+                panic!("expected ScopeLineage, got {lineage_after_live:?}");
+            };
+            assert_eq!(live_lin.seal.as_ref(), Some(&expected_seal));
+            assert_eq!(live_lin.successor_id_map, expected_lineage.successor_id_map);
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn adr0030_concurrent_seal_and_feed_subscribe_delivers_scope_lineage_exactly_once() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{mpsc, Mutex};
+
+            #[derive(Clone)]
+            struct GatedSealFeedProvider {
+                inner: MemoryProvider,
+                gate_enabled: Arc<AtomicBool>,
+                entered_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+                release_rx: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+            }
+
+            impl DurableDocumentStore for GatedSealFeedProvider {
+                fn append_batch(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    changes: &[Vec<u8>],
+                ) -> collab_provider::ProviderResult<collab_provider::AppendReceipt>
+                {
+                    self.inner.append_batch(document_id, scope_id, changes)
+                }
+
+                fn append_validated_batch(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    changes: &[Arc<collab_history::ChangeRecord>],
+                ) -> collab_provider::ProviderResult<collab_provider::AppendReceipt>
+                {
+                    self.inner
+                        .append_validated_batch(document_id, scope_id, changes)
+                }
+
+                fn load_actor_range(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    actor_id: ActorId,
+                    start_sequence: u64,
+                    end_sequence: u64,
+                ) -> collab_provider::ProviderResult<collab_provider::ChangePage> {
+                    self.inner.load_actor_range(
+                        document_id,
+                        scope_id,
+                        actor_id,
+                        start_sequence,
+                        end_sequence,
+                    )
+                }
+
+                fn load_by_ids(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    change_ids: &[ChangeId],
+                ) -> collab_provider::ProviderResult<Vec<collab_provider::StoredChange>>
+                {
+                    self.inner.load_by_ids(document_id, scope_id, change_ids)
+                }
+
+                fn load_after_cursor(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    cursor: Option<u64>,
+                    limit: usize,
+                ) -> collab_provider::ProviderResult<collab_provider::ChangePage> {
+                    self.inner
+                        .load_after_cursor(document_id, scope_id, cursor, limit)
+                }
+
+                fn read_latest_snapshot(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                ) -> collab_provider::ProviderResult<Option<collab_provider::SnapshotRecord>>
+                {
+                    self.inner.read_latest_snapshot(document_id, scope_id)
+                }
+
+                fn compare_and_swap_snapshot(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                    expected_generation: u64,
+                    snapshot: collab_provider::SnapshotRecord,
+                ) -> collab_provider::ProviderResult<bool> {
+                    self.inner.compare_and_swap_snapshot(
+                        document_id,
+                        scope_id,
+                        expected_generation,
+                        snapshot,
+                    )
+                }
+
+                fn list_scopes(
+                    &self,
+                    document_id: DocumentId,
+                ) -> collab_provider::ProviderResult<Vec<ScopeId>> {
+                    self.inner.list_scopes(document_id)
+                }
+
+                fn health_check(
+                    &self,
+                ) -> collab_provider::ProviderResult<collab_provider::ProviderHealth>
+                {
+                    self.inner.health_check()
+                }
+
+                fn read_scope_lineage(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                ) -> collab_provider::ProviderResult<collab_provider::ScopeLineage>
+                {
+                    self.inner.read_scope_lineage(document_id, scope_id)
+                }
+
+                fn record_scope_predecessor(
+                    &self,
+                    record: collab_provider::ScopePredecessorRecord,
+                ) -> collab_provider::ProviderResult<()> {
+                    self.inner.record_scope_predecessor(record)
+                }
+
+                fn seal_scope(
+                    &self,
+                    record: collab_provider::ScopeSealRecord,
+                ) -> collab_provider::ProviderResult<()> {
+                    self.inner.seal_scope(record)
+                }
+
+                fn pruned_through_cursor(
+                    &self,
+                    document_id: DocumentId,
+                    scope_id: ScopeId,
+                ) -> collab_provider::ProviderResult<u64> {
+                    if self.gate_enabled.swap(false, Ordering::SeqCst) {
+                        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                    self.inner.pruned_through_cursor(document_id, scope_id)
+                }
+            }
+
+            // --- Window A (S1 -> F1 -> S2 -> F2): broadcast lands while feed subscribe is in-flight ---
+            {
+                let doc = document(121);
+                let old_scp = scope(121);
+                let new_scp = scope(122);
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let gate_enabled = Arc::new(AtomicBool::new(false));
+                let provider = GatedSealFeedProvider {
+                    inner: MemoryProvider::default(),
+                    gate_enabled: gate_enabled.clone(),
+                    entered_tx: Arc::new(Mutex::new(Some(entered_tx))),
+                    release_rx: Arc::new(Mutex::new(Some(release_rx))),
+                };
+                let room = RelayRoom::recover(
+                    provider,
+                    doc,
+                    old_scp,
+                    actor(245),
+                    RelayRoomConfig {
+                        seal_policy: collab_relay::SealPolicy::Anytime,
+                        ..RelayRoomConfig::default()
+                    },
+                )
+                .unwrap();
+                let relay = WebSocketRelay::new(room);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}", listener.local_addr().unwrap());
+                let relay_srv = relay.clone();
+                let srv = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let r = relay_srv.clone();
+                        tokio::spawn(async move {
+                            let _ = r.accept_socket(stream).await;
+                        });
+                    }
+                });
+
+                let (mut writer, _) = connect_async(&url).await.unwrap();
+                write_frame(
+                    &mut writer,
+                    &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+                )
+                .await;
+                let writer_sid = read_frame(&mut writer).await.session_id;
+
+                let (mut sub_peer, _) = connect_async(&url).await.unwrap();
+                write_frame(
+                    &mut sub_peer,
+                    &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+                )
+                .await;
+                let sub_sid = read_frame(&mut sub_peer).await.session_id;
+
+                let create_bytes =
+                    collab_history::encode_host_step(&Command::CreateRootText).unwrap();
+                write_frame(
+                    &mut writer,
+                    &WireFrame::command_execute(
+                        writer_sid,
+                        doc,
+                        old_scp,
+                        2,
+                        create_bytes,
+                        false,
+                        None,
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut writer).await.frame_type,
+                    FrameType::CommandResponse
+                );
+
+                // S1: Seal commits under room write lock and drops room write lock BEFORE broadcast.
+                let outcome = relay
+                    .room
+                    .write()
+                    .await
+                    .seal_and_seed_successor_outcome(doc, new_scp)
+                    .unwrap();
+                let pred_link = outcome
+                    .lineage
+                    .predecessor
+                    .as_ref()
+                    .map(collab_provider::ScopePredecessorRecord::to_predecessor_link);
+                let seal_link = outcome
+                    .lineage
+                    .seal
+                    .as_ref()
+                    .map(collab_provider::ScopeSealRecord::to_document_seal);
+                let id_map_opt = (!outcome.successor_id_map_cbor.is_empty())
+                    .then_some(outcome.successor_id_map_cbor);
+
+                // F1: Already-connected sub_peer sends FeedSubscribe; pauses right after inserting
+                // FeedSubscription with `sealed_at_subscribe = Some(...)`.
+                gate_enabled.store(true, Ordering::SeqCst);
+                write_frame(
+                    &mut sub_peer,
+                    &WireFrame::feed_subscribe(
+                        sub_sid,
+                        doc,
+                        old_scp,
+                        10,
+                        Some(0),
+                        FeedMode::MetadataOnly,
+                        64,
+                    ),
+                )
+                .await;
+                tokio::task::spawn_blocking(move || {
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("sub_peer FeedSubscribe should hit pruned_through_cursor gate");
+                })
+                .await
+                .unwrap();
+
+                // S2: Seal broadcast runs WHILE FeedSubscribe is paused between F1 and F2!
+                relay
+                    .broadcast_scope_lineage_except(writer_sid, pred_link, seal_link, id_map_opt)
+                    .await
+                    .unwrap();
+
+                // Release F2 to finish replay drain and check post-drain unsolicited ScopeLineage.
+                let _ = release_tx.send(());
+
+                // Send Ping as FIFO barrier on sub_peer's outbound stream; count all ScopeLineage frames.
+                write_frame(&mut sub_peer, &WireFrame::ping(sub_sid, doc, old_scp)).await;
+                let mut lineage_count = 0usize;
+                let mut caught_up_batches = 0usize;
+                loop {
+                    let frame =
+                        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut sub_peer))
+                            .await
+                            .expect("timed out waiting for Pong barrier on Window A");
+                    match frame.payload {
+                        FramePayload::ScopeLineage(lin) => {
+                            assert_eq!(frame.request_id, None);
+                            assert_eq!(
+                                lin.seal.as_ref().map(|s| s.successor_scope_id),
+                                Some(new_scp)
+                            );
+                            lineage_count += 1;
+                        }
+                        FramePayload::FeedBatch(batch) if batch.caught_up => {
+                            caught_up_batches += 1;
+                        }
+                        FramePayload::Pong => break,
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    caught_up_batches, 1,
+                    "Window A: expected caught_up FeedBatch"
+                );
+                assert_eq!(
+                    lineage_count, 1,
+                    "Window A (S1->F1->S2->F2): ScopeLineage must be delivered exactly once, never duplicated"
+                );
+                srv.abort();
+            }
+
+            // --- Window B (S1 -> F1 -> F2 -> S2): post-drain send finishes before broadcast ---
+            {
+                let doc = document(123);
+                let old_scp = scope(123);
+                let new_scp = scope(124);
+                let room = RelayRoom::recover(
+                    MemoryProvider::default(),
+                    doc,
+                    old_scp,
+                    actor(246),
+                    RelayRoomConfig {
+                        seal_policy: collab_relay::SealPolicy::Anytime,
+                        ..RelayRoomConfig::default()
+                    },
+                )
+                .unwrap();
+                let relay = WebSocketRelay::new(room);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}", listener.local_addr().unwrap());
+                let relay_srv = relay.clone();
+                let srv = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let r = relay_srv.clone();
+                        tokio::spawn(async move {
+                            let _ = r.accept_socket(stream).await;
+                        });
+                    }
+                });
+
+                let (mut writer, _) = connect_async(&url).await.unwrap();
+                write_frame(
+                    &mut writer,
+                    &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+                )
+                .await;
+                let writer_sid = read_frame(&mut writer).await.session_id;
+
+                let (mut sub_peer, _) = connect_async(&url).await.unwrap();
+                write_frame(
+                    &mut sub_peer,
+                    &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+                )
+                .await;
+                let sub_sid = read_frame(&mut sub_peer).await.session_id;
+
+                // S1: Seal commits.
+                let outcome = relay
+                    .room
+                    .write()
+                    .await
+                    .seal_and_seed_successor_outcome(doc, new_scp)
+                    .unwrap();
+                let pred_link = outcome
+                    .lineage
+                    .predecessor
+                    .as_ref()
+                    .map(collab_provider::ScopePredecessorRecord::to_predecessor_link);
+                let seal_link = outcome
+                    .lineage
+                    .seal
+                    .as_ref()
+                    .map(collab_provider::ScopeSealRecord::to_document_seal);
+                let id_map_opt = (!outcome.successor_id_map_cbor.is_empty())
+                    .then_some(outcome.successor_id_map_cbor);
+
+                // F1 + F2: sub_peer subscribes and receives boundary FeedBatch + post-drain ScopeLineage.
+                write_frame(
+                    &mut sub_peer,
+                    &WireFrame::feed_subscribe(
+                        sub_sid,
+                        doc,
+                        old_scp,
+                        20,
+                        None,
+                        FeedMode::MetadataOnly,
+                        64,
+                    ),
+                )
+                .await;
+                assert_eq!(
+                    read_frame(&mut sub_peer).await.frame_type,
+                    FrameType::FeedBatch
+                );
+                let first_lin = read_frame(&mut sub_peer).await;
+                assert_eq!(first_lin.frame_type, FrameType::ScopeLineage);
+                assert_eq!(first_lin.request_id, None);
+
+                // S2: Now seal broadcast runs AFTER F2 already notified sub_peer.
+                relay
+                    .broadcast_scope_lineage_except(writer_sid, pred_link, seal_link, id_map_opt)
+                    .await
+                    .unwrap();
+                write_frame(&mut sub_peer, &WireFrame::ping(sub_sid, doc, old_scp)).await;
+                let mut extra_lineage = 0usize;
+                loop {
+                    let frame =
+                        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut sub_peer))
+                            .await
+                            .expect("timed out waiting for Pong barrier on Window B");
+                    match frame.payload {
+                        FramePayload::ScopeLineage(_) => extra_lineage += 1,
+                        FramePayload::Pong => break,
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    extra_lineage, 0,
+                    "Window B (S1->F1->F2->S2): broadcast must not emit a duplicate ScopeLineage"
+                );
+                srv.abort();
+            }
+
+            // --- Window C (S1 -> S2 -> F1 -> F2): broadcast reaches connected peer just before FeedSubscribe ---
+            {
+                let doc = document(125);
+                let old_scp = scope(125);
+                let new_scp = scope(126);
+                let room = RelayRoom::recover(
+                    MemoryProvider::default(),
+                    doc,
+                    old_scp,
+                    actor(247),
+                    RelayRoomConfig {
+                        seal_policy: collab_relay::SealPolicy::Anytime,
+                        ..RelayRoomConfig::default()
+                    },
+                )
+                .unwrap();
+                let relay = WebSocketRelay::new(room);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}", listener.local_addr().unwrap());
+                let relay_srv = relay.clone();
+                let srv = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let r = relay_srv.clone();
+                        tokio::spawn(async move {
+                            let _ = r.accept_socket(stream).await;
+                        });
+                    }
+                });
+
+                let (mut writer, _) = connect_async(&url).await.unwrap();
+                write_frame(
+                    &mut writer,
+                    &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+                )
+                .await;
+                let writer_sid = read_frame(&mut writer).await.session_id;
+
+                let (mut sub_peer, _) = connect_async(&url).await.unwrap();
+                write_frame(
+                    &mut sub_peer,
+                    &WireFrame::client_open(doc, old_scp, 1, DEFAULT_MAX_FRAME_BYTES as u64, false),
+                )
+                .await;
+                let sub_sid = read_frame(&mut sub_peer).await.session_id;
+
+                // S1 + S2 finish BEFORE sub_peer's FeedSubscribe arrives.
+                let outcome = relay
+                    .room
+                    .write()
+                    .await
+                    .seal_and_seed_successor_outcome(doc, new_scp)
+                    .unwrap();
+                let pred_link = outcome
+                    .lineage
+                    .predecessor
+                    .as_ref()
+                    .map(collab_provider::ScopePredecessorRecord::to_predecessor_link);
+                let seal_link = outcome
+                    .lineage
+                    .seal
+                    .as_ref()
+                    .map(collab_provider::ScopeSealRecord::to_document_seal);
+                let id_map_opt = (!outcome.successor_id_map_cbor.is_empty())
+                    .then_some(outcome.successor_id_map_cbor);
+                relay
+                    .broadcast_scope_lineage_except(writer_sid, pred_link, seal_link, id_map_opt)
+                    .await
+                    .unwrap();
+
+                // F1 + F2 run right after S2 on the same already-notified session.
+                write_frame(
+                    &mut sub_peer,
+                    &WireFrame::feed_subscribe(
+                        sub_sid,
+                        doc,
+                        old_scp,
+                        30,
+                        Some(0),
+                        FeedMode::MetadataOnly,
+                        64,
+                    ),
+                )
+                .await;
+                write_frame(&mut sub_peer, &WireFrame::ping(sub_sid, doc, old_scp)).await;
+                let mut lineage_count = 0usize;
+                let mut caught_up_batches = 0usize;
+                loop {
+                    let frame =
+                        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut sub_peer))
+                            .await
+                            .expect("timed out waiting for Pong barrier on Window C");
+                    match frame.payload {
+                        FramePayload::ScopeLineage(_) => lineage_count += 1,
+                        FramePayload::FeedBatch(batch) if batch.caught_up => {
+                            caught_up_batches += 1;
+                        }
+                        FramePayload::Pong => break,
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    caught_up_batches, 1,
+                    "Window C: expected caught_up FeedBatch"
+                );
+                assert_eq!(
+                    lineage_count, 1,
+                    "Window C (S1->S2->F1->F2): ScopeLineage must be delivered exactly once"
+                );
+                srv.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn wave_c_conditional_change_group_over_1mib_atomic_pass_and_non_closing_reject() {
+            let doc = document(114);
+            let scp = scope(114);
+            let writer_actor = actor(244);
+            let room = RelayRoom::recover(
+                MemoryProvider::default(),
+                doc,
+                scp,
+                actor(243),
+                RelayRoomConfig::default(),
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            // Build > 1 MiB multi-change group (3 chained changes totaling > 1.2 MiB).
+            let mut local_rt = DocumentRuntime::new(doc, scp, writer_actor);
+            let c0 = local_rt
+                .transact(TransactionMetadata::default(), &[Command::CreateRootText])
+                .unwrap();
+            let CreatedIdentity::RootText(text_id) = c0.created[0] else {
+                panic!("expected RootText");
+            };
+            let mut group_changes = vec![c0.outbound_change];
+            let mut offset = 0usize;
+            // 6 changes of ~220 KiB each (~1.32 MiB > 1 MiB single-frame limit).
+            for i in 0..6usize {
+                let chunk_str =
+                    std::iter::repeat_n((b'a' + (i as u8)) as char, 220 * 1024).collect::<String>();
+                let c = local_rt
+                    .transact(
+                        TransactionMetadata::default(),
+                        &[Command::InsertText {
+                            text_id,
+                            scalar_index: offset,
+                            text: chunk_str,
+                        }],
+                    )
+                    .unwrap();
+                offset += 220 * 1024;
+                group_changes.push(c.outbound_change);
+            }
+            let total_bytes: u64 = group_changes.iter().map(|c| c.len() as u64).sum();
+            assert!(
+                total_bytes > DEFAULT_MAX_FRAME_BYTES as u64,
+                "group must exceed 1 MiB single frame limit, got {total_bytes}"
+            );
+
+            let (mut ws, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut ws,
+                &WireFrame::client_hello(
+                    writer_actor,
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry(),
+                ),
+            )
+            .await;
+            let hello = read_frame(&mut ws).await;
+            let FramePayload::ServerHello(sh) = hello.payload else {
+                panic!("expected ServerHello, got {hello:?}");
+            };
+            let initial_hash = sh.state_hash;
+
+            // 1. Failing precondition -> non-closing Nack("PreconditionFailed"), zero changes persisted!
+            let bad_group_id = [0xA1; 16];
+            write_frame(
+                &mut ws,
+                &WireFrame::change_group_start_conditional(
+                    writer_actor,
+                    doc,
+                    scp,
+                    10,
+                    bad_group_id,
+                    group_changes.len() as u64,
+                    total_bytes,
+                    vec![collab_types::TransactionPrecondition::StateHashEquals(
+                        KernelStateHash::from_bytes([0xEE; 32]),
+                    )],
+                ),
+            )
+            .await;
+            for (idx, ch) in group_changes.iter().enumerate() {
+                write_frame(
+                    &mut ws,
+                    &WireFrame::change_group_chunk(
+                        writer_actor,
+                        doc,
+                        scp,
+                        10,
+                        bad_group_id,
+                        idx as u64,
+                        vec![ch.clone()],
+                        idx + 1 == group_changes.len(),
+                    ),
+                )
+                .await;
+            }
+            write_frame(
+                &mut ws,
+                &WireFrame::change_group_commit(writer_actor, doc, scp, 10, bad_group_id),
+            )
+            .await;
+            let fail_resp = read_frame(&mut ws).await;
+            assert_eq!(fail_resp.request_id, Some(10));
+            let FramePayload::Nack(nack) = fail_resp.payload else {
+                panic!("expected PreconditionFailed Nack, got {fail_resp:?}");
+            };
+            assert_eq!(nack.code, "PreconditionFailed");
+            assert_eq!(
+                relay.room.read().await.recovered_cursor(),
+                None,
+                "failed conditional ChangeGroup must persist zero changes"
+            );
+
+            // 2. Session stays open and usable! Passing precondition persists all >1 MiB atomically!
+            let ok_group_id = [0xA2; 16];
+            write_frame(
+                &mut ws,
+                &WireFrame::change_group_start_conditional(
+                    writer_actor,
+                    doc,
+                    scp,
+                    11,
+                    ok_group_id,
+                    group_changes.len() as u64,
+                    total_bytes,
+                    vec![collab_types::TransactionPrecondition::StateHashEquals(
+                        initial_hash,
+                    )],
+                ),
+            )
+            .await;
+            for (idx, ch) in group_changes.iter().enumerate() {
+                write_frame(
+                    &mut ws,
+                    &WireFrame::change_group_chunk(
+                        writer_actor,
+                        doc,
+                        scp,
+                        11,
+                        ok_group_id,
+                        idx as u64,
+                        vec![ch.clone()],
+                        idx + 1 == group_changes.len(),
+                    ),
+                )
+                .await;
+            }
+            write_frame(
+                &mut ws,
+                &WireFrame::change_group_commit(writer_actor, doc, scp, 11, ok_group_id),
+            )
+            .await;
+            let ok_resp = read_frame(&mut ws).await;
+            assert_eq!(ok_resp.request_id, Some(11));
+            let FramePayload::Ack {
+                durable_ids,
+                existing_ids,
+            } = ok_resp.payload
+            else {
+                panic!("expected Ack after passing conditional ChangeGroup, got {ok_resp:?}");
+            };
+            assert_eq!(durable_ids.len(), group_changes.len());
+            assert!(existing_ids.is_empty());
+            assert_eq!(
+                relay.room.read().await.state_hash().unwrap(),
+                local_rt.state_hash().unwrap()
+            );
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn wave_c_change_group_start_rejects_empty_and_over_64_preconditions_upfront() {
+            let doc = document(115);
+            let scp = scope(115);
+            let sess = actor(245);
+
+            // Codec rejects empty and > 64 preconditions on encode & decode!
+            let empty_frame = WireFrame::change_group_start_conditional(
+                sess,
+                doc,
+                scp,
+                1,
+                [0xB1; 16],
+                1,
+                64,
+                vec![],
+            );
+            assert!(empty_frame.encode().is_err());
+
+            let over64_frame = WireFrame::change_group_start_conditional(
+                sess,
+                doc,
+                scp,
+                2,
+                [0xB2; 16],
+                1,
+                64,
+                vec![
+                    collab_types::TransactionPrecondition::StateHashEquals(
+                        KernelStateHash::from_bytes([1; 32]),
+                    );
+                    collab_history::MAX_HOST_PRECONDITIONS + 1
+                ],
+            );
+            assert!(matches!(
+                over64_frame.encode(),
+                Err(WsRelayError::Artifact(CollabError::LimitExceeded { .. }))
+            ));
+
+            // Raw wire CBOR frame with empty preconditions or 65 preconditions is rejected upfront
+            // by decode before buffering any chunks!
+            let make_raw_start = |preconds_cbor: Vec<CborValue>| -> Vec<u8> {
+                let payload = CborValue::Array(vec![
+                    CborValue::Bytes(vec![0xB3; 16]),
+                    CborValue::Int(1),
+                    CborValue::Int(64),
+                    CborValue::Array(preconds_cbor),
+                ]);
+                let env = canonical_map(vec![
+                    (
+                        CborValue::Text("document_id".into()),
+                        CborValue::Bytes(doc.as_bytes().to_vec()),
+                    ),
+                    (CborValue::Text("frame_type".into()), CborValue::Int(36)),
+                    (CborValue::Text("payload".into()), payload),
+                    (
+                        CborValue::Text("protocol_version".into()),
+                        CborValue::Int(WIRE_PROTOCOL_VERSION as i128),
+                    ),
+                    (CborValue::Text("request_id".into()), CborValue::Int(7)),
+                    (
+                        CborValue::Text("scope_id".into()),
+                        CborValue::Bytes(scp.as_bytes().to_vec()),
+                    ),
+                    (
+                        CborValue::Text("session_id".into()),
+                        CborValue::Bytes(sess.as_bytes().to_vec()),
+                    ),
+                ])
+                .unwrap();
+                encode(&env).unwrap()
+            };
+
+            let raw_empty = make_raw_start(vec![]);
+            assert!(WireFrame::decode(&raw_empty).is_err());
+
+            let one_precond = collab_history::host_precondition_to_cbor(
+                &collab_types::TransactionPrecondition::StateHashEquals(
+                    KernelStateHash::from_bytes([2; 32]),
+                ),
+            )
+            .unwrap();
+            let raw_65 = make_raw_start(vec![one_precond; 65]);
+            assert!(matches!(
+                WireFrame::decode(&raw_65),
+                Err(WsRelayError::Artifact(CollabError::LimitExceeded { .. }))
+            ));
+
+            // Live relay test: sending raw empty-preconditions ChangeGroupStart receives upfront
+            // Nack without leaving an active upload!
+            let room = RelayRoom::recover(
+                MemoryProvider::default(),
+                doc,
+                scp,
+                actor(246),
+                RelayRoomConfig::default(),
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+            let (mut ws, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut ws,
+                &WireFrame::client_hello(
+                    sess,
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry(),
+                ),
+            )
+            .await;
+            assert_eq!(read_frame(&mut ws).await.frame_type, FrameType::ServerHello);
+
+            // Live relay test 1: sending raw empty-preconditions ChangeGroupStart is refused
+            // upfront with RFC 6455 Protocol close (1002), matching ConditionalChangeBatch tag 26!
+            ws.send(Message::Binary(raw_empty)).await.unwrap();
+            let close_msg = ws.next().await.unwrap().unwrap();
+            let Message::Close(Some(cf)) = close_msg else {
+                panic!("expected WS Close(Protocol) for empty preconditions, got {close_msg:?}");
+            };
+            assert_eq!(cf.code, CloseCode::Protocol);
+
+            // Live relay test 2: sending raw 65-preconditions ChangeGroupStart is refused
+            // upfront with Nack("LimitExceeded") + Close before buffering!
+            let (mut ws2, _) = connect_async(&url).await.unwrap();
+            write_frame(
+                &mut ws2,
+                &WireFrame::client_hello(
+                    actor(248),
+                    doc,
+                    scp,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    official_registry(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut ws2).await.frame_type,
+                FrameType::ServerHello
+            );
+            let raw_65_ws2 = {
+                let payload = CborValue::Array(vec![
+                    CborValue::Bytes(vec![0xB4; 16]),
+                    CborValue::Int(1),
+                    CborValue::Int(64),
+                    CborValue::Array(vec![
+                        collab_history::host_precondition_to_cbor(
+                            &collab_types::TransactionPrecondition::StateHashEquals(
+                                KernelStateHash::from_bytes([2; 32]),
+                            ),
+                        )
+                        .unwrap();
+                        65
+                    ]),
+                ]);
+                let env = canonical_map(vec![
+                    (
+                        CborValue::Text("document_id".into()),
+                        CborValue::Bytes(doc.as_bytes().to_vec()),
+                    ),
+                    (CborValue::Text("frame_type".into()), CborValue::Int(36)),
+                    (CborValue::Text("payload".into()), payload),
+                    (
+                        CborValue::Text("protocol_version".into()),
+                        CborValue::Int(WIRE_PROTOCOL_VERSION as i128),
+                    ),
+                    (CborValue::Text("request_id".into()), CborValue::Int(8)),
+                    (
+                        CborValue::Text("scope_id".into()),
+                        CborValue::Bytes(scp.as_bytes().to_vec()),
+                    ),
+                    (
+                        CborValue::Text("session_id".into()),
+                        CborValue::Bytes(actor(248).as_bytes().to_vec()),
+                    ),
+                ])
+                .unwrap();
+                encode(&env).unwrap()
+            };
+            ws2.send(Message::Binary(raw_65_ws2)).await.unwrap();
+            let nack_frame = read_frame(&mut ws2).await;
+            let FramePayload::Nack(nack) = nack_frame.payload else {
+                panic!("expected LimitExceeded Nack for 65 preconditions, got {nack_frame:?}");
+            };
+            assert_eq!(nack.code, "LimitExceeded");
+
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn wave_c_client_hello_exclusive_embedded_device_actor_slot_lease() {
+            let doc = document(116);
+            let scp = scope(116);
+            let secret = b"wave-c-embedded-slot-hs256-secret-key-32bytes-plus!";
+            let verifier = Arc::new(
+                crate::auth::RoomTicketVerifier::new(vec![crate::auth::VerificationKey::hs256(
+                    Some("k-wc".into()),
+                    secret.to_vec(),
+                )
+                .unwrap()])
+                .unwrap()
+                .with_issuer("https://auth.test")
+                .with_audience("arcanine-relay")
+                .with_clock_skew_secs(0)
+                .unwrap(),
+            );
+            let room = RelayRoom::recover(
+                MemoryProvider::default(),
+                doc,
+                scp,
+                actor(247),
+                RelayRoomConfig::default(),
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room).with_auth_verifier(verifier);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("ws://{addr}");
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+
+            let now = crate::auth::current_unix_secs();
+            let mint = |subject: &str| {
+                let claims = crate::auth::RoomTicketClaims {
+                    subject: subject.into(),
+                    document_id: doc,
+                    scope_id: scp,
+                    permissions: crate::auth::TicketPermissions {
+                        read: true,
+                        write: true,
+                        comment: false,
+                        seal: false,
+                        presence: false,
+                        structural: false,
+                    },
+                    expires_at: now + 300,
+                    not_before: None,
+                    issued_at: None,
+                    issuer: Some("https://auth.test".into()),
+                    audience: Some("arcanine-relay".into()),
+                    token_id: Some(format!("jti-{subject}")),
+                    acting_for: None,
+                    origin: None,
+                    allowed_origins: None,
+                    feed_scope: None,
+                };
+                crate::auth::sign_room_ticket_hs256(&claims, secret, Some("k-wc")).unwrap()
+            };
+            let connect_embedded =
+                |url: String, token: String, sid: ActorId, dev: Option<String>| async move {
+                    let mut req = url.into_client_request().unwrap();
+                    let proto = format!(
+                        "{}, {}{}",
+                        crate::auth::ARCANINE_WS_SUBPROTOCOL,
+                        crate::auth::ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
+                        token
+                    );
+                    req.headers_mut().insert(
+                        SEC_WEBSOCKET_PROTOCOL,
+                        HeaderValue::from_str(&proto).unwrap(),
+                    );
+                    let (mut ws, _) = connect_async(req).await.unwrap();
+                    let hello = WireFrame::client_hello_with_device(
+                        sid,
+                        doc,
+                        scp,
+                        DEFAULT_MAX_FRAME_BYTES as u64,
+                        official_registry(),
+                        dev,
+                    );
+                    write_frame(&mut ws, &hello).await;
+                    let raw_msg = ws.next().await.unwrap().unwrap();
+                    let Message::Binary(raw_bytes) = raw_msg else {
+                        panic!("expected binary ServerHello");
+                    };
+                    let decoded_cbor = collab_codec::decode(&raw_bytes).unwrap();
+                    let payload_len = match &decoded_cbor {
+                        CborValue::Map(entries) => entries
+                            .iter()
+                            .find_map(|(k, v)| match (k, v) {
+                                (CborValue::Text(name), CborValue::Array(items))
+                                    if name == "payload" =>
+                                {
+                                    Some(items.len())
+                                }
+                                _ => None,
+                            })
+                            .unwrap(),
+                        _ => panic!("expected map"),
+                    };
+                    let frame = WireFrame::decode(&raw_bytes).unwrap();
+                    let FramePayload::ServerHello(sh) = frame.payload else {
+                        panic!("expected ServerHello, got {frame:?}");
+                    };
+                    (ws, sh, payload_len)
+                };
+
+            let token_a = mint("svc:worker-a");
+            let token_b = mint("svc:worker-b");
+
+            // 1. Legacy 7-element ClientHello (device_id = None) receives 8-element ServerHello!
+            let (mut ws_legacy, sh_legacy, len_legacy) =
+                connect_embedded(url.clone(), token_a.clone(), actor(10), None).await;
+            assert_eq!(len_legacy, 8);
+            assert_eq!(sh_legacy.assigned_actor_id, None);
+            let _ = ws_legacy.close(None).await;
+
+            // 2. Embedded client 1 with device_id="pod-1" gets slot 0 (9-element ServerHello),
+            //    distinct from thin device slot 0 for the exact same (sub, device_id)!
+            let expected_slot_0 =
+                collab_relay::derive_embedded_device_actor_id(doc, scp, "svc:worker-a", "pod-1", 0);
+            let expected_slot_1 =
+                collab_relay::derive_embedded_device_actor_id(doc, scp, "svc:worker-a", "pod-1", 1);
+            let thin_slot_0 =
+                collab_relay::derive_thin_device_actor_id(doc, scp, "svc:worker-a", "pod-1", 0);
+            assert_ne!(expected_slot_0, thin_slot_0);
+
+            let (mut ws1, sh1, len1) = connect_embedded(
+                url.clone(),
+                token_a.clone(),
+                actor(11),
+                Some("pod-1".into()),
+            )
+            .await;
+            assert_eq!(len1, 9);
+            assert_eq!(sh1.assigned_actor_id, Some(expected_slot_0));
+
+            // 3. Concurrent embedded client 2 with SAME (sub, device_id) gets exclusive slot 1!
+            let (mut ws2, sh2, len2) = connect_embedded(
+                url.clone(),
+                token_a.clone(),
+                actor(12),
+                Some("pod-1".into()),
+            )
+            .await;
+            assert_eq!(len2, 9);
+            assert_eq!(sh2.assigned_actor_id, Some(expected_slot_1));
+            assert_ne!(sh1.assigned_actor_id, sh2.assigned_actor_id);
+
+            // 4. Different subject ("svc:worker-b") with SAME device_id="pod-1" gets its OWN slot 0!
+            let expected_b_slot_0 =
+                collab_relay::derive_embedded_device_actor_id(doc, scp, "svc:worker-b", "pod-1", 0);
+            let (mut ws_b, sh_b, _) = connect_embedded(
+                url.clone(),
+                token_b.clone(),
+                actor(13),
+                Some("pod-1".into()),
+            )
+            .await;
+            assert_eq!(sh_b.assigned_actor_id, Some(expected_b_slot_0));
+            assert_ne!(expected_b_slot_0, expected_slot_0);
+
+            // 5. Closing ws1 releases slot 0; reconnecting ws3 reuses exact slot 0!
+            let _ = ws1.close(None).await;
+            drop(ws1);
+            // Wait until relay removes actor(11) from sessions (slot release on drop).
+            for _ in 0..50 {
+                if !lock_sync(&relay.sessions).unwrap().contains_key(&actor(11)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let (mut ws3, sh3, _) = connect_embedded(
+                url.clone(),
+                token_a.clone(),
+                actor(14),
+                Some("pod-1".into()),
+            )
+            .await;
+            assert_eq!(sh3.assigned_actor_id, Some(expected_slot_0));
+
+            // 6. Verify ws3 can ship BOTH an ephemeral pre-catch-up change AND a post-catch-up
+            //    change authored under `assigned_actor_id` (both attributed to `svc:worker-a`).
+            let mut rt_ephem = DocumentRuntime::new(doc, scp, actor(99));
+            rt_ephem.set_principal_id(Some("svc:worker-a".into()));
+            let pre_commit = rt_ephem
+                .transact(TransactionMetadata::default(), &[Command::CreateRootText])
+                .unwrap();
+            let CreatedIdentity::RootText(text_id) = pre_commit.created[0] else {
+                panic!("expected RootText");
+            };
+            write_frame(
+                &mut ws3,
+                &WireFrame::change_batch(
+                    actor(14),
+                    doc,
+                    scp,
+                    100,
+                    vec![pre_commit.outbound_change],
+                ),
+            )
+            .await;
+            assert_eq!(read_frame(&mut ws3).await.frame_type, FrameType::Ack);
+
+            let mut rt_assigned = DocumentRuntime::from_snapshot(
+                rt_ephem.current_snapshot().validate().unwrap(),
+                expected_slot_0,
+            )
+            .unwrap();
+            rt_assigned.set_principal_id(Some("svc:worker-a".into()));
+            let post_commit = rt_assigned
+                .transact(
+                    TransactionMetadata::default(),
+                    &[Command::InsertText {
+                        text_id,
+                        scalar_index: 0,
+                        text: "assigned-slot-write".into(),
+                    }],
+                )
+                .unwrap();
+            write_frame(
+                &mut ws3,
+                &WireFrame::change_batch(
+                    actor(14),
+                    doc,
+                    scp,
+                    101,
+                    vec![post_commit.outbound_change],
+                ),
+            )
+            .await;
+            assert_eq!(read_frame(&mut ws3).await.frame_type, FrameType::Ack);
+
+            let _ = ws2.close(None).await;
+            let _ = ws_b.close(None).await;
+            let _ = ws3.close(None).await;
+            srv.abort();
+        }
+
+        #[tokio::test]
+        async fn item_15a_15b_relay_nack_manifest_and_text_policy_diagnostics() {
+            use collab_types::CanonicalValue;
+            let host_step_bytes =
+                |command: &Command| collab_history::encode_host_step(command).unwrap();
+            let doc = document(155);
+            let scp = scope(155);
+            let room = RelayRoom::recover(
+                MemoryProvider::default(),
+                doc,
+                scp,
+                actor(99),
+                RelayRoomConfig {
+                    seal_policy: SealPolicy::Anytime,
+                    ..RelayRoomConfig::default()
+                },
+            )
+            .unwrap();
+            let relay = WebSocketRelay::new(room);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let relay_srv = relay.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let r = relay_srv.clone();
+                    tokio::spawn(async move {
+                        let _ = r.accept_socket(stream).await;
+                    });
+                }
+            });
+            let url = format!("ws://{addr}");
+            let mut req =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    url.as_str(),
+                )
+                .unwrap();
+            req.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
+                ARCANINE_WS_SUBPROTOCOL.parse().unwrap(),
+            );
+            let (mut thin, _) = connect_async(req).await.unwrap();
+            write_frame(
+                &mut thin,
+                &WireFrame::client_open_with_options(
+                    doc,
+                    scp,
+                    100,
+                    DEFAULT_MAX_FRAME_BYTES as u64,
+                    false,
+                    None,
+                    ThinActorMode::SessionActor,
+                ),
+            )
+            .await;
+            let open_resp = read_frame(&mut thin).await;
+            assert_eq!(open_resp.frame_type, FrameType::ServerOpen);
+            let thin_id = open_resp.session_id;
+
+            let cv_map = |entries: Vec<(&str, CanonicalValue)>| {
+                CanonicalValue::Map(
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| (CanonicalValue::Text(k.into()), v))
+                        .collect(),
+                )
+            };
+            let manifest_with = |type_id: &str, fields: CanonicalValue, slots: CanonicalValue| {
+                cv_map(vec![
+                    ("manifest_format", CanonicalValue::Int(1)),
+                    ("type_id", CanonicalValue::Text(type_id.into())),
+                    ("schema_version", CanonicalValue::Int(1)),
+                    (
+                        "state_profile",
+                        CanonicalValue::Text("core.generic.v1".into()),
+                    ),
+                    ("fields", fields),
+                    ("slots", slots),
+                    ("commands", CanonicalValue::Array(vec![])),
+                    ("anchors", CanonicalValue::Array(vec![])),
+                    (
+                        "capabilities",
+                        CanonicalValue::Array(vec![CanonicalValue::Text("core.flow-block".into())]),
+                    ),
+                    (
+                        "migration_policy",
+                        CanonicalValue::Text("explicit_only".into()),
+                    ),
+                ])
+            };
+
+            // 15(a): Invalid manifest via thin Execute -> Nack("InvalidComponentDefinition") with
+            // exact failing rule name instead of bare `reason=InvalidComponentDefinition;`.
+            let bad_manifest = manifest_with(
+                "com.example.nack-bad-slot",
+                CanonicalValue::Map(vec![]),
+                cv_map(vec![(
+                    "items",
+                    cv_map(vec![
+                        ("min", CanonicalValue::Int(0)),
+                        ("max", CanonicalValue::Null),
+                        ("allowed_definitions", CanonicalValue::Array(vec![])),
+                    ]),
+                )]),
+            );
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(
+                    thin_id,
+                    doc,
+                    scp,
+                    1,
+                    host_step_bytes(&Command::AppendRegistryDefinitions {
+                        definitions: vec![bad_manifest],
+                    }),
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            let nack1 = read_frame(&mut thin).await;
+            match nack1.payload {
+                FramePayload::Nack(nack) => {
+                    assert_eq!(nack.code, "InvalidComponentDefinition");
+                    assert_eq!(
+                        nack.diagnostic,
+                        "reason=empty_slot_admission; type_id=com.example.nack-bad-slot; slot=items;"
+                    );
+                }
+                other => panic!("expected Nack, got {other:?}"),
+            }
+
+            // 15(b): Register restricted custom component, create instance, and verify disallowed
+            // mark + disallowed inline Nacks include component=, field=, and mark=/inline=.
+            let restricted = manifest_with(
+                "com.example.nack-restricted",
+                cv_map(vec![(
+                    "caption",
+                    cv_map(vec![
+                        ("kind", CanonicalValue::Text("owned_resource".into())),
+                        ("state_class", CanonicalValue::Text("replicated".into())),
+                        ("required", CanonicalValue::Bool(true)),
+                        ("primitive", CanonicalValue::Text("RText".into())),
+                        ("text_policy", CanonicalValue::Text("rich".into())),
+                        (
+                            "allowed_marks",
+                            CanonicalValue::Array(vec![CanonicalValue::Text("core.bold".into())]),
+                        ),
+                        (
+                            "allowed_inlines",
+                            CanonicalValue::Array(vec![CanonicalValue::Text(
+                                "core.mention".into(),
+                            )]),
+                        ),
+                    ]),
+                )]),
+                CanonicalValue::Map(vec![]),
+            );
+            let def_hash =
+                collab_snapshot::kernel::ComponentDefinition::from_manifest(restricted.clone())
+                    .unwrap()
+                    .hash();
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(
+                    thin_id,
+                    doc,
+                    scp,
+                    2,
+                    host_step_bytes(&Command::AppendRegistryDefinitions {
+                        definitions: vec![restricted],
+                    }),
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin).await.frame_type,
+                FrameType::CommandResponse
+            );
+
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(
+                    thin_id,
+                    doc,
+                    scp,
+                    3,
+                    host_step_bytes(&Command::CreateComponent {
+                        definition: collab_types::PinnedDefinitionKey {
+                            type_id: "com.example.nack-restricted".into(),
+                            schema_version: 1,
+                            definition_hash: def_hash,
+                        },
+                        initial_fields: BTreeMap::new(),
+                        references: BTreeMap::new(),
+                    }),
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            let created_ack = read_frame(&mut thin).await;
+            let FramePayload::CommandResponse(ack) = created_ack.payload else {
+                panic!("expected CommandResponse");
+            };
+            let created_ids = collab_history::decode_created_identities(&ack.created).unwrap();
+            let CreatedIdentity::Component(comp_id) = created_ids[0] else {
+                panic!("expected Component");
+            };
+            let CreatedIdentity::Text(caption_tid) = created_ids[1] else {
+                panic!("expected Text");
+            };
+
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(
+                    thin_id,
+                    doc,
+                    scp,
+                    4,
+                    host_step_bytes(&Command::InsertText {
+                        text_id: caption_tid,
+                        scalar_index: 0,
+                        text: "hello".into(),
+                    }),
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(
+                read_frame(&mut thin).await.frame_type,
+                FrameType::CommandResponse
+            );
+
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(
+                    thin_id,
+                    doc,
+                    scp,
+                    5,
+                    host_step_bytes(&Command::SetMark {
+                        text_id: caption_tid,
+                        start_scalar: 0,
+                        end_scalar: 5,
+                        key: "core.italic".into(),
+                        value: CanonicalValue::Bool(true),
+                        boundary_mode: collab_types::MarkBoundaryMode::Expanding,
+                    }),
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            match read_frame(&mut thin).await.payload {
+                FramePayload::Nack(nack) => {
+                    assert_eq!(nack.code, "Structural");
+                    assert!(
+                        nack.diagnostic.contains(&format!(
+                            "reason=text_policy_violation; component={comp_id}; field=caption; mark=core.italic;"
+                        )),
+                        "unexpected mark Nack diagnostic: {}",
+                        nack.diagnostic
+                    );
+                }
+                other => panic!("expected Nack, got {other:?}"),
+            }
+
+            write_frame(
+                &mut thin,
+                &WireFrame::command_execute(
+                    thin_id,
+                    doc,
+                    scp,
+                    6,
+                    host_step_bytes(&Command::InsertInline {
+                        text_id: caption_tid,
+                        scalar_index: 1,
+                        kind: collab_types::inline_catalog::InlineKind::Date,
+                        value: cv_map(vec![("value", CanonicalValue::Text("2026-12-06".into()))]),
+                    }),
+                    false,
+                    None,
+                ),
+            )
+            .await;
+            match read_frame(&mut thin).await.payload {
+                FramePayload::Nack(nack) => {
+                    assert_eq!(nack.code, "Structural");
+                    assert!(
+                        nack.diagnostic.contains(&format!(
+                            "reason=text_policy_violation; component={comp_id}; field=caption; inline=core.date;"
+                        )),
+                        "unexpected inline Nack diagnostic: {}",
+                        nack.diagnostic
+                    );
+                }
+                other => panic!("expected Nack, got {other:?}"),
+            }
+
+            let _ = thin.close(None).await;
+            srv.abort();
+        }
+
+        #[test]
+        fn item_15f_version_summary_decode_errors_not_masked_by_frame_limit() {
+            let doc = document(156);
+            let scp = scope(156);
+            let sid = actor(156);
+
+            // 1. 262,145-actor VersionSummary (tag 3) exceeds version_summary's 262,144
+            //    array-entry cap (~5.5 MiB <= 16 MiB). Must report CborArrayEntries(262145, 262144)
+            //    instead of being overwritten by the initial 1 MiB frame InputBytes error!
+            let over_actors: Vec<(ActorId, u64)> = (1_u32..=262_145)
+                .map(|i| {
+                    let mut b = [0u8; 16];
+                    b[12..16].copy_from_slice(&i.to_be_bytes());
+                    (ActorId::from_bytes(b), 1)
+                })
+                .collect();
+            let over_vs = WireFrame::version_summary(
+                sid,
+                doc,
+                scp,
+                1,
+                CatchUpMode::Auto,
+                over_actors,
+                Vec::new(),
+            );
+            let over_vs_bytes = over_vs.encode().unwrap();
+            assert!(over_vs_bytes.len() > DEFAULT_MAX_FRAME_BYTES);
+            assert!(over_vs_bytes.len() <= MAX_VERSION_SUMMARY_BYTES);
+            let err = WireFrame::decode_with_max_bytes(&over_vs_bytes, DEFAULT_MAX_FRAME_BYTES)
+                .unwrap_err();
+            match err {
+                WsRelayError::Artifact(CollabError::LimitExceeded {
+                    limit,
+                    actual,
+                    maximum,
+                }) => {
+                    assert_eq!(limit, LimitKind::CborArrayEntries);
+                    assert_eq!(actual, 262_145);
+                    assert_eq!(maximum, 262_144);
+                }
+                other => panic!("expected CborArrayEntries(262145, 262144), got {other:?}"),
+            }
+
+            // 2. > 16 MiB VersionSummary (tag 3) reports InputBytes against MAX_VERSION_SUMMARY_BYTES
+            //    (16 MiB), NOT DEFAULT_MAX_FRAME_BYTES (1 MiB).
+            let huge_vs_cbor = canonical_map(vec![
+                (
+                    CborValue::Text("protocol_version".into()),
+                    CborValue::Int(4),
+                ),
+                (
+                    CborValue::Text("frame_type".into()),
+                    CborValue::Int(i128::from(FrameType::VersionSummary.tag())),
+                ),
+                (CborValue::Text("session_id".into()), sid.to_cbor()),
+                (CborValue::Text("document_id".into()), doc.to_cbor()),
+                (CborValue::Text("scope_id".into()), scp.to_cbor()),
+                (CborValue::Text("request_id".into()), CborValue::Int(2)),
+                (
+                    CborValue::Text("payload".into()),
+                    CborValue::Bytes(vec![0u8; MAX_VERSION_SUMMARY_BYTES + 128]),
+                ),
+                (CborValue::Text("checksum".into()), CborValue::Null),
+            ])
+            .unwrap();
+            let huge_vs_bytes = encode(&huge_vs_cbor).unwrap();
+            for res in [
+                WireFrame::decode_with_max_bytes(&huge_vs_bytes, DEFAULT_MAX_FRAME_BYTES),
+                decode_binary_frame_with_max(&huge_vs_bytes, DEFAULT_MAX_FRAME_BYTES),
+            ] {
+                match res.unwrap_err() {
+                    WsRelayError::Artifact(CollabError::LimitExceeded {
+                        limit,
+                        actual,
+                        maximum,
+                    }) => {
+                        assert_eq!(limit, LimitKind::CborInputBytes);
+                        assert_eq!(actual, huge_vs_bytes.len() as u64);
+                        assert_eq!(maximum, MAX_VERSION_SUMMARY_BYTES as u64);
+                    }
+                    other => panic!("expected CborInputBytes against 16 MiB, got {other:?}"),
+                }
+            }
+
+            // 3. Non-VersionSummary frame (ChangeBatch tag 5) > 1 MiB still reports 1 MiB cap.
+            let big_cb = WireFrame::change_batch(
+                sid,
+                doc,
+                scp,
+                3,
+                vec![vec![0xaa; DEFAULT_MAX_FRAME_BYTES + 64]],
+            );
+            let big_cb_bytes = big_cb.encode().unwrap();
+            match WireFrame::decode_with_max_bytes(&big_cb_bytes, DEFAULT_MAX_FRAME_BYTES)
+                .unwrap_err()
+            {
+                WsRelayError::Artifact(CollabError::LimitExceeded { limit, maximum, .. }) => {
+                    assert_eq!(limit, LimitKind::CborInputBytes);
+                    assert_eq!(maximum, DEFAULT_MAX_FRAME_BYTES as u64);
+                }
+                other => panic!("expected CborInputBytes against 1 MiB, got {other:?}"),
+            }
         }
     }
 }

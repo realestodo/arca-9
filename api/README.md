@@ -45,7 +45,7 @@ Generated or handwritten bindings MUST preserve:
 
 Boundary encodings for patch lists, anchor blobs, and transaction handles are
 fixed by ADR-0011, while [ADR-0019](../adrs/0019-native-c-abi-v1-contract.md)
-(`ABI0`) freezes the **Native C ABI v1.2** (`native-abi` `1.2`, `58` exports)
+(`ABI0`, Amendment 1) freezes the **Native C ABI v1.3** (`native-abi` `1.3`, `79` exports)
 contract: exact-width scalar and
 fixed-byte types (`ArcaId16`, `ArcaHash32`, `uint64_t` lengths/indices/counts,
 `uint32_t` `arca_status_t` inputs/outputs, and `uint8_t` booleans), structured
@@ -57,7 +57,7 @@ negotiation. Patches and anchors cross both official boundaries as deterministic
 CBOR (ADR-0009) so the same frozen golden bytes gate the conformance, C ABI, and
 WASM layers. ADR-0012 names the direct patch array `patch-format-v1` and requires
 its version beside every result that contains those bytes. `runtime/crates/collab-ffi`
-implements `native-abi` `1.2` (`58` exports) with the checked-in C11/C++17
+implements `native-abi` `1.3` (`79` exports) with the checked-in C11/C++17
 header (`runtime/crates/collab-ffi/include/arcanine_ffi.h`), symbol/layout
 manifest (`schemas/native-abi-v1.json`), and C11/C++17 consumer tests.
 
@@ -85,8 +85,8 @@ Adding a connector package without executable conformance coverage is out of
 scope.
 
 Current native base: `runtime/crates/collab-ffi` implements the
-[ADR-0019](../adrs/0019-native-c-abi-v1-contract.md) Native C ABI v1.2
-(`native-abi` `1.2`, `58` exports) using exact-width scalars, fixed-byte
+[ADR-0019](../adrs/0019-native-c-abi-v1-contract.md) Native C ABI v1.3
+(`native-abi` `1.3`, `79` exports) using exact-width scalars, fixed-byte
 wrappers, move-only owned buffers, non-blocking per-handle serialization, panic
 poisoning, and C11/C++17 consumer verification. `connectors/swiftui` consumes
 that ABI via the static `CArcaNineFFI.xcframework` and passes all three shared

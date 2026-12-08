@@ -12,7 +12,10 @@ import {
   Cbor,
   bytesToLowerHex,
   encodeCborValue,
+  encodeHostStep,
   hexToFixedBytes,
+  manifestJsonToCborValue,
+  resolveDefinition,
   type CborValue,
   type CommentView,
   type ComponentView,
@@ -25,7 +28,15 @@ import {
   type TextView,
 } from "@arca9/collab/client";
 
-import { ArcaReactStore } from "./index";
+import {
+  ArcaReactStore,
+  DEFAULT_ARCA_EMBED_PROVIDERS,
+  resolveArcaEmbedPlayer,
+  resolveArcaMediaUrlMode as resolveArcaMediaUrlModeFromRoot,
+  type ArcaEmbedProviderId,
+  type ArcaMediaUrlMode as ArcaMediaUrlModeFromRoot,
+  type ArcaMediaUrlPolicyByDefinition as ArcaMediaUrlPolicyByDefinitionFromRoot,
+} from "./index";
 import {
   ArcaBlockLocalState,
   ArcaBlockNode,
@@ -44,14 +55,21 @@ import {
   createArcaThinBlockDataSource,
   createStandardArcaBlockRegistry,
   extractCanonicalTextFromDom,
+  initialFieldsForBlockSpec,
   normalizeColumnGroupWeights,
+  readBlockStringField,
   readDomSelectionUtf16,
+  resolveArcaMediaInfo,
+  resolveArcaMediaUrlMode,
   sanitizeCssColor,
   sortExcalidrawElements,
   splitArcaRichTextSegments,
   type ArcaBlockDataSource,
   type ArcaBlockNodeSnapshot,
   type ArcaExcalidrawElement,
+  type ArcaMediaUrlMode,
+  type ArcaMediaUrlPolicy,
+  type ArcaMediaUrlPolicyByDefinition,
   type ArcaTextNodeSnapshot,
   type ArcaThinPatchEventLike,
   type ArcaThinSnapshotLike,
@@ -217,8 +235,8 @@ describe("RBL2 24/24 official catalog parity", () => {
   });
 });
 
-describe("RBL2 49-family golden rendering E2E", () => {
-  test("renders all 49 families from catalog-parity-v1-goldens.json inside <ArcaDocumentView /> without errors", async () => {
+describe("RBL2 51-family golden rendering E2E", () => {
+  test("renders all 51 families from catalog-parity-v1-goldens.json inside <ArcaDocumentView /> without errors", async () => {
     const goldensPath = join(
       __dirname,
       "..",
@@ -237,7 +255,7 @@ describe("RBL2 49-family golden rendering E2E", () => {
         snapshot_blob_hex: string;
       }>;
     };
-    assert.equal(goldens.families.length, 49);
+    assert.equal(goldens.families.length, 51);
 
     const mounted = mount();
     try {
@@ -2477,6 +2495,1422 @@ describe("RBL4 adversarial review red-first regressions (B1-B2, M1-M5, M8, m1)",
         mounted.container.textContent?.includes("FallbackAfter"),
         "ArcaUnknownBlockFallback must re-render when its primary owned text changes",
       );
+    } finally {
+      await mounted.unmount();
+      ds.dispose();
+    }
+  });
+});
+
+describe("Wave 1 Block Library: Item 3 Media (alt, asset_ref, resolveAssetURL, responsive width) & Item 2 core.flow-block in Official FLOW Containers", () => {
+  test("Item 3: core.image alt fallback preserves explicit empty string decorative alt, explicit alt, and fallback chain", async () => {
+    const imgExplicitId = idHex(9901);
+    const imgDecorativeId = idHex(9902);
+    const imgFallbackId = idHex(9903);
+    const ds = new ArcaInMemoryBlockDataSource({
+      rootChildren: [imgExplicitId, imgDecorativeId, imgFallbackId],
+      blocks: [
+        makeBlock(imgExplicitId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/hero.png"))],
+            ["alt", valField(Cbor.text("System architecture diagram"))],
+            ["provider", valField(Cbor.text("AcmeCDN"))],
+          ],
+        }),
+        makeBlock(imgDecorativeId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/divider.png"))],
+            ["alt", valField(Cbor.text(""))],
+            ["provider", valField(Cbor.text("AcmeCDN"))],
+          ],
+        }),
+        makeBlock(imgFallbackId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/fallback.png"))],
+            ["provider", valField(Cbor.text("FallbackProvider"))],
+          ],
+        }),
+      ],
+      texts: [],
+    });
+
+    const mounted = mount();
+    try {
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, { dataSource: ds, isEditable: false }),
+        );
+      });
+
+      const imgExplicit = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${imgExplicitId}"] img[data-arca-image="true"]`,
+      );
+      const imgDecorative = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${imgDecorativeId}"] img[data-arca-image="true"]`,
+      );
+      const imgFallback = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${imgFallbackId}"] img[data-arca-image="true"]`,
+      );
+
+      assert.ok(imgExplicit);
+      assert.equal(imgExplicit.getAttribute("alt"), "System architecture diagram");
+
+      assert.ok(imgDecorative);
+      assert.equal(
+        imgDecorative.getAttribute("alt"),
+        "",
+        "explicit empty alt must be preserved as decorative WCAG alt=\"\" without falling back to provider/Image",
+      );
+
+      assert.ok(imgFallback);
+      assert.equal(imgFallback.getAttribute("alt"), "FallbackProvider");
+    } finally {
+      await mounted.unmount();
+      ds.dispose();
+    }
+  });
+
+  test("Item 3: asset_ref + resolveAssetURL precedence, metadata passing, strict http:/https: scheme rejection (javascript:/data:/blob:), and fallback", async () => {
+    const imgAssetWinsId = idHex(9911);
+    const imgJsRejectedId = idHex(9912);
+    const imgDataRejectedId = idHex(9913);
+    const videoAssetId = idHex(9914);
+    const blobSha = new Uint8Array(32).fill(0xab);
+    const blobRecord = Cbor.map([
+      [Cbor.text("sha256"), Cbor.bytes(blobSha)],
+      [Cbor.text("byte_length"), Cbor.uint(2048)],
+      [Cbor.text("media_type"), Cbor.text("image/webp")],
+      [Cbor.text("external_url"), Cbor.text("https://blob-fallback.example.com/ext.webp")],
+    ]);
+
+    const ds = new ArcaInMemoryBlockDataSource({
+      rootChildren: [imgAssetWinsId, imgJsRejectedId, imgDataRejectedId, videoAssetId],
+      blocks: [
+        makeBlock(imgAssetWinsId, "core.image", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset://hero-v1"))],
+            ["url", valField(Cbor.text("https://direct-url.example.com/old.png"))],
+            ["blob", valField(blobRecord)],
+          ],
+        }),
+        makeBlock(imgJsRejectedId, "core.image", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset://evil-js"))],
+            ["url", valField(Cbor.text("https://safe-fallback.example.com/ok.png"))],
+          ],
+        }),
+        makeBlock(imgDataRejectedId, "core.image", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset://evil-data"))],
+            ["source_url", valField(Cbor.text("https://source-fallback.example.com/ok.png"))],
+          ],
+        }),
+        makeBlock(videoAssetId, "core.video", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset://clip-42"))],
+          ],
+        }),
+      ],
+      texts: [],
+    });
+
+    const receivedMeta: Array<{
+      readonly assetRef: string;
+      readonly blockId: string;
+      readonly typeId: string;
+      readonly mediaType: string | null;
+    }> = [];
+
+    const mounted = mount();
+    try {
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: ds,
+            isEditable: false,
+            actions: {
+              resolveAssetURL: (assetRef, meta) => {
+                receivedMeta.push({ assetRef, ...meta });
+                if (assetRef === "asset://hero-v1") {
+                  return "https://signed.example.com/hero-v1.webp?sig=1";
+                }
+                if (assetRef === "asset://evil-js") {
+                  return "javascript:alert(document.domain)";
+                }
+                if (assetRef === "asset://evil-data") {
+                  return "data:image/svg+xml,<svg onload=alert(1)>";
+                }
+                if (assetRef === "asset://clip-42") {
+                  return "https://signed.example.com/clip-42.mp4";
+                }
+                return null;
+              },
+              resolveBlobURL: () => "https://blob-resolver.example.com/unused.webp",
+            },
+          }),
+        );
+      });
+
+      const imgWins = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${imgAssetWinsId}"] img`,
+      );
+      assert.equal(imgWins?.getAttribute("src"), "https://signed.example.com/hero-v1.webp?sig=1");
+
+      const heroMeta = receivedMeta.find((m) => m.assetRef === "asset://hero-v1");
+      assert.deepEqual(heroMeta, {
+        assetRef: "asset://hero-v1",
+        blockId: imgAssetWinsId,
+        typeId: "core.image",
+        mediaType: "image/webp",
+      });
+
+      const imgJs = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${imgJsRejectedId}"] img`,
+      );
+      assert.equal(
+        imgJs?.getAttribute("src"),
+        "https://safe-fallback.example.com/ok.png",
+        "javascript: from resolveAssetURL must be rejected and fall back to validated url",
+      );
+
+      const imgData = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${imgDataRejectedId}"] img`,
+      );
+      assert.equal(
+        imgData?.getAttribute("src"),
+        "https://source-fallback.example.com/ok.png",
+        "data: from resolveAssetURL must be rejected and fall back to validated source_url",
+      );
+
+      const videoEl = mounted.container.querySelector<HTMLVideoElement>(
+        `[data-arca-block-id="${videoAssetId}"] video`,
+      );
+      assert.equal(videoEl?.getAttribute("src"), "https://signed.example.com/clip-42.mp4");
+    } finally {
+      await mounted.unmount();
+      ds.dispose();
+    }
+  });
+
+  test("Item 3: <video> and <audio> forward non-empty alt as aria-label and omit aria-label when empty or absent", async () => {
+    const videoWithAltId = idHex(9941);
+    const videoEmptyAltId = idHex(9942);
+    const audioWithAltId = idHex(9943);
+    const audioNoAltId = idHex(9944);
+
+    const ds = new ArcaInMemoryBlockDataSource({
+      rootChildren: [videoWithAltId, videoEmptyAltId, audioWithAltId, audioNoAltId],
+      blocks: [
+        makeBlock(videoWithAltId, "core.video", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/demo.mp4"))],
+            ["alt", valField(Cbor.text("Product walkthrough video"))],
+          ],
+        }),
+        makeBlock(videoEmptyAltId, "core.video", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/ambient.mp4"))],
+            ["alt", valField(Cbor.text(""))],
+          ],
+        }),
+        makeBlock(audioWithAltId, "core.audio", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/ep1.mp3"))],
+            ["alt", valField(Cbor.text("Podcast episode 1"))],
+          ],
+        }),
+        makeBlock(audioNoAltId, "core.audio", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/ep2.mp3"))],
+          ],
+        }),
+      ],
+      texts: [],
+    });
+
+    const mounted = mount();
+    try {
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, { dataSource: ds, isEditable: false }),
+        );
+      });
+
+      const videoWithAlt = mounted.container.querySelector<HTMLVideoElement>(
+        `[data-arca-block-id="${videoWithAltId}"] video[data-arca-video="true"]`,
+      );
+      assert.equal(videoWithAlt?.getAttribute("aria-label"), "Product walkthrough video");
+
+      const videoEmptyAlt = mounted.container.querySelector<HTMLVideoElement>(
+        `[data-arca-block-id="${videoEmptyAltId}"] video[data-arca-video="true"]`,
+      );
+      assert.equal(videoEmptyAlt?.getAttribute("aria-label"), null);
+      assert.equal(videoEmptyAlt?.getAttribute("aria-hidden"), null);
+
+      const audioWithAlt = mounted.container.querySelector<HTMLAudioElement>(
+        `[data-arca-block-id="${audioWithAltId}"] audio[data-arca-audio="true"]`,
+      );
+      assert.equal(audioWithAlt?.getAttribute("aria-label"), "Podcast episode 1");
+
+      const audioNoAlt = mounted.container.querySelector<HTMLAudioElement>(
+        `[data-arca-block-id="${audioNoAltId}"] audio[data-arca-audio="true"]`,
+      );
+      assert.equal(audioNoAlt?.getAttribute("aria-label"), null);
+    } finally {
+      await mounted.unmount();
+      ds.dispose();
+    }
+  });
+
+  test("Item 3: responsive decimal_percent (50%, clamped 10%..100%) and positive_decimal px (480px, clamped 80..960px) widths + create specs", async () => {
+    // Check initialFieldsForBlockSpec supports alt (including ""), assetRef, string/number width.
+    const imgFields = initialFieldsForBlockSpec({
+      kind: "image",
+      alt: "",
+      assetRef: "asset://spec-img",
+      width: "50%",
+    });
+    assert.deepEqual(imgFields, [
+      ["alt", Cbor.text("")],
+      ["asset_ref", Cbor.text("asset://spec-img")],
+      ["width", Cbor.text("50%")],
+    ]);
+    const videoNumWidthFields = initialFieldsForBlockSpec({
+      kind: "video",
+      alt: "Demo clip",
+      width: 480,
+    });
+    assert.deepEqual(videoNumWidthFields, [
+      ["alt", Cbor.text("Demo clip")],
+      ["width", Cbor.text("480")],
+    ]);
+
+    const imgPctId = idHex(9921);
+    const imgPctLowId = idHex(9922);
+    const imgPctHighId = idHex(9923);
+    const imgPxId = idHex(9924);
+    const videoPctId = idHex(9925);
+    const filePctId = idHex(9926);
+    const embedPctId = idHex(9927);
+
+    const ds = new ArcaInMemoryBlockDataSource({
+      rootChildren: [
+        imgPctId,
+        imgPctLowId,
+        imgPctHighId,
+        imgPxId,
+        videoPctId,
+        filePctId,
+        embedPctId,
+      ],
+      blocks: [
+        makeBlock(imgPctId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/a.png"))],
+            ["width", valField(Cbor.text("50%"))],
+          ],
+        }),
+        makeBlock(imgPctLowId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/b.png"))],
+            ["width", valField(Cbor.text("4%"))],
+          ],
+        }),
+        makeBlock(imgPctHighId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/c.png"))],
+            ["width", valField(Cbor.text("140%"))],
+          ],
+        }),
+        makeBlock(imgPxId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://cdn.example.com/d.png"))],
+            ["width", valField(Cbor.text("480"))],
+          ],
+        }),
+        makeBlock(videoPctId, "core.video", {
+          fields: [["width", valField(Cbor.text("75%"))]],
+        }),
+        makeBlock(filePctId, "core.file", {
+          fields: [
+            ["name", valField(Cbor.text("report.pdf"))],
+            ["width", valField(Cbor.text("60%"))],
+          ],
+        }),
+        makeBlock(embedPctId, "core.media-embed", {
+          fields: [
+            ["url", valField(Cbor.text("https://embed.example.com/view"))],
+            ["width", valField(Cbor.text("85%"))],
+          ],
+        }),
+      ],
+      texts: [],
+    });
+
+    const mounted = mount();
+    try {
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, { dataSource: ds, isEditable: false }),
+        );
+      });
+
+      const figureWidth = (blockId: string): string =>
+        mounted.container.querySelector<HTMLElement>(
+          `[data-arca-block-id="${blockId}"] figure[data-arca-media-figure="true"]`,
+        )?.style.width ?? "";
+
+      assert.equal(figureWidth(imgPctId), "50%");
+      assert.equal(figureWidth(imgPctLowId), "10%");
+      assert.equal(figureWidth(imgPctHighId), "100%");
+      assert.equal(figureWidth(imgPxId), "480px");
+      assert.equal(figureWidth(videoPctId), "75%");
+      assert.equal(figureWidth(filePctId), "60%");
+      assert.equal(figureWidth(embedPctId), "85%");
+    } finally {
+      await mounted.unmount();
+      ds.dispose();
+    }
+  });
+
+  test("Item 2 & Item 3 E2E on live WASM ArcaReactStore + ArcaEmbeddedBlockDataSource: custom core.flow-block inside official FLOW containers + media createBlock", async () => {
+    const store = ArcaReactStore.create({
+      documentIdHex: idHex(9931),
+      scopeIdHex: idHex(9932),
+      actorIdHex: idHex(9933),
+    });
+    const customFlowManifest = manifestJsonToCborValue({
+      manifest_format: 1,
+      type_id: "acme.flow-widget",
+      schema_version: 1,
+      state_profile: "core.generic.v1",
+      fields: {
+        label: {
+          kind: "profile_state",
+          state_class: "replicated",
+          required: true,
+          immutable: false,
+          value_schema: { type: "text", max_bytes: 128 },
+        },
+      },
+      slots: {},
+      commands: [],
+      anchors: [],
+      capabilities: ["core.flow-block"],
+      migration_policy: "explicit_only",
+    });
+
+    let ds: ReturnType<typeof createArcaEmbeddedBlockDataSource> | null = null;
+    const mounted = mount();
+    try {
+      store.transactHostCommand(
+        false,
+        encodeHostStep({
+          kind: "appendRegistryDefinitions",
+          definitions: [customFlowManifest],
+        }),
+      );
+      ds = createArcaEmbeddedBlockDataSource(store);
+
+      // Create official FLOW containers and attach acme.flow-widget inside each!
+      const callout = await ds.createBlock({ kind: "callout", variant: "info" });
+      const quote = await ds.createBlock({ kind: "blockquote" });
+      const details = await ds.createBlock({ kind: "details", summaryText: "More" });
+      const cols = await ds.createBlock({ kind: "column-group", columnCount: 2 });
+      const footnote = await ds.createBlock({ kind: "footnote-definition", identifier: "fn1" });
+      const table = await ds.createBlock({ kind: "table", rows: 1, columns: 1, headerRow: false });
+
+      const tableBlock = ds.getBlock(table.blockId)!;
+      const firstColId = tableBlock.slots.get("columns")![0]!;
+      const firstRowId = tableBlock.slots.get("rows")![0]!;
+      const firstColGroupColId = cols.childBlockIds![0]!;
+
+      const containerTargets: Array<{ readonly label: string; readonly target: PlacementTarget }> = [
+        { label: "in-callout", target: { kind: "slot", parentIdHex: callout.blockId, slot: "content" } },
+        { label: "in-blockquote", target: { kind: "slot", parentIdHex: quote.blockId, slot: "content" } },
+        { label: "in-details", target: { kind: "slot", parentIdHex: details.blockId, slot: "content" } },
+        { label: "in-column", target: { kind: "slot", parentIdHex: firstColGroupColId, slot: "content" } },
+        { label: "in-footnote", target: { kind: "slot", parentIdHex: footnote.blockId, slot: "content" } },
+        { label: "in-table-cell", target: { kind: "slot", parentIdHex: firstRowId, slot: `cell:${firstColId}` } },
+      ];
+
+      for (const entry of containerTargets) {
+        await ds.createBlock(
+          {
+            kind: "custom",
+            typeId: "acme.flow-widget",
+            initialFields: [["label", Cbor.text(entry.label)]],
+          },
+          { target: entry.target },
+        );
+      }
+
+      // Also create an official core.image via createBlock with alt, assetRef, and responsive width "50%".
+      const img = await ds.createBlock({
+        kind: "image",
+        alt: "Live WASM image",
+        assetRef: "asset://wasm-hero",
+        width: "50%",
+      });
+
+      const registry = createStandardArcaBlockRegistry();
+      registry.register("acme.flow-widget", (ctx) =>
+        createElement(
+          "div",
+          {
+            "data-arca-block-id": ctx.blockId,
+            "data-arca-block-type": ctx.block.typeId,
+            "data-acme-widget": "true",
+          },
+          readBlockStringField(ctx.block, "label") ?? "",
+        ),
+      );
+
+      const localState = new ArcaBlockLocalState();
+      localState.setDetailsOpen(details.blockId, true);
+
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: ds!,
+            registry,
+            localState,
+            isEditable: false,
+            actions: {
+              resolveAssetURL: (ref) =>
+                ref === "asset://wasm-hero" ? "https://assets.example.com/wasm-hero.png" : null,
+            },
+          }),
+        );
+      });
+
+      for (const entry of containerTargets) {
+        assert.ok(
+          mounted.container.textContent?.includes(entry.label),
+          `Expected custom core.flow-block widget ${entry.label} to render inside official FLOW container`,
+        );
+      }
+
+      const liveImg = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${img.blockId}"] img[data-arca-image="true"]`,
+      );
+      const liveFig = mounted.container.querySelector<HTMLElement>(
+        `[data-arca-block-id="${img.blockId}"] figure[data-arca-media-figure="true"]`,
+      );
+      assert.equal(liveImg?.getAttribute("src"), "https://assets.example.com/wasm-hero.png");
+      assert.equal(liveImg?.getAttribute("alt"), "Live WASM image");
+      assert.equal(liveFig?.style.width, "50%");
+
+      // Also verify resolveArcaMediaInfo directly for null-safe typing.
+      assert.equal(typeof resolveArcaMediaInfo, "function");
+      assert.equal(typeof resolveDefinition, "function");
+    } finally {
+      await mounted.unmount();
+      ds?.dispose();
+      store.free();
+    }
+  });
+
+  test("Wave A Item 17: ArcaTocBlock renders sanitized optional color and rejects CSS injection payloads", async () => {
+    const plainTocId = idHex(9301);
+    const hexTocId = idHex(9302);
+    const rgbTocId = idHex(9303);
+    const unsafeTocId = idHex(9304);
+    const headingId = idHex(9305);
+    const headingTextId = idHex(9306);
+
+    const ds = new ArcaInMemoryBlockDataSource({
+      rootChildren: [plainTocId, hexTocId, rgbTocId, unsafeTocId, headingId],
+      blocks: [
+        makeBlock(plainTocId, "core.toc"),
+        makeBlock(hexTocId, "core.toc", {
+          fields: [["color", valField(Cbor.text("#2563eb"))]],
+        }),
+        makeBlock(rgbTocId, "core.toc", {
+          fields: [["color", valField(Cbor.text("rgb(16, 185, 129)"))]],
+        }),
+        makeBlock(unsafeTocId, "core.toc", {
+          fields: [
+            ["color", valField(Cbor.text("red; background: url(javascript:alert(1))"))],
+          ],
+        }),
+        makeBlock(headingId, "core.heading", {
+          fields: [
+            ["level", valField(Cbor.int(1))],
+            ["text", ownedTextField(headingTextId)],
+          ],
+        }),
+      ],
+      texts: [makeText(headingTextId, "Overview")],
+    });
+
+    const mounted = mount();
+    try {
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: ds,
+            isEditable: false,
+          }),
+        );
+      });
+
+      const plainNav = mounted.container.querySelector<HTMLElement>(
+        `nav[data-arca-block-id="${plainTocId}"]`,
+      );
+      const hexNav = mounted.container.querySelector<HTMLElement>(
+        `nav[data-arca-block-id="${hexTocId}"]`,
+      );
+      const rgbNav = mounted.container.querySelector<HTMLElement>(
+        `nav[data-arca-block-id="${rgbTocId}"]`,
+      );
+      const unsafeNav = mounted.container.querySelector<HTMLElement>(
+        `nav[data-arca-block-id="${unsafeTocId}"]`,
+      );
+
+      assert.ok(plainNav && hexNav && rgbNav && unsafeNav);
+      assert.equal(plainNav.getAttribute("data-arca-toc-color"), null);
+      assert.equal(plainNav.style.color, "");
+
+      assert.equal(hexNav.getAttribute("data-arca-toc-color"), "#2563eb");
+      assert.equal(hexNav.style.color, "rgb(37, 99, 235)");
+
+      assert.equal(rgbNav.getAttribute("data-arca-toc-color"), "rgb(16, 185, 129)");
+      assert.equal(rgbNav.style.color, "rgb(16, 185, 129)");
+
+      // Unsafe CSS payload must be dropped completely.
+      assert.equal(unsafeNav.getAttribute("data-arca-toc-color"), null);
+      assert.equal(unsafeNav.style.color, "");
+
+      // Unstyled mode keeps data-arca-toc-color sanitized and emits zero inline styles.
+      const unstyledMounted = mount();
+      try {
+        await act(async () => {
+          unstyledMounted.root.render(
+            createElement(ArcaDocumentView, {
+              dataSource: ds,
+              isEditable: false,
+              unstyled: true,
+            }),
+          );
+        });
+        const unstyledHexNav = unstyledMounted.container.querySelector<HTMLElement>(
+          `nav[data-arca-block-id="${hexTocId}"]`,
+        );
+        const unstyledUnsafeNav = unstyledMounted.container.querySelector<HTMLElement>(
+          `nav[data-arca-block-id="${unsafeTocId}"]`,
+        );
+        assert.equal(unstyledHexNav?.getAttribute("data-arca-toc-color"), "#2563eb");
+        assert.equal(unstyledHexNav?.getAttribute("style"), null);
+        assert.equal(unstyledUnsafeNav?.getAttribute("data-arca-toc-color"), null);
+      } finally {
+        await unstyledMounted.unmount();
+      }
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  test("Wave B Item 3b (probe-06-external-url-guard renderer): mediaUrlPolicy 'asset-ref-only', 'resolved-only', and default 'allow-external' across all 5 media block renderers", async () => {
+    const imgId = idHex(9501);
+    const vidId = idHex(9502);
+    const audId = idHex(9503);
+    const fileId = idHex(9504);
+    const embedId = idHex(9505);
+    const imgWithAssetId = idHex(9506);
+    const vidWithAssetId = idHex(9507);
+    const audWithAssetId = idHex(9508);
+    const fileWithAssetId = idHex(9509);
+    const embedWithAssetId = idHex(9510);
+    const imgUnsafeAssetId = idHex(9511);
+
+    const blobField = valField(
+      Cbor.map([
+        [Cbor.text("sha256"), Cbor.bytes(new Uint8Array(32).fill(0x5a))],
+        [Cbor.text("byte_length"), Cbor.uint(2048)],
+        [Cbor.text("media_type"), Cbor.text("image/png")],
+        [Cbor.text("external_url"), Cbor.text("https://blob-external.example/leak.png")],
+      ]),
+    );
+
+    const externalOnlyDs = new ArcaInMemoryBlockDataSource({
+      rootChildren: [imgId, vidId, audId, fileId, embedId],
+      blocks: [
+        makeBlock(imgId, "core.image", {
+          fields: [
+            ["url", valField(Cbor.text("https://external.example/img.png"))],
+            ["source_url", valField(Cbor.text("https://source.example/img.png"))],
+            ["blob", blobField],
+            ["alt", valField(Cbor.text("External image"))],
+          ],
+        }),
+        makeBlock(vidId, "core.video", {
+          fields: [
+            ["url", valField(Cbor.text("https://external.example/vid.mp4"))],
+            ["source_url", valField(Cbor.text("https://source.example/vid.mp4"))],
+            ["blob", blobField],
+          ],
+        }),
+        makeBlock(audId, "core.audio", {
+          fields: [
+            ["url", valField(Cbor.text("https://external.example/aud.mp3"))],
+            ["source_url", valField(Cbor.text("https://source.example/aud.mp3"))],
+            ["blob", blobField],
+          ],
+        }),
+        makeBlock(fileId, "core.file", {
+          fields: [
+            ["name", valField(Cbor.text("report.pdf"))],
+            ["url", valField(Cbor.text("https://external.example/report.pdf"))],
+            ["source_url", valField(Cbor.text("https://source.example/report.pdf"))],
+            ["blob", blobField],
+          ],
+        }),
+        makeBlock(embedId, "core.media-embed", {
+          fields: [
+            ["provider", valField(Cbor.text("YouTube"))],
+            ["url", valField(Cbor.text("https://external.example/embed/123"))],
+            ["source_url", valField(Cbor.text("https://source.example/embed/123"))],
+          ],
+        }),
+      ],
+    });
+
+    const assetRefDs = new ArcaInMemoryBlockDataSource({
+      rootChildren: [
+        imgWithAssetId,
+        vidWithAssetId,
+        audWithAssetId,
+        fileWithAssetId,
+        embedWithAssetId,
+        imgUnsafeAssetId,
+      ],
+      blocks: [
+        makeBlock(imgWithAssetId, "core.image", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset:img-1"))],
+            ["url", valField(Cbor.text("https://external.example/should-ignore.png"))],
+            ["alt", valField(Cbor.text("Trusted image"))],
+          ],
+        }),
+        makeBlock(vidWithAssetId, "core.video", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset:vid-1"))],
+            ["url", valField(Cbor.text("https://external.example/should-ignore.mp4"))],
+          ],
+        }),
+        makeBlock(audWithAssetId, "core.audio", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset:aud-1"))],
+            ["url", valField(Cbor.text("https://external.example/should-ignore.mp3"))],
+          ],
+        }),
+        makeBlock(fileWithAssetId, "core.file", {
+          fields: [
+            ["name", valField(Cbor.text("safe.pdf"))],
+            ["asset_ref", valField(Cbor.text("asset:file-1"))],
+            ["url", valField(Cbor.text("https://external.example/should-ignore.pdf"))],
+          ],
+        }),
+        makeBlock(embedWithAssetId, "core.media-embed", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset:embed-1"))],
+            ["url", valField(Cbor.text("https://external.example/should-ignore-embed"))],
+          ],
+        }),
+        makeBlock(imgUnsafeAssetId, "core.image", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset:unsafe-js"))],
+            ["url", valField(Cbor.text("https://external.example/fallback-must-not-fire.png"))],
+          ],
+        }),
+      ],
+    });
+
+    const mounted = mount();
+    try {
+      // 1. mediaUrlPolicy: "asset-ref-only" with NO asset_ref (only url/source_url/blob/resolveBlobURL)
+      const assetOnlyPolicy: ArcaMediaUrlPolicy = "asset-ref-only";
+      let blobResolverCalls = 0;
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: externalOnlyDs,
+            isEditable: false,
+            actions: {
+              mediaUrlPolicy: assetOnlyPolicy,
+              resolveAssetURL: (ref) => `https://assets.internal.test/${ref}`,
+              resolveBlobURL: () => {
+                blobResolverCalls += 1;
+                return "blob:https://app.internal.test/5a5a5a";
+              },
+            },
+          }),
+        );
+      });
+
+      assert.equal(
+        blobResolverCalls,
+        0,
+        "asset-ref-only must NEVER invoke resolveBlobURL",
+      );
+      assert.equal(mounted.container.querySelectorAll("img").length, 0);
+      assert.equal(mounted.container.querySelectorAll("video").length, 0);
+      assert.equal(mounted.container.querySelectorAll("audio").length, 0);
+      assert.equal(mounted.container.querySelectorAll("iframe").length, 0);
+      assert.equal(mounted.container.querySelectorAll("a[href]").length, 0);
+      assert.equal(
+        mounted.container.innerHTML.includes("external.example"),
+        false,
+        "asset-ref-only must never leak external url into DOM attributes or displayUrl",
+      );
+      assert.equal(
+        mounted.container.innerHTML.includes("source.example"),
+        false,
+        "asset-ref-only must never leak source_url into DOM",
+      );
+      assert.equal(
+        mounted.container.innerHTML.includes("blob-external.example"),
+        false,
+        "asset-ref-only must never leak blob.external_url into DOM",
+      );
+      assert.equal(
+        mounted.container.innerHTML.includes("blob:"),
+        false,
+        "asset-ref-only must never display blob: placeholder URLs",
+      );
+      assert.ok(
+        mounted.container.querySelector(
+          `[data-arca-block-id="${imgId}"] [data-arca-media-placeholder="true"]`,
+        ),
+        "blocked image must render safe placeholder",
+      );
+
+      // 2. mediaUrlPolicy: "asset-ref-only" WITH asset_ref -> resolves ONLY through resolveAssetURL
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: assetRefDs,
+            isEditable: false,
+            actions: {
+              mediaUrlPolicy: "asset-ref-only",
+              resolveAssetURL: (ref) =>
+                ref === "asset:unsafe-js"
+                  ? "javascript:alert(1)"
+                  : `https://assets.internal.test/${encodeURIComponent(ref)}`,
+              resolveBlobURL: () => {
+                blobResolverCalls += 1;
+                return "blob:https://app.internal.test/should-not-call";
+              },
+            },
+          }),
+        );
+      });
+
+      assert.equal(blobResolverCalls, 0);
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLImageElement>(
+            `[data-arca-block-id="${imgWithAssetId}"] img[data-arca-image="true"]`,
+          )
+          ?.getAttribute("src"),
+        "https://assets.internal.test/asset%3Aimg-1",
+      );
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLVideoElement>(
+            `[data-arca-block-id="${vidWithAssetId}"] video[data-arca-video="true"]`,
+          )
+          ?.getAttribute("src"),
+        "https://assets.internal.test/asset%3Avid-1",
+      );
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLAudioElement>(
+            `[data-arca-block-id="${audWithAssetId}"] audio[data-arca-audio="true"]`,
+          )
+          ?.getAttribute("src"),
+        "https://assets.internal.test/asset%3Aaud-1",
+      );
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLAnchorElement>(
+            `[data-arca-block-id="${fileWithAssetId}"] a[data-arca-media-open="true"]`,
+          )
+          ?.getAttribute("href"),
+        "https://assets.internal.test/asset%3Afile-1",
+      );
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLAnchorElement>(
+            `[data-arca-block-id="${embedWithAssetId}"] a[data-arca-media-open="true"]`,
+          )
+          ?.getAttribute("href"),
+        "https://assets.internal.test/asset%3Aembed-1",
+      );
+      // Unsafe resolveAssetURL output must NOT fall back to external url; renders placeholder instead.
+      assert.equal(
+        mounted.container.querySelector(
+          `[data-arca-block-id="${imgUnsafeAssetId}"] img`,
+        ),
+        null,
+      );
+      assert.ok(
+        mounted.container.querySelector(
+          `[data-arca-block-id="${imgUnsafeAssetId}"] [data-arca-media-placeholder="true"]`,
+        ),
+      );
+      assert.equal(mounted.container.innerHTML.includes("external.example"), false);
+
+      // 3. mediaUrlPolicy: "resolved-only" -> blocks url/source_url/blob.external_url, allows resolveBlobURL & resolveAssetURL
+      const resolvedOnlyPolicy: ArcaMediaUrlPolicy = "resolved-only";
+      let resolvedOnlyBlobCalls = 0;
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: externalOnlyDs,
+            isEditable: false,
+            actions: {
+              mediaUrlPolicy: resolvedOnlyPolicy,
+              resolveBlobURL: (_sha, _mime) => {
+                resolvedOnlyBlobCalls += 1;
+                return "blob:https://app.internal.test/resolved-blob";
+              },
+            },
+          }),
+        );
+      });
+
+      assert.ok(
+        resolvedOnlyBlobCalls >= 4,
+        "resolved-only must allow resolveBlobURL for blocks with blob metadata",
+      );
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLImageElement>(
+            `[data-arca-block-id="${imgId}"] img[data-arca-image="true"]`,
+          )
+          ?.getAttribute("src"),
+        "blob:https://app.internal.test/resolved-blob",
+      );
+      // core.media-embed has no blob and no asset_ref -> blocked cleanly with zero <a href>
+      assert.equal(
+        mounted.container.querySelector(
+          `[data-arca-block-id="${embedId}"] a[href]`,
+        ),
+        null,
+      );
+      assert.equal(mounted.container.innerHTML.includes("external.example"), false);
+      assert.equal(mounted.container.innerHTML.includes("source.example"), false);
+      assert.equal(mounted.container.innerHTML.includes("blob-external.example"), false);
+
+      // 4. Default (omitted / "allow-external") preserves 100% backward compatibility
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: externalOnlyDs,
+            isEditable: false,
+          }),
+        );
+      });
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLImageElement>(
+            `[data-arca-block-id="${imgId}"] img[data-arca-image="true"]`,
+          )
+          ?.getAttribute("src"),
+        "https://external.example/img.png",
+      );
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLAnchorElement>(
+            `[data-arca-block-id="${embedId}"] a[data-arca-media-open="true"]`,
+          )
+          ?.getAttribute("href"),
+        "https://external.example/embed/123",
+      );
+    } finally {
+      await mounted.unmount();
+      externalOnlyDs.dispose();
+      assetRefDs.dispose();
+    }
+  });
+
+  test("Wave E Addendum F: per-definition mediaUrlPolicy allows external core.video & core.media-embed while locking core.image/core.audio/core.file to asset_ref only, with versioned precedence and prototype-key safety", async () => {
+    // Re-export parity between @arca9/react root and @arca9/react/blocks.
+    assert.equal(resolveArcaMediaUrlModeFromRoot, resolveArcaMediaUrlMode);
+    const rootModeCheck: ArcaMediaUrlModeFromRoot = "asset-ref-only";
+    const rootPolicyCheck: ArcaMediaUrlPolicyByDefinitionFromRoot = {
+      default: rootModeCheck,
+      byDefinition: {
+        "core.video": "allow-external",
+        "core.media-embed": "allow-external",
+      },
+    };
+    const perDefPolicy: ArcaMediaUrlPolicy = rootPolicyCheck;
+
+    // 1. Direct helper precedence & fail-closed edge cases.
+    assert.equal(resolveArcaMediaUrlMode(undefined, "core.image", 1), "allow-external");
+    assert.equal(resolveArcaMediaUrlMode("asset-ref-only", "core.video", 1), "asset-ref-only");
+    assert.equal(resolveArcaMediaUrlMode("resolved-only", "core.video", 1), "resolved-only");
+    assert.equal(
+      resolveArcaMediaUrlMode("malformed-mode" as unknown as ArcaMediaUrlMode, "core.image", 1),
+      "asset-ref-only",
+      "malformed string mode must fail closed to asset-ref-only",
+    );
+    assert.equal(
+      resolveArcaMediaUrlMode(
+        {
+          default: "asset-ref-only",
+          byDefinition: {
+            "core.video": "allow-external",
+            "core.video@2": "resolved-only",
+          },
+        },
+        "core.video",
+        2,
+      ),
+      "resolved-only",
+      "exact typeId@schemaVersion entry must take precedence over bare typeId",
+    );
+    assert.equal(
+      resolveArcaMediaUrlMode(
+        {
+          default: "asset-ref-only",
+          byDefinition: {
+            "core.video": "allow-external",
+            "core.video@2": "resolved-only",
+          },
+        },
+        "core.video",
+        1,
+      ),
+      "allow-external",
+      "unmatched schemaVersion must fall back to bare typeId entry",
+    );
+    // Prototype-key safety: inherited Object.prototype keys must never match byDefinition.
+    assert.equal(resolveArcaMediaUrlMode(perDefPolicy, "toString", 1), "asset-ref-only");
+    assert.equal(resolveArcaMediaUrlMode(perDefPolicy, "__proto__", 1), "asset-ref-only");
+    assert.equal(resolveArcaMediaUrlMode(perDefPolicy, "constructor", 1), "asset-ref-only");
+    assert.equal(
+      resolveArcaMediaUrlMode(
+        {
+          default: "allow-external",
+          byDefinition: {
+            "core.image": "not-a-valid-mode" as unknown as ArcaMediaUrlMode,
+          },
+        },
+        "core.image",
+        1,
+      ),
+      "asset-ref-only",
+      "malformed byDefinition mode must fail closed to asset-ref-only",
+    );
+    assert.equal(
+      resolveArcaMediaUrlMode(
+        { default: "bad-default" as unknown as ArcaMediaUrlMode },
+        "core.image",
+        1,
+      ),
+      "asset-ref-only",
+      "malformed default mode must fail closed to asset-ref-only",
+    );
+
+    // 2. Single-document rendering test mixing all 5 block types under Addendum F policy.
+    const extImgId = idHex(9601);
+    const assetImgId = idHex(9602);
+    const extAudioId = idHex(9603);
+    const extFileId = idHex(9604);
+    const ytVideoId = idHex(9605);
+    const embedId = idHex(9606);
+    const videoV2BlockedId = idHex(9607);
+
+    const blobField = valField(
+      Cbor.map([
+        [Cbor.text("sha256"), Cbor.bytes(new Uint8Array(32).fill(0x7c))],
+        [Cbor.text("byte_length"), Cbor.uint(4096)],
+        [Cbor.text("media_type"), Cbor.text("image/png")],
+        [Cbor.text("external_url"), Cbor.text("https://blocked-blob.example/leak.png")],
+      ]),
+    );
+
+    const singleDocDs = new ArcaInMemoryBlockDataSource({
+      rootChildren: [
+        extImgId,
+        assetImgId,
+        extAudioId,
+        extFileId,
+        ytVideoId,
+        embedId,
+        videoV2BlockedId,
+      ],
+      blocks: [
+        makeBlock(extImgId, "core.image", {
+          schemaVersion: 1,
+          fields: [
+            ["url", valField(Cbor.text("https://blocked-img.example/pic.png"))],
+            ["source_url", valField(Cbor.text("https://blocked-img-src.example/pic.png"))],
+            ["blob", blobField],
+            ["alt", valField(Cbor.text("Blocked external image"))],
+          ],
+        }),
+        makeBlock(assetImgId, "core.image", {
+          schemaVersion: 1,
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset:hero-1"))],
+            ["url", valField(Cbor.text("https://ignored-img.example/should-not-render.png"))],
+            ["alt", valField(Cbor.text("Allowed internal asset image"))],
+          ],
+        }),
+        makeBlock(extAudioId, "core.audio", {
+          schemaVersion: 1,
+          fields: [
+            ["url", valField(Cbor.text("https://blocked-audio.example/track.mp3"))],
+            ["blob", blobField],
+          ],
+        }),
+        makeBlock(extFileId, "core.file", {
+          schemaVersion: 1,
+          fields: [
+            ["name", valField(Cbor.text("blocked.pdf"))],
+            ["url", valField(Cbor.text("https://blocked-file.example/blocked.pdf"))],
+            ["blob", blobField],
+          ],
+        }),
+        makeBlock(ytVideoId, "core.video", {
+          schemaVersion: 1,
+          fields: [
+            ["provider", valField(Cbor.text("YouTube"))],
+            ["url", valField(Cbor.text("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))],
+          ],
+        }),
+        makeBlock(embedId, "core.media-embed", {
+          schemaVersion: 1,
+          fields: [
+            ["provider", valField(Cbor.text("YouTube"))],
+            ["url", valField(Cbor.text("https://www.youtube.com/embed/dQw4w9WgXcQ"))],
+          ],
+        }),
+        makeBlock(videoV2BlockedId, "core.video", {
+          schemaVersion: 2,
+          fields: [
+            ["url", valField(Cbor.text("https://blocked-video-v2.example/clip.mp4"))],
+          ],
+        }),
+      ],
+    });
+
+    const mounted = mount();
+    try {
+      let blobCalls = 0;
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: singleDocDs,
+            isEditable: false,
+            actions: {
+              mediaUrlPolicy: {
+                default: "asset-ref-only",
+                byDefinition: {
+                  "core.video": "allow-external",
+                  "core.video@2": "asset-ref-only",
+                  "core.media-embed": "allow-external",
+                },
+              },
+              resolveAssetURL: (ref) =>
+                `https://assets.internal.test/${encodeURIComponent(ref)}`,
+              resolveBlobURL: () => {
+                blobCalls += 1;
+                return "blob:https://app.internal.test/should-not-fire";
+              },
+            },
+          }),
+        );
+      });
+
+      assert.equal(
+        blobCalls,
+        0,
+        "asset-ref-only default blocks must never invoke resolveBlobURL",
+      );
+
+      // 1) core.image with ONLY external url -> NO <img>, placeholder rendered, zero URL leak
+      const extImgNode = mounted.container.querySelector(
+        `[data-arca-block-id="${extImgId}"]`,
+      )!;
+      assert.equal(extImgNode.querySelector("img"), null);
+      assert.equal(extImgNode.querySelector("a[href]"), null);
+      assert.ok(extImgNode.querySelector('[data-arca-media-placeholder="true"]'));
+      assert.equal(extImgNode.innerHTML.includes("blocked-img.example"), false);
+      assert.equal(extImgNode.innerHTML.includes("blocked-img-src.example"), false);
+      assert.equal(extImgNode.innerHTML.includes("blocked-blob.example"), false);
+
+      // 2) core.image with asset_ref -> <img> strictly through resolveAssetURL
+      const assetImgEl = mounted.container.querySelector<HTMLImageElement>(
+        `[data-arca-block-id="${assetImgId}"] img[data-arca-image="true"]`,
+      );
+      assert.equal(
+        assetImgEl?.getAttribute("src"),
+        "https://assets.internal.test/asset%3Ahero-1",
+      );
+      assert.equal(
+        mounted.container.innerHTML.includes("ignored-img.example"),
+        false,
+      );
+
+      // 3) core.audio and core.file with ONLY external url -> NO <audio>, NO <a href>, zero leak
+      const extAudioNode = mounted.container.querySelector(
+        `[data-arca-block-id="${extAudioId}"]`,
+      )!;
+      assert.equal(extAudioNode.querySelector("audio"), null);
+      assert.equal(extAudioNode.querySelector("a[href]"), null);
+      assert.equal(extAudioNode.innerHTML.includes("blocked-audio.example"), false);
+
+      const extFileNode = mounted.container.querySelector(
+        `[data-arca-block-id="${extFileId}"]`,
+      )!;
+      assert.equal(extFileNode.querySelector("a[href]"), null);
+      assert.equal(extFileNode.innerHTML.includes("blocked-file.example"), false);
+
+      // 4) YouTube core.video@1 -> sandboxed YouTube iframe player (NOT broken <video>) & link rendered!
+      assert.equal(
+        mounted.container.querySelector(
+          `[data-arca-block-id="${ytVideoId}"] video[data-arca-video="true"]`,
+        ),
+        null,
+      );
+      const ytVideoIframe = mounted.container.querySelector<HTMLIFrameElement>(
+        `[data-arca-block-id="${ytVideoId}"] iframe[data-arca-embed-iframe="true"]`,
+      );
+      assert.equal(
+        ytVideoIframe?.getAttribute("src"),
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+      );
+      assert.equal(ytVideoIframe?.getAttribute("data-arca-embed-provider"), "youtube");
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLAnchorElement>(
+            `[data-arca-block-id="${ytVideoId}"] a[data-arca-media-open="true"]`,
+          )
+          ?.getAttribute("href"),
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      );
+
+      // 5) core.media-embed@1 -> sandboxed YouTube iframe player & external embed link rendered!
+      const embedIframe = mounted.container.querySelector<HTMLIFrameElement>(
+        `[data-arca-block-id="${embedId}"] iframe[data-arca-embed-iframe="true"]`,
+      );
+      assert.equal(
+        embedIframe?.getAttribute("src"),
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+      );
+      assert.equal(embedIframe?.getAttribute("data-arca-embed-provider"), "youtube");
+      assert.equal(
+        mounted.container
+          .querySelector<HTMLAnchorElement>(
+            `[data-arca-block-id="${embedId}"] a[data-arca-media-open="true"]`,
+          )
+          ?.getAttribute("href"),
+        "https://www.youtube.com/embed/dQw4w9WgXcQ",
+      );
+
+      // 6) core.video@2 overridden by exact versioned key "core.video@2": "asset-ref-only" -> blocked!
+      const videoV2Node = mounted.container.querySelector(
+        `[data-arca-block-id="${videoV2BlockedId}"]`,
+      )!;
+      assert.equal(videoV2Node.querySelector("video"), null);
+      assert.equal(videoV2Node.querySelector("iframe"), null);
+      assert.equal(videoV2Node.querySelector("a[href]"), null);
+      assert.equal(videoV2Node.innerHTML.includes("blocked-video-v2.example"), false);
+    } finally {
+      await mounted.unmount();
+      singleDocDs.dispose();
+    }
+  });
+
+  test("Alpha.5 Item 1: core.video and core.media-embed render YouTube/Vimeo/Loom/Figma sandboxed iframes, asset_ref/mp4 <video>, and link-card-only for non-allowlisted hosts", async () => {
+    assert.deepEqual([...DEFAULT_ARCA_EMBED_PROVIDERS], ["youtube", "vimeo", "loom", "figma"]);
+
+    // Unit checks on resolveArcaEmbedPlayer (strict allowlist + fail-closed spoofing)
+    assert.equal(
+      resolveArcaEmbedPlayer("https://youtu.be/dQw4w9WgXcQ?t=1m30s")?.embedUrl,
+      "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?start=90",
+    );
+    assert.equal(
+      resolveArcaEmbedPlayer("https://vimeo.com/123456789/abcdef1234")?.embedUrl,
+      "https://player.vimeo.com/video/123456789?h=abcdef1234",
+    );
+    assert.equal(
+      resolveArcaEmbedPlayer("https://www.loom.com/share/0123456789abcdef0123456789abcdef")?.embedUrl,
+      "https://www.loom.com/embed/0123456789abcdef0123456789abcdef",
+    );
+    assert.equal(
+      resolveArcaEmbedPlayer("https://www.figma.com/design/abc123/Brand-Kit?node-id=1-2")?.embedUrl,
+      "https://www.figma.com/embed?embed_host=arca9&url=https%3A%2F%2Fwww.figma.com%2Fdesign%2Fabc123%2FBrand-Kit%3Fnode-id%3D1-2",
+    );
+    // Fail-closed spoofing & dangerous schemes
+    assert.equal(resolveArcaEmbedPlayer("https://evil-youtube.com/watch?v=dQw4w9WgXcQ"), null);
+    assert.equal(resolveArcaEmbedPlayer("https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ"), null);
+    assert.equal(resolveArcaEmbedPlayer("https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ"), null);
+    assert.equal(resolveArcaEmbedPlayer("javascript:alert(1)"), null);
+    assert.equal(resolveArcaEmbedPlayer("data:text/html,<script>alert(1)</script>"), null);
+    assert.equal(
+      resolveArcaEmbedPlayer("https://www.figma.com/embed?url=https://evil.example/file/abc"),
+      null,
+    );
+    assert.equal(
+      resolveArcaEmbedPlayer("https://www.youtube.com/watch?v=dQw4w9WgXcQ", []),
+      null,
+    );
+    assert.equal(
+      resolveArcaEmbedPlayer("https://www.youtube.com/watch?v=dQw4w9WgXcQ", ["vimeo"]),
+      null,
+    );
+
+    const ytId = idHex(10901);
+    const vimeoId = idHex(10902);
+    const loomId = idHex(10903);
+    const figmaId = idHex(10904);
+    const assetVideoId = idHex(10905);
+    const mp4VideoId = idHex(10906);
+    const unknownVideoId = idHex(10907);
+    const unknownEmbedId = idHex(10908);
+
+    const ds = new ArcaInMemoryBlockDataSource({
+      rootChildren: [
+        ytId,
+        vimeoId,
+        loomId,
+        figmaId,
+        assetVideoId,
+        mp4VideoId,
+        unknownVideoId,
+        unknownEmbedId,
+      ],
+      blocks: [
+        makeBlock(ytId, "core.video", {
+          fields: [["url", valField(Cbor.text("https://youtu.be/dQw4w9WgXcQ"))]],
+        }),
+        makeBlock(vimeoId, "core.video", {
+          fields: [["url", valField(Cbor.text("https://vimeo.com/76979871"))]],
+        }),
+        makeBlock(loomId, "core.media-embed", {
+          fields: [
+            ["url", valField(Cbor.text("https://www.loom.com/share/0123456789abcdef0123456789abcdef"))],
+          ],
+        }),
+        makeBlock(figmaId, "core.media-embed", {
+          fields: [
+            ["url", valField(Cbor.text("https://www.figma.com/file/xyz789/Guide"))],
+          ],
+        }),
+        makeBlock(assetVideoId, "core.video", {
+          fields: [
+            ["asset_ref", valField(Cbor.text("asset:clip-1"))],
+            ["url", valField(Cbor.text("https://youtu.be/dQw4w9WgXcQ"))],
+          ],
+        }),
+        makeBlock(mp4VideoId, "core.video", {
+          fields: [["url", valField(Cbor.text("https://cdn.example.com/reel.mp4"))]],
+        }),
+        makeBlock(unknownVideoId, "core.video", {
+          fields: [["url", valField(Cbor.text("https://untrusted.example/watch/999"))]],
+        }),
+        makeBlock(unknownEmbedId, "core.media-embed", {
+          fields: [["url", valField(Cbor.text("https://untrusted.example/embed/999"))]],
+        }),
+      ],
+      texts: [],
+    });
+
+    const mounted = mount();
+    try {
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: ds,
+            isEditable: false,
+            actions: {
+              mediaUrlPolicy: {
+                default: "asset-ref-only",
+                byDefinition: {
+                  "core.video": "allow-external",
+                  "core.media-embed": "allow-external",
+                },
+              },
+              resolveAssetURL: (ref) => `https://storage.internal.test/${encodeURIComponent(ref)}`,
+            },
+          }),
+        );
+      });
+
+      // 4 allowlisted providers -> sandboxed iframe, NO autoplay, NO <video>
+      for (const [id, provider, expectedPrefix] of [
+        [ytId, "youtube", "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"],
+        [vimeoId, "vimeo", "https://player.vimeo.com/video/76979871"],
+        [loomId, "loom", "https://www.loom.com/embed/0123456789abcdef0123456789abcdef"],
+        [figmaId, "figma", "https://www.figma.com/embed?embed_host=arca9&url="],
+      ] as const) {
+        const node = mounted.container.querySelector(`[data-arca-block-id="${id}"]`)!;
+        assert.equal(node.querySelector("video"), null);
+        const iframe = node.querySelector<HTMLIFrameElement>(
+          'iframe[data-arca-embed-iframe="true"]',
+        );
+        assert.ok(iframe, `expected iframe for ${provider}`);
+        assert.equal(iframe.getAttribute("data-arca-embed-provider"), provider);
+        assert.ok(iframe.getAttribute("src")?.startsWith(expectedPrefix));
+        assert.equal(iframe.getAttribute("allow")?.includes("autoplay"), false);
+        assert.ok(iframe.getAttribute("sandbox")?.includes("allow-scripts"));
+        assert.equal(iframe.getAttribute("sandbox")?.includes("allow-top-navigation"), false);
+        assert.ok(node.querySelector('a[data-arca-media-open="true"]'));
+      }
+
+      // asset_ref video takes precedence over external url -> <video>, NO iframe
+      const assetNode = mounted.container.querySelector(`[data-arca-block-id="${assetVideoId}"]`)!;
+      assert.equal(assetNode.querySelector("iframe"), null);
+      assert.equal(
+        assetNode.querySelector('video[data-arca-video="true"]')?.getAttribute("src"),
+        "https://storage.internal.test/asset%3Aclip-1",
+      );
+
+      // Direct .mp4 video -> <video>, NO iframe
+      const mp4Node = mounted.container.querySelector(`[data-arca-block-id="${mp4VideoId}"]`)!;
+      assert.equal(mp4Node.querySelector("iframe"), null);
+      assert.equal(
+        mp4Node.querySelector('video[data-arca-video="true"]')?.getAttribute("src"),
+        "https://cdn.example.com/reel.mp4",
+      );
+
+      // Non-allowlisted hosts -> NO <video>, NO <iframe>, ONLY link card + Open link
+      for (const id of [unknownVideoId, unknownEmbedId]) {
+        const node = mounted.container.querySelector(`[data-arca-block-id="${id}"]`)!;
+        assert.equal(node.querySelector("video"), null);
+        assert.equal(node.querySelector("iframe"), null);
+        assert.ok(node.querySelector('a[data-arca-media-open="true"]'));
+      }
+
+      // Custom allowedEmbedProviders: [] disables all iframes cleanly
+      const emptyAllowed: readonly ArcaEmbedProviderId[] = [];
+      await act(async () => {
+        mounted.root.render(
+          createElement(ArcaDocumentView, {
+            dataSource: ds,
+            isEditable: false,
+            actions: {
+              mediaUrlPolicy: {
+                default: "asset-ref-only",
+                byDefinition: {
+                  "core.video": "allow-external",
+                  "core.media-embed": "allow-external",
+                },
+              },
+              allowedEmbedProviders: emptyAllowed,
+              resolveAssetURL: (ref) => `https://storage.internal.test/${encodeURIComponent(ref)}`,
+            },
+          }),
+        );
+      });
+      assert.equal(mounted.container.querySelector("iframe"), null);
     } finally {
       await mounted.unmount();
       ds.dispose();

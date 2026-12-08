@@ -109,7 +109,7 @@ pub fn compute_change_id_hex(bytes: &[u8]) -> String {
     collab_types::encode_hex(&hasher.finalize())
 }
 
-/// Decodes a canonical `WireFrame` v4 envelope + payload (`tags 1..=25`), re-encodes it
+/// Decodes a canonical `WireFrame` v4 envelope + payload (`tags 1..=44`), re-encodes it
 /// canonically, verifies exact byte-for-byte equality with `bytes`, and returns the frame tag.
 pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, String> {
     use collab_codec::{
@@ -118,7 +118,7 @@ pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, St
     };
     use collab_types::identifier_cbor::CborId;
     use collab_types::{
-        ChangeId, ComponentRegistryHash, KernelStateHash, SnapshotBlobHash,
+        ChangeId, ComponentRegistryHash, KernelStateHash, SnapshotBlobHash, TransactionId,
         SYNC_PROTOCOL_FRAME_VERSION,
     };
     use std::collections::BTreeMap;
@@ -511,23 +511,70 @@ pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, St
                 CborValue::Bytes(body),
             ])
         }
-        11 | 12 | 13 | 22 => {
+        11 | 12 | 13 | 22 | 30 | 43 => {
             if raw_payload != CborValue::Null {
                 return Err(format!("frame tag {frame_type} payload must be null"));
             }
             CborValue::Null
         }
         14 => {
-            let mut it = expect_array(raw_payload, 2, "client-open")
-                .map_err(|e| e.to_string())?
-                .into_iter();
+            let items = expect_arr_any(raw_payload, "client-open")?;
+            if items.len() != 2 && items.len() != 3 {
+                return Err(format!(
+                    "invalid client-open payload length {}",
+                    items.len()
+                ));
+            }
+            let mut it = items.into_iter();
             let max_frame =
                 expect_u64(it.next().unwrap(), "max-frame-bytes").map_err(|e| e.to_string())?;
             let presence = expect_bool_val(it.next().unwrap(), "presence")?;
-            CborValue::Array(vec![
+            let mut out = vec![
                 CborValue::Int(i128::from(max_frame)),
                 CborValue::Bool(presence),
-            ])
+            ];
+            if let Some(opts) = it.next() {
+                let CborValue::Map(entries) = opts else {
+                    return Err("client-open options must be a map".into());
+                };
+                let mut rebuilt = Vec::with_capacity(entries.len());
+                let mut seen_device = false;
+                let mut seen_mode = false;
+                for (k, v) in entries {
+                    let key = expect_u64(k, "client-open-option-key").map_err(|e| e.to_string())?;
+                    match key {
+                        0 => {
+                            if seen_device {
+                                return Err("duplicate client-open device_id".into());
+                            }
+                            seen_device = true;
+                            let dev = expect_text(v, "client-open-device-id")
+                                .map_err(|e| e.to_string())?;
+                            if dev.is_empty() || dev.len() > 128 {
+                                return Err("client-open device_id must be 1..=128 bytes".into());
+                            }
+                            rebuilt.push((CborValue::Int(0), CborValue::Text(dev)));
+                        }
+                        1 => {
+                            if seen_mode {
+                                return Err("duplicate client-open actor_mode".into());
+                            }
+                            seen_mode = true;
+                            let mode = expect_u64(v, "client-open-actor-mode")
+                                .map_err(|e| e.to_string())?;
+                            if mode > 1 {
+                                return Err("client-open actor_mode must be 0 or 1".into());
+                            }
+                            rebuilt.push((CborValue::Int(1), CborValue::Int(i128::from(mode))));
+                        }
+                        other => {
+                            return Err(format!("unknown client-open option key {other}"));
+                        }
+                    }
+                }
+                out.push(canonical_map(rebuilt).map_err(|e| e.to_string())?);
+            }
+            CborValue::Array(out)
         }
         15 => {
             let mut it = expect_array(raw_payload, 4, "server-open")
@@ -574,8 +621,13 @@ pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, St
                         group,
                     ])
                 }
-                (1, 1) | (2, 1) | (3, 1) => {
+                (1, 1) | (2, 1) | (3, 1) | (5, 1) => {
                     CborValue::Array(vec![CborValue::Int(i128::from(kind))])
+                }
+                (6, 2) => {
+                    let mark_id =
+                        expect_u64(it.next().unwrap(), "mark-id").map_err(|e| e.to_string())?;
+                    CborValue::Array(vec![CborValue::Int(6), CborValue::Int(i128::from(mark_id))])
                 }
                 _ => return Err(format!("invalid command-request ({kind}, len {len})")),
             }
@@ -621,6 +673,21 @@ pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, St
                     CborValue::Array(vec![CborValue::Int(0), CborValue::Bytes(q)])
                 }
                 (1, 1) => CborValue::Array(vec![CborValue::Int(1)]),
+                (2, 1) => CborValue::Array(vec![CborValue::Int(2)]),
+                (3, 3) => {
+                    let ckpt_id = expect_bytes(it.next().unwrap(), "checkpoint-id")
+                        .map_err(|e| e.to_string())?;
+                    if ckpt_id.len() != 16 {
+                        return Err("read-request checkpoint_id must be 16 bytes".into());
+                    }
+                    let q = expect_bytes(it.next().unwrap(), "query-bytes")
+                        .map_err(|e| e.to_string())?;
+                    CborValue::Array(vec![
+                        CborValue::Int(3),
+                        CborValue::Bytes(ckpt_id),
+                        CborValue::Bytes(q),
+                    ])
+                }
                 _ => return Err(format!("invalid read-request ({kind}, len {len})")),
             }
         }
@@ -662,9 +729,14 @@ pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, St
             CborValue::Array(vec![succ_doc.to_cbor(), succ_scope.to_cbor()])
         }
         23 => {
-            let mut it = expect_array(raw_payload, 2, "scope-lineage")
-                .map_err(|e| e.to_string())?
-                .into_iter();
+            let items = expect_arr_any(raw_payload, "scope-lineage")?;
+            if items.len() != 2 && items.len() != 3 {
+                return Err(format!(
+                    "invalid scope-lineage payload length {}",
+                    items.len()
+                ));
+            }
+            let mut it = items.into_iter();
             let pred_cbor = match it.next().unwrap() {
                 CborValue::Null => CborValue::Null,
                 other => {
@@ -704,7 +776,16 @@ pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, St
                     CborValue::Array(vec![doc.to_cbor(), scope.to_cbor(), hash.to_cbor(), heads])
                 }
             };
-            CborValue::Array(vec![pred_cbor, seal_cbor])
+            let mut out = vec![pred_cbor, seal_cbor];
+            if let Some(map_val) = it.next() {
+                match map_val {
+                    CborValue::Null => out.push(CborValue::Null),
+                    other => out.push(CborValue::Bytes(
+                        expect_bytes(other, "successor-id-map").map_err(|e| e.to_string())?,
+                    )),
+                }
+            }
+            CborValue::Array(out)
         }
         24 => {
             let items = expect_arr_any(raw_payload, "plan-reapply-request")?;
@@ -738,6 +819,483 @@ pub fn verify_wire_frame_round_trip(bytes: &[u8]) -> std::result::Result<u64, St
             let plan_bytes =
                 expect_bytes(it.next().unwrap(), "plan-bytes").map_err(|e| e.to_string())?;
             CborValue::Array(vec![CborValue::Bytes(plan_bytes)])
+        }
+        26 => {
+            let mut it = expect_array(raw_payload, 2, "conditional-change-batch")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let raw_changes = expect_arr_any(it.next().unwrap(), "conditional-changes")?;
+            if raw_changes.is_empty() {
+                return Err("conditional-change-batch changes must not be empty".into());
+            }
+            let changes = raw_changes
+                .into_iter()
+                .map(|c| {
+                    expect_bytes(c, "change-bytes")
+                        .map(CborValue::Bytes)
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let raw_preconditions =
+                expect_arr_any(it.next().unwrap(), "conditional-preconditions")?;
+            if raw_preconditions.is_empty()
+                || raw_preconditions.len() > collab_history::MAX_HOST_PRECONDITIONS
+            {
+                return Err("conditional-change-batch precondition count out of bounds".into());
+            }
+            let mut preconditions = Vec::with_capacity(raw_preconditions.len());
+            for raw_p in raw_preconditions {
+                let p = collab_history::host_precondition_from_cbor(raw_p)
+                    .map_err(|e| e.to_string())?;
+                preconditions.push(
+                    collab_history::host_precondition_to_cbor(&p).map_err(|e| e.to_string())?,
+                );
+            }
+            CborValue::Array(vec![
+                CborValue::Array(changes),
+                CborValue::Array(preconditions),
+            ])
+        }
+        27 => {
+            let mut it = expect_array(raw_payload, 3, "feed-subscribe")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let after_cursor = match it.next().unwrap() {
+                CborValue::Null => CborValue::Null,
+                other => CborValue::Int(i128::from(
+                    expect_u64(other, "after-cursor").map_err(|e| e.to_string())?,
+                )),
+            };
+            let mode = expect_u64(it.next().unwrap(), "feed-mode").map_err(|e| e.to_string())?;
+            if mode > 1 {
+                return Err(format!("invalid feed-mode {mode}"));
+            }
+            let max_batch =
+                expect_u64(it.next().unwrap(), "max-batch-changes").map_err(|e| e.to_string())?;
+            if max_batch == 0 || max_batch > 1024 {
+                return Err(format!(
+                    "feed-subscribe max_batch_changes out of bounds: {max_batch}"
+                ));
+            }
+            CborValue::Array(vec![
+                after_cursor,
+                CborValue::Int(i128::from(mode)),
+                CborValue::Int(i128::from(max_batch)),
+            ])
+        }
+        28 => {
+            let mut it = expect_array(raw_payload, 4, "feed-batch")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let raw_entries = expect_arr_any(it.next().unwrap(), "feed-entries")?;
+            let mut entries = Vec::with_capacity(raw_entries.len());
+            for entry in raw_entries {
+                let mut eit = expect_array(entry, 6, "feed-entry")
+                    .map_err(|e| e.to_string())?
+                    .into_iter();
+                let cursor =
+                    expect_u64(eit.next().unwrap(), "ingest-cursor").map_err(|e| e.to_string())?;
+                let change_id = ChangeId::from_cbor_as(eit.next().unwrap(), "change-id")
+                    .map_err(|e| e.to_string())?;
+                let actor_id = ActorId::from_cbor_as(eit.next().unwrap(), "actor-id")
+                    .map_err(|e| e.to_string())?;
+                let seq =
+                    expect_u64(eit.next().unwrap(), "actor-sequence").map_err(|e| e.to_string())?;
+                if seq == 0 {
+                    return Err("feed-entry actor_sequence must be at least 1".into());
+                }
+                let tx_id = TransactionId::from_cbor_as(eit.next().unwrap(), "transaction-id")
+                    .map_err(|e| e.to_string())?;
+                let canonical = match eit.next().unwrap() {
+                    CborValue::Null => CborValue::Null,
+                    other => CborValue::Bytes(
+                        expect_bytes(other, "canonical-bytes").map_err(|e| e.to_string())?,
+                    ),
+                };
+                entries.push(CborValue::Array(vec![
+                    CborValue::Int(i128::from(cursor)),
+                    change_id.to_cbor(),
+                    actor_id.to_cbor(),
+                    CborValue::Int(i128::from(seq)),
+                    tx_id.to_cbor(),
+                    canonical,
+                ]));
+            }
+            let next_cursor =
+                expect_u64(it.next().unwrap(), "next-cursor").map_err(|e| e.to_string())?;
+            let caught_up = expect_bool_val(it.next().unwrap(), "caught-up")?;
+            let state_hash = KernelStateHash::from_cbor_as(it.next().unwrap(), "state-hash")
+                .map_err(|e| e.to_string())?;
+            CborValue::Array(vec![
+                CborValue::Array(entries),
+                CborValue::Int(i128::from(next_cursor)),
+                CborValue::Bool(caught_up),
+                state_hash.to_cbor(),
+            ])
+        }
+        29 => {
+            let mut it = expect_array(raw_payload, 3, "feed-cursor-expired")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let pruned = expect_u64(it.next().unwrap(), "pruned-through-cursor")
+                .map_err(|e| e.to_string())?;
+            let latest =
+                expect_u64(it.next().unwrap(), "latest-cursor").map_err(|e| e.to_string())?;
+            let state_hash = KernelStateHash::from_cbor_as(it.next().unwrap(), "state-hash")
+                .map_err(|e| e.to_string())?;
+            CborValue::Array(vec![
+                CborValue::Int(i128::from(pruned)),
+                CborValue::Int(i128::from(latest)),
+                state_hash.to_cbor(),
+            ])
+        }
+        31 => {
+            let mut it = expect_array(raw_payload, 3, "read-stream-start")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let state_hash = KernelStateHash::from_cbor_as(it.next().unwrap(), "state-hash")
+                .map_err(|e| e.to_string())?;
+            let total_bytes =
+                expect_u64(it.next().unwrap(), "total-bytes").map_err(|e| e.to_string())?;
+            if total_bytes == 0 {
+                return Err("read-stream-start total_bytes must be at least 1".into());
+            }
+            let view_sha256 =
+                expect_bytes(it.next().unwrap(), "view-sha256").map_err(|e| e.to_string())?;
+            if view_sha256.len() != 32 {
+                return Err("read-stream-start view_sha256 must be 32 bytes".into());
+            }
+            CborValue::Array(vec![
+                state_hash.to_cbor(),
+                CborValue::Int(i128::from(total_bytes)),
+                CborValue::Bytes(view_sha256),
+            ])
+        }
+        32 => {
+            let mut it = expect_array(raw_payload, 3, "read-stream-chunk")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let offset = expect_u64(it.next().unwrap(), "offset").map_err(|e| e.to_string())?;
+            let data = expect_bytes(it.next().unwrap(), "data").map_err(|e| e.to_string())?;
+            if data.is_empty() || data.len() > MAX_SNAPSHOT_CHUNK_DATA_BYTES {
+                return Err("read-stream-chunk data length out of bounds".into());
+            }
+            let done = expect_bool_val(it.next().unwrap(), "done")?;
+            CborValue::Array(vec![
+                CborValue::Int(i128::from(offset)),
+                CborValue::Bytes(data),
+                CborValue::Bool(done),
+            ])
+        }
+        33 => {
+            let mut it = expect_array(raw_payload, 5, "bulk-command-start")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let upload_id =
+                expect_u64(it.next().unwrap(), "upload-id").map_err(|e| e.to_string())?;
+            let total_bytes =
+                expect_u64(it.next().unwrap(), "total-bytes").map_err(|e| e.to_string())?;
+            if total_bytes == 0 {
+                return Err("bulk-command-start total_bytes must be at least 1".into());
+            }
+            let sha256 = expect_bytes(it.next().unwrap(), "sha256").map_err(|e| e.to_string())?;
+            if sha256.len() != 32 {
+                return Err("bulk-command-start sha256 must be 32 bytes".into());
+            }
+            let undoable = expect_bool_val(it.next().unwrap(), "undoable")?;
+            let group = match it.next().unwrap() {
+                CborValue::Null => CborValue::Null,
+                other => {
+                    CborValue::Text(expect_text(other, "undo-group").map_err(|e| e.to_string())?)
+                }
+            };
+            CborValue::Array(vec![
+                CborValue::Int(i128::from(upload_id)),
+                CborValue::Int(i128::from(total_bytes)),
+                CborValue::Bytes(sha256),
+                CborValue::Bool(undoable),
+                group,
+            ])
+        }
+        34 => {
+            let mut it = expect_array(raw_payload, 4, "bulk-command-chunk")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let upload_id =
+                expect_u64(it.next().unwrap(), "upload-id").map_err(|e| e.to_string())?;
+            let offset = expect_u64(it.next().unwrap(), "offset").map_err(|e| e.to_string())?;
+            let data = expect_bytes(it.next().unwrap(), "data").map_err(|e| e.to_string())?;
+            if data.is_empty() || data.len() > MAX_SNAPSHOT_CHUNK_DATA_BYTES {
+                return Err("bulk-command-chunk data length out of bounds".into());
+            }
+            let done = expect_bool_val(it.next().unwrap(), "done")?;
+            CborValue::Array(vec![
+                CborValue::Int(i128::from(upload_id)),
+                CborValue::Int(i128::from(offset)),
+                CborValue::Bytes(data),
+                CborValue::Bool(done),
+            ])
+        }
+        35 => {
+            let mut it = expect_array(raw_payload, 1, "bulk-command-commit")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let upload_id =
+                expect_u64(it.next().unwrap(), "upload-id").map_err(|e| e.to_string())?;
+            CborValue::Array(vec![CborValue::Int(i128::from(upload_id))])
+        }
+        36 => {
+            let mut it = expect_array(raw_payload, 3, "change-group-start")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let group_id =
+                expect_bytes(it.next().unwrap(), "group-id").map_err(|e| e.to_string())?;
+            if group_id.len() != 16 {
+                return Err("change-group-start group_id must be 16 bytes".into());
+            }
+            let total_changes =
+                expect_u64(it.next().unwrap(), "total-changes").map_err(|e| e.to_string())?;
+            let total_bytes =
+                expect_u64(it.next().unwrap(), "total-bytes").map_err(|e| e.to_string())?;
+            if total_changes == 0 || total_bytes == 0 {
+                return Err("change-group-start counts must be at least 1".into());
+            }
+            CborValue::Array(vec![
+                CborValue::Bytes(group_id),
+                CborValue::Int(i128::from(total_changes)),
+                CborValue::Int(i128::from(total_bytes)),
+            ])
+        }
+        37 => {
+            let mut it = expect_array(raw_payload, 4, "change-group-chunk")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let group_id =
+                expect_bytes(it.next().unwrap(), "group-id").map_err(|e| e.to_string())?;
+            if group_id.len() != 16 {
+                return Err("change-group-chunk group_id must be 16 bytes".into());
+            }
+            let index = expect_u64(it.next().unwrap(), "index").map_err(|e| e.to_string())?;
+            let raw_changes = expect_arr_any(it.next().unwrap(), "changes")?;
+            if raw_changes.is_empty() {
+                return Err("change-group-chunk changes must not be empty".into());
+            }
+            let changes = raw_changes
+                .into_iter()
+                .map(|c| {
+                    expect_bytes(c, "change-bytes")
+                        .map(CborValue::Bytes)
+                        .map_err(|e| e.to_string())
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let done = expect_bool_val(it.next().unwrap(), "done")?;
+            CborValue::Array(vec![
+                CborValue::Bytes(group_id),
+                CborValue::Int(i128::from(index)),
+                CborValue::Array(changes),
+                CborValue::Bool(done),
+            ])
+        }
+        38 => {
+            let mut it = expect_array(raw_payload, 1, "change-group-commit")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let group_id =
+                expect_bytes(it.next().unwrap(), "group-id").map_err(|e| e.to_string())?;
+            if group_id.len() != 16 {
+                return Err("change-group-commit group_id must be 16 bytes".into());
+            }
+            CborValue::Array(vec![CborValue::Bytes(group_id)])
+        }
+        39 => {
+            let items = expect_arr_any(raw_payload, "checkpoint-request")?;
+            if items.is_empty() {
+                return Err("checkpoint-request requires a discriminator".into());
+            }
+            let len = items.len();
+            let mut it = items.into_iter();
+            let kind = expect_u64(it.next().unwrap(), "checkpoint-request-kind")
+                .map_err(|e| e.to_string())?;
+            match (kind, len) {
+                (0, 2) => {
+                    let label =
+                        expect_text(it.next().unwrap(), "label").map_err(|e| e.to_string())?;
+                    CborValue::Array(vec![CborValue::Int(0), CborValue::Text(label)])
+                }
+                (1, 1) => CborValue::Array(vec![CborValue::Int(1)]),
+                (2, 2) => {
+                    let ckpt_id = expect_bytes(it.next().unwrap(), "checkpoint-id")
+                        .map_err(|e| e.to_string())?;
+                    if ckpt_id.len() != 16 {
+                        return Err("checkpoint-request checkpoint_id must be 16 bytes".into());
+                    }
+                    CborValue::Array(vec![CborValue::Int(2), CborValue::Bytes(ckpt_id)])
+                }
+                _ => return Err(format!("invalid checkpoint-request ({kind}, len {len})")),
+            }
+        }
+        40 => {
+            let check_meta = |val: CborValue| -> std::result::Result<CborValue, String> {
+                let mut mit = expect_array(val, 7, "checkpoint-metadata")
+                    .map_err(|e| e.to_string())?
+                    .into_iter();
+                let ckpt_id = expect_bytes(mit.next().unwrap(), "checkpoint-id")
+                    .map_err(|e| e.to_string())?;
+                if ckpt_id.len() != 16 {
+                    return Err("checkpoint-metadata checkpoint_id must be 16 bytes".into());
+                }
+                let snap_gen = expect_u64(mit.next().unwrap(), "snapshot-generation")
+                    .map_err(|e| e.to_string())?;
+                let state_hash = KernelStateHash::from_cbor_as(mit.next().unwrap(), "state-hash")
+                    .map_err(|e| e.to_string())?;
+                let cursor =
+                    expect_u64(mit.next().unwrap(), "ingest-cursor").map_err(|e| e.to_string())?;
+                let label = expect_text(mit.next().unwrap(), "label").map_err(|e| e.to_string())?;
+                let created_by = match mit.next().unwrap() {
+                    CborValue::Null => CborValue::Null,
+                    other => CborValue::Text(
+                        expect_text(other, "created-by").map_err(|e| e.to_string())?,
+                    ),
+                };
+                let created_at = expect_u64(mit.next().unwrap(), "created-at-unix-secs")
+                    .map_err(|e| e.to_string())?;
+                Ok(CborValue::Array(vec![
+                    CborValue::Bytes(ckpt_id),
+                    CborValue::Int(i128::from(snap_gen)),
+                    state_hash.to_cbor(),
+                    CborValue::Int(i128::from(cursor)),
+                    CborValue::Text(label),
+                    created_by,
+                    CborValue::Int(i128::from(created_at)),
+                ]))
+            };
+            let items = expect_arr_any(raw_payload, "checkpoint-response")?;
+            if items.is_empty() {
+                return Err("checkpoint-response requires a discriminator".into());
+            }
+            let len = items.len();
+            let mut it = items.into_iter();
+            let kind = expect_u64(it.next().unwrap(), "checkpoint-response-kind")
+                .map_err(|e| e.to_string())?;
+            match (kind, len) {
+                (0, 2) => {
+                    let meta = check_meta(it.next().unwrap())?;
+                    CborValue::Array(vec![CborValue::Int(0), meta])
+                }
+                (1, 2) => {
+                    let raw_list = expect_arr_any(it.next().unwrap(), "checkpoint-list")?;
+                    let mut out = Vec::with_capacity(raw_list.len());
+                    for item in raw_list {
+                        out.push(check_meta(item)?);
+                    }
+                    CborValue::Array(vec![CborValue::Int(1), CborValue::Array(out)])
+                }
+                (2, 3) => {
+                    let ckpt_id = expect_bytes(it.next().unwrap(), "checkpoint-id")
+                        .map_err(|e| e.to_string())?;
+                    if ckpt_id.len() != 16 {
+                        return Err("checkpoint-response checkpoint_id must be 16 bytes".into());
+                    }
+                    let deleted = expect_bool_val(it.next().unwrap(), "deleted")?;
+                    CborValue::Array(vec![
+                        CborValue::Int(2),
+                        CborValue::Bytes(ckpt_id),
+                        CborValue::Bool(deleted),
+                    ])
+                }
+                _ => return Err(format!("invalid checkpoint-response ({kind}, len {len})")),
+            }
+        }
+        41 => {
+            let mut it = expect_array(raw_payload, 3, "seal-from-checkpoint-request")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let ckpt_id =
+                expect_bytes(it.next().unwrap(), "checkpoint-id").map_err(|e| e.to_string())?;
+            if ckpt_id.len() != 16 {
+                return Err("seal-from-checkpoint-request checkpoint_id must be 16 bytes".into());
+            }
+            let succ_doc = DocumentId::from_cbor_as(it.next().unwrap(), "successor-document-id")
+                .map_err(|e| e.to_string())?;
+            let succ_scope = ScopeId::from_cbor_as(it.next().unwrap(), "successor-scope-id")
+                .map_err(|e| e.to_string())?;
+            CborValue::Array(vec![
+                CborValue::Bytes(ckpt_id),
+                succ_doc.to_cbor(),
+                succ_scope.to_cbor(),
+            ])
+        }
+        42 => {
+            let mut it = expect_array(raw_payload, 8, "undo-mark-response")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let mark_id = expect_u64(it.next().unwrap(), "mark-id").map_err(|e| e.to_string())?;
+            let undo_depth =
+                expect_u64(it.next().unwrap(), "undo-depth").map_err(|e| e.to_string())?;
+            let redo_depth =
+                expect_u64(it.next().unwrap(), "redo-depth").map_err(|e| e.to_string())?;
+            let (_, change_ids) = check_change_ids(it.next().unwrap(), "change-ids", false)?;
+            let state_hash = KernelStateHash::from_cbor_as(it.next().unwrap(), "state-hash")
+                .map_err(|e| e.to_string())?;
+            let patches = expect_bytes(it.next().unwrap(), "patches").map_err(|e| e.to_string())?;
+            let can_undo = expect_bool_val(it.next().unwrap(), "can-undo")?;
+            let can_redo = expect_bool_val(it.next().unwrap(), "can-redo")?;
+            CborValue::Array(vec![
+                CborValue::Int(i128::from(mark_id)),
+                CborValue::Int(i128::from(undo_depth)),
+                CborValue::Int(i128::from(redo_depth)),
+                change_ids,
+                state_hash.to_cbor(),
+                CborValue::Bytes(patches),
+                CborValue::Bool(can_undo),
+                CborValue::Bool(can_redo),
+            ])
+        }
+        44 => {
+            let mut it = expect_array(raw_payload, 4, "successor-id-map-response")
+                .map_err(|e| e.to_string())?
+                .into_iter();
+            let sealed_state_hash =
+                KernelStateHash::from_cbor_as(it.next().unwrap(), "sealed-state-hash")
+                    .map_err(|e| e.to_string())?;
+            let succ_doc = DocumentId::from_cbor_as(it.next().unwrap(), "successor-document-id")
+                .map_err(|e| e.to_string())?;
+            let succ_scope = ScopeId::from_cbor_as(it.next().unwrap(), "successor-scope-id")
+                .map_err(|e| e.to_string())?;
+            let map_bytes =
+                expect_bytes(it.next().unwrap(), "map-bytes").map_err(|e| e.to_string())?;
+            CborValue::Array(vec![
+                sealed_state_hash.to_cbor(),
+                succ_doc.to_cbor(),
+                succ_scope.to_cbor(),
+                CborValue::Bytes(map_bytes),
+            ])
+        }
+        45 => {
+            let items = expect_arr_any(raw_payload, "multi-feed-subscribe")?;
+            if !(3..=5).contains(&items.len()) {
+                return Err(format!(
+                    "invalid multi-feed-subscribe payload length {}",
+                    items.len()
+                ));
+            }
+            CborValue::Array(items)
+        }
+        46 => {
+            let items =
+                expect_array(raw_payload, 4, "multi-feed-batch").map_err(|e| e.to_string())?;
+            CborValue::Array(items)
+        }
+        47 => {
+            let items = expect_array(raw_payload, 3, "multi-feed-cursor-expired")
+                .map_err(|e| e.to_string())?;
+            CborValue::Array(items)
+        }
+        48 => {
+            if raw_payload != CborValue::Null {
+                return Err("multi-feed-unsubscribe payload must be null".into());
+            }
+            CborValue::Null
         }
         other => return Err(format!("unsupported wire frame type tag {other}")),
     };
@@ -3021,7 +3579,7 @@ mod tests {
             ),
             (
                 "native-abi",
-                serde_json::json!({"major": 1, "minor": 2}),
+                serde_json::json!({"major": 1, "minor": 3}),
                 "u16-major-minor",
                 "accepted",
                 "stable",
@@ -3032,14 +3590,16 @@ mod tests {
             let artifact = &artifacts[name];
             assert_eq!(artifact["version_type"], version_type, "artifact {name}");
             assert_eq!(artifact["write"], write, "artifact {name} write");
-            // ADR-0021: one current version per artifact. The native ABI is additive within its
-            // major version: native-abi 1.2 (RM7a) still serves hosts built against 1.0 and 1.1
-            // (`arca_abi_check_version(1, 0..=2)`), so its read set lists every accepted minor.
+            // ADR-0021 / ADR-0019 Amendment 1: one current version per artifact. The native ABI is
+            // additive within its major version: native-abi 1.3 still serves hosts built against
+            // 1.0, 1.1, and 1.2 (`arca_abi_check_version(1, 0..=3)`), so its read set lists every
+            // accepted minor.
             let expected_read = if name == "native-abi" {
                 serde_json::json!([
                     {"major": 1, "minor": 0},
                     {"major": 1, "minor": 1},
-                    {"major": 1, "minor": 2}
+                    {"major": 1, "minor": 2},
+                    {"major": 1, "minor": 3}
                 ])
             } else {
                 serde_json::json!([write.clone()])
@@ -3119,7 +3679,7 @@ mod tests {
             serde_json::json!(["canonical-state@4", "text-anchor@1", "component-envelope@1"])
         );
 
-        let abi_v1 = &artifacts["native-abi"]["versions"]["1.2"];
+        let abi_v1 = &artifacts["native-abi"]["versions"]["1.3"];
         assert_eq!(
             abi_v1["header"],
             "runtime/crates/collab-ffi/include/arcanine_ffi.h"
@@ -3135,12 +3695,17 @@ mod tests {
             .unwrap()
             .iter()
             .any(|cap| cap == "session-undo-redo"));
+        assert!(abi_v1["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cap| cap == "native-abi-v1-3"));
         let abi_manifest: Value =
             serde_json::from_str(include_str!("../../../../schemas/native-abi-v1.json")).unwrap();
         assert_eq!(abi_manifest["schema"], "arcanine.native-abi.v1");
         assert_eq!(abi_manifest["contract_id"], "native-abi");
         assert_eq!(abi_manifest["version"]["major"], 1);
-        assert_eq!(abi_manifest["version"]["minor"], 2);
+        assert_eq!(abi_manifest["version"]["minor"], 3);
         assert!(abi_manifest.get("runtime_profiles").is_none());
         assert_eq!(
             abi_manifest["status_codes"].as_array().unwrap().len(),
@@ -3148,9 +3713,9 @@ mod tests {
             "28 status codes (0..=4, 7..=28 and 255)"
         );
         let cap_flags = abi_manifest["capability_flags"].as_array().unwrap();
-        assert_eq!(cap_flags.len(), 5, "5 honest capability flags (0xE5)");
+        assert_eq!(cap_flags.len(), 6, "6 honest capability flags (0x1E5)");
         let mask_sum: u64 = cap_flags.iter().map(|c| c["mask"].as_u64().unwrap()).sum();
-        assert_eq!(mask_sum, 0xE5);
+        assert_eq!(mask_sum, 0x1E5);
         assert!(cap_flags
             .iter()
             .all(|c| c["c_macro"] != "ARCA_CAP_DURABLE_AUTHORING_SESSIONS"));
@@ -3162,8 +3727,8 @@ mod tests {
             abi_manifest["subcodes"].is_object(),
             "native-abi-v1.json must declare machine-readable subcodes"
         );
-        assert_eq!(abi_manifest["structs"].as_array().unwrap().len(), 13);
-        assert_eq!(abi_manifest["symbols"].as_array().unwrap().len(), 58);
+        assert_eq!(abi_manifest["structs"].as_array().unwrap().len(), 17);
+        assert_eq!(abi_manifest["symbols"].as_array().unwrap().len(), 87);
 
         let proj_batch_profile = &registry["supporting_profiles"]["projection-patch-batch"];
         assert_eq!(proj_batch_profile["version"], 1);
@@ -3328,6 +3893,8 @@ mod tests {
                 // Operations 81 and 82 (RM4.8 K1c1) took the next free sequences.
                 "comment-append-message" => 16,
                 "comment-set-status" => 17,
+                // Operation 132 (Wave 1, ADR-0027) took the next free sequence.
+                "scope-policy-set" => 18,
                 other => panic!("unexpected operation vector {other} at index {index}"),
             };
             assert_eq!(body.actor_sequence(), expected_sequence);
@@ -3358,9 +3925,261 @@ mod tests {
             assert_frame_semantics(vector["id"].as_str().unwrap(), &frame);
             frame_tags.push(tag);
         }
-        assert_eq!(frame_tags.len(), WIRE_PROTOCOL_FRAME_TAGS.len());
+        frame_tags.sort_unstable();
+        assert_eq!(frame_tags, (1..=25_u64).collect::<Vec<_>>());
+
+        // ADR-0029 + ADR-0030 additive wire frame tags (26..=44) must all validate against the
+        // closed-world CDDL rule, round-trip through WireFrame::encode/into_encoded/decode, and
+        // pass verify_wire_frame_round_trip; together with contract-goldens frames 1..=25 they
+        // cover every tag in WIRE_PROTOCOL_FRAME_TAGS (contiguous 1..=44).
+        let doc = collab_types::DocumentId::from_bytes([1; 16]);
+        let scope = collab_types::ScopeId::from_bytes([2; 16]);
+        let session = ActorId::from_bytes([9; 16]);
+        let state_hash = collab_types::KernelStateHash::from_bytes([10; 32]);
+        let ckpt_id = collab_ws::CheckpointId::from_bytes([0x77; 16]);
+        let empty_patches = collab_types::Patch::encode_list_v1(&[]).unwrap();
+        let empty_id_map =
+            collab_history::encode_successor_id_map(&collab_types::SuccessorIdMap::default())
+                .unwrap();
+        let sample_change = hex_to_bytes(
+            vectors["operations"][0]["canonical_cbor_hex"]
+                .as_str()
+                .unwrap(),
+        );
+        let sample_feed_entry = collab_ws::FeedEntry {
+            ingest_cursor: 42,
+            change_id: ChangeId::from_bytes([0x21; 32]),
+            actor_id: session,
+            actor_sequence: 3,
+            transaction_id: collab_types::TransactionId::from_bytes([0x22; 16]),
+            canonical_bytes: Some(sample_change.clone()),
+            attribution: None,
+        };
+        let sample_ckpt_meta = collab_ws::CheckpointMetadata {
+            checkpoint_id: ckpt_id,
+            snapshot_generation: 2,
+            state_hash,
+            ingest_cursor: 42,
+            label: "v1-release".into(),
+            created_by: Some("user:alice".into()),
+            created_at_unix_secs: 1_765_000_000,
+        };
+        let additive_frames = vec![
+            WireFrame::conditional_change_batch(
+                session,
+                doc,
+                scope,
+                1,
+                vec![sample_change.clone()],
+                vec![collab_types::TransactionPrecondition::StateHashEquals(
+                    state_hash,
+                )],
+            ),
+            WireFrame::feed_subscribe(
+                session,
+                doc,
+                scope,
+                1,
+                Some(0),
+                collab_ws::FeedMode::Changes,
+                128,
+            ),
+            WireFrame::feed_batch(
+                session,
+                doc,
+                scope,
+                Some(1),
+                vec![sample_feed_entry],
+                42,
+                true,
+                state_hash,
+            ),
+            WireFrame::feed_cursor_expired(session, doc, scope, 1, 10, 42, state_hash),
+            WireFrame::feed_unsubscribe(session, doc, scope, 1),
+            WireFrame::read_stream_start(session, doc, scope, 1, state_hash, 64, [0x44; 32]),
+            WireFrame::read_stream_chunk(session, doc, scope, 1, 0, b"chunk".to_vec(), true),
+            WireFrame::bulk_command_start(
+                session,
+                doc,
+                scope,
+                1,
+                7,
+                64,
+                [0x55; 32],
+                true,
+                Some("bulk".into()),
+            ),
+            WireFrame::bulk_command_chunk(session, doc, scope, 1, 7, 0, b"part".to_vec(), true),
+            WireFrame::bulk_command_commit(session, doc, scope, 1, 7),
+            WireFrame::change_group_start(session, doc, scope, 1, [0x66; 16], 1, 64),
+            WireFrame::change_group_chunk(
+                session,
+                doc,
+                scope,
+                1,
+                [0x66; 16],
+                0,
+                vec![sample_change],
+                true,
+            ),
+            WireFrame::change_group_commit(session, doc, scope, 1, [0x66; 16]),
+            WireFrame::checkpoint_create(session, doc, scope, 1, "v1-release".into()),
+            WireFrame::checkpoint_response(
+                session,
+                doc,
+                scope,
+                1,
+                collab_ws::CheckpointResponse::Created(sample_ckpt_meta.clone()),
+            ),
+            WireFrame::seal_from_checkpoint_request(
+                session,
+                doc,
+                scope,
+                1,
+                ckpt_id,
+                collab_types::DocumentId::from_bytes([13; 16]),
+                collab_types::ScopeId::from_bytes([14; 16]),
+            ),
+            WireFrame::undo_mark_response(
+                session,
+                doc,
+                scope,
+                1,
+                4,
+                2,
+                0,
+                vec![ChangeId::from_bytes([11; 32])],
+                state_hash,
+                empty_patches,
+                true,
+                false,
+            ),
+            WireFrame::successor_id_map_request(session, doc, scope, 1),
+            WireFrame::successor_id_map_response(
+                session,
+                doc,
+                scope,
+                1,
+                state_hash,
+                collab_types::DocumentId::from_bytes([13; 16]),
+                collab_types::ScopeId::from_bytes([14; 16]),
+                empty_id_map,
+            ),
+            WireFrame::multi_feed_subscribe(
+                session,
+                1,
+                Some(0),
+                collab_ws::FeedMode::Changes,
+                64,
+                Some(collab_ws::LogId::from_bytes([0xab; 16])),
+                None,
+            ),
+            WireFrame::multi_feed_batch(
+                session,
+                Some(1),
+                vec![collab_ws::MultiFeedEvent {
+                    global_cursor: 1,
+                    document_id: doc,
+                    scope_id: scope,
+                    kind: collab_ws::MultiFeedEventKind::ScopePurged {
+                        mode: collab_ws::PurgeMode::Tombstone,
+                    },
+                }],
+                1,
+                true,
+                collab_ws::LogId::from_bytes([0xab; 16]),
+            ),
+            WireFrame::multi_feed_cursor_expired(
+                session,
+                1,
+                0,
+                5,
+                collab_ws::LogId::from_bytes([0xab; 16]),
+            ),
+            WireFrame::multi_feed_unsubscribe(session, 1),
+        ];
+        for frame in additive_frames {
+            let bytes = frame.encode().unwrap();
+            assert_eq!(frame.clone().into_encoded().unwrap(), bytes);
+            cddl_cat::validate_cbor_bytes("frame", CONTRACT_CDDL, &bytes)
+                .unwrap_or_else(|err| panic!("frame {:?} failed CDDL: {err:?}", frame.frame_type));
+            assert_eq!(WireFrame::decode(&bytes).unwrap(), frame);
+            assert_eq!(
+                crate::verify_wire_frame_round_trip(&bytes).unwrap(),
+                frame.frame_type.tag()
+            );
+            frame_tags.push(frame.frame_type.tag());
+        }
         frame_tags.sort_unstable();
         assert_eq!(frame_tags, WIRE_PROTOCOL_FRAME_TAGS);
+
+        // Verify additional ADR-0030 payload variants against the closed-world CDDL grammar.
+        let as_of_query =
+            collab_history::encode_read_query(&collab_history::ReadQuery::RootTexts).unwrap();
+        let extra_adr0030_frames = vec![
+            WireFrame::read_as_of(session, doc, scope, 2, ckpt_id, as_of_query),
+            WireFrame::feed_subscribe(
+                session,
+                doc,
+                scope,
+                2,
+                None,
+                collab_ws::FeedMode::MetadataOnly,
+                1,
+            ),
+            WireFrame::feed_batch(
+                session,
+                doc,
+                scope,
+                None,
+                vec![collab_ws::FeedEntry {
+                    ingest_cursor: 43,
+                    change_id: ChangeId::from_bytes([0x23; 32]),
+                    actor_id: session,
+                    actor_sequence: 4,
+                    transaction_id: collab_types::TransactionId::from_bytes([0x24; 16]),
+                    canonical_bytes: None,
+                    attribution: None,
+                }],
+                43,
+                false,
+                state_hash,
+            ),
+            WireFrame::checkpoint_list(session, doc, scope, 2),
+            WireFrame::checkpoint_delete(session, doc, scope, 3, ckpt_id),
+            WireFrame::checkpoint_response(
+                session,
+                doc,
+                scope,
+                2,
+                collab_ws::CheckpointResponse::Listed(vec![collab_ws::CheckpointMetadata {
+                    created_by: None,
+                    ..sample_ckpt_meta
+                }]),
+            ),
+            WireFrame::checkpoint_response(
+                session,
+                doc,
+                scope,
+                3,
+                collab_ws::CheckpointResponse::Deleted {
+                    checkpoint_id: ckpt_id,
+                    deleted: true,
+                },
+            ),
+        ];
+        for frame in extra_adr0030_frames {
+            let bytes = frame.encode().unwrap();
+            assert_eq!(frame.clone().into_encoded().unwrap(), bytes);
+            cddl_cat::validate_cbor_bytes("frame", CONTRACT_CDDL, &bytes).unwrap_or_else(|err| {
+                panic!("extra frame {:?} failed CDDL: {err:?}", frame.frame_type)
+            });
+            assert_eq!(WireFrame::decode(&bytes).unwrap(), frame);
+            assert_eq!(
+                crate::verify_wire_frame_round_trip(&bytes).unwrap(),
+                frame.frame_type.tag()
+            );
+        }
 
         for vector in vectors["anchors"].as_array().unwrap() {
             assert_eq!(vector["version"], 1);
@@ -3673,7 +4492,10 @@ mod tests {
             ("collab-types/src/lib.rs", "pub fn try_from_slice(bytes: &[u8])", "the definition that the shared codec calls"),
             ("collab-types/src/identifier_cbor.rs", "$name::try_from_slice(&bytes)", "the shared codec"),
             ("collab-snapshot/src/kernel/generic.rs", "ActorId::try_from_slice(actor)", "an OperationId inside a canonical value; every failure maps to the component envelope class by contract (InvalidComponentEnvelope), which the shared codec's CollabError would not give"),
+            ("collab-provider/src/lib.rs", "pub fn try_from_slice(slice: &[u8]) -> ProviderResult<Self>", "RoomLeaseOwnerId operational lease owner identifier, not a CBOR decoder"),
             ("collab-provider/src/lib.rs", "ScopeId::try_from_slice(row.get", "bytes of a database row, not CBOR"),
+            ("collab-provider/src/lib.rs", "LogId::try_from_slice(row.get", "bytes of a database row, not CBOR"),
+            ("collab-provider/src/lib.rs", "LogId::try_from_slice(&bytes)", "hex-decoded log identity file on filesystem, not CBOR"),
             ("collab-authoring/src/lib.rs", "AuthoringSessionId::try_from_slice(&take_bytes(", "the authoring journal (RM4.9) decodes through its own take_bytes with journal-specific shape errors (InvalidJournal); not one of the RM4.2 sites"),
             ("collab-authoring/src/lib.rs", "DocumentId::try_from_slice(&take_bytes(", "the authoring journal, as above"),
             ("collab-authoring/src/lib.rs", "ScopeId::try_from_slice(&take_bytes(", "the authoring journal, as above"),
@@ -3685,7 +4507,6 @@ mod tests {
             ("collab-ws/src/lib.rs", "ScopeId::try_from_slice(expect_bytes(value", "frame decoder, as above"),
             ("collab-ws/src/lib.rs", "ChangeId::try_from_slice(expect_bytes(value", "frame decoder, as above"),
             ("collab-ws/src/negotiation.rs", "hash: ComponentRegistryHash::try_from_slice(", "handshake decoder: a shape error is WsRelayError::Codec and a length error WsRelayError::Artifact (From<CollabError>)"),
-            ("collab-ws/src/negotiation.rs", "state_hash: KernelStateHash::try_from_slice(", "handshake decoder: a shape error is WsRelayError::Codec and a length error WsRelayError::Protocol"),
         ];
         let root = std::env::var("ARCANINE_FIXED_ID_SCAN_ROOT")
             .map(std::path::PathBuf::from)
@@ -3894,6 +4715,31 @@ mod tests {
             );
             assert!(collab_history::decode_host_step(&bytes).is_err(), "{id}");
         }
+        for conditional in goldens["conditional_transactions"].as_array().unwrap() {
+            let id = conditional["id"].as_str().unwrap();
+            let bytes = hex_to_bytes(conditional["canonical_cbor_hex"].as_str().unwrap());
+            cddl_cat::validate_cbor_bytes("host-command", CONTRACT_CDDL, &bytes)
+                .unwrap_or_else(|error| panic!("{id} must match host-command: {error:?}"));
+            cddl_cat::validate_cbor_bytes("host-conditional-transaction", CONTRACT_CDDL, &bytes)
+                .unwrap_or_else(|error| {
+                    panic!("{id} must match host-conditional-transaction: {error:?}")
+                });
+            assert!(
+                cddl_cat::validate_cbor_bytes("host-step-command", CONTRACT_CDDL, &bytes).is_err(),
+                "{id} is a conditional transaction, not a step"
+            );
+            assert!(
+                cddl_cat::validate_cbor_bytes("host-transaction", CONTRACT_CDDL, &bytes).is_err(),
+                "{id} is a conditional transaction, not an unconditional transaction"
+            );
+            assert!(collab_history::decode_host_step(&bytes).is_err(), "{id}");
+            let decoded = collab_history::decode_host_command(&bytes).unwrap();
+            assert_eq!(
+                collab_history::encode_host_command(&decoded).unwrap(),
+                bytes,
+                "{id} round-trip"
+            );
+        }
         for created in goldens["created_identities"].as_array().unwrap() {
             let id = created["id"].as_str().unwrap();
             let bytes = hex_to_bytes(created["canonical_cbor_hex"].as_str().unwrap());
@@ -3960,7 +4806,7 @@ mod tests {
     fn read_queries_round_trip_and_match_the_cddl_rule() {
         use collab_history::{decode_read_query, encode_read_query, ReadQuery, READ_QUERY_TAGS};
         use collab_types::{CommentId, ComponentId, PlacementTarget, TextId};
-        assert_eq!(READ_QUERY_TAGS, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(READ_QUERY_TAGS, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         let component = ComponentId::from_bytes([0x11; 16]);
         let queries = [
             ReadQuery::Component(component),
@@ -3978,6 +4824,33 @@ mod tests {
                 field: "source".into(),
             },
             ReadQuery::EffectiveRegistry,
+            ReadQuery::ScopePolicy,
+            ReadQuery::SubtreeRead {
+                component_id: component,
+                include_texts: true,
+                include_comments: false,
+                max_depth: Some(4),
+            },
+            ReadQuery::SubtreeRead {
+                component_id: component,
+                include_texts: false,
+                include_comments: true,
+                max_depth: None,
+            },
+            ReadQuery::DocumentRead {
+                include_texts: true,
+                include_comments: true,
+                include_detached: false,
+                include_registry: true,
+            },
+            ReadQuery::ReadBatch {
+                queries: vec![
+                    ReadQuery::RootTexts,
+                    ReadQuery::Component(component),
+                    ReadQuery::PlacementDiagnostics,
+                ],
+            },
+            ReadQuery::PlacementDiagnostics,
         ];
         for query in &queries {
             let bytes = encode_read_query(query).unwrap();
@@ -3986,7 +4859,8 @@ mod tests {
             assert_eq!(&decode_read_query(&bytes).unwrap(), query);
         }
         // The grammar is closed: an unknown tag, a missing or an extra argument, an empty or
-        // over-64-byte field-name, and a wrong identifier length are refused, each in its class.
+        // nested ReadBatch, an empty or over-64-byte field-name, and a wrong identifier length
+        // are refused, each in its class.
         let mut short_id = vec![0x82, 0x01, 0x4f];
         short_id.extend([0x11; 15]);
         let empty_field = encode(&CborValue::Array(vec![
@@ -4001,8 +4875,24 @@ mod tests {
             CborValue::Text("f".repeat(65)),
         ]))
         .unwrap();
+        let empty_batch = encode(&CborValue::Array(vec![
+            CborValue::Int(12),
+            CborValue::Array(Vec::new()),
+        ]))
+        .unwrap();
+        let nested_batch = encode(&CborValue::Array(vec![
+            CborValue::Int(12),
+            CborValue::Array(vec![CborValue::Array(vec![
+                CborValue::Int(12),
+                CborValue::Array(vec![CborValue::Array(vec![CborValue::Int(6)])]),
+            ])]),
+        ]))
+        .unwrap();
         for bad_structural in [
-            vec![0x81, 0x09],
+            vec![0x81, 0x0e],
+            vec![0x81, 0x0a],
+            vec![0x82, 0x0d, 0x00],
+            vec![0x82, 0x09, 0x00],
             vec![0x81, 0x07],
             vec![0x82, 0x08, 0x00],
             vec![0x81, 0x00],
@@ -4010,6 +4900,8 @@ mod tests {
             vec![0x81, 0x01],
             empty_field.clone(),
             long_field.clone(),
+            empty_batch.clone(),
+            nested_batch.clone(),
         ] {
             assert!(
                 matches!(
@@ -4030,7 +4922,10 @@ mod tests {
             Err(CollabError::Codec(_))
         ));
         for refused in [
-            vec![0x81, 0x09],
+            vec![0x81, 0x0e],
+            vec![0x81, 0x0a],
+            vec![0x82, 0x0d, 0x00],
+            vec![0x82, 0x09, 0x00],
             vec![0x81, 0x07],
             vec![0x82, 0x08, 0x00],
             vec![0x81, 0x00],
@@ -4038,6 +4933,8 @@ mod tests {
             vec![0x81, 0x01],
             empty_field,
             long_field,
+            empty_batch,
+            nested_batch,
             short_id,
         ] {
             assert!(
@@ -4400,14 +5297,14 @@ mod tests {
         // Step 2: every recorded read query returns the recorded view bytes.
         assert_eq!(
             host_surface::replay_host_scenario_reads(&mut host_surface::RustHostSurface),
-            34
+            35
         );
     }
 
     #[test]
     fn contract_versions_register_the_host_command_grammar() {
         let registry: Value = serde_json::from_str(CONTRACT_REGISTRY).unwrap();
-        let abi = &registry["artifacts"]["native-abi"]["versions"]["1.2"];
+        let abi = &registry["artifacts"]["native-abi"]["versions"]["1.3"];
         let host = &abi["host_command"];
         assert_eq!(host["schema"], "wire-protocol.cddl#host-command");
         assert_eq!(
@@ -4427,6 +5324,7 @@ mod tests {
         // 17 and 18 (AppendComment and SetCommentStatus, ADR-0024 decision 5), and the batch tag 14.
         let mut expected: Vec<u64> = collab_history::HOST_COMMAND_STEP_TAGS.to_vec();
         expected.push(collab_history::HOST_COMMAND_TRANSACTION_TAG);
+        expected.push(collab_history::HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG);
         expected.sort_unstable();
         assert_eq!(json_u64_array(&host["command_tags"]), expected);
         assert_eq!(json_u64_array(&host["created_kinds"]), vec![0, 1, 2, 3]);
@@ -4437,7 +5335,7 @@ mod tests {
             .any(|capability| capability == "generic-host-commands"));
         assert_eq!(
             registry["capabilities"]["generic-host-commands"]["artifact"],
-            "native-abi@1.2"
+            "native-abi@1.3"
         );
         // Step 2: the read capability is registered with the tags of the read codec.
         assert!(abi["capabilities"]
@@ -4447,11 +5345,15 @@ mod tests {
             .any(|capability| capability == "generic-reads"));
         assert_eq!(
             registry["capabilities"]["generic-reads"]["artifact"],
-            "native-abi@1.2"
+            "native-abi@1.3"
         );
         assert_eq!(
             registry["capabilities"]["projection-revisions-v1"]["artifact"],
-            "native-abi@1.2"
+            "native-abi@1.3"
+        );
+        assert_eq!(
+            registry["capabilities"]["native-abi-v1-3"]["artifact"],
+            "native-abi@1.3"
         );
         assert_eq!(
             json_u64_array(&registry["capabilities"]["generic-reads"]["query_tags"]),
@@ -4467,12 +5369,17 @@ mod tests {
                 "wire-protocol.cddl#comment-view",
                 "wire-protocol.cddl#root-texts",
                 "wire-protocol.cddl#reference-resolution-view",
-                "wire-protocol.cddl#effective-registry-view"
+                "wire-protocol.cddl#effective-registry-view",
+                "wire-protocol.cddl#scope-policy-view",
+                "wire-protocol.cddl#subtree-view",
+                "wire-protocol.cddl#document-view",
+                "wire-protocol.cddl#read-batch-view",
+                "wire-protocol.cddl#placement-diagnostics-view"
             ])
         );
 
-        // The CDDL agrees: the step choice lists the seventeen commands in tag order, and the
-        // transaction is tag 14.
+        // The CDDL agrees: the step choice lists the eighteen commands in tag order, the
+        // transaction is tag 14, and the conditional transaction is tag 20 (ADR-0029).
         let parsed = cddl_cat::parse_cddl(CONTRACT_CDDL).unwrap();
         assert_eq!(
             cddl_choice_names(&parsed, "host-step-command")
@@ -4485,14 +5392,178 @@ mod tests {
             cddl_array_leading_tag(&parsed, "host-transaction"),
             collab_history::HOST_COMMAND_TRANSACTION_TAG
         );
+        assert_eq!(
+            cddl_array_leading_tag(&parsed, "host-conditional-transaction"),
+            collab_history::HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG
+        );
         for rule in [
             "host-command",
+            "host-conditional-transaction",
+            "host-precondition",
             "created-identities",
-            "created-identity",
             "registry-keys",
             "registry-key",
+            "subtree-view",
+            "document-view",
+            "read-batch-view",
+            "placement-diagnostics-view",
+            "budget-report-view",
+            "successor-id-map",
         ] {
             assert!(parsed.rules.iter().any(|candidate| candidate.name == rule));
+        }
+    }
+
+    #[test]
+    fn adr0029_views_and_extended_frames_validate_against_cddl() {
+        use collab_history::{
+            decode_budget_report_view, decode_document_view, decode_placement_diagnostics_view,
+            decode_read_batch_view, decode_subtree_view, decode_successor_id_map,
+            encode_budget_report_view, encode_document_view, encode_placement_diagnostics_view,
+            encode_read_batch_view, encode_subtree_view, encode_successor_id_map,
+            BudgetDimensionView, BudgetReportView, BudgetTier, DocumentView,
+            PlacementDiagnosticView, SubtreeView,
+        };
+        use collab_types::{
+            CommentId, ComponentId, DocumentId, KernelStateHash, OperationId,
+            PlacementConflictReason, PlacementTarget, ScopeId, SeedTextRunSpan, SuccessorIdMap,
+            TextId,
+        };
+
+        let doc = DocumentId::from_bytes([1; 16]);
+        let scope = ScopeId::from_bytes([2; 16]);
+        let session = ActorId::from_bytes([9; 16]);
+        let state_hash = KernelStateHash::from_bytes([10; 32]);
+        let comp = ComponentId::from_bytes([0x11; 16]);
+        let text = TextId::from_bytes([0x22; 16]);
+
+        let subtree = SubtreeView {
+            root: comp,
+            components: Vec::new(),
+            texts: Vec::new(),
+            comments: Vec::new(),
+        };
+        let subtree_bytes = encode_subtree_view(&subtree).unwrap();
+        cddl_cat::validate_cbor_bytes("subtree-view", CONTRACT_CDDL, &subtree_bytes).unwrap();
+        assert_eq!(decode_subtree_view(&subtree_bytes).unwrap(), subtree);
+
+        let document_view = DocumentView {
+            root_children: vec![comp],
+            root_texts: vec![text],
+            components: Vec::new(),
+            texts: Vec::new(),
+            comments: Vec::new(),
+            registry: None,
+        };
+        let doc_view_bytes = encode_document_view(&document_view).unwrap();
+        cddl_cat::validate_cbor_bytes("document-view", CONTRACT_CDDL, &doc_view_bytes).unwrap();
+        assert_eq!(
+            decode_document_view(&doc_view_bytes).unwrap(),
+            document_view
+        );
+
+        let batch =
+            collab_history::ReadBatchView(vec![subtree_bytes.clone(), doc_view_bytes.clone()]);
+        let batch_bytes = encode_read_batch_view(&batch).unwrap();
+        cddl_cat::validate_cbor_bytes("read-batch-view", CONTRACT_CDDL, &batch_bytes).unwrap();
+        assert_eq!(decode_read_batch_view(&batch_bytes).unwrap(), batch);
+
+        let diagnostics = collab_history::PlacementDiagnosticsView(vec![PlacementDiagnosticView {
+            operation_id: OperationId::new(ActorId::from_bytes([3; 16]), 1, 0).unwrap(),
+            component_id: comp,
+            reason: PlacementConflictReason::DuplicateSiblingKey,
+            target: Some(PlacementTarget::ScopeRoot),
+        }]);
+        let diag_bytes = encode_placement_diagnostics_view(&diagnostics).unwrap();
+        cddl_cat::validate_cbor_bytes("placement-diagnostics-view", CONTRACT_CDDL, &diag_bytes)
+            .unwrap();
+        assert_eq!(
+            decode_placement_diagnostics_view(&diag_bytes).unwrap(),
+            diagnostics
+        );
+
+        let budget = BudgetReportView {
+            version: collab_history::BUDGET_REPORT_VIEW_VERSION,
+            highest_tier: BudgetTier::SoftWarning70,
+            dimensions: vec![BudgetDimensionView {
+                name: "actors".into(),
+                used: 700,
+                hard_limit: 1000,
+                reserve_limit: 900,
+                tier: BudgetTier::SoftWarning70,
+            }],
+        };
+        let budget_bytes = encode_budget_report_view(&budget).unwrap();
+        cddl_cat::validate_cbor_bytes("budget-report-view", CONTRACT_CDDL, &budget_bytes).unwrap();
+        assert_eq!(decode_budget_report_view(&budget_bytes).unwrap(), budget);
+
+        let mut id_map = SuccessorIdMap::default();
+        id_map
+            .components
+            .insert(comp, ComponentId::from_bytes([0xaa; 16]));
+        id_map.texts.insert(text, TextId::from_bytes([0xbb; 16]));
+        id_map.comments.insert(
+            CommentId::from_bytes([0x33; 16]),
+            CommentId::from_bytes([0xcc; 16]),
+        );
+        id_map.seed_text_runs.insert(
+            TextId::from_bytes([0xbb; 16]),
+            vec![SeedTextRunSpan {
+                start_scalar: 0,
+                scalar_len: 5,
+                operation_id: OperationId::new(ActorId::from_bytes([4; 16]), 1, 0).unwrap(),
+            }],
+        );
+        let id_map_bytes = encode_successor_id_map(&id_map).unwrap();
+        cddl_cat::validate_cbor_bytes("successor-id-map", CONTRACT_CDDL, &id_map_bytes).unwrap();
+        assert_eq!(decode_successor_id_map(&id_map_bytes).unwrap(), id_map);
+
+        let extended_frames = vec![
+            WireFrame::client_open_with_options(
+                doc,
+                scope,
+                1,
+                1024,
+                true,
+                Some("macbook-pro".into()),
+                collab_ws::ThinActorMode::SessionActor,
+            ),
+            WireFrame::client_open_with_options(
+                doc,
+                scope,
+                2,
+                1024,
+                false,
+                None,
+                collab_ws::ThinActorMode::ServiceWriter,
+            ),
+            WireFrame::command_create_undo_mark(session, doc, scope, 3),
+            WireFrame::command_undo_to_mark(session, doc, scope, 4, 9),
+            WireFrame::read_budget_report(session, doc, scope, 5),
+            WireFrame::scope_lineage_with_id_map(
+                session,
+                doc,
+                scope,
+                Some(6),
+                None,
+                Some(collab_types::DocumentSeal {
+                    successor_document_id: DocumentId::from_bytes([13; 16]),
+                    successor_scope_id: ScopeId::from_bytes([14; 16]),
+                    sealed_state_hash: state_hash,
+                    sealed_heads: BTreeSet::from([ChangeId::from_bytes([11; 32])]),
+                }),
+                Some(id_map_bytes),
+            ),
+        ];
+        for frame in extended_frames {
+            let bytes = frame.encode().unwrap();
+            assert_eq!(frame.clone().into_encoded().unwrap(), bytes);
+            cddl_cat::validate_cbor_bytes("frame", CONTRACT_CDDL, &bytes).unwrap();
+            assert_eq!(WireFrame::decode(&bytes).unwrap(), frame);
+            assert_eq!(
+                crate::verify_wire_frame_round_trip(&bytes).unwrap(),
+                frame.frame_type.tag()
+            );
         }
     }
 
@@ -5609,6 +6680,9 @@ mod tests {
                     }
                 );
             }
+            ("scope-policy-set", Operation::ScopePolicySet(policy)) => {
+                assert_eq!(policy, &crate::regenerate::sample_scope_policy());
+            }
             _ => panic!("vector {id} does not match its expected operation"),
         }
     }
@@ -5670,6 +6744,7 @@ mod tests {
                         snapshot_blob_versions: vec![snapshot_blob],
                         official_registry: registry,
                         state_profiles: collab_ws::supported_state_profiles(),
+                        device_id: None,
                     }
                 );
             }
@@ -5692,11 +6767,19 @@ mod tests {
                             .into_iter()
                             .map(str::to_owned)
                             .collect(),
+                        assigned_actor_id: None,
                     }
                 );
             }
-            ("change-batch", collab_ws::FramePayload::ChangeBatch { changes }) => {
-                assert!(changes.is_empty())
+            (
+                "change-batch",
+                collab_ws::FramePayload::ChangeBatch {
+                    changes,
+                    client_operation_id,
+                },
+            ) => {
+                assert!(changes.is_empty());
+                assert!(client_operation_id.is_none());
             }
             (
                 "ack",
@@ -5723,6 +6806,8 @@ mod tests {
                     collab_ws::ClientOpen {
                         max_frame_bytes: 1024,
                         presence: true,
+                        device_id: None,
+                        actor_mode: collab_ws::ThinActorMode::SessionActor,
                     }
                 );
                 assert_eq!(
@@ -5822,6 +6907,9 @@ mod tests {
                             [4; 16].to_vec()
                         )]))
                         .unwrap(),
+                        ingest_cursor: None,
+                        log_id: None,
+                        global_feed_cursor: None,
                     }
                 );
             }
@@ -5931,6 +7019,8 @@ mod tests {
                     collab_ws::SealRequest {
                         successor_document_id: collab_types::DocumentId::from_bytes([13; 16]),
                         successor_scope_id: collab_types::ScopeId::from_bytes([14; 16]),
+                        expected_state_hash: None,
+                        expected_cursor: None,
                     }
                 );
                 assert_eq!(
@@ -5977,6 +7067,7 @@ mod tests {
                     collab_ws::ScopeLineage {
                         predecessor: Some(expected_predecessor.clone()),
                         seal: Some(expected_seal.clone()),
+                        successor_id_map: None,
                     }
                 );
                 assert_eq!(
@@ -8023,6 +9114,7 @@ mod tests {
             Operation::CommentSetStatus(_) => None,
             Operation::ComponentPlacement(_) => None,
             Operation::RegistryAppend(_) => None,
+            Operation::ScopePolicySet(_) => None,
             Operation::MergeBarrier => None,
             // ADR-0022 decision 2.3: the root text is recorded in the kernel store and gets its
             // fresh state; the batch oracle never creates a text implicitly.
@@ -9023,13 +10115,59 @@ mod tests {
         )
         .unwrap();
         assert!(crate::verify_wire_frame_round_trip(&bad_ping_payload).is_err());
+
+        let bad_feed_entry_zero_seq = collab_codec::encode(
+            &collab_codec::canonical_map(vec![
+                (
+                    CborValue::Text("protocol_version".into()),
+                    CborValue::Int(4),
+                ),
+                (CborValue::Text("frame_type".into()), CborValue::Int(28)),
+                (
+                    CborValue::Text("session_id".into()),
+                    CborValue::Bytes(vec![1; 16]),
+                ),
+                (
+                    CborValue::Text("document_id".into()),
+                    CborValue::Bytes(vec![2; 16]),
+                ),
+                (
+                    CborValue::Text("scope_id".into()),
+                    CborValue::Bytes(vec![3; 16]),
+                ),
+                (CborValue::Text("request_id".into()), CborValue::Int(1)),
+                (
+                    CborValue::Text("payload".into()),
+                    CborValue::Array(vec![
+                        CborValue::Array(vec![CborValue::Array(vec![
+                            CborValue::Int(1),
+                            CborValue::Bytes(vec![0x11; 32]),
+                            CborValue::Bytes(vec![0x22; 16]),
+                            CborValue::Int(0),
+                            CborValue::Bytes(vec![0x33; 16]),
+                            CborValue::Null,
+                        ])]),
+                        CborValue::Int(1),
+                        CborValue::Bool(true),
+                        CborValue::Bytes(vec![0x44; 32]),
+                    ]),
+                ),
+                (CborValue::Text("checksum".into()), CborValue::Null),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            crate::verify_wire_frame_round_trip(&bad_feed_entry_zero_seq).is_err(),
+            "verify_wire_frame_round_trip must reject feed-entry with actor_sequence == 0"
+        );
     }
 
     #[test]
     fn catalog_parity_v1_goldens_converge_under_every_permutation() {
         let file = crate::catalog_parity_v1_goldens();
         assert_eq!(file.format_version, 1, "format_version must be 1");
-        assert_eq!(file.families.len(), 49, "expected exactly 49 families");
+        assert_eq!(file.families.len(), 51, "expected exactly 51 families");
         assert!(
             file.families.windows(2).all(|w| w[0].id < w[1].id),
             "families must be strictly sorted by id"
@@ -9200,6 +10338,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{} from_snapshot: {e:?}", family.id));
             verify_runtime(&restored, family, "from_snapshot");
         }
-        assert_eq!(total_permutations, 618);
+        assert_eq!(total_permutations, 648);
     }
 }

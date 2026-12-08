@@ -271,6 +271,11 @@ jobs:
       - name: Test workspace
         run: |
           set -o pipefail
+          "$CARGO_BIN" build --locked --manifest-path runtime/Cargo.toml \
+            -p collab-ffi --lib --message-format=json \
+            > "$CI_ARTIFACTS/ffi-build.jsonl" 2> >(tee "$CI_ARTIFACTS/ffi-build.log" >&2)
+          ARCA9_FFI_TEST_LIBRARY="$(python3 tools/ffi_cargo_artifact.py "$CI_ARTIFACTS/ffi-build.jsonl")"
+          export ARCA9_FFI_TEST_LIBRARY
           "$CARGO_BIN" test \
             --manifest-path runtime/Cargo.toml \
             --locked \
@@ -396,6 +401,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node.js 24
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
       - name: Install Rust and wasm32 target
         env:
           RUST_TOOLCHAIN: ${{ matrix.toolchain }}
@@ -412,15 +423,39 @@ jobs:
             echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
           } >> "$GITHUB_ENV"
 
-      - name: Build WebAssembly binding
+      - name: Install Binaryen (wasm-opt)
         run: |
           set -o pipefail
-          "$CARGO_BIN" build \
-            --manifest-path runtime/Cargo.toml \
-            --locked \
-            -p collab-wasm \
-            --target wasm32-unknown-unknown \
+          bash tools/install_ci_binaryen.sh 2>&1 | tee "$CI_ARTIFACTS/wasm-opt-version.log"
+
+      - name: Install matching wasm-bindgen CLI
+        run: |
+          set -o pipefail
+          wasm_bindgen_version="$(awk '
+            $0 == "name = \"wasm-bindgen\"" { found = 1; next }
+            found && /^version = / {
+              gsub(/\"/, "", $3)
+              print $3
+              exit
+            }
+          ' runtime/Cargo.lock)"
+          test -n "$wasm_bindgen_version"
+          "$CARGO_BIN" install wasm-bindgen-cli \
+            --version "$wasm_bindgen_version" \
+            --locked 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          test "$(wasm-bindgen --version)" = "wasm-bindgen $wasm_bindgen_version"
+
+      - name: Build release WebAssembly binding with wasm-opt
+        env:
+          RUST_TOOLCHAIN: ${{ matrix.toolchain }}
+          ARCA9_REQUIRE_WASM_OPT: "1"
+        run: |
+          set -o pipefail
+          ./tools/build_wasm_node_package.sh \
             2>&1 | tee "$CI_ARTIFACTS/wasm-build.log"
+          wasm_bytes="$(wc -c < connectors/typescript/generated/web/collab_wasm_bg.wasm | tr -d '[:space:]')"
+          echo "wasm_bytes=${wasm_bytes}" | tee "$CI_ARTIFACTS/wasm-size.txt"
+          test "$wasm_bytes" -gt 0
 
       - name: Upload failure diagnostics
         if: ${{ failure() }}
@@ -438,6 +473,7 @@ jobs:
     env:
       RUST_TOOLCHAIN: stable
       RUSTUP_TOOLCHAIN: stable
+      ARCA9_REQUIRE_WASM_OPT: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -463,6 +499,11 @@ jobs:
             echo "RUSTC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)"
             echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
           } >> "$GITHUB_ENV"
+
+      - name: Install Binaryen (wasm-opt)
+        run: |
+          set -o pipefail
+          bash tools/install_ci_binaryen.sh 2>&1 | tee "$CI_ARTIFACTS/wasm-opt-version.log"
 
       - name: Install matching wasm-bindgen CLI
         run: |
@@ -514,6 +555,17 @@ jobs:
           set -o pipefail
           npm test --prefix connectors/react \
             2>&1 | tee "$CI_ARTIFACTS/react-tests.log"
+
+      - name: Pack and verify JS connector tarballs
+        run: |
+          set -o pipefail
+          rm -rf /tmp/arca9-ci-tarballs
+          node tools/pack_js_connectors.mjs \
+            --out-dir /tmp/arca9-ci-tarballs \
+            --verify-install \
+            2>&1 | tee "$CI_ARTIFACTS/pack-js-connectors.log"
+          cat /tmp/arca9-ci-tarballs/SHA256SUMS.txt \
+            | tee "$CI_ARTIFACTS/js-connector-sha256sums.txt"
 
       - name: Test Arca-9 Web Utility
         run: |
@@ -910,6 +962,11 @@ jobs:
       - name: Test workspace under Rosetta 2
         run: |
           set -o pipefail
+          "$CARGO_BIN" build --locked --manifest-path runtime/Cargo.toml \
+            -p collab-ffi --lib --message-format=json --target x86_64-apple-darwin \
+            > "$CI_ARTIFACTS/ffi-build.jsonl" 2> >(tee "$CI_ARTIFACTS/ffi-build.log" >&2)
+          ARCA9_FFI_TEST_LIBRARY="$(python3 tools/ffi_cargo_artifact.py "$CI_ARTIFACTS/ffi-build.jsonl")"
+          export ARCA9_FFI_TEST_LIBRARY
           "$CARGO_BIN" test \
             --manifest-path runtime/Cargo.toml \
             --locked \

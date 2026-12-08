@@ -31,6 +31,51 @@ use collab_types::{
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+type StagedUndoRecords = Option<(Vec<Arc<ChangeRecord>>, Vec<Patch>)>;
+
+/// Result of [`DocumentRuntime::undo_to_mark_deferred_hash`] (`ADR-0029` Item 10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredUndoToMarkResult {
+    pub mark_id: u64,
+    pub change_ids: Vec<ChangeId>,
+    pub changes: Vec<Vec<u8>>,
+    pub patches: Vec<Patch>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_depth: usize,
+    pub redo_depth: usize,
+}
+
+/// Result of [`DocumentRuntime::undo_to_mark`] (`ADR-0029` Item 10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoToMarkResult {
+    pub mark_id: u64,
+    pub change_ids: Vec<ChangeId>,
+    pub changes: Vec<Vec<u8>>,
+    pub patches: Vec<Patch>,
+    pub state_hash: KernelStateHash,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_depth: usize,
+    pub redo_depth: usize,
+}
+
+impl DeferredUndoToMarkResult {
+    pub(crate) fn with_state_hash(self, state_hash: KernelStateHash) -> UndoToMarkResult {
+        UndoToMarkResult {
+            mark_id: self.mark_id,
+            change_ids: self.change_ids,
+            changes: self.changes,
+            patches: self.patches,
+            state_hash,
+            can_undo: self.can_undo,
+            can_redo: self.can_redo,
+            undo_depth: self.undo_depth,
+            redo_depth: self.redo_depth,
+        }
+    }
+}
+
 /// One piece of deleted content, in document order.
 #[derive(Debug, Clone)]
 pub(crate) enum RestoredPiece {
@@ -169,6 +214,145 @@ pub(crate) enum Inverse {
     /// Of a creation: retire the component when it is attached and holds nothing of another actor
     /// (owner decision of 13-11-2026). Recorded after the step, when the identity is known.
     RetireCreated { component_id: ComponentId },
+}
+
+impl Position {
+    fn remap(&self, remap: &crate::command::ChunkIdRemap) -> Self {
+        Self {
+            target: remap.remap_target(&self.target),
+            left: self.left.iter().map(|id| remap.component(*id)).collect(),
+            right: self.right.iter().map(|id| remap.component(*id)).collect(),
+        }
+    }
+}
+
+impl Inverse {
+    /// Remaps all identifiers and operation IDs inside this inverse when a chunked transaction
+    /// splits operations across consecutive actor sequences (`ADR-0029` Item 7).
+    pub(crate) fn remap(&self, remap: &crate::command::ChunkIdRemap) -> Self {
+        match self {
+            Self::DeleteRun {
+                text_id,
+                run_id,
+                scalars,
+                typing,
+            } => Self::DeleteRun {
+                text_id: remap.text(*text_id),
+                run_id: remap.op(*run_id),
+                scalars: *scalars,
+                typing: typing.map(|t| Typing {
+                    left: remap.atom_ref(t.left),
+                    starts_with_space: t.starts_with_space,
+                    ends_with_space: t.ends_with_space,
+                }),
+            },
+            Self::RestoreText {
+                anchor,
+                pieces,
+                marks,
+                last_atom,
+            } => Self::RestoreText {
+                anchor: remap.anchor(*anchor),
+                pieces: pieces
+                    .iter()
+                    .map(|piece| match piece {
+                        RestoredPiece::Text { text, sources } => RestoredPiece::Text {
+                            text: text.clone(),
+                            sources: sources
+                                .iter()
+                                .map(|iv| AtomInterval {
+                                    run_id: remap.op(iv.run_id),
+                                    start_scalar: iv.start_scalar,
+                                    scalar_count: iv.scalar_count,
+                                })
+                                .collect(),
+                        },
+                        RestoredPiece::Inline {
+                            kind,
+                            value,
+                            source,
+                        } => RestoredPiece::Inline {
+                            kind: *kind,
+                            value: value.clone(),
+                            source: remap.op(*source),
+                        },
+                    })
+                    .collect(),
+                marks: marks.clone(),
+                last_atom: last_atom.map(|a| remap.atom(a)),
+            },
+            Self::RestoreMarks {
+                text_id,
+                key,
+                written,
+                boundary_mode,
+                parts,
+            } => Self::RestoreMarks {
+                text_id: remap.text(*text_id),
+                key: key.clone(),
+                written: written.clone(),
+                boundary_mode: *boundary_mode,
+                parts: parts
+                    .iter()
+                    .map(|part| MarkPart {
+                        first: remap.atom(part.first),
+                        last: remap.atom(part.last),
+                        previous: part.previous.clone(),
+                    })
+                    .collect(),
+            },
+            Self::RestoreField {
+                component_id,
+                field,
+                key,
+                written,
+                previous,
+            } => Self::RestoreField {
+                component_id: remap.component(*component_id),
+                field: field.clone(),
+                key: key.clone(),
+                written: written.clone(),
+                previous: previous.clone(),
+            },
+            Self::Placement {
+                component_id,
+                operation,
+                inverse,
+            } => Self::Placement {
+                component_id: remap.component(*component_id),
+                operation: remap.op(*operation),
+                inverse: match inverse {
+                    PlacementInverse::Remove { into, tombstone } => PlacementInverse::Remove {
+                        into: remap.remap_target(into),
+                        tombstone: *tombstone,
+                    },
+                    PlacementInverse::MoveBack { into, from } => PlacementInverse::MoveBack {
+                        into: remap.remap_target(into),
+                        from: from.remap(remap),
+                    },
+                    PlacementInverse::Reattach { from, descendants } => {
+                        PlacementInverse::Reattach {
+                            from: from.remap(remap),
+                            descendants: descendants
+                                .iter()
+                                .map(|(cid, pos)| (remap.component(*cid), pos.remap(remap)))
+                                .collect(),
+                        }
+                    }
+                    PlacementInverse::Restore { from, descendants } => PlacementInverse::Restore {
+                        from: from.remap(remap),
+                        descendants: descendants
+                            .iter()
+                            .map(|(cid, pos)| (remap.component(*cid), pos.remap(remap)))
+                            .collect(),
+                    },
+                },
+            },
+            Self::RetireCreated { component_id } => Self::RetireCreated {
+                component_id: remap.component(*component_id),
+            },
+        }
+    }
 }
 
 /// What the mark `key` shows on the visible range `[start, end)`: the parts of the range in
@@ -365,6 +549,36 @@ pub(crate) fn capture_inverse(
             else {
                 return Vec::new();
             };
+            if text.len() > collab_types::MAX_INSERT_RUN_BYTES_V1 {
+                let chunks =
+                    crate::lower::split_utf8_chunks(text, collab_types::MAX_INSERT_RUN_BYTES_V1);
+                let mut out = Vec::with_capacity(chunks.len());
+                let base_idx = creating.operation_index;
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let Ok(offset) = u32::try_from(i) else {
+                        return Vec::new();
+                    };
+                    let Some(op_idx) = base_idx.checked_add(offset) else {
+                        return Vec::new();
+                    };
+                    let Ok(run_id) =
+                        OperationId::new(creating.actor_id, creating.actor_sequence, op_idx)
+                    else {
+                        return Vec::new();
+                    };
+                    let scalars = match u32::try_from(chunk.chars().count()) {
+                        Ok(scalars) if scalars > 0 => scalars,
+                        _ => return Vec::new(),
+                    };
+                    out.push(Inverse::DeleteRun {
+                        text_id: *text_id,
+                        run_id,
+                        scalars,
+                        typing: None,
+                    });
+                }
+                return out;
+            }
             let scalars = match u32::try_from(text.chars().count()) {
                 Ok(scalars) if scalars > 0 => scalars,
                 _ => return Vec::new(),
@@ -536,6 +750,8 @@ const MAX_ENTRIES: usize = 1000;
 /// The inverses of one or more transactions that are undone together.
 #[derive(Debug, Clone, Default)]
 struct UndoEntry {
+    /// Monotonic entry identifier starting at `1` (`ADR-0029` Item 10).
+    id: u64,
     /// In the order in which the commands ran.
     inverses: Vec<Inverse>,
     group: Option<String>,
@@ -559,10 +775,14 @@ struct Alias {
 
 /// The stacks share their entries (`Arc`), so that the clone of a runtime (a prepared authoring
 /// commit clones it) copies handles, not the recorded text.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct UndoStack {
     undo: Vec<Arc<UndoEntry>>,
     redo: Vec<Arc<UndoEntry>>,
+    /// Next monotonic identifier assigned to a newly pushed undo entry (starts at `1`).
+    next_id: u64,
+    /// Highest monotonic identifier evicted from the bottom of `undo` due to `MAX_ENTRIES`.
+    max_evicted_id: u64,
     aliases: Arc<BTreeMap<OperationId, Vec<Alias>>>,
     /// The components that this session created. Retiring one of them keeps the rule of the undo
     /// of a creation in every later undo.
@@ -574,8 +794,23 @@ pub struct UndoStack {
     replaying: Option<Replay>,
 }
 
-/// Adds `entry` to `stack` and drops the oldest entry when the stack is full.
-fn push_entry(stack: &mut Vec<Arc<UndoEntry>>, entry: UndoEntry) {
+impl Default for UndoStack {
+    fn default() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            next_id: 1,
+            max_evicted_id: 0,
+            aliases: Arc::default(),
+            created: BTreeSet::new(),
+            boundary: false,
+            replaying: None,
+        }
+    }
+}
+
+/// Adds `entry` to `redo` and drops the oldest entry when the stack is full.
+fn push_redo_entry(stack: &mut Vec<Arc<UndoEntry>>, entry: UndoEntry) {
     stack.push(Arc::new(entry));
     if stack.len() > MAX_ENTRIES {
         stack.remove(0);
@@ -637,9 +872,42 @@ impl UndoStack {
         !self.redo.is_empty()
     }
 
+    /// Number of entries currently on the undo stack (`ADR-0029` Item 10).
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Number of entries currently on the redo stack (`ADR-0029` Item 10).
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+
+    /// Closes the current undo group (so subsequent edits cannot merge into the top entry) and
+    /// returns the monotonic identifier of the top undo entry, or `0` if the undo stack is empty
+    /// (`ADR-0029` Item 10).
+    pub fn undo_mark(&mut self) -> u64 {
+        self.close_group();
+        self.undo.last().map_or(0, |entry| entry.id)
+    }
+
+    /// Highest monotonic undo entry identifier evicted due to the 1,000-entry cap (`0` if none).
+    pub fn max_evicted_id(&self) -> u64 {
+        self.max_evicted_id
+    }
+
     /// Ends the current undo entry so the next recorded transaction starts a new one.
     pub fn close_group(&mut self) {
         self.boundary = true;
+    }
+
+    fn push_undo_entry(&mut self, mut entry: UndoEntry) {
+        entry.id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.undo.push(Arc::new(entry));
+        if self.undo.len() > MAX_ENTRIES {
+            let evicted = self.undo.remove(0);
+            self.max_evicted_id = self.max_evicted_id.max(evicted.id);
+        }
     }
 
     /// Records the inverses of one committed local transaction.
@@ -661,12 +929,13 @@ impl UndoStack {
             return;
         }
         let entry = UndoEntry {
+            id: 0,
             inverses,
             group: metadata.undo_group.clone(),
         };
         match self.replaying {
-            Some(Replay::Undo) => push_entry(&mut self.redo, entry),
-            Some(Replay::Redo) => push_entry(&mut self.undo, entry),
+            Some(Replay::Undo) => push_redo_entry(&mut self.redo, entry),
+            Some(Replay::Redo) => self.push_undo_entry(entry),
             None => {
                 if !metadata.undoable {
                     return;
@@ -676,7 +945,7 @@ impl UndoStack {
                 self.boundary = false;
                 match self.undo.last_mut() {
                     Some(top) if joins => Arc::make_mut(top).inverses.extend(entry.inverses),
-                    _ => push_entry(&mut self.undo, entry),
+                    _ => self.push_undo_entry(entry),
                 }
             }
         }
@@ -747,6 +1016,21 @@ impl UndoStack {
     }
 }
 
+fn deferred_chunked_to_single_commit(
+    chunked: crate::command::DeferredChunkedCommitResult,
+) -> DeferredCommitResult {
+    let last = chunked
+        .changes
+        .last()
+        .expect("chunked commit yields at least one change");
+    DeferredCommitResult {
+        change_id: last.id(),
+        outbound_change: last.canonical_bytes().to_vec(),
+        patches: chunked.patches,
+        created: chunked.created,
+    }
+}
+
 impl DocumentRuntime {
     /// Whether `undo` has an entry to replay.
     pub fn can_undo(&self) -> bool {
@@ -758,23 +1042,303 @@ impl DocumentRuntime {
         !self.undo_stack.redo.is_empty()
     }
 
+    /// Number of entries currently on the undo stack (`ADR-0029` Item 10).
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.undo_depth()
+    }
+
+    /// Number of entries currently on the redo stack (`ADR-0029` Item 10).
+    pub fn redo_depth(&self) -> usize {
+        self.undo_stack.redo_depth()
+    }
+
+    /// Closes the current undo group so subsequent edits cannot merge into the entry at or below
+    /// the mark, and returns the top undo entry's monotonic identifier (`0` if the undo stack is
+    /// empty) (`ADR-0029` Item 10).
+    pub fn undo_mark(&mut self) -> u64 {
+        self.undo_stack.undo_mark()
+    }
+
     /// Ends the current undo entry: the next local transaction starts a new one. A host calls
     /// this after a pause in typing; the runtime has no clock.
     pub fn close_undo_group(&mut self) {
         self.undo_stack.boundary = true;
     }
 
+    /// Replays every undo entry strictly above `mark_id` until the top undo entry equals
+    /// `mark_id` (or the undo stack is empty when `mark_id == 0`) (`ADR-0029` Item 10).
+    ///
+    /// Returns [`CollabError::UndoMarkEvicted`] if the mark was evicted by the 1,000-entry ring
+    /// buffer cap, [`CollabError::UndoMarkStale`] if `mark_id > 0` is no longer present in the
+    /// undo stack, or an empty result (0 changes) if already at `mark_id`.
+    pub fn undo_to_mark(&mut self, mark_id: u64) -> Result<UndoToMarkResult> {
+        let deferred = self.undo_to_mark_deferred_hash(mark_id)?;
+        let state_hash = self.state_hash()?;
+        Ok(deferred.with_state_hash(state_hash))
+    }
+
+    /// Deferred-hash twin of [`Self::undo_to_mark`] (`ADR-0029` Item 10).
+    pub fn undo_to_mark_deferred_hash(&mut self, mark_id: u64) -> Result<DeferredUndoToMarkResult> {
+        self.undo_to_mark_gated_deferred_hash(
+            mark_id,
+            crate::budget::BudgetLimit::LocalReserve,
+            false,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .map_err(|err| match err {
+            crate::command::StagedCommitError::Runtime(error) => error,
+            crate::command::StagedCommitError::ConflictingDefinitions => {
+                unreachable!("refuse_conflicting_definitions is false")
+            }
+            crate::command::StagedCommitError::Persist(never) => match never {},
+        })
+    }
+
+    /// Persist-before-install twin of [`Self::undo_to_mark`] for relay thin sessions (`ADR-0029`
+    /// Item 10). Runs all inverse replays atomically on a shadow copy, invokes `persist` once with
+    /// all produced [`ChangeRecord`]s (skipping `persist` when already at `mark_id` / no-op), and
+    /// installs the state only after `persist` returns `Ok(())`.
+    pub fn undo_to_mark_gated<E>(
+        &mut self,
+        mark_id: u64,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnOnce(&[Arc<ChangeRecord>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<UndoToMarkResult, crate::command::StagedCommitError<E>> {
+        let deferred = self.undo_to_mark_gated_deferred_hash(
+            mark_id,
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )?;
+        let state_hash = self
+            .state_hash()
+            .map_err(crate::command::StagedCommitError::Runtime)?;
+        Ok(deferred.with_state_hash(state_hash))
+    }
+
+    /// Deferred-hash, persist-before-install twin of [`Self::undo_to_mark`] (`ADR-0029` Item 10).
+    pub fn undo_to_mark_gated_deferred_hash<E>(
+        &mut self,
+        mark_id: u64,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnOnce(&[Arc<ChangeRecord>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<DeferredUndoToMarkResult, crate::command::StagedCommitError<E>> {
+        use crate::command::StagedCommitError;
+        self.clear_last_error();
+        if let Err(error) = self.ensure_not_sealed() {
+            self.ensure_error_detail(&error);
+            return Err(StagedCommitError::Runtime(error));
+        }
+        if (mark_id > 0 && mark_id <= self.undo_stack.max_evicted_id)
+            || (mark_id == 0 && self.undo_stack.max_evicted_id > 0)
+        {
+            let error = CollabError::UndoMarkEvicted;
+            self.ensure_error_detail(&error);
+            return Err(StagedCommitError::Runtime(error));
+        }
+        if mark_id > 0 && !self.undo_stack.undo.iter().any(|entry| entry.id == mark_id) {
+            let error = CollabError::UndoMarkStale;
+            self.ensure_error_detail(&error);
+            return Err(StagedCommitError::Runtime(error));
+        }
+        let already_at_mark = (mark_id == 0 && self.undo_stack.undo.is_empty())
+            || self
+                .undo_stack
+                .undo
+                .last()
+                .is_some_and(|entry| entry.id == mark_id);
+        if already_at_mark {
+            return Ok(DeferredUndoToMarkResult {
+                mark_id,
+                change_ids: Vec::new(),
+                changes: Vec::new(),
+                patches: Vec::new(),
+                can_undo: self.can_undo(),
+                can_redo: self.can_redo(),
+                undo_depth: self.undo_depth(),
+                redo_depth: self.redo_depth(),
+            });
+        }
+
+        let mut shadow = self.clone();
+        shadow.open_transactions.clear();
+        let mut all_records: Vec<Arc<ChangeRecord>> = Vec::new();
+        let mut all_change_ids: Vec<ChangeId> = Vec::new();
+        let mut all_changes: Vec<Vec<u8>> = Vec::new();
+        let mut all_patches: Vec<Patch> = Vec::new();
+
+        while shadow
+            .undo_stack
+            .undo
+            .last()
+            .is_some_and(|entry| entry.id > mark_id)
+        {
+            let Some(entry) = shadow.undo_stack.undo.pop() else {
+                break;
+            };
+            match shadow.replay_entry_for_mark(&entry, budget_limit, refuse_conflicting_definitions)
+            {
+                Ok(Some((records, patches))) => {
+                    for rec in records {
+                        all_change_ids.push(rec.id());
+                        all_changes.push(rec.canonical_bytes().to_vec());
+                        all_records.push(rec);
+                    }
+                    all_patches.extend(patches);
+                }
+                Ok(None) => continue,
+                Err(error) => {
+                    if let StagedCommitError::Runtime(ref rt_err) = error {
+                        if let Some(detail) = shadow.last_error_detail.clone() {
+                            self.record_error_detail(detail);
+                        } else {
+                            self.ensure_error_detail(rt_err);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        if !all_records.is_empty() {
+            let next_proj_rev = self
+                .projection
+                .revision
+                .checked_add(all_records.len() as u64)
+                .ok_or_else(|| {
+                    self.ensure_error_detail(&CollabError::RevisionExhausted);
+                    StagedCommitError::Runtime(CollabError::RevisionExhausted)
+                })?;
+            persist(&all_records).map_err(StagedCommitError::Persist)?;
+            self.next_sequence = shadow.next_sequence;
+            self.revision = shadow.revision;
+            self.projection.revision = next_proj_rev;
+            self.graph = shadow.graph;
+            self.component_kernel = shadow.component_kernel;
+            self.texts = shadow.texts;
+            self.comments = shadow.comments;
+            self.rebuild_base = shadow.rebuild_base;
+            self.queued_remote_changes = shadow.queued_remote_changes;
+            self.snapshot_cache = shadow.snapshot_cache;
+            self.dependency_journal = shadow.dependency_journal;
+            self.budget_upper = shadow.budget_upper;
+            self.undo_stack = shadow.undo_stack;
+        } else {
+            self.undo_stack = shadow.undo_stack;
+        }
+
+        Ok(DeferredUndoToMarkResult {
+            mark_id,
+            change_ids: all_change_ids,
+            changes: all_changes,
+            patches: all_patches,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+            undo_depth: self.undo_depth(),
+            redo_depth: self.redo_depth(),
+        })
+    }
+
+    fn replay_entry_for_mark<E>(
+        &mut self,
+        entry: &UndoEntry,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+    ) -> std::result::Result<StagedUndoRecords, crate::command::StagedCommitError<E>> {
+        use crate::command::StagedCommitError;
+        let handle_counter = self.next_transaction_handle;
+        let handle = self
+            .begin_transaction_with_budget(
+                TransactionMetadata {
+                    origin: "undo".into(),
+                    undo_group: entry.group.clone(),
+                    ..TransactionMetadata::default()
+                },
+                budget_limit,
+            )
+            .map_err(StagedCommitError::Runtime)?;
+        let mut aliases: Vec<(OperationId, Alias)> = Vec::new();
+        let executed = match self.replay_steps(Replay::Undo, handle, entry, &mut aliases) {
+            Ok(executed) => executed,
+            Err(error) => {
+                let _ = self.abort(handle);
+                self.next_transaction_handle = handle_counter;
+                return Err(StagedCommitError::Runtime(error));
+            }
+        };
+        if !executed {
+            let _ = self.abort(handle);
+            self.next_transaction_handle = handle_counter;
+            return Ok(None);
+        }
+        self.undo_stack.replaying = Some(Replay::Undo);
+        let committed = self.commit_transaction_chunked_gated_with_remap(
+            handle,
+            refuse_conflicting_definitions,
+            |_| Ok::<(), E>(()),
+        );
+        self.undo_stack.replaying = None;
+        match committed {
+            Ok((result, remap)) => {
+                if !aliases.is_empty() {
+                    let recorded = Arc::make_mut(&mut self.undo_stack.aliases);
+                    for (source, mut alias) in aliases {
+                        if let Some(ref remap) = remap {
+                            alias.run_id = remap.op(alias.run_id);
+                        }
+                        recorded.entry(source).or_default().push(alias);
+                    }
+                }
+                self.undo_stack.boundary = true;
+                Ok(Some((result.changes, result.patches)))
+            }
+            Err(error) => {
+                let _ = self.abort(handle);
+                self.next_transaction_handle = handle_counter;
+                Err(error)
+            }
+        }
+    }
+
     /// Undoes the newest entry of the undo stack as one transaction and returns its commit, or
     /// `None` when there is nothing to undo. An entry that has nothing left to revert is dropped
     /// and the entry below it is tried.
     pub fn undo(&mut self) -> Result<Option<CommitResult>> {
-        self.replay(Replay::Undo)
+        match self.undo_deferred_hash()? {
+            Some(deferred) => {
+                let state_hash = self.state_hash()?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deferred-hash variant of [`Self::undo`]: commits the inverse transaction without computing
+    /// a canonical `KernelStateHash` snapshot digest. Callers can query [`Self::state_hash`] on
+    /// demand and obtain the exact same canonical hash as [`Self::undo`].
+    pub fn undo_deferred_hash(&mut self) -> Result<Option<DeferredCommitResult>> {
+        self.replay_deferred_hash(Replay::Undo)
     }
 
     /// Redoes the newest entry of the redo stack as one transaction and returns its commit, or
     /// `None` when there is nothing to redo.
     pub fn redo(&mut self) -> Result<Option<CommitResult>> {
-        self.replay(Replay::Redo)
+        match self.redo_deferred_hash()? {
+            Some(deferred) => {
+                let state_hash = self.state_hash()?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deferred-hash variant of [`Self::redo`]: commits the redo transaction without computing
+    /// a canonical `KernelStateHash` snapshot digest. Callers can query [`Self::state_hash`] on
+    /// demand and obtain the exact same canonical hash as [`Self::redo`].
+    pub fn redo_deferred_hash(&mut self) -> Result<Option<DeferredCommitResult>> {
+        self.replay_deferred_hash(Replay::Redo)
     }
 
     /// Persist-before-install variant of [`Self::undo`]: stages the inverse transaction under
@@ -854,6 +1418,158 @@ impl DocumentRuntime {
         )
     }
 
+    /// Undoes the newest entry of the undo stack as one logical transaction (splitting across
+    /// chained chunks when the inverse exceeds single-change limits) and returns all committed
+    /// changes, or `None` when there is nothing to undo (`ADR-0029` Item 7).
+    pub fn undo_chunked(&mut self) -> Result<Option<crate::command::ChunkedCommitResult>> {
+        match self.undo_chunked_deferred_hash()? {
+            Some(deferred) => {
+                let state_hash = self.state_hash()?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deferred-hash variant of [`Self::undo_chunked`].
+    pub fn undo_chunked_deferred_hash(
+        &mut self,
+    ) -> Result<Option<crate::command::DeferredChunkedCommitResult>> {
+        self.replay_chunked_gated_deferred_hash(
+            Replay::Undo,
+            crate::budget::BudgetLimit::LocalReserve,
+            false,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .map_err(|err| match err {
+            crate::command::StagedCommitError::Runtime(error) => error,
+            crate::command::StagedCommitError::ConflictingDefinitions => {
+                unreachable!("refuse_conflicting_definitions is false")
+            }
+            crate::command::StagedCommitError::Persist(never) => match never {},
+        })
+    }
+
+    /// Redoes the newest entry of the redo stack as one logical transaction (splitting across
+    /// chained chunks when the inverse exceeds single-change limits) and returns all committed
+    /// changes, or `None` when there is nothing to redo (`ADR-0029` Item 7).
+    pub fn redo_chunked(&mut self) -> Result<Option<crate::command::ChunkedCommitResult>> {
+        match self.redo_chunked_deferred_hash()? {
+            Some(deferred) => {
+                let state_hash = self.state_hash()?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deferred-hash variant of [`Self::redo_chunked`].
+    pub fn redo_chunked_deferred_hash(
+        &mut self,
+    ) -> Result<Option<crate::command::DeferredChunkedCommitResult>> {
+        self.replay_chunked_gated_deferred_hash(
+            Replay::Redo,
+            crate::budget::BudgetLimit::LocalReserve,
+            false,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .map_err(|err| match err {
+            crate::command::StagedCommitError::Runtime(error) => error,
+            crate::command::StagedCommitError::ConflictingDefinitions => {
+                unreachable!("refuse_conflicting_definitions is false")
+            }
+            crate::command::StagedCommitError::Persist(never) => match never {},
+        })
+    }
+
+    /// Persist-before-install chunked variant of [`Self::undo`]: commits all chunks atomically
+    /// and restores the popped undo entry on any commit or persistence failure.
+    pub fn undo_chunked_gated<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&[Arc<ChangeRecord>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<
+        Option<crate::command::ChunkedCommitResult>,
+        crate::command::StagedCommitError<E>,
+    > {
+        match self.undo_chunked_gated_deferred_hash(
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )? {
+            Some(deferred) => {
+                let state_hash = self
+                    .state_hash()
+                    .map_err(crate::command::StagedCommitError::Runtime)?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deferred-hash, persist-before-install chunked variant of [`Self::undo`].
+    pub fn undo_chunked_gated_deferred_hash<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&[Arc<ChangeRecord>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<
+        Option<crate::command::DeferredChunkedCommitResult>,
+        crate::command::StagedCommitError<E>,
+    > {
+        self.replay_chunked_gated_deferred_hash(
+            Replay::Undo,
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )
+    }
+
+    /// Persist-before-install chunked variant of [`Self::redo`]: commits all chunks atomically
+    /// and restores the popped redo entry on any commit or persistence failure.
+    pub fn redo_chunked_gated<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&[Arc<ChangeRecord>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<
+        Option<crate::command::ChunkedCommitResult>,
+        crate::command::StagedCommitError<E>,
+    > {
+        match self.redo_chunked_gated_deferred_hash(
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )? {
+            Some(deferred) => {
+                let state_hash = self
+                    .state_hash()
+                    .map_err(crate::command::StagedCommitError::Runtime)?;
+                Ok(Some(deferred.with_state_hash(state_hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Deferred-hash, persist-before-install chunked variant of [`Self::redo`].
+    pub fn redo_chunked_gated_deferred_hash<E>(
+        &mut self,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        persist: impl FnMut(&[Arc<ChangeRecord>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<
+        Option<crate::command::DeferredChunkedCommitResult>,
+        crate::command::StagedCommitError<E>,
+    > {
+        self.replay_chunked_gated_deferred_hash(
+            Replay::Redo,
+            budget_limit,
+            refuse_conflicting_definitions,
+            persist,
+        )
+    }
+
     fn replay_gated_deferred_hash<E>(
         &mut self,
         mode: Replay,
@@ -862,9 +1578,53 @@ impl DocumentRuntime {
         mut persist: impl FnMut(&Arc<ChangeRecord>) -> std::result::Result<(), E>,
     ) -> std::result::Result<Option<DeferredCommitResult>, crate::command::StagedCommitError<E>>
     {
+        self.replay_chunked_gated_deferred_hash(
+            mode,
+            budget_limit,
+            refuse_conflicting_definitions,
+            |records| {
+                for record in records {
+                    persist(record)?;
+                }
+                Ok(())
+            },
+        )
+        .map(|opt| opt.map(deferred_chunked_to_single_commit))
+    }
+
+    fn replay_deferred_hash(&mut self, mode: Replay) -> Result<Option<DeferredCommitResult>> {
+        self.replay_chunked_gated_deferred_hash(
+            mode,
+            crate::budget::BudgetLimit::LocalReserve,
+            false,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .map(|opt| opt.map(deferred_chunked_to_single_commit))
+        .map_err(|err| match err {
+            crate::command::StagedCommitError::Runtime(error) => error,
+            crate::command::StagedCommitError::ConflictingDefinitions => {
+                unreachable!("refuse_conflicting_definitions is false")
+            }
+            crate::command::StagedCommitError::Persist(never) => match never {},
+        })
+    }
+
+    fn replay_chunked_gated_deferred_hash<E>(
+        &mut self,
+        mode: Replay,
+        budget_limit: crate::budget::BudgetLimit,
+        refuse_conflicting_definitions: bool,
+        mut persist: impl FnMut(&[Arc<ChangeRecord>]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<
+        Option<crate::command::DeferredChunkedCommitResult>,
+        crate::command::StagedCommitError<E>,
+    > {
         use crate::command::StagedCommitError;
-        self.ensure_not_sealed()
-            .map_err(StagedCommitError::Runtime)?;
+        self.clear_last_error();
+        if let Err(error) = self.ensure_not_sealed() {
+            self.ensure_error_detail(&error);
+            return Err(StagedCommitError::Runtime(error));
+        }
         let origin = match mode {
             Replay::Undo => "undo",
             Replay::Redo => "redo",
@@ -892,6 +1652,7 @@ impl DocumentRuntime {
                         Replay::Undo => self.undo_stack.undo.push(entry),
                         Replay::Redo => self.undo_stack.redo.push(entry),
                     }
+                    self.ensure_error_detail(&error);
                     return Err(StagedCommitError::Runtime(error));
                 }
             };
@@ -906,113 +1667,46 @@ impl DocumentRuntime {
                 Err(error) => {
                     let _ = self.abort(handle);
                     self.next_transaction_handle = handle_counter;
+                    match mode {
+                        Replay::Undo => self.undo_stack.undo.push(entry),
+                        Replay::Redo => self.undo_stack.redo.push(entry),
+                    }
+                    self.ensure_error_detail(&error);
                     return Err(StagedCommitError::Runtime(error));
                 }
             }
             self.undo_stack.replaying = Some(mode);
-            let committed =
-                self.commit_transaction_gated(handle, refuse_conflicting_definitions, &mut persist);
+            let committed = self.commit_transaction_chunked_gated_with_remap(
+                handle,
+                refuse_conflicting_definitions,
+                &mut persist,
+            );
             self.undo_stack.replaying = None;
             match committed {
-                Ok(deferred) => {
+                Ok((result, remap)) => {
                     if !aliases.is_empty() {
                         let recorded = Arc::make_mut(&mut self.undo_stack.aliases);
-                        for (source, alias) in aliases {
+                        for (source, mut alias) in aliases {
+                            if let Some(ref remap) = remap {
+                                alias.run_id = remap.op(alias.run_id);
+                            }
                             recorded.entry(source).or_default().push(alias);
                         }
                     }
+                    // The next edit does not join the entry below the one that was replayed.
                     self.undo_stack.boundary = true;
-                    return Ok(Some(deferred));
+                    return Ok(Some(result));
                 }
-                Err(
-                    error @ (StagedCommitError::Persist(_)
-                    | StagedCommitError::Runtime(
-                        CollabError::PendingDependencies | CollabError::AllocationFailed { .. },
-                    )),
-                ) => {
+                Err(error) => {
                     let _ = self.abort(handle);
                     self.next_transaction_handle = handle_counter;
+                    // Never discard a popped undo/redo entry when commit fails.
                     match mode {
                         Replay::Undo => self.undo_stack.undo.push(entry),
                         Replay::Redo => self.undo_stack.redo.push(entry),
                     }
                     return Err(error);
                 }
-                Err(other) => {
-                    let _ = self.abort(handle);
-                    self.next_transaction_handle = handle_counter;
-                    return Err(other);
-                }
-            }
-        }
-    }
-
-    fn replay(&mut self, mode: Replay) -> Result<Option<CommitResult>> {
-        self.ensure_not_sealed()?;
-        loop {
-            let entry = match mode {
-                Replay::Undo => self.undo_stack.undo.pop(),
-                Replay::Redo => self.undo_stack.redo.pop(),
-            };
-            let Some(entry) = entry else {
-                return Ok(None);
-            };
-            match self.replay_entry(mode, &entry) {
-                Ok(Some(result)) => return Ok(Some(result)),
-                Ok(None) => continue,
-                Err(error) => {
-                    // A refused replay drops its entry: an entry that cannot be replayed must not
-                    // block the entries below it. The caller gets the refusal.
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    fn replay_entry(&mut self, mode: Replay, entry: &UndoEntry) -> Result<Option<CommitResult>> {
-        let handle_counter = self.next_transaction_handle;
-        let origin = match mode {
-            Replay::Undo => "undo",
-            Replay::Redo => "redo",
-        };
-        let handle = self.begin_transaction(TransactionMetadata {
-            origin: origin.into(),
-            undo_group: entry.group.clone(),
-            ..TransactionMetadata::default()
-        })?;
-        let mut aliases: Vec<(OperationId, Alias)> = Vec::new();
-        let executed = match self.replay_steps(mode, handle, entry, &mut aliases) {
-            Ok(executed) => executed,
-            Err(error) => {
-                self.abort(handle)?;
-                self.next_transaction_handle = handle_counter;
-                return Err(error);
-            }
-        };
-        if !executed {
-            self.abort(handle)?;
-            self.next_transaction_handle = handle_counter;
-            return Ok(None);
-        }
-        self.undo_stack.replaying = Some(mode);
-        let committed = self.commit(handle);
-        self.undo_stack.replaying = None;
-        match committed {
-            Ok(result) => {
-                if !aliases.is_empty() {
-                    let recorded = Arc::make_mut(&mut self.undo_stack.aliases);
-                    for (source, alias) in aliases {
-                        recorded.entry(source).or_default().push(alias);
-                    }
-                }
-                // The next edit does not join the entry below the one that was replayed.
-                self.undo_stack.boundary = true;
-                Ok(Some(result))
-            }
-            Err(error) => {
-                self.abort(handle)?;
-                self.next_transaction_handle = handle_counter;
-                Err(error)
             }
         }
     }
@@ -1116,6 +1810,10 @@ impl DocumentRuntime {
                     for piece in pieces {
                         match piece {
                             RestoredPiece::Text { text, sources } => {
+                                let before_inverses = self
+                                    .open_transactions
+                                    .get(&handle)
+                                    .map_or(0, |tx| tx.inverses.len());
                                 self.execute(
                                     handle,
                                     Command::InsertText {
@@ -1124,21 +1822,42 @@ impl DocumentRuntime {
                                         text: text.clone(),
                                     },
                                 )?;
-                                let run_id = self.last_inserted_run(handle)?;
-                                let mut run_start = 0u32;
+                                let inserted_runs =
+                                    self.inserted_runs_since(handle, before_inverses)?;
+                                let mut run_idx = 0usize;
+                                let mut run_offset = 0u32;
+                                let mut total_scalars = 0usize;
                                 for source in sources {
-                                    aliases.push((
-                                        source.run_id,
-                                        Alias {
-                                            start: source.start_scalar,
-                                            count: source.scalar_count,
-                                            run_id,
-                                            run_start,
-                                        },
-                                    ));
-                                    run_start += source.scalar_count;
+                                    let mut src_offset = source.start_scalar;
+                                    let mut remaining = source.scalar_count;
+                                    while remaining > 0 {
+                                        let &(run_id, run_scalars) = inserted_runs
+                                            .get(run_idx)
+                                            .ok_or(CollabError::UnsupportedUndo(
+                                                "restored text scalars exceeded inserted runs",
+                                            ))?;
+                                        let avail = run_scalars - run_offset;
+                                        let take = remaining.min(avail);
+                                        aliases.push((
+                                            source.run_id,
+                                            Alias {
+                                                start: src_offset,
+                                                count: take,
+                                                run_id,
+                                                run_start: run_offset,
+                                            },
+                                        ));
+                                        src_offset += take;
+                                        remaining -= take;
+                                        run_offset += take;
+                                        total_scalars += take as usize;
+                                        if run_offset == run_scalars {
+                                            run_idx += 1;
+                                            run_offset = 0;
+                                        }
+                                    }
                                 }
-                                index += run_start as usize;
+                                index += total_scalars;
                             }
                             RestoredPiece::Inline {
                                 kind,
@@ -1773,6 +2492,45 @@ impl DocumentRuntime {
         })
     }
 
+    /// All runs that the last step of the open transaction inserted (starting from `before_len` in
+    /// `transaction.inverses`), each paired with its scalar count. When `Command::InsertText`
+    /// splits a payload exceeding `MAX_INSERT_RUN_BYTES_V1` across `K >= 2` `TextInsertRun` ops,
+    /// every chunk run is returned in insertion order.
+    fn inserted_runs_since(
+        &self,
+        handle: TransactionHandle,
+        before_len: usize,
+    ) -> Result<Vec<(OperationId, u32)>> {
+        let Some(slice) = self
+            .open_transactions
+            .get(&handle)
+            .and_then(|transaction| transaction.inverses.get(before_len..))
+        else {
+            return Err(CollabError::UnsupportedUndo(
+                "a restored insertion reported no run",
+            ));
+        };
+        if slice.is_empty() {
+            return Err(CollabError::UnsupportedUndo(
+                "a restored insertion reported no run",
+            ));
+        }
+        let mut runs = Vec::with_capacity(slice.len());
+        for inverse in slice {
+            match inverse {
+                Inverse::DeleteRun {
+                    run_id, scalars, ..
+                } if *scalars > 0 => runs.push((*run_id, *scalars)),
+                _ => {
+                    return Err(CollabError::UnsupportedUndo(
+                        "a restored insertion reported a non-run inverse",
+                    ));
+                }
+            }
+        }
+        Ok(runs)
+    }
+
     /// The run that the last step of the open transaction inserted: the step recorded it as the
     /// run that its own inverse deletes.
     fn last_inserted_run(&self, handle: TransactionHandle) -> Result<OperationId> {
@@ -1814,5 +2572,233 @@ impl DocumentRuntime {
             .owned_text_owner(text_id)
             .and_then(|owner| self.standing(owner, moved))
             == Some(Standing::Tombstoned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collab_types::ActorId;
+
+    fn test_runtime() -> DocumentRuntime {
+        DocumentRuntime::new(
+            DocumentId::from_bytes([0x11; 16]),
+            ScopeId::from_bytes([0x22; 16]),
+            ActorId::from_bytes([0x33; 16]),
+        )
+    }
+
+    fn seed_edits(runtime: &mut DocumentRuntime) -> TextId {
+        let create = runtime
+            .transact_deferred_hash(TransactionMetadata::default(), &[Command::CreateRootText])
+            .expect("create root text");
+        let text_id = create
+            .created
+            .iter()
+            .find_map(|item| match item {
+                CreatedIdentity::RootText(id) => Some(*id),
+                _ => None,
+            })
+            .expect("root text id");
+        runtime.close_undo_group();
+        runtime
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id,
+                    scalar_index: 0,
+                    text: "Hello ArcaNine".to_owned(),
+                }],
+            )
+            .expect("insert text");
+        runtime.close_undo_group();
+        runtime
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::SetMark {
+                    text_id,
+                    start_scalar: 0,
+                    end_scalar: 5,
+                    key: "core.bold".to_owned(),
+                    value: CanonicalValue::Bool(true),
+                    boundary_mode: MarkBoundaryMode::Expanding,
+                }],
+            )
+            .expect("set mark");
+        runtime.close_undo_group();
+        runtime
+            .transact_deferred_hash(
+                TransactionMetadata::default(),
+                &[Command::DeleteText {
+                    text_id,
+                    start_scalar: 6,
+                    end_scalar: 14,
+                }],
+            )
+            .expect("delete text");
+        text_id
+    }
+
+    #[test]
+    fn undo_and_redo_deferred_hash_skip_hashing_and_match_eager_byte_for_byte() {
+        let mut eager = test_runtime();
+        let mut deferred = test_runtime();
+
+        // Empty stacks return None without hashing.
+        crate::counters::reset();
+        assert!(deferred.undo_deferred_hash().expect("empty undo").is_none());
+        assert!(deferred.redo_deferred_hash().expect("empty redo").is_none());
+        let empty_counts = crate::counters::read();
+        assert_eq!(empty_counts.state_hashes, 0);
+        assert_eq!(empty_counts.snapshot_encodes, 0);
+
+        let text_id = seed_edits(&mut eager);
+        let deferred_text_id = seed_edits(&mut deferred);
+        assert_eq!(text_id, deferred_text_id);
+
+        // Step through 3 undos (delete, mark, insert) and verify 0 hashes + byte-identical results.
+        for step in 0..3 {
+            let eager_undo = eager
+                .undo()
+                .expect("eager undo")
+                .expect("eager undo commit");
+
+            crate::counters::reset();
+            let deferred_undo = deferred
+                .undo_deferred_hash()
+                .expect("deferred undo")
+                .expect("deferred undo commit");
+            let counts = crate::counters::read();
+            assert_eq!(
+                counts.state_hashes, 0,
+                "undo_deferred_hash step {step} must not compute state_hash"
+            );
+            assert_eq!(
+                counts.snapshot_encodes, 0,
+                "undo_deferred_hash step {step} must not encode a snapshot"
+            );
+            assert!(!deferred.has_cached_snapshot());
+
+            assert_eq!(deferred_undo.change_id, eager_undo.change_id);
+            assert_eq!(deferred_undo.outbound_change, eager_undo.outbound_change);
+            assert_eq!(deferred_undo.patches, eager_undo.patches);
+            assert_eq!(deferred_undo.created, eager_undo.created);
+            assert_eq!(deferred.visible_text(text_id), eager.visible_text(text_id));
+            assert_eq!(
+                deferred.state_hash().expect("deferred hash"),
+                eager_undo.state_hash,
+            );
+        }
+
+        // Step through 3 redos and verify 0 hashes + byte-identical results.
+        for step in 0..3 {
+            let eager_redo = eager
+                .redo()
+                .expect("eager redo")
+                .expect("eager redo commit");
+
+            crate::counters::reset();
+            let deferred_redo = deferred
+                .redo_deferred_hash()
+                .expect("deferred redo")
+                .expect("deferred redo commit");
+            let counts = crate::counters::read();
+            assert_eq!(
+                counts.state_hashes, 0,
+                "redo_deferred_hash step {step} must not compute state_hash"
+            );
+            assert_eq!(
+                counts.snapshot_encodes, 0,
+                "redo_deferred_hash step {step} must not encode a snapshot"
+            );
+            assert!(!deferred.has_cached_snapshot());
+
+            assert_eq!(deferred_redo.change_id, eager_redo.change_id);
+            assert_eq!(deferred_redo.outbound_change, eager_redo.outbound_change);
+            assert_eq!(deferred_redo.patches, eager_redo.patches);
+            assert_eq!(deferred_redo.created, eager_redo.created);
+            assert_eq!(deferred.visible_text(text_id), eager.visible_text(text_id));
+            assert_eq!(
+                deferred.state_hash().expect("deferred hash"),
+                eager_redo.state_hash,
+            );
+        }
+    }
+
+    #[test]
+    fn m1a_restored_piece_over_256kib_aliases_all_split_runs_with_zero_orphans() {
+        let mut rt = test_runtime();
+        let created = rt
+            .transact(TransactionMetadata::default(), &[Command::CreateRootText])
+            .expect("create root text");
+        let text_id = match created.created.as_slice() {
+            [CreatedIdentity::RootText(id)] => *id,
+            other => panic!("unexpected created: {other:?}"),
+        };
+
+        // Insert 400 KiB via single InsertText (splits into 256 KiB + 144 KiB runs).
+        let payload: String = (0..409_600)
+            .map(|i| if i < 262_144 { 'a' } else { 'b' })
+            .collect();
+        rt.transact(
+            TransactionMetadata::default(),
+            &[Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: payload.clone(),
+            }],
+        )
+        .expect("insert 400 KiB");
+        rt.close_undo_group();
+        assert_eq!(rt.visible_text(text_id).len(), 409_600);
+
+        // Delete all 400 KiB; capture the original intervals and combine them into one
+        // RestoredPiece::Text > 256 KiB to exercise the multi-run split path inside replay_steps.
+        rt.transact(
+            TransactionMetadata::default(),
+            &[Command::DeleteText {
+                text_id,
+                start_scalar: 0,
+                end_scalar: 409_600,
+            }],
+        )
+        .expect("delete 400 KiB");
+        assert_eq!(rt.visible_text(text_id), "");
+
+        // Coalesce the top RestoreText's pieces into one 400 KiB RestoredPiece::Text so
+        // replay_steps must split Command::InsertText across K=2 TextInsertRun ops and alias
+        // every source slice onto its exact chunk op_j and chunk-local offset.
+        {
+            let top = Arc::make_mut(rt.undo_stack.undo.last_mut().expect("delete entry"));
+            for inv in &mut top.inverses {
+                if let Inverse::RestoreText { pieces, .. } = inv {
+                    let mut combined_text = String::new();
+                    let mut combined_sources = Vec::new();
+                    for piece in pieces.drain(..) {
+                        if let RestoredPiece::Text { text, sources } = piece {
+                            combined_text.push_str(&text);
+                            combined_sources.extend(sources);
+                        }
+                    }
+                    assert!(combined_text.len() > collab_types::MAX_INSERT_RUN_BYTES_V1);
+                    pieces.push(RestoredPiece::Text {
+                        text: combined_text,
+                        sources: combined_sources,
+                    });
+                }
+            }
+        }
+
+        // First undo restores all 400 KiB (splitting into K=2 runs).
+        rt.undo().expect("undo delete").expect("undo delete commit");
+        assert_eq!(rt.visible_text(text_id), payload);
+
+        // Second undo must delete ALL 400 KiB (both runs) leaving 0 orphaned scalars.
+        rt.undo().expect("undo insert").expect("undo insert commit");
+        assert_eq!(
+            rt.visible_text(text_id).len(),
+            0,
+            "second undo must remove all 400 KiB with 0 orphaned scalars"
+        );
     }
 }

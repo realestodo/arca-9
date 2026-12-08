@@ -20,8 +20,9 @@ from .cbor import CborMap
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# The 24 definitions of O (ADR-0023 decision 1), pinned by key. A change to O is a reviewed edit here,
-# together with the file and its pin in schemas/contract-versions.json.
+# The 24 definitions of O (ADR-0023 decision 1, Amendment 1, and ADR-0028), pinned by key.
+# A change to O is a reviewed edit here, together with the file and its pin in
+# schemas/contract-versions.json.
 OFFICIAL_KEYS: Tuple[Tuple[str, int], ...] = (
     ("core.audio", 1),
     ("core.blockquote", 1),
@@ -47,6 +48,54 @@ OFFICIAL_KEYS: Tuple[Tuple[str, int], ...] = (
     ("core.table-view", 1),
     ("core.toc", 1),
     ("core.video", 1),
+)
+
+# ADR-0028: capability tag carried by the 20 official FLOW definitions and admitted by the 6
+# official FLOW container slots only.
+FLOW_CAPABILITY = "core.flow-block"
+# Closed set of official `core.*` capability identifiers declared in O (ADR-0028 + Decision D5).
+# Undeclared `core.*` capabilities are reserved and rejected during Tier 1 manifest admission.
+OFFICIAL_CORE_CAPABILITIES: Tuple[str, ...] = (
+    "core.chart-projection",
+    "core.comments",
+    "core.container",
+    "core.dataset-view",
+    "core.flow-block",
+    "core.shared-views",
+    "core.structured-data",
+    "core.table-projection",
+    "core.text-input",
+    "core.text-marks",
+)
+FLOW_OFFICIAL_KEYS: Tuple[Tuple[str, int], ...] = (
+    ("core.audio", 1),
+    ("core.blockquote", 1),
+    ("core.callout", 1),
+    ("core.chart-view", 1),
+    ("core.code-block", 1),
+    ("core.column-group", 1),
+    ("core.details", 1),
+    ("core.equation", 1),
+    ("core.excalidraw", 1),
+    ("core.file", 1),
+    ("core.footnote-definition", 1),
+    ("core.heading", 1),
+    ("core.horizontal-rule", 1),
+    ("core.image", 1),
+    ("core.media-embed", 1),
+    ("core.paragraph", 1),
+    ("core.table", 1),
+    ("core.table-view", 1),
+    ("core.toc", 1),
+    ("core.video", 1),
+)
+FLOW_CONTAINER_SLOTS: Tuple[Tuple[str, str], ...] = (
+    ("core.blockquote", "content"),
+    ("core.callout", "content"),
+    ("core.column", "content"),
+    ("core.details", "content"),
+    ("core.footnote-definition", "content"),
+    ("core.table-row", "cell"),
 )
 
 
@@ -116,5 +165,40 @@ def parse(raw: bytes, contract: Dict[str, Any]) -> OfficialRegistry:
         raise OfficialRegistryError("definitions are not sorted by (type_id, schema_version)")
     if tuple(keys) != OFFICIAL_KEYS:
         raise OfficialRegistryError(f"definition keys {keys} differ from the pinned keys {list(OFFICIAL_KEYS)}")
+    flow_key_set = set(FLOW_OFFICIAL_KEYS)
+    flow_slot_set = set(FLOW_CONTAINER_SLOTS)
+    observed_core_caps: set[str] = set()
+    for node in raw_definitions:
+        key = (node.get("type_id"), node.get("schema_version"))
+        caps = node.get("capabilities")
+        if not isinstance(caps, list):
+            raise OfficialRegistryError(f"{key} capabilities must be an array")
+        for cap in caps:
+            if isinstance(cap, str) and cap.startswith("core."):
+                observed_core_caps.add(cap)
+        has_flow = FLOW_CAPABILITY in caps
+        if key in flow_key_set and not has_flow:
+            raise OfficialRegistryError(f"{key} must declare {FLOW_CAPABILITY!r} capability (ADR-0028)")
+        if key not in flow_key_set and has_flow:
+            raise OfficialRegistryError(f"{key} must not declare {FLOW_CAPABILITY!r} capability (ADR-0028)")
+        slots = node.get("slots")
+        if isinstance(slots, dict):
+            for slot_name, slot in slots.items():
+                if not isinstance(slot, dict):
+                    continue
+                allowed_caps = slot.get("allowed_capabilities")
+                if (key[0], slot_name) in flow_slot_set:
+                    if allowed_caps != [FLOW_CAPABILITY]:
+                        raise OfficialRegistryError(
+                            f"{key[0]}.{slot_name} must declare allowed_capabilities [{FLOW_CAPABILITY!r}] (ADR-0028)"
+                        )
+                elif allowed_caps is not None:
+                    raise OfficialRegistryError(
+                        f"{key[0]}.{slot_name} is a closed structural slot and must not declare allowed_capabilities (ADR-0028)"
+                    )
+    if tuple(sorted(observed_core_caps)) != OFFICIAL_CORE_CAPABILITIES:
+        raise OfficialRegistryError(
+            f"official core.* capabilities {sorted(observed_core_caps)} differ from pinned {list(OFFICIAL_CORE_CAPABILITIES)}"
+        )
     profiles = tuple(sorted({node.get("state_profile") for node in raw_definitions}))
     return OfficialRegistry(relative, pin, definitions, tuple(keys), profiles)

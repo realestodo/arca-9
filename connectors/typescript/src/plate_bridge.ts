@@ -3194,17 +3194,25 @@ function plate_planFlowElement(
       };
     }
 
-    case "toc":
+    case "toc": {
+      const initialFields: Array<[string, CborValue]> = [];
+      if (typeof element.color === "string" && element.color.length > 0) {
+        initialFields.push([
+          "color",
+          Cbor.text(plate_assertPrintableAscii(element.color, 64, "toc.color")),
+        ]);
+      }
       return {
         typeId: "core.toc",
         schemaVersion: 1,
-        initialFields: [],
+        initialFields,
         placement,
         ownedTextPlan: null,
         mapWrites: [],
         tableRowAttrWrites: [],
         childNodes: [],
       };
+    }
 
     case "footnote_definition":
     case "footnote": {
@@ -4159,11 +4167,18 @@ async function plate_exportComponentTree(
       };
     }
 
-    case "core.toc":
+    case "core.toc": {
+      const props: Record<string, PlateJsonValue> = {};
+      const color = plate_readTextField(component.fields, "color");
+      if (color !== undefined) {
+        props.color = color;
+      }
       return {
         type: "toc",
+        ...props,
         children: [{ text: "" }],
       };
+    }
 
     case "core.footnote-definition": {
       const identifier =

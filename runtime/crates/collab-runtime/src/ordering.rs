@@ -54,15 +54,3 @@ pub(crate) fn text_block_order(
         .filter(|id| text_block_view(kernel, *id).is_some())
         .collect()
 }
-
-pub(crate) fn block_ref_index(block_ref: BlockRef, order: &[ComponentId]) -> Result<usize> {
-    match block_ref {
-        BlockRef::Start => Ok(0),
-        BlockRef::End => Ok(order.len() + 1),
-        BlockRef::Component(component_id) => order
-            .iter()
-            .position(|item| *item == component_id)
-            .map(|index| index + 1)
-            .ok_or(CollabError::InvalidRange),
-    }
-}

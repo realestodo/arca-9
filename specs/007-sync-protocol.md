@@ -1,7 +1,7 @@
 # SPEC-007: Sync Protocol
 
 Status: Accepted
-Depends on: SPEC-002, SPEC-011, ADR-0012, ADR-0021
+Depends on: SPEC-002, SPEC-011, ADR-0012, ADR-0021, ADR-0026, ADR-0029, ADR-0030
 
 ## Scope
 
@@ -56,8 +56,8 @@ Giving it meaning changes this contract and requires an accepted ADR.
 
 | Tag | Frame | Payload |
 |---:|---|---|
-| 1 | `ClientHello` | `[max_frame_bytes: uint, presence: bool, change_body_versions: [+ uint16], canonical_state_epochs: [+ uint16], snapshot_blob_versions: [+ uint16], official_registry_sha256: bstr .size 32, state_profiles: [+ state-profile-id]]` |
-| 2 | `ServerHello` | `[max_frame_bytes: uint, presence: bool, change_body_version: uint16, canonical_state_epoch: uint16, snapshot_blob_version: uint16, state_hash: bstr .size 32, official_registry_sha256: bstr .size 32, state_profiles: [+ state-profile-id]]` |
+| 1 | `ClientHello` | `[max_frame_bytes: uint, presence: bool, change_body_versions: [+ uint16], canonical_state_epochs: [+ uint16], snapshot_blob_versions: [+ uint16], official_registry_sha256: bstr .size 32, state_profiles: [+ state-profile-id]] / [..., options: { ? 0 => client-device-id }]` |
+| 2 | `ServerHello` | `[max_frame_bytes: uint, presence: bool, change_body_version: uint16, canonical_state_epoch: uint16, snapshot_blob_version: uint16, state_hash: bstr .size 32, official_registry_sha256: bstr .size 32, state_profiles: [+ state-profile-id]] / [..., assigned_actor_id: bstr .size 16]` |
 | 3 | `VersionSummary` | `[mode: (0 / 1), actor_max: [* [actor_id: bstr .size 16, actor_sequence: uint .gt 0]], heads: [* bstr .size 32]]` |
 | 4 | `CatchUpBatch` | `[changes: [* bstr], done: bool, state_hash: bstr .size 32]` |
 | 5 | `ChangeBatch` | `[* canonical-change-body-bytes: bstr]` |
@@ -69,18 +69,39 @@ Giving it meaning changes this contract and requires an accepted ADR.
 | 11 | `Ping` | `null` |
 | 12 | `Pong` | `null` |
 | 13 | `Close` | `null` |
-| 14 | `ClientOpen` | `[max_frame_bytes: uint, presence: bool]` |
+| 14 | `ClientOpen` | `[max_frame_bytes: uint, presence: bool] / [max_frame_bytes: uint, presence: bool, options: { ? 0 => client-device-id, ? 1 => (0 / 1) }]` |
 | 15 | `ServerOpen` | `[max_frame_bytes: uint, presence: bool, state_hash: bstr .size 32, registry_keys: bstr]` |
-| 16 | `CommandRequest` | `[0, command_bytes: bstr, undoable: bool, undo_group: (tstr / null)] / [1] / [2] / [3] / [4, plan_bytes: bstr, undoable: bool, undo_group: (tstr / null)]` |
+| 16 | `CommandRequest` | `[0, command_bytes: bstr, undoable: bool, undo_group: (tstr / null)] / [1] / [2] / [3] / [4, plan_bytes: bstr, undoable: bool, undo_group: (tstr / null)] / [5] / [6, mark_id: uint]` |
 | 17 | `CommandResponse` | `[change_id: (bstr .size 32 / null), state_hash: bstr .size 32, patches: bstr, created: bstr, can_undo: bool, can_redo: bool]` |
-| 18 | `ReadRequest` | `[0, query_bytes: bstr] / [1]` |
+| 18 | `ReadRequest` | `[0, query_bytes: bstr] / [1] / [2] / [3, checkpoint_id: bstr .size 16, query_bytes: bstr]` |
 | 19 | `ReadResponse` | `[state_hash: bstr .size 32, view_bytes: bstr]` |
 | 20 | `PatchPush` | `[change_ids: [+ bstr .size 32], state_hash: bstr .size 32, patches: bstr]` |
 | 21 | `SealRequest` | `[successor_document_id: bstr .size 16, successor_scope_id: bstr .size 16]` |
 | 22 | `LineageRequest` | `null` |
-| 23 | `ScopeLineage` | `[predecessor: (predecessor-link / null), seal: (seal-link / null)]` |
+| 23 | `ScopeLineage` | `[predecessor: (predecessor-link / null), seal: (seal-link / null)] / [predecessor: (predecessor-link / null), seal: (seal-link / null), successor_id_map: (bstr / null)]` |
 | 24 | `PlanReapplyRequest` | `[0, changes: [* bstr]] / [1, commands: [* bstr]]` |
 | 25 | `PlanReapplyResponse` | `[plan_bytes: bstr]` |
+| 26 | `ConditionalChangeBatch` | `[changes: [+ bstr], preconditions: [+ host-precondition]]` |
+| 27 | `FeedSubscribe` | `[after_cursor: (uint / null), mode: (0 / 1), max_batch_changes: 1..1024]` |
+| 28 | `FeedBatch` | `[entries: [* feed-entry], next_cursor: uint, caught_up: bool, state_hash: bstr .size 32]` |
+| 29 | `FeedCursorExpired` | `[pruned_through_cursor: uint, latest_cursor: uint, state_hash: bstr .size 32]` |
+| 30 | `FeedUnsubscribe` | `null` |
+| 31 | `ReadStreamStart` | `[state_hash: bstr .size 32, total_bytes: uint .gt 0, view_sha256: bstr .size 32]` |
+| 32 | `ReadStreamChunk` | `[offset: uint, data: bstr .size (1..16777216), done: bool]` |
+| 33 | `BulkCommandStart` | `[upload_id: uint, total_bytes: uint .gt 0, sha256: bstr .size 32, undoable: bool, undo_group: (tstr / null)]` |
+| 34 | `BulkCommandChunk` | `[upload_id: uint, offset: uint, data: bstr .size (1..16777216), done: bool]` |
+| 35 | `BulkCommandCommit` | `[upload_id: uint]` |
+| 36 | `ChangeGroupStart` | `[group_id: bstr .size 16, total_changes: uint .gt 0, total_bytes: uint .gt 0] / [group_id: bstr .size 16, total_changes: uint .gt 0, total_bytes: uint .gt 0, preconditions: [+ host-precondition]]` |
+| 37 | `ChangeGroupChunk` | `[group_id: bstr .size 16, index: uint, changes: [+ bstr], done: bool]` |
+| 38 | `ChangeGroupCommit` | `[group_id: bstr .size 16]` |
+| 39 | `CheckpointRequest` | `[0, label: tstr] / [1] / [2, checkpoint_id: bstr .size 16]` |
+| 40 | `CheckpointResponse` | `[0, checkpoint-metadata] / [1, [* checkpoint-metadata]] / [2, checkpoint_id: bstr .size 16, deleted: bool]` |
+| 41 | `SealFromCheckpointRequest` | `[checkpoint_id: bstr .size 16, successor_document_id: bstr .size 16, successor_scope_id: bstr .size 16]` |
+| 42 | `UndoMarkResponse` | `[mark_id: uint, undo_depth: uint, redo_depth: uint, change_ids: [* bstr .size 32], state_hash: bstr .size 32, patches: bstr, can_undo: bool, can_redo: bool]` |
+| 43 | `SuccessorIdMapRequest` | `null` |
+| 44 | `SuccessorIdMapResponse` | `[sealed_state_hash: bstr .size 32, successor_document_id: bstr .size 16, successor_scope_id: bstr .size 16, map_bytes: bstr]` |
+
+Frame tags `1..=44` form the complete contiguous `sync-protocol-frame` version 4 tag space ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md), [ADR-0030](../adrs/0030-change-feed-and-pinned-checkpoints.md)); any tag outside `1..=44` is rejected as an unknown frame tag.
 
 `official_registry_sha256` is the full 32-byte SHA-256 of the official
 definition file `schemas/component-registry-official.json` (ADR-0022 rule R-a).
@@ -164,9 +185,16 @@ that peer can receive (`effective_peer_max = min(server_max_frame_bytes,
 offered_max_frame_bytes)`), and never raises the local inbound limit. On
 outbound delivery, multi-change `ChangeBatch` fan-out is chunked into multiple
 `ChangeBatch` frames each `<= effective_peer_max` whenever individual changes
-fit; if an unchunkable outbound frame (`CommandResponse`, `ReadResponse`,
-`PatchPush`, or a single-change `ChangeBatch`) exceeds `effective_peer_max`, the
-relay emits a structured `LimitExceeded` `Nack` instead of exceeding the peer's
+fit; `ReadRequest` responses whose canonical `view_bytes` exceed
+`effective_peer_max` (up to `64 MiB`) stream over `ReadStreamStart` (tag `31`)
+and `ReadStreamChunk` (tag `32`) instead of failing with `LimitExceeded`
+([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md));
+when an already-committed `CommandResponse`, `UndoMarkResponse`, or `PatchPush`
+would exceed `effective_peer_max`, the relay collapses its `patches` field to the
+compact 4-byte rule `P-U` resync patch (`[[12, []]]`) rather than replacing a
+durable commit with `LimitExceeded` or disconnecting thin observers; if an
+unchunkable single-change `ChangeBatch` exceeds `effective_peer_max`, the relay
+emits a structured `LimitExceeded` `Nack` instead of exceeding the peer's
 declared frame ceiling. Declared container and string lengths are rejected before
 allocation. `LimitExceeded` reports the stable limit name plus actual and maximum
 values. Besides the decode and change limits it answers a budget refusal of the
@@ -204,6 +232,11 @@ changes; `Ack.existing_ids` identifies idempotent duplicates already present.
 `Nack` reports rejection. The protocol does not have a separate received-only
 acknowledgement level or provider receipt in the frame grammar.
 
+Embedded (`ClientHello`) sessions also support two additive write frames ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)):
+
+- **`ConditionalChangeBatch` (tag `26`):** `[changes: [+ bstr], preconditions: [+ host-precondition]]` (`1..=64` preconditions, non-null `request_id`). The relay evaluates all preconditions atomically under the room write lock before validating or persisting `changes`. On mismatch, nothing is persisted or mutated and the relay replies with `Nack("PreconditionFailed", "<sanitized reason>")` while keeping the session open; because the embedded client already committed locally, it MUST resync from the room snapshot (and rotate `ActorId` if leaked) before authoring further writes.
+- **`ChangeGroupStart` / `ChangeGroupChunk` / `ChangeGroupCommit` (tags `36..=38`):** Streams a pre-chunked sequence of canonical `change-body@2` records (`<= 16 MiB` total bytes, each change `<= 1 MiB` and `<= 4,096` ops) with non-null `request_id`. `ChangeGroupStart` accepts a backward-compatible optional 4th element `preconditions: [+ host-precondition]` (`1..=64` preconditions, validated upfront before buffering chunks). On `ChangeGroupCommit`, the relay validates `total_changes` and `total_bytes`, evaluates any attached `preconditions` atomically under the room write lock (returning non-closing `Nack("PreconditionFailed", "<sanitized reason>")` with zero persisted changes on mismatch), and persists all changes atomically in one provider batch, returning one `Ack` covering all group `ChangeId`s or rolling back the entire group on `Nack`.
+
 A client may discard an outbound retry copy only after the durable `Ack` or
 after writing that copy to its own durable local outbox. Local semantic commit
 does not wait for this network acknowledgement.
@@ -236,18 +269,27 @@ longer in flight is ignored, because its batch was already put back.
 
 Terminal: resubmitting the same bytes cannot succeed. The codes are
 `UnsupportedArtifactVersion`, `LimitExceeded`, `DocumentSealed`, `SealNotAllowed`,
-and `Rejected`, plus the
+`PreconditionFailed`, `UndoMarkEvicted`, `UndoMarkStale`, `CheckpointNotFound`,
+`PolicyRefused`, `InvalidFrame`, and `Rejected`, plus the
 session-level `SessionMismatch`, `DocumentScopeMismatch` and `UnexpectedFrame`,
-which indicate a client defect. On a terminal Nack the client MUST keep the
+which indicate a client defect. On a terminal Nack for an embedded `ChangeBatch` the client MUST keep the
 rejected batch and everything after it, stop sending, and report a failed
 session with the code and diagnostic. It MUST NOT resubmit the batch without
-an external decision, such as a new document state.
+an external decision, such as a new document state. On thin `CommandRequest`,
+embedded `ConditionalChangeBatch`, checkpoint requests, `ReadRequest [3]`,
+`SealFromCheckpointRequest`, and `PlanReapplyRequest`, `PreconditionFailed`,
+`UndoMarkEvicted`, `UndoMarkStale`, `CheckpointNotFound`, `PolicyRefused`, and
+`InvalidFrame` leave the socket open
+so the caller can re-read state, inspect lineage, or rebase/retry.
 
-When a room is sealed (`ADR-0026`), every mutating request (`ChangeBatch` or
+When a room is sealed (`ADR-0026`, `ADR-0030`), every mutating request (`ChangeBatch` or
 `CommandRequest`) receives `DocumentSealed` with the structured diagnostic
 `successor_document_id=<hex>;successor_scope_id=<hex>;sealed_state_hash=<hex>`.
-The room continues serving `VersionSummary` catch-up, `ReadRequest`,
-`LineageRequest`, and `PlanReapplyRequest`.
+The room continues serving `VersionSummary` catch-up, `ReadRequest` (including
+`AsOfRead` `[3]`), `FeedSubscribe`, `CheckpointRequest [1]` (`ListCheckpoints`),
+`LineageRequest`, `SuccessorIdMapRequest`, and `PlanReapplyRequest` (except that
+`PlanReapplyRequest` over a `CheckpointRestore` seal returns
+`Nack("PolicyRefused", "reason=checkpoint_restore_blocks_reapply")`).
 
 A `LimitExceeded` that answers a budget refusal is terminal: the relay refused a
 batch whose staged state would be past a budget (ADR-0022 decision 8.5, rule B-3), the
@@ -280,8 +322,15 @@ After `ServerHello`, an embedded (`ClientHello`) session MAY request durable
 catch-up at any time by sending `VersionSummary` (tag 3) with a non-null
 `request_id`, `mode` (`0 = Auto`, `1 = Snapshot`), strictly ascending unique
 `actor_max` pairs (`actor_sequence >= 1`), and strictly ascending unique
-`heads`. Sending `VersionSummary` on a thin session or with `request_id: null`
-is rejected with `UnexpectedFrame`.
+`heads`. To prevent scopes exceeding `16,384` distinct actors from bricking
+embedded catch-up, `VersionSummary` frames are decoded using
+`DecodeLimits::version_summary` (`max_array_entries = 262,144`,
+`max_values = 1,048,576`, `max_depth = 16`, codec ceiling up to `64 MiB`, with the
+`16 MiB` wire/transport cap enforced by `collab-ws` via
+`MAX_VERSION_SUMMARY_BYTES`, [ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md))
+while all other protocol frames retain `DecodeLimits::frame`. Sending
+`VersionSummary` on a thin session or with `request_id: null` is rejected with
+`UnexpectedFrame`.
 
 The relay answers `VersionSummary` with every response frame echoing
 `request_id`:
@@ -345,31 +394,57 @@ Instead of `ClientHello`, a client without a local replica may open a
 room-managed thin session with `ClientOpen` (tag 14). `ClientOpen` MUST carry an
 all-zero `session_id` (`16` zero bytes) and a non-null `scope_id` matching the
 room's `(document_id, scope_id)`; any violation is rejected with an
-`InvalidHello` `Nack` followed by `Close`. Under the room lock, the relay
-allocates a fresh non-colliding `ActorId`, opens an isolated per-session undo
-stack, and replies with `ServerOpen` (tag 15) carrying the assigned
-`session_id`, echoed `request_id`, advertised `max_frame_bytes` and `presence`,
-current `KernelStateHash`, and canonical `registry-keys` CBOR bytes, before any
+`InvalidHello` `Nack` followed by `Close`. An optional third element
+`options: { ? 0 => client-device-id, ? 1 => actor-mode }` ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md))
+keeps 2-element `ClientOpen` frames 100% valid while enabling:
+
+- `0 => device_id` (`1..=128` UTF-8 bytes) under `actor_mode = 0` (`SessionActor`, default): the relay assigns the lowest unused concurrent slot `k = 0, 1, ...` for `(ticket.sub, device_id)` (deriving a deterministic per-scope `ActorId`) and releases slot `k` on disconnect so future reconnects reuse slot `0` without `ActorFork`;
+- `1 => actor_mode = 1` (`ServiceWriter`): the session shares the room-managed reusable stateless service-writer `ActorId` (serialized under the room write lock; per-session undo/redo/mark operations are refused with `Nack("Rejected")`).
+
+Without `device_id` or `ServiceWriter`, the relay allocates a fresh non-colliding
+`ActorId` under the room lock, opens an isolated per-session undo stack, and
+replies with `ServerOpen` (tag 15) carrying the assigned `session_id`, echoed
+`request_id`, advertised `max_frame_bytes` and `presence`, current
+`KernelStateHash`, and canonical `registry-keys` CBOR bytes, before any
 `PatchPush` can be enqueued for that session.
 
-After `ServerOpen`, every `CommandRequest` (tag 16) and `ReadRequest` (tag 18)
-MUST carry the assigned `session_id` and a non-null `request_id` (a null
-`request_id` receives `UnexpectedFrame`):
+After `ServerOpen`, every `CommandRequest` (tag 16), `ReadRequest` (tag 18), and
+`BulkCommand*` (tags `33..=35`) MUST carry the assigned `session_id` and a
+non-null `request_id` (a null `request_id` receives `UnexpectedFrame`):
 
 - `CommandRequest` executes canonical `host-command` bytes (`[0, command_bytes,
-  undoable, undo_group]`), `undo` (`[1]`), `redo` (`[2]`),
-  `close_undo_group` (`[3]`), or a canonical `successor-reapply-plan` (`[4,
-  plan_bytes, undoable, undo_group]`, `ADR-0026`), and is answered by
-  `CommandResponse` (tag 17)
-  echoing `request_id` with `change_id` (`null` on `close_undo_group`, an empty
-  reapply plan, or a
-  no-op `undo`/`redo`), `state_hash`, canonical `patch-list` v1 `patches`,
-  canonical `created-identities` `created`, `can_undo`, and `can_redo`, or by a
-  typed `Nack` that leaves the session open.
-- `ReadRequest` executes a canonical `read-query` (`[0, query_bytes]`) or reads
-  `registry-keys` (`[1]`), and is answered by `ReadResponse` (tag 19) echoing
-  `request_id` with `state_hash` and canonical `view_bytes`, or by a typed
-  `Nack`.
+  undoable, undo_group]`, including conditional transactions tag `20`), `undo`
+  (`[1]`), `redo` (`[2]`), `close_undo_group` (`[3]`), a canonical
+  `successor-reapply-plan` (`[4, plan_bytes, undoable, undo_group]`,
+  `ADR-0026`), `CreateUndoMark` (`[5]`), or `UndoToMark` (`[6, mark_id]`,
+  `ADR-0029`). Kinds `0..=4` are answered by `CommandResponse` (tag 17) echoing
+  `request_id` with `change_id` (`null` on `close_undo_group`, an empty reapply
+  plan, or a no-op `undo`/`redo`), `state_hash`, canonical `patch-list` v1
+  `patches`, canonical `created-identities` `created`, `can_undo`, and
+  `can_redo`, or by a typed `Nack` that leaves the session open. Kinds `5` and
+  `6` are answered by `UndoMarkResponse` (tag `42`) echoing `request_id` with
+  `mark_id`, `undo_depth`, `redo_depth`, all rollback `change_ids`,
+  `state_hash`, `patches`, `can_undo`, and `can_redo` (or non-closing
+  `Nack("UndoMarkEvicted", "reason=undo_mark_evicted;")` /
+  `Nack("UndoMarkStale", "reason=undo_mark_stale;")`).
+- `BulkCommandStart` / `BulkCommandChunk` / `BulkCommandCommit` (tags `33..=35`,
+  `ADR-0029`) stream an oversized canonical `host-command` payload (up to
+  `16 MiB` / `65,536` ops), verify `total_bytes` and `sha256` on commit,
+  execute atomically in one chunked provider transaction, and answer with one
+  `CommandResponse` (or `Nack`).
+- `ReadRequest` executes a canonical `read-query` (`[0, query_bytes]`, tags
+  `1..=13` including `SubtreeRead`, `DocumentRead`, `ReadBatch`, and
+  `PlacementDiagnostics`), reads `registry-keys` (`[1]`), reads
+  `BudgetReport` (`[2]`, returning canonical `budget-report-view`, `ADR-0029`),
+  or evaluates an off-room historical `AsOfRead` against a named pinned
+  checkpoint (`[3, checkpoint_id, query_bytes]`, `ADR-0030`, returning
+  `CheckpointNotFound` when the checkpoint does not exist).
+  When the canonical `view_bytes` fit within `effective_peer_max`, the relay
+  answers with `ReadResponse` (tag 19) echoing `request_id`; when larger (up to
+  `64 MiB`), it streams `ReadStreamStart` (tag `31`, `[state_hash, total_bytes,
+  view_sha256]`) followed by contiguous backpressure-aware `ReadStreamChunk`
+  frames (tag `32`, `[offset, data, done]`), and receivers MUST verify
+  `total_bytes` and `SHA-256(reassembled) == view_sha256` before CBOR decode.
 - `PatchPush` (tag 20) is an unsolicited server push (`request_id: null`,
   `session_id` naming the originating peer) carrying one or more committed
   `change_ids`, the post-commit `state_hash`, and canonical `patch-list` v1
@@ -377,44 +452,132 @@ MUST carry the assigned `session_id` and a non-null `request_id` (a null
   overflowing thin-session outbound queue emits `SlowConsumer` `Nack` plus
   `Close` and drops the room's thin session state immediately.
 
-Session modes do not mix: `ChangeBatch` on a thin session and `CommandRequest`
-or `ReadRequest` on an embedded (`ClientHello`) session are rejected with
+Session modes do not mix: `ChangeBatch`, `ConditionalChangeBatch`, and
+`ChangeGroup*` on a thin session and `CommandRequest`, `ReadRequest`, or
+`BulkCommand*` on an embedded (`ClientHello`) session are rejected with
 `UnexpectedFrame` while keeping the session open. Commits fan out
 bidirectionally across modes: a commit from a thin session fans out `PatchPush`
 to other thin sessions and `ChangeBatch` to embedded sessions, and an accepted
-`ChangeBatch` from an embedded session fans out `ChangeBatch` to other embedded
-sessions and `PatchPush` to thin sessions.
+`ChangeBatch` or `ChangeGroup` from an embedded session fans out `ChangeBatch`
+to other embedded sessions and `PatchPush` to thin sessions.
 
-## Sealed documents, lineage, and successor re-application (ADR-0026)
+## Sealed documents, lineage, and successor re-application (ADR-0026, ADR-0029)
 
 Both joined embedded (`ClientHello`) and thin (`ClientOpen`) sessions MAY send
-`SealRequest` (tag 21), `LineageRequest` (tag 22), and `PlanReapplyRequest`
-(tag 24) with a non-null `request_id` and matching `(session_id, document_id,
-scope_id)`. Inbound `ScopeLineage` (tag 23) or `PlanReapplyResponse` (tag 25)
-from a client, or a null `request_id` on `SealRequest` / `LineageRequest` /
-`PlanReapplyRequest`, receives `UnexpectedFrame`:
+`SealRequest` (tag 21), `LineageRequest` (tag 22), `PlanReapplyRequest`
+(tag 24), and `SuccessorIdMapRequest` (tag 43) with a non-null `request_id` and
+matching `(session_id, document_id, scope_id)`. Inbound `ScopeLineage` (tag 23),
+`PlanReapplyResponse` (tag 25), or `SuccessorIdMapResponse` (tag 44) from a
+client, or a null `request_id` on `SealRequest` / `LineageRequest` /
+`PlanReapplyRequest` / `SuccessorIdMapRequest`, receives `UnexpectedFrame`:
 
 - `SealRequest` (`[successor_document_id, successor_scope_id]`) requests that the
   room durably seed the empty successor scope from the current room snapshot,
   record its predecessor link, and seal the current scope at its accepted
-  frontier. On success, the server replies with `ScopeLineage` (`request_id`
-  echoed) and pushes an unsolicited `ScopeLineage` (`request_id: null`, durable
-  backpressure class) to every other joined embedded and thin session in the
-  room. Repeating `SealRequest` with the same successor target on an already
-  sealed room returns the stored `ScopeLineage` idempotently without re-pushing;
-  naming a different target returns `DocumentSealed`, premature sealing under
-  `TriggeredByLimit` returns `SealNotAllowed`, and targeting a non-empty or
-  already active successor room returns `Rejected`.
+  frontier (persisting canonical `successor-id-map` bytes on `ScopeSealRecord`).
+  On success, the server replies with `ScopeLineage` (`request_id` echoed) and
+  pushes an unsolicited `ScopeLineage` (`request_id: null`, durable backpressure
+  class) to every other joined embedded and thin session in the room. Repeating
+  `SealRequest` with the same successor target on an already sealed room returns
+  the stored `ScopeLineage` idempotently without re-pushing; naming a different
+  target returns `DocumentSealed`, premature sealing under `TriggeredByLimit`
+  returns `SealNotAllowed`, and targeting a non-empty or already active
+  successor room returns `Rejected`.
 - `LineageRequest` (`null`) queries the room's durable lineage and is answered by
-  `ScopeLineage` (`[predecessor_link / null, seal_link / null]`), where
-  `predecessor_heads` and `sealed_heads` are strictly ascending and unique by
-  32-byte `ChangeId`.
+  `ScopeLineage` (`[predecessor_link / null, seal_link / null]` or
+  `[predecessor_link / null, seal_link / null, successor_id_map: (bstr / null)]`),
+  where `predecessor_heads` and `sealed_heads` are strictly ascending and unique
+  by 32-byte `ChangeId`. The optional third element carries canonical
+  `successor-id-map` CBOR bytes when stored and fitting within
+  `effective_peer_max`, while preserving 100% compatibility with 2-element
+  `ScopeLineage` frames.
+- `SuccessorIdMapRequest` (`null`, `ADR-0029` Addition A) queries the durable
+  canonical `successor-id-map` (`components`, `texts`, `comments`,
+  `seed_text_runs`) of a sealed scope so offline hosts can reconstruct the exact
+  old-to-new mapping after reconnecting. Answered by `SuccessorIdMapResponse`
+  (tag `44`, `[sealed_state_hash, successor_document_id, successor_scope_id,
+  map_bytes]`) when fitting `effective_peer_max`, by `ReadStreamStart` /
+  `ReadStreamChunk` (tags `31..=32`) when larger, or by `Nack("Rejected")` when
+  the scope is not sealed or has no stored `successor_id_map`.
 - `PlanReapplyRequest` (`[0, [* change_bytes]]` or `[1, [* command_bytes]]`)
   translates refused `ChangeBody` records or canonical `host-command` payloads
   against the sealed room's snapshot into a canonical `successor-reapply-plan`
   returned in `PlanReapplyResponse` (`[plan_bytes]`), or `Rejected` when the room
-  is not sealed, or `LimitExceeded` if the unchunkable response exceeds
-  `effective_peer_max`.
+  is not sealed, or `PolicyRefused` (`reason=checkpoint_restore_blocks_reapply`)
+  when the scope was sealed by `SealFromCheckpointRequest` (`ADR-0030`), or
+  `LimitExceeded` if the unchunkable response exceeds `effective_peer_max`.
+
+## Per-scope protocol change feed (ADR-0030)
+
+Both joined embedded (`ClientHello`) and thin (`ClientOpen`) sessions MAY open a
+per-scope cursor-indexed durable change feed using `FeedSubscribe` (tag `27`)
+and `FeedUnsubscribe` (tag `30`) with matching `(session_id, document_id,
+scope_id)` and a non-null `request_id`. Null `request_id` on `FeedSubscribe` or
+`FeedUnsubscribe`, or client-sent `FeedBatch` (tag `28`) / `FeedCursorExpired`
+(tag `29`), receives `UnexpectedFrame`; `max_batch_changes` outside `1..=1024`
+receives `InvalidFrame`:
+
+- `FeedSubscribe` (`[after_cursor: (uint / null), mode: (0 / 1),
+  max_batch_changes: 1..1024]`): `mode = 0` (`Changes`) includes canonical
+  `change-body@2` bytes in each `feed-entry`, while `mode = 1` (`MetadataOnly`)
+  sets `canonical_bytes` to `null`. When `after_cursor` is `null`, the relay
+  registers a live-only subscription at the room's current cursor and answers
+  with an empty `FeedBatch` (`caught_up = true`, `request_id` echoed). When
+  `after_cursor` is `Some(c)` and `pruned_through_cursor > 0 && c <
+  pruned_through_cursor` (from `ADR-0031` log pruning), the relay replies with
+  `FeedCursorExpired` (`[pruned_through_cursor, latest_cursor, state_hash]`,
+  `request_id` echoed) without leaving a dangling subscription. Otherwise the
+  relay registers the subscription before capturing `live_from`, streams
+  historical `FeedBatch` pages (`caught_up = false` while catching up,
+  `caught_up = true` at the boundary, every frame `<= effective_peer_max`), and
+  then pushes live `FeedBatch` frames (`request_id: null`, `caught_up = true`)
+  on every durable commit strictly deduplicated by `ingest_cursor >
+  last_sent_cursor`.
+- `FeedUnsubscribe` (`null`): removes the session's active feed subscription
+  idempotently without closing the socket and replies with `FeedUnsubscribe`
+  (tag `30`, `payload = null`, `request_id` echoed) as an ordered stream barrier.
+- `FeedBatch` belongs to the durable backpressure class (`SlowConsumer` `Nack` +
+  `Close` on queue overflow so hosts reconnect from their persisted
+  `ingest_cursor`). Feed-subscribed sessions also continue receiving unsolicited
+  `ScopeLineage` pushes on live seal and checkpoint-restore; when subscribing to
+  an already-sealed scope (`after_cursor = null` or `Some(c)`), the relay emits
+  an unsolicited `ScopeLineage` (`request_id: null`, carrying inline
+  `successor_id_map` when fitting `effective_peer_max`) immediately after the
+  replay buffer drains (`caught_up = true`).
+
+## Named pinned checkpoints, as-of reads, and checkpoint-seeded restore (ADR-0030)
+
+Both joined embedded (`ClientHello`) and thin (`ClientOpen`) sessions MAY send
+`CheckpointRequest` (tag `39`) and `SealFromCheckpointRequest` (tag `41`) with
+matching `(session_id, document_id, scope_id)` and a non-null `request_id`.
+Client-sent `CheckpointResponse` (tag `40`) or a null `request_id` receives
+`UnexpectedFrame`:
+
+- `CheckpointRequest` (`[0, label: tstr]` `CreateCheckpoint`, `[1]`
+  `ListCheckpoints`, `[2, checkpoint_id]` `DeleteCheckpoint`) is answered by
+  `CheckpointResponse` (`[0, checkpoint-metadata]`, `[1, [*
+  checkpoint-metadata]]`, or `[2, checkpoint_id, deleted: bool]`) echoing
+  `request_id`. `label` MUST be at most `256` UTF-8 bytes (`InvalidFrame`
+  otherwise). `CreateCheckpoint` pins the latest snapshot if it already matches
+  the room's current cursor and state hash, or persists a fresh CAS snapshot and
+  pins it.
+- `ReadRequest [3, checkpoint_id, query_bytes]` (`AsOfRead`) evaluates any
+  canonical `read-query` (`1..=13`) against the pinned checkpoint's snapshot
+  off-room without mutating live room state, answering with `ReadResponse` (`19`)
+  or streamed `ReadStreamStart`/`ReadStreamChunk` (`31..=32`) up to `64 MiB`, or
+  non-closing `Nack("CheckpointNotFound",
+  "reason=checkpoint_not_found;checkpoint_id=<hex>")` when absent.
+- `SealFromCheckpointRequest` (`[checkpoint_id, successor_document_id,
+  successor_scope_id]`) seals the current scope regardless of
+  `SealPolicy::TriggeredByLimit` and seeds an empty successor scope from the
+  pinned checkpoint's snapshot via `ADR-0026` clean-genesis seeding (recording
+  `arcanine.checkpoint-restore.v1` in successor genesis `ChangeMetadata.extension`,
+  preserving `scope_policy` op `132`, persisting `SuccessorIdMap` and
+  `SealReason::CheckpointRestore`, and refusing subsequent `PlanReapplyRequest`
+  calls with `Nack("PolicyRefused", "reason=checkpoint_restore_blocks_reapply")`).
+  Replies with `ScopeLineage` (`23`, carrying inline `successor_id_map` when
+  fitting `effective_peer_max`) and broadcasts unsolicited `ScopeLineage` to all
+  other connected sessions.
 
 ## Ping, Pong, and Close
 

@@ -49,6 +49,143 @@ impl InlineKind {
     }
 }
 
+/// All four closed inline kinds in schema declaration order (ADR-0024 rule I5).
+pub const ALL_INLINE_KINDS: [InlineKind; 4] = [
+    InlineKind::Mention,
+    InlineKind::Date,
+    InlineKind::InlineEquation,
+    InlineKind::FootnoteReference,
+];
+
+/// Zero-allocation bitmask over the 4 closed inline kinds ([`InlineKind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InlineMask(u16);
+
+impl InlineMask {
+    /// Empty mask permitting no inline kinds.
+    pub const NONE: Self = Self(0);
+    /// Full mask permitting all 4 closed inline kinds.
+    pub const ALL: Self = Self((1u16 << 4) - 1);
+
+    /// Returns the raw bit representation (only the low 4 bits are ever set).
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Constructs a mask from raw bits, returning `None` if any bit above bit 3 is set.
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        if (bits & !Self::ALL.0) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Whether no inline kinds are permitted.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether all 4 closed inline kinds are permitted.
+    pub const fn is_all(self) -> bool {
+        self.0 == Self::ALL.0
+    }
+
+    /// Number of permitted inline kinds.
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Bitwise intersection of two inline masks.
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Bitwise union of two inline masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every inline kind permitted by `self` is also permitted by `other`.
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (self.0 & !other.0) == 0
+    }
+
+    /// Returns the single-bit representation for `kind`.
+    pub const fn bit_for_kind(kind: InlineKind) -> u16 {
+        match kind {
+            InlineKind::Mention => 1 << 0,
+            InlineKind::Date => 1 << 1,
+            InlineKind::InlineEquation => 1 << 2,
+            InlineKind::FootnoteReference => 1 << 3,
+        }
+    }
+
+    /// Builds a mask from `InlineKind` values, rejecting duplicates with `CollabError::InvalidRange`.
+    pub fn from_kinds<I>(kinds: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = InlineKind>,
+    {
+        let mut bits = 0u16;
+        for kind in kinds {
+            let bit = Self::bit_for_kind(kind);
+            if (bits & bit) != 0 {
+                return Err(invalid_inline());
+            }
+            bits |= bit;
+        }
+        Ok(Self(bits))
+    }
+
+    /// Builds a mask from wire inline kind identifiers (`"core.mention"`, etc.), rejecting unknown
+    /// identifiers and duplicates with `CollabError::InvalidRange`.
+    pub fn from_inline_kinds<I, S>(kinds: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut bits = 0u16;
+        for kind_id in kinds {
+            let kind = InlineKind::from_id(kind_id.as_ref()).ok_or_else(invalid_inline)?;
+            let bit = Self::bit_for_kind(kind);
+            if (bits & bit) != 0 {
+                return Err(invalid_inline());
+            }
+            bits |= bit;
+        }
+        Ok(Self(bits))
+    }
+
+    /// Whether `kind` is permitted by this mask.
+    pub const fn contains_inline_kind(self, kind: InlineKind) -> bool {
+        (self.0 & Self::bit_for_kind(kind)) != 0
+    }
+
+    /// Whether the wire inline kind identifier `id` is known and permitted by this mask.
+    pub fn contains_inline_kind_id(self, id: &str) -> bool {
+        InlineKind::from_id(id).is_some_and(|kind| self.contains_inline_kind(kind))
+    }
+
+    /// Returns the permitted inline kinds in canonical declaration order.
+    pub fn inline_kinds(self) -> Vec<InlineKind> {
+        ALL_INLINE_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| self.contains_inline_kind(*kind))
+            .collect()
+    }
+
+    /// Returns the permitted inline kind identifiers in canonical declaration order.
+    pub fn inline_kind_ids(self) -> Vec<&'static str> {
+        ALL_INLINE_KINDS
+            .iter()
+            .copied()
+            .filter(|kind| self.contains_inline_kind(*kind))
+            .map(InlineKind::id)
+            .collect()
+    }
+}
+
 fn invalid_inline() -> CollabError {
     CollabError::InvalidRange
 }
@@ -391,5 +528,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn inline_mask_covers_closed_kinds_and_rejects_unknown_and_duplicates() {
+        assert_eq!(InlineMask::NONE.bits(), 0);
+        assert!(InlineMask::NONE.is_empty());
+        assert!(!InlineMask::NONE.is_all());
+        assert_eq!(InlineMask::NONE.len(), 0);
+
+        assert_eq!(InlineMask::ALL.bits(), 0b1111);
+        assert!(!InlineMask::ALL.is_empty());
+        assert!(InlineMask::ALL.is_all());
+        assert_eq!(InlineMask::ALL.len(), 4);
+        assert_eq!(
+            InlineMask::from_bits(InlineMask::ALL.bits()),
+            Some(InlineMask::ALL)
+        );
+        assert_eq!(InlineMask::from_bits(1u16 << 4), None);
+        assert_eq!(InlineMask::from_bits(u16::MAX), None);
+
+        let empty = InlineMask::from_inline_kinds::<_, &str>([]).unwrap();
+        assert_eq!(empty, InlineMask::NONE);
+        assert!(empty.inline_kinds().is_empty());
+        assert!(empty.inline_kind_ids().is_empty());
+
+        let all = InlineMask::from_inline_kinds([
+            "core.mention",
+            "core.date",
+            "core.inline-equation",
+            "core.footnote-reference",
+        ])
+        .unwrap();
+        assert_eq!(all, InlineMask::ALL);
+        assert_eq!(
+            InlineMask::from_kinds(ALL_INLINE_KINDS).unwrap(),
+            InlineMask::ALL
+        );
+        assert_eq!(all.inline_kinds(), ALL_INLINE_KINDS.to_vec());
+        assert_eq!(
+            all.inline_kind_ids(),
+            vec![
+                "core.mention",
+                "core.date",
+                "core.inline-equation",
+                "core.footnote-reference",
+            ]
+        );
+        for kind in ALL_INLINE_KINDS {
+            assert!(all.contains_inline_kind(kind));
+            assert!(all.contains_inline_kind_id(kind.id()));
+            assert!(!InlineMask::NONE.contains_inline_kind(kind));
+            assert!(!InlineMask::NONE.contains_inline_kind_id(kind.id()));
+        }
+        assert!(!InlineMask::ALL.contains_inline_kind_id("core.unknown"));
+
+        let subset =
+            InlineMask::from_inline_kinds(["core.footnote-reference", "core.mention"]).unwrap();
+        assert_eq!(subset.len(), 2);
+        assert!(subset.contains_inline_kind(InlineKind::Mention));
+        assert!(subset.contains_inline_kind(InlineKind::FootnoteReference));
+        assert!(!subset.contains_inline_kind(InlineKind::Date));
+        assert_eq!(
+            subset.inline_kinds(),
+            vec![InlineKind::Mention, InlineKind::FootnoteReference]
+        );
+        assert!(subset.is_subset_of(InlineMask::ALL));
+        assert!(!InlineMask::ALL.is_subset_of(subset));
+
+        let other = InlineMask::from_kinds([InlineKind::Date, InlineKind::Mention]).unwrap();
+        assert_eq!(
+            subset.intersection(other),
+            InlineMask::from_kinds([InlineKind::Mention]).unwrap()
+        );
+        assert_eq!(
+            subset.union(other).inline_kinds(),
+            vec![
+                InlineKind::Mention,
+                InlineKind::Date,
+                InlineKind::FootnoteReference,
+            ]
+        );
+
+        for invalid in [
+            vec![""],
+            vec!["mention"],
+            vec!["core.Mention"],
+            vec!["core.link"],
+            vec!["core.mention", "core.mention"],
+            vec!["core.date", "core.mention", "core.date"],
+        ] {
+            assert_eq!(
+                InlineMask::from_inline_kinds(invalid.clone()),
+                Err(crate::CollabError::InvalidRange),
+                "expected InvalidRange for {invalid:?}"
+            );
+        }
+        assert_eq!(
+            InlineMask::from_kinds([InlineKind::Date, InlineKind::Date]),
+            Err(crate::CollabError::InvalidRange)
+        );
     }
 }

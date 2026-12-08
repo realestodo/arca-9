@@ -95,9 +95,9 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
     func testAbiVersionAndCapabilitiesReportTheSingleCurrentContract() throws {
         let version = try ArcaRuntimeHandle.checkAbiVersion()
         XCTAssertEqual(version.major, 1)
-        XCTAssertEqual(version.minor, 2)
+        XCTAssertEqual(version.minor, 3)
         XCTAssertEqual(ArcaRuntimeHandle.abiVersion(), version)
-        for minimumMinor: UInt16 in [0, 1, 2] {
+        for minimumMinor: UInt16 in [0, 1, 2, 3] {
             XCTAssertEqual(
                 try ArcaRuntimeHandle.checkAbiVersion(expectedMajor: 1, minimumMinor: minimumMinor),
                 version
@@ -109,10 +109,11 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
         XCTAssertEqual(caps.patchFormatVersion, UInt16(ARCA_PATCH_FORMAT_VERSION_V1))
         XCTAssertEqual(caps.textAnchorVersion, try Self.contractWriteVersion("text-anchor"))
         XCTAssertEqual(caps.capabilityFlags, ARCA_CAP_ALL)
-        // RM6b/RM6d: Native ABI 1.1 advertises 0xE5 (bit 1 retired, bit 6 generic host-command active).
-        XCTAssertEqual(ARCA_CAP_ALL, 0xE5)
-        XCTAssertEqual(caps.capabilityFlags, 0xE5)
+        // Wave 5 / Native ABI 1.3 advertises 0x1E5 (adds ARCA_CAP_NATIVE_ABI_V1_3 = 0x100).
+        XCTAssertEqual(ARCA_CAP_ALL, 0x1E5)
+        XCTAssertEqual(caps.capabilityFlags, 0x1E5)
         XCTAssertNotEqual(caps.capabilityFlags & 0x40, 0)
+        XCTAssertNotEqual(caps.capabilityFlags & ArcaNativeAbiConstants.capabilityNativeAbiV1_3, 0)
 
         // One version per artifact (ADR-0021): the native runtime, the schema
         // registry and the Swift wire codec name the same tuple.
@@ -139,7 +140,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
         XCTAssertEqual(ArcaWireFrame.supportedProtocolVersion, protocolFrame)
 
         XCTAssertThrowsError(
-            try ArcaRuntimeHandle.checkAbiVersion(expectedMajor: 1, minimumMinor: 3)
+            try ArcaRuntimeHandle.checkAbiVersion(expectedMajor: 1, minimumMinor: 4)
         ) { error in
             guard case ArcaError.abiError(let detail) = error else {
                 XCTFail("Expected abiError, got \(error)")
@@ -318,7 +319,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
             let golden = try XCTUnwrap(frames.first { $0["id"] as? String == id })
             let frame = try ArcaWireFrame.decode(try Self.hexData(try XCTUnwrap(golden["canonical_cbor_hex"] as? String)))
             switch frame.payload {
-            case .clientHello(_, _, _, _, _, let sha, _), .serverHello(_, _, _, _, let sha, _):
+            case .clientHello(_, _, _, _, _, let sha, _, _), .serverHello(_, _, _, _, let sha, _, _):
                 XCTAssertEqual(sha, official, id)
             default:
                 XCTFail("\(id) golden does not decode to a Hello payload")
@@ -345,7 +346,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
         let frames = try Self.vectorCases("contract-goldens.json", key: "frames")
         let golden = try XCTUnwrap(frames.first { $0["id"] as? String == "client-hello" })
         let frame = try ArcaWireFrame.decode(try Self.hexData(try XCTUnwrap(golden["canonical_cbor_hex"] as? String)))
-        guard case .clientHello(_, _, _, _, _, _, let goldenProfiles) = frame.payload else {
+        guard case .clientHello(_, _, _, _, _, _, let goldenProfiles, _) = frame.payload else {
             return XCTFail("client-hello golden carries no ClientHello payload")
         }
         // The executed set is the accessor's (the C ABI reports it; the connector keeps no copy).
@@ -381,7 +382,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
         }
 
         let clientHello = try XCTUnwrap(decodedById["client-hello"])
-        guard case .clientHello(_, _, let changeBody, let canonicalState, let snapshotBlob, let officialRegistry, let stateProfiles) = clientHello.payload else {
+        guard case .clientHello(_, _, let changeBody, let canonicalState, let snapshotBlob, let officialRegistry, let stateProfiles, _) = clientHello.payload else {
             return XCTFail("client-hello golden carries no ClientHello payload")
         }
         let executable = ArcaArtifactTuple.executable
@@ -394,7 +395,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
 
         // The Swift factory reproduces the golden ClientHello from its headers.
         guard let scopeId = clientHello.scopeId,
-              case .clientHello(let maxFrameBytes, let presence, _, _, _, _, _) = clientHello.payload else {
+              case .clientHello(let maxFrameBytes, let presence, _, _, _, _, _, _) = clientHello.payload else {
             return XCTFail("client-hello golden has no scope")
         }
         var rebuilt = ArcaWireFrame.clientHello(
@@ -895,7 +896,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
             actorId: try ArcaId(hex: try string(scenario, "replica_actor_id_hex"))
         )
         XCTAssertEqual(try author.stateHash().hex, try string(scenario, "kernel_state_hash"))
-        XCTAssertEqual(reads.count, 9)
+        XCTAssertEqual(reads.count, 10)
         var view: [String: Data] = [:]
         for read in reads {
             let id = try string(read, "id")
@@ -1253,10 +1254,10 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
             XCTAssertEqual(try ArcaHostCommandCodec.encodeStep(command), entry.bytes, entry.id)
             tags.insert(entry.tag)
         }
-        // Every step tag: 1 to 13, 15 (the root text creation of ADR-0022 decision 2.3), and 16 (the
-        // inline atom of ADR-0024 decision 1), and 17 and 18 (the comment reply and status of ADR-0024
-        // decision 5).
-        XCTAssertEqual(tags, Set(1...13).union([15, 16, 17, 18]))
+        // Every step tag: 1 to 13, 15 (the root text creation of ADR-0022 decision 2.3), 16 (the
+        // inline atom of ADR-0024 decision 1), 17 and 18 (the comment reply and status of ADR-0024
+        // decision 5), and 19 (SetScopePolicy of ADR-0027 Wave 1).
+        XCTAssertEqual(tags, Set(1...13).union([15, 16, 17, 18, 19]))
         let seven = ArcaId(repeating: 0x07)
         XCTAssertEqual(
             try ArcaHostCommandCodec.encodeStep(
@@ -1716,9 +1717,20 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
                 XCTAssertTrue(message.contains("module cache"), message)
             }
         }
-        // RM7a (SW3): ABI version mismatch guard rejects stale minor or wrong major cleanly.
-        XCTAssertNoThrow(try ArcaRuntimeHandle.verifyAbiVersion(found: ArcaAbiVersion(major: 1, minor: 2)))
+        // RM7a (SW3) + Wave 5 (v1.3): ABI version mismatch guard accepts 1.3+ and rejects stale minor or wrong major cleanly.
         XCTAssertNoThrow(try ArcaRuntimeHandle.verifyAbiVersion(found: ArcaAbiVersion(major: 1, minor: 3)))
+        XCTAssertNoThrow(try ArcaRuntimeHandle.verifyAbiVersion(found: ArcaAbiVersion(major: 1, minor: 4)))
+        XCTAssertThrowsError(
+            try ArcaRuntimeHandle.verifyAbiVersion(
+                found: ArcaAbiVersion(major: 1, minor: 2)
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? ArcaError,
+                .abiVersionMismatch(found: ArcaAbiVersion(major: 1, minor: 2), requiredMajor: 1, requiredMinor: 3)
+            )
+            XCTAssertTrue("\(error)".contains("build_apple_xcframework.py"))
+        }
         XCTAssertThrowsError(
             try ArcaRuntimeHandle.verifyAbiVersion(
                 found: ArcaAbiVersion(major: 1, minor: 1),
@@ -6625,6 +6637,11 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
                 throw ArcaError.invalidCbor("effectiveRegistry query expects 1 element")
             }
             return .effectiveRegistry
+        case 9:
+            guard items.count == 1 else {
+                throw ArcaError.invalidCbor("scopePolicy query expects 1 element")
+            }
+            return .scopePolicy
         default:
             throw ArcaError.invalidCbor("unknown read-query tag \(tag)")
         }
@@ -6636,7 +6653,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
         XCTAssertEqual(formatVersion, 1)
 
         let families = try XCTUnwrap(goldens["families"] as? [[String: Any]])
-        XCTAssertEqual(families.count, 49)
+        XCTAssertEqual(families.count, 51)
 
         let observerActor = try ArcaId(repeatingNonZero: 0xee)
         var totalPermutations = 0
@@ -6765,6 +6782,46 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
                                 try rt.effectiveRegistry(),
                                 try ArcaReadCodec.decodeEffectiveRegistry(read.viewBytes),
                                 "\(context) effectiveRegistry \(read.id)"
+                            )
+                        case .scopePolicy:
+                            XCTAssertEqual(
+                                try rt.readScopePolicy(),
+                                try ArcaReadCodec.decodeScopePolicyView(read.viewBytes),
+                                "\(context) readScopePolicy \(read.id)"
+                            )
+                        case .subtree(let compId, let includeTexts, let includeComments, let maxDepth):
+                            XCTAssertEqual(
+                                try rt.readSubtree(
+                                    compId,
+                                    includeTexts: includeTexts,
+                                    includeComments: includeComments,
+                                    maxDepth: maxDepth
+                                ),
+                                try ArcaReadCodec.decodeSubtreeView(read.viewBytes),
+                                "\(context) readSubtree \(read.id)"
+                            )
+                        case .document(let includeTexts, let includeComments, let includeDetached, let includeRegistry):
+                            XCTAssertEqual(
+                                try rt.readDocument(
+                                    includeTexts: includeTexts,
+                                    includeComments: includeComments,
+                                    includeDetached: includeDetached,
+                                    includeRegistry: includeRegistry
+                                ),
+                                try ArcaReadCodec.decodeDocumentView(read.viewBytes),
+                                "\(context) readDocument \(read.id)"
+                            )
+                        case .batch(let queries):
+                            XCTAssertEqual(
+                                try rt.readBatch(queries),
+                                try ArcaReadCodec.decodeReadBatchView(read.viewBytes),
+                                "\(context) readBatch \(read.id)"
+                            )
+                        case .placementDiagnostics:
+                            XCTAssertEqual(
+                                try rt.readPlacementDiagnostics(),
+                                try ArcaReadCodec.decodePlacementDiagnosticsView(read.viewBytes),
+                                "\(context) readPlacementDiagnostics \(read.id)"
                             )
                         }
                     }
@@ -6897,7 +6954,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(totalPermutations, 618)
+        XCTAssertEqual(totalPermutations, 648)
     }
 
     // MARK: - RM7b: Live Error Code Parity (SW8) & Relay Reconnect + Heartbeat (SW7)
@@ -7098,6 +7155,119 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
     }
 
     @MainActor
+    func testSnapshotCatchUpBoundsAnnouncementAndStopsReconnectOnOversize() async throws {
+        let doc = try await ArcaObservableDocument.creatingRootText(
+            documentId: ArcaId(repeating: 0x81),
+            scopeId: ArcaId(repeating: 0x82),
+            actorId: try ArcaId(repeatingNonZero: 0x83)
+        )
+        let localHash = doc.stateHash
+        let localChanges = doc.outboundChanges
+        XCTAssertFalse(localChanges.isEmpty)
+        let relayHash = try ArcaStateHash(bytes: [UInt8](repeating: 0x77, count: 32))
+        let officialRegistry = try await doc.engine.officialRegistrySha256()
+        let profiles = try await doc.engine.stateProfiles()
+        let snapshotLimit: UInt64 = 64 * 1024 * 1024
+        let makeTransport: @Sendable (ArcaStateHash, UInt64?) -> MockRelayTransport = { stateHash, totalBytes in
+            MockRelayTransport { bytes, transport in
+                guard let frame = try? ArcaWireFrame.decode(bytes), let requestId = frame.requestId else { return }
+                switch frame.payload {
+                case .clientHello:
+                    transport.pushInboundFrame(ArcaWireFrame(
+                        frameType: .serverHello,
+                        sessionId: frame.sessionId,
+                        documentId: frame.documentId,
+                        scopeId: frame.scopeId,
+                        requestId: requestId,
+                        payload: .serverHello(
+                            maxFrameBytes: ArcaWireFrame.defaultMaxFrameBytes,
+                            presence: true,
+                            artifacts: .executable,
+                            stateHash: stateHash,
+                            officialRegistry: officialRegistry,
+                            stateProfiles: profiles
+                        )
+                    ))
+                case .versionSummary:
+                    guard let totalBytes, let scopeId = frame.scopeId else { return }
+                    transport.pushInboundFrame(ArcaWireFrame.snapshotStart(
+                        sessionId: frame.sessionId,
+                        documentId: frame.documentId,
+                        scopeId: scopeId,
+                        requestId: requestId,
+                        generation: 1,
+                        snapshotBlobHash: stateHash,
+                        totalBytes: totalBytes,
+                        stateHash: stateHash
+                    ))
+                    // No snapshot data is needed to distinguish header rejection from an incomplete stream.
+                    transport.pushInboundFrame(ArcaWireFrame.catchUpBatch(
+                        sessionId: frame.sessionId,
+                        documentId: frame.documentId,
+                        scopeId: scopeId,
+                        requestId: requestId,
+                        changes: [],
+                        done: true,
+                        stateHash: stateHash
+                    ))
+                default:
+                    break
+                }
+            }
+        }
+
+        let boundary = ArcaRelaySyncSession(sessionId: doc.actorId, document: doc)
+        do {
+            try await boundary.connect(transport: makeTransport(relayHash, snapshotLimit))
+            XCTFail("Expected an incomplete snapshot stream")
+        } catch {
+            XCTAssertEqual((error as? ArcaError)?.code, "InvalidCbor")
+            XCTAssertTrue(String(describing: error).contains("arrived before SnapshotChunk stream completed"))
+        }
+        boundary.disconnect()
+
+        let session = ArcaRelaySyncSession(
+            sessionId: doc.actorId,
+            document: doc,
+            reconnectPolicy: ArcaReconnectPolicy(
+                enabled: true,
+                initialDelayNanoseconds: 1_000_000,
+                maxDelayNanoseconds: 2_000_000,
+                maxAttempts: 2,
+                heartbeatIntervalNanoseconds: nil
+            )
+        )
+        defer { session.disconnect() }
+        final class Attempts: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let attempts = Attempts()
+        let initial = makeTransport(localHash, nil)
+        try await session.connect(transportFactory: {
+            let attempt = attempts.lock.withLock {
+                attempts.count += 1
+                return attempts.count
+            }
+            return attempt == 1 ? initial : makeTransport(relayHash, snapshotLimit + 1)
+        })
+        initial.simulateDrop()
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if case .failed = session.state { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard case .failed(let reason) = session.state else {
+            return XCTFail("Expected a terminal snapshot-size failure, got \(session.state)")
+        }
+        XCTAssertTrue(reason.contains("LimitExceeded: SnapshotStart totalBytes"), reason)
+        XCTAssertEqual(attempts.lock.withLock { attempts.count }, 2)
+        XCTAssertEqual(doc.stateHash, localHash)
+        XCTAssertEqual(doc.outboundChanges, localChanges)
+    }
+
+    @MainActor
     func testRM7bRelaySessionReconnectBackoffHeartbeatAndTerminalNacks() async throws {
         let docId = ArcaId(repeating: 0x81)
         let scopeId = ArcaId(repeating: 0x82)
@@ -7200,7 +7370,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
                     switch frame.payload {
                     case .clientHello:
                         mock.pushInboundFrame(makeServerHello(frame.requestId, hashAfterRoot))
-                    case .changeBatch(let changes):
+                    case .changeBatch(let changes, _):
                         // Ack the initial createRootChange so doc is synced; leave later edits unacked to test requeue!
                         if changes == [createRootChange] {
                             let id = ArcaWireFrame.computeChangeId(createRootChange)
@@ -7242,7 +7412,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
                                 stateHash: currentHash
                             )
                         )
-                    case .changeBatch(let changes):
+                    case .changeBatch(let changes, _):
                         dropBox.lock.withLock {
                             dropBox.receivedOnReconnect.append(contentsOf: changes)
                             if let applied = try? dropBox.serverRuntime.applyChanges(changes) {
@@ -9286,24 +9456,39 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
         lm.addTextContainer(tc)
         let editor = ArcaEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 300), textContainer: tc)
         editor.attach(to: doc)
-        let bgAt0 = (storage.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor)?.usingColorSpace(.sRGB)
+        let rawBgAt0 = try XCTUnwrap(storage.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor)
+        var lightBgAt0: NSColor?
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+            lightBgAt0 = rawBgAt0.usingColorSpace(.sRGB)
+        }
+        var darkBgAt0: NSColor?
+        NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance {
+            darkBgAt0 = rawBgAt0.usingColorSpace(.sRGB)
+        }
         let bgAt3 = storage.attribute(.backgroundColor, at: 3, effectiveRange: nil) as? NSColor
         let bgAt8 = storage.attribute(.backgroundColor, at: 8, effectiveRange: nil) as? NSColor
-        XCTAssertNotNil(bgAt0)
-        XCTAssertGreaterThan(bgAt0?.greenComponent ?? 0, 0.9, "Mark green background at [0..3) must not be clobbered by comment highlight")
-        XCTAssertLessThan(bgAt0?.redComponent ?? 1, 0.1, "Mark green background at [0..3) must not be clobbered by yellow comment highlight")
+        XCTAssertNotNil(lightBgAt0)
+        XCTAssertGreaterThan(lightBgAt0?.greenComponent ?? 0, 0.9, "Mark green background at [0..3) must not be clobbered by comment highlight in Light Aqua")
+        XCTAssertLessThan(lightBgAt0?.redComponent ?? 1, 0.1, "Mark green background at [0..3) must not be clobbered by yellow comment highlight in Light Aqua")
+        XCTAssertNotNil(darkBgAt0)
+        XCTAssertEqual(darkBgAt0?.greenComponent ?? 0, 0.30, accuracy: 0.05, "Adaptive green highlight at [0..3) must tone down brightness to ~0.30 in Dark Aqua")
+        XCTAssertLessThan(darkBgAt0?.redComponent ?? 1, 0.15, "Dark Aqua green highlight must keep low red component")
+        XCTAssertLessThan(darkBgAt0?.blueComponent ?? 1, 0.15, "Dark Aqua green highlight must keep low blue component")
         XCTAssertNotNil(bgAt3, "Open comment on primaryTextId at [3..5) must receive highlight")
         XCTAssertNil(bgAt8, "Resolved comment at [7..10) must NOT receive yellow comment highlight")
         #elseif canImport(UIKit)
         let editor = ArcaUIKitEditorTextView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
         editor.attach(to: doc)
         let storage = editor.textStorage
+        let rawBgAt0 = try XCTUnwrap(storage.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? UIColor)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        let bgAt0 = storage.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? UIColor
-        XCTAssertNotNil(bgAt0)
-        bgAt0?.getRed(&r, green: &g, blue: &b, alpha: &a)
-        XCTAssertGreaterThan(g, 0.9, "Mark green background at [0..3) must not be clobbered by comment highlight")
-        XCTAssertLessThan(r, 0.1, "Mark green background at [0..3) must not be clobbered by yellow comment highlight")
+        rawBgAt0.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)).getRed(&r, green: &g, blue: &b, alpha: &a)
+        XCTAssertGreaterThan(g, 0.9, "Mark green background at [0..3) must not be clobbered by comment highlight in Light Mode")
+        XCTAssertLessThan(r, 0.1, "Mark green background at [0..3) must not be clobbered by yellow comment highlight in Light Mode")
+        rawBgAt0.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)).getRed(&r, green: &g, blue: &b, alpha: &a)
+        XCTAssertEqual(g, 0.30, accuracy: 0.05, "Adaptive green highlight at [0..3) must tone down brightness to ~0.30 in Dark Mode")
+        XCTAssertLessThan(r, 0.15, "Dark Mode green highlight must keep low red component")
+        XCTAssertLessThan(b, 0.15, "Dark Mode green highlight must keep low blue component")
         XCTAssertNotNil(storage.attribute(.backgroundColor, at: 3, effectiveRange: nil) as? UIColor)
         XCTAssertNil(storage.attribute(.backgroundColor, at: 8, effectiveRange: nil) as? UIColor, "Resolved comment must NOT receive highlight")
         #endif
@@ -9477,7 +9662,7 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
             return MockRelayTransport { data, transport in
                 guard let frame = try? ArcaWireFrame.decode(data) else { return }
                 switch frame.payload {
-                case .clientHello(let maxBytes, _, _, _, _, let registry, let profiles):
+                case .clientHello(let maxBytes, _, _, _, _, let registry, let profiles, _):
                     let hello = ArcaWireFrame(
                         frameType: .serverHello,
                         sessionId: frame.sessionId,
@@ -9708,7 +9893,8 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
         let docA = try await ArcaObservableDocument.creatingRootText(
             documentId: docId,
             scopeId: scopeId,
-            actorId: try ArcaId(repeatingNonZero: 0x01)
+            actorId: try ArcaId(repeatingNonZero: 0x01),
+            principalId: "swiftui-rw"
         )
         let textId = docA.primaryTextId
         let docB = try await ArcaObservableDocument.open(

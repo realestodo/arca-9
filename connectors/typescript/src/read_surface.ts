@@ -1,10 +1,14 @@
 import { Cbor, decodeCborRoot, encodeCborValue, type CborValue } from "./cbor_codec";
 import { createArcaError, sha256DomainSeparatedBytes } from "./core_types";
-import type {
-  CommentStatus,
-  ComponentReferenceSpec,
-  PinnedDefinitionKey,
-  PlacementTarget,
+import {
+  INLINE_KINDS,
+  SCOPE_POLICY_MARK_CATALOG_KEYS,
+  decodeScopePolicyV1Value,
+  type CommentStatus,
+  type ComponentReferenceSpec,
+  type PinnedDefinitionKey,
+  type PlacementTarget,
+  type ScopePolicyV1,
 } from "./host_command";
 
 /**
@@ -15,7 +19,26 @@ import type {
  * Unicode scalar values, as in the host commands.
  */
 
-export type ReadQuery =
+/** Maximum number of queries allowed in one `read-batch-query` (`ADR-0029` Item 6). */
+export const MAX_READ_BATCH_QUERIES = 256;
+
+/** Canonical version tag of `budget-report-view` (`ADR-0029` Item 8). */
+export const BUDGET_REPORT_VIEW_VERSION = 1;
+
+export interface SubtreeReadOptions {
+  readonly includeTexts?: boolean;
+  readonly includeComments?: boolean;
+  readonly maxDepth?: number | null;
+}
+
+export interface DocumentReadOptions {
+  readonly includeTexts?: boolean;
+  readonly includeComments?: boolean;
+  readonly includeDetached?: boolean;
+  readonly includeRegistry?: boolean;
+}
+
+export type ReadQuerySingle =
   | { readonly kind: "component"; readonly componentIdHex: string }
   | { readonly kind: "children"; readonly target: PlacementTarget }
   | { readonly kind: "text"; readonly textIdHex: string }
@@ -27,7 +50,102 @@ export type ReadQuery =
       readonly componentIdHex: string;
       readonly field: string;
     }
-  | { readonly kind: "effectiveRegistry" };
+  | { readonly kind: "effectiveRegistry" }
+  | { readonly kind: "scopePolicy" }
+  | {
+      readonly kind: "subtree";
+      readonly componentIdHex: string;
+      readonly includeTexts?: boolean;
+      readonly includeComments?: boolean;
+      readonly maxDepth?: number | null;
+    }
+  | {
+      readonly kind: "document";
+      readonly includeTexts?: boolean;
+      readonly includeComments?: boolean;
+      readonly includeDetached?: boolean;
+      readonly includeRegistry?: boolean;
+    }
+  | { readonly kind: "placementDiagnostics" };
+
+export type ReadQuery =
+  | ReadQuerySingle
+  | { readonly kind: "batch"; readonly queries: readonly ReadQuerySingle[] };
+
+/** Canonical `subtree-view` returned by read query `10` (`ADR-0029` Item 6). */
+export interface SubtreeView {
+  readonly rootComponentIdHex: string;
+  readonly components: readonly ComponentView[];
+  readonly texts: readonly TextView[];
+  readonly comments: readonly CommentView[];
+}
+
+/** Canonical `document-view` returned by read query `11` (`ADR-0029` Item 6). */
+export interface DocumentView {
+  readonly rootChildrenIdHex: readonly string[];
+  readonly rootTextIdsHex: readonly string[];
+  readonly components: readonly ComponentView[];
+  readonly texts: readonly TextView[];
+  readonly comments: readonly CommentView[];
+  readonly registry: readonly EffectiveRegistryEntryView[] | null;
+}
+
+/** Closed placement conflict reason names (`placement-conflict-reason`, tags `0..=5`). */
+export type PlacementConflictReason =
+  | "CycleDetected"
+  | "TargetUnavailable"
+  | "SlotConstraintViolation"
+  | "InvalidAnchorOrder"
+  | "InvalidLifecycleTransition"
+  | "DuplicateSiblingKey";
+
+/** One entry of `placement-diagnostics-view` returned by read query `13` (`ADR-0029` Item 10). */
+export interface PlacementDiagnosticView {
+  readonly operationId: OperationIdView;
+  readonly componentIdHex: string;
+  readonly reason: PlacementConflictReason;
+  readonly reasonCode: number;
+  readonly target: PlacementTarget | null;
+}
+
+/** Canonical budget tier names (`budget-tier`, `0..=3`, `ADR-0029` Item 8). */
+export type BudgetTierName = "Ok" | "SoftWarning70" | "Critical90" | "HardLimit";
+
+/** One dimension entry of `budget-report-view` (`ADR-0029` Item 8). */
+export interface BudgetDimensionView {
+  readonly name: string;
+  readonly used: bigint;
+  readonly hardLimit: bigint;
+  readonly reserveLimit: bigint;
+  readonly tier: number;
+  readonly tierName: BudgetTierName;
+}
+
+/** Canonical `budget-report-view` (`ADR-0029` Item 8). */
+export interface BudgetReportView {
+  readonly version: number;
+  readonly highestTier: number;
+  readonly highestTierName: BudgetTierName;
+  readonly dimensions: readonly BudgetDimensionView[];
+}
+
+/** One admitted operation 132 entry inside `ScopePolicyState` (ADR-0027). */
+export interface ScopePolicyEntry {
+  readonly operationId: OperationIdView;
+  readonly policy: ScopePolicyV1;
+}
+
+/**
+ * Canonical scope-policy state returned by read query `9` (`scope-policy-view`, ADR-0027).
+ * `entries` is non-empty and sorted strictly ascending by `operationId`; `effective` is `entries[0].policy`.
+ */
+export interface ScopePolicyState {
+  readonly entries: readonly ScopePolicyEntry[];
+  readonly effective: ScopePolicyV1;
+}
+
+/** Result of read query `9` (`scope-policy-view = scope-policy-state / null`). */
+export type ScopePolicyView = ScopePolicyState | null;
 
 export type ReferenceResolutionState =
   | "resolved"
@@ -162,36 +280,116 @@ function readTargetValue(target: PlacementTarget): CborValue {
 
 const read_textEncoder = new TextEncoder();
 
-/** Encodes a read query as canonical CBOR. */
-export function encodeReadQuery(query: ReadQuery): Uint8Array {
+function read_encodeReadQueryValue(query: ReadQuery, allowBatch: boolean): CborValue {
   switch (query.kind) {
     case "component":
-      return encodeCborValue(
-        Cbor.array([Cbor.uint(1), readId16(query.componentIdHex, "component id")]),
-      );
+      return Cbor.array([Cbor.uint(1), readId16(query.componentIdHex, "component id")]);
     case "children":
-      return encodeCborValue(Cbor.array([Cbor.uint(2), readTargetValue(query.target)]));
+      return Cbor.array([Cbor.uint(2), readTargetValue(query.target)]);
     case "text":
-      return encodeCborValue(Cbor.array([Cbor.uint(3), readId16(query.textIdHex, "text id")]));
+      return Cbor.array([Cbor.uint(3), readId16(query.textIdHex, "text id")]);
     case "commentIds":
-      return encodeCborValue(Cbor.array([Cbor.uint(4)]));
+      return Cbor.array([Cbor.uint(4)]);
     case "comment":
-      return encodeCborValue(Cbor.array([Cbor.uint(5), readId16(query.commentIdHex, "comment id")]));
+      return Cbor.array([Cbor.uint(5), readId16(query.commentIdHex, "comment id")]);
     case "rootTexts":
-      return encodeCborValue(Cbor.array([Cbor.uint(6)]));
+      return Cbor.array([Cbor.uint(6)]);
     case "resolveReference": {
       const compId = readId16(query.componentIdHex, "component id");
       const fieldBytes = read_textEncoder.encode(query.field).byteLength;
       if (fieldBytes < 1 || fieldBytes > 64) {
         readStructural("resolve-reference field-name must be 1..=64 UTF-8 bytes");
       }
-      return encodeCborValue(
-        Cbor.array([Cbor.uint(7), compId, Cbor.text(query.field)]),
-      );
+      return Cbor.array([Cbor.uint(7), compId, Cbor.text(query.field)]);
     }
     case "effectiveRegistry":
-      return encodeCborValue(Cbor.array([Cbor.uint(8)]));
+      return Cbor.array([Cbor.uint(8)]);
+    case "scopePolicy":
+      return Cbor.array([Cbor.uint(9)]);
+    case "subtree": {
+      const maxDepth = query.maxDepth ?? null;
+      if (maxDepth !== null && (!Number.isSafeInteger(maxDepth) || maxDepth < 0)) {
+        readStructural("subtree maxDepth must be a non-negative safe integer or null");
+      }
+      return Cbor.array([
+        Cbor.uint(10),
+        readId16(query.componentIdHex, "subtree component id"),
+        Cbor.bool(query.includeTexts ?? true),
+        Cbor.bool(query.includeComments ?? true),
+        maxDepth === null ? Cbor.null() : Cbor.uint(maxDepth),
+      ]);
+    }
+    case "document":
+      return Cbor.array([
+        Cbor.uint(11),
+        Cbor.bool(query.includeTexts ?? true),
+        Cbor.bool(query.includeComments ?? true),
+        Cbor.bool(query.includeDetached ?? false),
+        Cbor.bool(query.includeRegistry ?? false),
+      ]);
+    case "batch": {
+      if (!allowBatch) {
+        readStructural("read-batch queries cannot nest");
+      }
+      if (query.queries.length === 0 || query.queries.length > MAX_READ_BATCH_QUERIES) {
+        readStructural(`read-batch must contain 1..=${MAX_READ_BATCH_QUERIES} queries`);
+      }
+      return Cbor.array([
+        Cbor.uint(12),
+        Cbor.array(query.queries.map((sub) => read_encodeReadQueryValue(sub, false))),
+      ]);
+    }
+    case "placementDiagnostics":
+      return Cbor.array([Cbor.uint(13)]);
   }
+}
+
+/** Builds a `subtree` single read query (`read-query` tag `10`, `ADR-0029` Item 6). */
+export function readSubtreeStep(
+  componentIdHex: string,
+  options?: SubtreeReadOptions,
+): Extract<ReadQuerySingle, { kind: "subtree" }> {
+  return Object.freeze({
+    kind: "subtree",
+    componentIdHex,
+    includeTexts: options?.includeTexts ?? true,
+    includeComments: options?.includeComments ?? true,
+    maxDepth: options?.maxDepth ?? null,
+  });
+}
+
+/** Encodes a `subtree` read query (`read-query` tag `10`) as canonical CBOR. */
+export function encodeSubtreeReadQuery(
+  componentIdHex: string,
+  options?: SubtreeReadOptions,
+): Uint8Array {
+  return encodeReadQuery(readSubtreeStep(componentIdHex, options));
+}
+
+/** Encodes a `document` read query (`read-query` tag `11`) as canonical CBOR. */
+export function encodeDocumentReadQuery(options?: DocumentReadOptions): Uint8Array {
+  return encodeReadQuery({
+    kind: "document",
+    includeTexts: options?.includeTexts ?? true,
+    includeComments: options?.includeComments ?? true,
+    includeDetached: options?.includeDetached ?? false,
+    includeRegistry: options?.includeRegistry ?? false,
+  });
+}
+
+/** Encodes a non-nesting `read-batch-query` (`read-query` tag `12`, 1..=256 sub-queries). */
+export function encodeReadBatchQuery(queries: readonly ReadQuerySingle[]): Uint8Array {
+  return encodeReadQuery({ kind: "batch", queries });
+}
+
+/** Encodes a `placement-diagnostics` read query (`read-query` tag `13`) as canonical CBOR. */
+export function encodePlacementDiagnosticsQuery(): Uint8Array {
+  return encodeReadQuery({ kind: "placementDiagnostics" });
+}
+
+/** Encodes a read query as canonical CBOR. */
+export function encodeReadQuery(query: ReadQuery): Uint8Array {
+  return encodeCborValue(read_encodeReadQueryValue(query, true));
 }
 
 function readExpectArray(value: CborValue, length: number | null, what: string): readonly CborValue[] {
@@ -304,13 +502,12 @@ function readIdList(value: CborValue, what: string): readonly string[] {
   );
 }
 
-/** Decodes a `component-view`. The decoder is closed: any other shape is `Structural`. */
-export function decodeComponentView(bytes: Uint8Array): ComponentView {
-  const items = readExpectArray(decodeCborRoot(bytes), 5, "component-view");
+function read_componentViewFromCbor(value: CborValue): ComponentView {
+  const items = readExpectArray(value, 5, "component-view");
   const definition = readExpectArray(items[1]!, 3, "definition");
   const fields = new Map<string, FieldView>();
-  for (const [name, value] of readTextKeyed(items[3]!, "fields")) {
-    fields.set(name, readFieldOf(value));
+  for (const [name, fieldValue] of readTextKeyed(items[3]!, "fields")) {
+    fields.set(name, readFieldOf(fieldValue));
   }
   const slots = readExpectArray(items[4]!, null, "slots").map((entry) => {
     const pair = readExpectArray(entry, 2, "slot");
@@ -333,14 +530,18 @@ export function decodeComponentView(bytes: Uint8Array): ComponentView {
   });
 }
 
+/** Decodes a `component-view`. The decoder is closed: any other shape is `Structural`. */
+export function decodeComponentView(bytes: Uint8Array): ComponentView {
+  return read_componentViewFromCbor(decodeCborRoot(bytes));
+}
+
 /** Decodes a `component-children` list: the ordered children of a target. */
 export function decodeComponentChildren(bytes: Uint8Array): readonly string[] {
   return readIdList(decodeCborRoot(bytes), "component-children");
 }
 
-/** Decodes a `text-view`. */
-export function decodeTextView(bytes: Uint8Array): TextView {
-  const items = readExpectArray(decodeCborRoot(bytes), 4, "text-view");
+function read_textViewFromCbor(value: CborValue): TextView {
+  const items = readExpectArray(value, 4, "text-view");
   const marks = readExpectArray(items[2]!, null, "marks").map((entry) => {
     const parts = readExpectArray(entry, 4, "mark range");
     return Object.freeze({
@@ -366,6 +567,11 @@ export function decodeTextView(bytes: Uint8Array): TextView {
   });
 }
 
+/** Decodes a `text-view`. */
+export function decodeTextView(bytes: Uint8Array): TextView {
+  return read_textViewFromCbor(decodeCborRoot(bytes));
+}
+
 /** Decodes a `comment-ids` list. */
 export function decodeCommentIds(bytes: Uint8Array): readonly string[] {
   return readIdList(decodeCborRoot(bytes), "comment-ids");
@@ -378,9 +584,8 @@ function readMetadataOf(value: CborValue, what: string): string | Uint8Array {
   return readStructural(`${what} must be text or bytes`);
 }
 
-/** Decodes a `comment-view`. */
-export function decodeCommentView(bytes: Uint8Array): CommentView {
-  const items = readExpectArray(decodeCborRoot(bytes), 7, "comment-view");
+function read_commentViewFromCbor(value: CborValue): CommentView {
+  const items = readExpectArray(value, 7, "comment-view");
   const range = readExpectArray(items[2]!, 2, "comment range");
   const statusTag = readExpectUint(items[3]!, "comment status");
   if (statusTag > 1) {
@@ -413,6 +618,11 @@ export function decodeCommentView(bytes: Uint8Array): CommentView {
     quotedContext: quoted.kind === "null" ? null : readExpectText(quoted, "quoted context"),
     createdBy: readMetadataOf(items[6]!, "created by"),
   });
+}
+
+/** Decodes a `comment-view`. */
+export function decodeCommentView(bytes: Uint8Array): CommentView {
+  return read_commentViewFromCbor(decodeCborRoot(bytes));
 }
 
 /** Decodes a `root-texts` list. */
@@ -525,6 +735,8 @@ const read_MANIFEST_TEXT_FORMATS: ReadonlySet<string> = new Set([
 const read_MAX_MANIFEST_SCHEMA_DEPTH = 16;
 const read_MAX_MANIFEST_VALUE_BOUND = 65536n;
 const read_MAX_MANIFEST_KEY_BOUND = 512n;
+const read_MARK_CATALOG_SET: ReadonlySet<string> = new Set(SCOPE_POLICY_MARK_CATALOG_KEYS);
+const read_INLINE_KIND_SET: ReadonlySet<string> = new Set(INLINE_KINDS);
 
 function read_validateTypeId(typeId: string, what: string): void {
   const byteLen = read_textEncoder.encode(typeId).byteLength;
@@ -763,11 +975,27 @@ function read_validateComponentFieldShape(value: CborValue, what: string): void 
   }
   switch (kindVal.value) {
     case "owned_resource": {
-      read_expectExactKeys(
-        map,
-        ["kind", "primitive", "required", "state_class", "text_policy"],
-        what,
-      );
+      const requiredKeys = [
+        "kind",
+        "primitive",
+        "required",
+        "state_class",
+        "text_policy",
+      ];
+      for (const req of requiredKeys) {
+        if (!map.has(req)) {
+          readStructural(`${what} missing required key ${req}`);
+        }
+      }
+      for (const key of map.keys()) {
+        if (
+          !requiredKeys.includes(key) &&
+          key !== "allowed_marks" &&
+          key !== "allowed_inlines"
+        ) {
+          readStructural(`${what} has unknown key ${key}`);
+        }
+      }
       if (
         readExpectText(map.get("state_class")!, `${what}.state_class`) !==
           "replicated" ||
@@ -784,21 +1012,76 @@ function read_validateComponentFieldShape(value: CborValue, what: string): void 
       if (policy !== "rich" && policy !== "plain") {
         readStructural(`${what}.text_policy must be rich or plain`);
       }
+      const allowedMarksVal = map.get("allowed_marks");
+      if (allowedMarksVal !== undefined) {
+        if (policy === "plain") {
+          readStructural(`${what}.allowed_marks is forbidden on text_policy plain`);
+        }
+        const marks = readExpectArray(allowedMarksVal, null, `${what}.allowed_marks`);
+        const seenMarks = new Set<string>();
+        for (let i = 0; i < marks.length; i += 1) {
+          const mk = readExpectText(marks[i]!, `${what}.allowed_marks[${i}]`);
+          if (!read_MARK_CATALOG_SET.has(mk) || seenMarks.has(mk)) {
+            readStructural(`${what}.allowed_marks has invalid or duplicate mark key`);
+          }
+          seenMarks.add(mk);
+        }
+      }
+      const allowedInlinesVal = map.get("allowed_inlines");
+      if (allowedInlinesVal !== undefined) {
+        if (policy === "plain") {
+          readStructural(`${what}.allowed_inlines is forbidden on text_policy plain`);
+        }
+        const inlines = readExpectArray(allowedInlinesVal, null, `${what}.allowed_inlines`);
+        const seenInlines = new Set<string>();
+        for (let i = 0; i < inlines.length; i += 1) {
+          const ik = readExpectText(inlines[i]!, `${what}.allowed_inlines[${i}]`);
+          if (!read_INLINE_KIND_SET.has(ik) || seenInlines.has(ik)) {
+            readStructural(`${what}.allowed_inlines has invalid or duplicate inline kind`);
+          }
+          seenInlines.add(ik);
+        }
+      }
       return;
     }
-    case "profile_state":
-      read_expectExactKeys(
-        map,
-        ["immutable", "kind", "required", "state_class", "value_schema"],
-        what,
-      );
+    case "profile_state": {
+      const requiredKeys = [
+        "immutable",
+        "kind",
+        "required",
+        "state_class",
+        "value_schema",
+      ];
+      for (const req of requiredKeys) {
+        if (!map.has(req)) {
+          readStructural(`${what} missing required key ${req}`);
+        }
+      }
+      for (const key of map.keys()) {
+        if (!requiredKeys.includes(key) && key !== "unique_among_siblings") {
+          readStructural(`${what} has unknown key ${key}`);
+        }
+      }
+      const reqNode = map.get("required")!;
+      const immNode = map.get("immutable")!;
       if (
         readExpectText(map.get("state_class")!, `${what}.state_class`) !==
           "replicated" ||
-        map.get("required")!.kind !== "bool" ||
-        map.get("immutable")!.kind !== "bool"
+        reqNode.kind !== "bool" ||
+        immNode.kind !== "bool"
       ) {
         readStructural(`${what} has invalid profile_state shape`);
+      }
+      const uniqueVal = map.get("unique_among_siblings");
+      if (uniqueVal !== undefined) {
+        if (uniqueVal.kind !== "bool") {
+          readStructural(`${what}.unique_among_siblings must be bool`);
+        }
+        if (uniqueVal.value && !(reqNode.value && immNode.value)) {
+          readStructural(
+            `${what}.unique_among_siblings requires required=true and immutable=true`,
+          );
+        }
       }
       read_validateValueSchemaShape(
         map.get("value_schema")!,
@@ -806,6 +1089,7 @@ function read_validateComponentFieldShape(value: CborValue, what: string): void 
         `${what}.value_schema`,
       );
       return;
+    }
     case "profile_map": {
       read_expectExactKeys(
         map,
@@ -949,22 +1233,64 @@ function read_validateComponentDefinitionV1(
     read_validateFieldName(sname, `${what}.slots`);
     const smap = read_expectTextMap(sval, `${what}.slots.${sname}`);
     const hasFamily = smap.has("slot_family");
-    read_expectExactKeys(
-      smap,
-      hasFamily
-        ? ["allowed_definitions", "max", "min", "slot_family"]
-        : ["allowed_definitions", "max", "min"],
-      `${what}.slots.${sname}`,
-    );
-    const allowed = read_expectArrayMin(
+    const hasCaps = smap.has("allowed_capabilities");
+    for (const req of ["allowed_definitions", "max", "min"]) {
+      if (!smap.has(req)) {
+        readStructural(`${what}.slots.${sname} missing required key ${req}`);
+      }
+    }
+    for (const k of smap.keys()) {
+      if (
+        k !== "allowed_definitions" &&
+        k !== "allowed_capabilities" &&
+        k !== "max" &&
+        k !== "min" &&
+        k !== "slot_family"
+      ) {
+        readStructural(`${what}.slots.${sname} has unknown key ${k}`);
+      }
+    }
+    const allowed = readExpectArray(
       smap.get("allowed_definitions")!,
-      1,
+      null,
       `${what}.slots.${sname}.allowed_definitions`,
     );
+    if (allowed.length > 64) {
+      readStructural(`${what}.slots.${sname}.allowed_definitions exceeds 64 entries`);
+    }
     for (let i = 0; i < allowed.length; i += 1) {
       read_validateDefinitionKeyShape(
         allowed[i]!,
         `${what}.slots.${sname}.allowed_definitions[${i}]`,
+      );
+    }
+    let capCount = 0;
+    if (hasCaps) {
+      const caps = read_expectArrayMin(
+        smap.get("allowed_capabilities")!,
+        1,
+        `${what}.slots.${sname}.allowed_capabilities`,
+      );
+      if (caps.length > 64) {
+        readStructural(`${what}.slots.${sname}.allowed_capabilities exceeds 64 entries`);
+      }
+      const seenCaps = new Set<string>();
+      for (let i = 0; i < caps.length; i += 1) {
+        const cap = readExpectText(
+          caps[i]!,
+          `${what}.slots.${sname}.allowed_capabilities[${i}]`,
+        );
+        read_validateTypeId(cap, `${what}.slots.${sname}.allowed_capabilities[${i}]`);
+        if (seenCaps.has(cap)) {
+          readStructural(`${what}.slots.${sname}.allowed_capabilities entries must be unique`);
+        }
+        seenCaps.add(cap);
+      }
+      capCount = caps.length;
+    }
+    if (allowed.length === 0 && capCount === 0) {
+      readStructural(
+        `${what}.slots.${sname} requires non-empty allowed_definitions or allowed_capabilities`,
       );
     }
     const minVal = smap.get("min")!;
@@ -1063,19 +1389,10 @@ const read_COMPONENT_DEF_HASH_DOMAIN = new TextEncoder().encode(
   "collab-runtime/component-definition/v1\0",
 );
 
-/**
- * Decodes a canonical `effective-registry-view` payload (read query 8),
- * validating 32-byte strictly ascending definition hashes, `component-definition-v1`
- * manifest shapes, and domain-separated SHA-256 digests.
- */
-export function decodeEffectiveRegistryView(
-  bytes: Uint8Array,
+function read_effectiveRegistryViewFromCbor(
+  value: CborValue,
 ): readonly EffectiveRegistryEntryView[] {
-  const rawEntries = readExpectArray(
-    decodeCborRoot(bytes),
-    null,
-    "effective-registry-view",
-  );
+  const rawEntries = readExpectArray(value, null, "effective-registry-view");
   const entries: EffectiveRegistryEntryView[] = [];
   let prevHashBytes: Uint8Array | null = null;
   for (let i = 0; i < rawEntries.length; i += 1) {
@@ -1124,4 +1441,313 @@ export function decodeEffectiveRegistryView(
     );
   }
   return Object.freeze(entries);
+}
+
+/**
+ * Decodes a canonical `effective-registry-view` payload (read query 8),
+ * validating 32-byte strictly ascending definition hashes, `component-definition-v1`
+ * manifest shapes, and domain-separated SHA-256 digests.
+ */
+export function decodeEffectiveRegistryView(
+  bytes: Uint8Array,
+): readonly EffectiveRegistryEntryView[] {
+  return read_effectiveRegistryViewFromCbor(decodeCborRoot(bytes));
+}
+
+function read_compareOperationIds(a: OperationIdView, b: OperationIdView): number {
+  if (a.actorIdHex !== b.actorIdHex) {
+    return a.actorIdHex < b.actorIdHex ? -1 : 1;
+  }
+  if (a.actorSequence !== b.actorSequence) {
+    return a.actorSequence - b.actorSequence;
+  }
+  return a.operationIndex - b.operationIndex;
+}
+
+/**
+ * Decodes a canonical `scope-policy-view` payload (read query `9`, ADR-0027):
+ * `null` when no scope policy is set, or a `ScopePolicyState` wrapping strictly ascending
+ * `[operation-id, scope-policy-v1]` entries (`effective === entries[0].policy`).
+ */
+export function decodeScopePolicyView(bytes: Uint8Array): ScopePolicyState | null {
+  const root = decodeCborRoot(bytes);
+  if (root.kind === "null") {
+    return null;
+  }
+  const outer = readExpectArray(root, 1, "scope-policy-state");
+  const rawEntries = read_expectArrayMin(outer[0]!, 1, "scope-policy-entries");
+  const entries: ScopePolicyEntry[] = [];
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const pair = readExpectArray(rawEntries[i]!, 2, `scope-policy-entry[${i}]`);
+    const rawOp = readExpectArray(pair[0]!, 3, `scope-policy-entry[${i}].operation_id`);
+    const actorIdHex = read_expectStrictId(
+      rawOp[0]!,
+      16,
+      `scope-policy-entry[${i}].operation_id.actor_id`,
+    );
+    const actorSequence = readExpectUint(
+      rawOp[1]!,
+      `scope-policy-entry[${i}].operation_id.actor_sequence`,
+    );
+    if (actorSequence < 1) {
+      readStructural("scope-policy-entry operation_id actor_sequence must be at least 1");
+    }
+    const operationIndex = readExpectUint(
+      rawOp[2]!,
+      `scope-policy-entry[${i}].operation_id.operation_index`,
+    );
+    if (operationIndex > 0xffff_ffff) {
+      readStructural("scope-policy-entry operation_id operation_index exceeds u32");
+    }
+    const operationId: OperationIdView = Object.freeze({
+      actorIdHex,
+      actorSequence,
+      operationIndex,
+    });
+    if (
+      entries.length > 0 &&
+      read_compareOperationIds(entries[entries.length - 1]!.operationId, operationId) >= 0
+    ) {
+      readStructural("scope-policy-state entries must be strictly ascending by OperationId");
+    }
+    const policy = decodeScopePolicyV1Value(pair[1]!);
+    entries.push(Object.freeze({ operationId, policy }));
+  }
+  return Object.freeze({
+    entries: Object.freeze(entries),
+    effective: entries[0]!.policy,
+  });
+}
+
+function read_assertStrictlyAscendingIds(ids: readonly string[], what: string): void {
+  for (let i = 1; i < ids.length; i += 1) {
+    if (ids[i - 1]! >= ids[i]!) {
+      readStructural(`${what} must be strictly ascending`);
+    }
+  }
+}
+
+function read_expectUint64(value: CborValue, what: string): bigint {
+  if (value.kind !== "uint" || value.value > 0xffff_ffff_ffff_ffffn) {
+    readStructural(`${what} must be an unsigned 64-bit integer`);
+  }
+  return value.value;
+}
+
+const read_PLACEMENT_CONFLICT_REASONS: readonly PlacementConflictReason[] = Object.freeze([
+  "CycleDetected",
+  "TargetUnavailable",
+  "SlotConstraintViolation",
+  "InvalidAnchorOrder",
+  "InvalidLifecycleTransition",
+  "DuplicateSiblingKey",
+]);
+
+const read_BUDGET_TIER_NAMES: readonly BudgetTierName[] = Object.freeze([
+  "Ok",
+  "SoftWarning70",
+  "Critical90",
+  "HardLimit",
+]);
+
+/**
+ * Strictly decodes a canonical `subtree-view` payload (read query `10`, `ADR-0029` Item 6).
+ */
+export function decodeSubtreeView(bytes: Uint8Array): SubtreeView {
+  const items = readExpectArray(decodeCborRoot(bytes), 4, "subtree-view");
+  const rootComponentIdHex = read_expectStrictId(items[0]!, 16, "subtree-view.root");
+  const components = readExpectArray(items[1]!, null, "subtree-view.components").map((item) =>
+    read_componentViewFromCbor(item),
+  );
+  read_assertStrictlyAscendingIds(
+    components.map((c) => c.componentIdHex),
+    "subtree-view components",
+  );
+  const texts = readExpectArray(items[2]!, null, "subtree-view.texts").map((item) =>
+    read_textViewFromCbor(item),
+  );
+  read_assertStrictlyAscendingIds(
+    texts.map((t) => t.textIdHex),
+    "subtree-view texts",
+  );
+  const comments = readExpectArray(items[3]!, null, "subtree-view.comments").map((item) =>
+    read_commentViewFromCbor(item),
+  );
+  read_assertStrictlyAscendingIds(
+    comments.map((c) => c.commentIdHex),
+    "subtree-view comments",
+  );
+  return Object.freeze({
+    rootComponentIdHex,
+    components: Object.freeze(components),
+    texts: Object.freeze(texts),
+    comments: Object.freeze(comments),
+  });
+}
+
+/**
+ * Strictly decodes a canonical `document-view` payload (read query `11`, `ADR-0029` Item 6).
+ */
+export function decodeDocumentView(bytes: Uint8Array): DocumentView {
+  const items = readExpectArray(decodeCborRoot(bytes), 6, "document-view");
+  const rootChildrenIdHex = readIdList(items[0]!, "document-view.root-children");
+  const rootTextIdsHex = readIdList(items[1]!, "document-view.root-texts");
+  read_assertStrictlyAscendingIds(rootTextIdsHex, "document-view root_texts");
+  const components = readExpectArray(items[2]!, null, "document-view.components").map((item) =>
+    read_componentViewFromCbor(item),
+  );
+  read_assertStrictlyAscendingIds(
+    components.map((c) => c.componentIdHex),
+    "document-view components",
+  );
+  const texts = readExpectArray(items[3]!, null, "document-view.texts").map((item) =>
+    read_textViewFromCbor(item),
+  );
+  read_assertStrictlyAscendingIds(
+    texts.map((t) => t.textIdHex),
+    "document-view texts",
+  );
+  const comments = readExpectArray(items[4]!, null, "document-view.comments").map((item) =>
+    read_commentViewFromCbor(item),
+  );
+  read_assertStrictlyAscendingIds(
+    comments.map((c) => c.commentIdHex),
+    "document-view comments",
+  );
+  const regNode = items[5]!;
+  const registry =
+    regNode.kind === "null" ? null : read_effectiveRegistryViewFromCbor(regNode);
+  return Object.freeze({
+    rootChildrenIdHex,
+    rootTextIdsHex,
+    components: Object.freeze(components),
+    texts: Object.freeze(texts),
+    comments: Object.freeze(comments),
+    registry,
+  });
+}
+
+/**
+ * Strictly decodes a canonical `read-batch-view` payload (`[* bstr]`, read query `12`, `ADR-0029` Item 6).
+ */
+export function decodeReadBatchView(bytes: Uint8Array): readonly Uint8Array[] {
+  const items = readExpectArray(decodeCborRoot(bytes), null, "read-batch-view");
+  if (items.length > MAX_READ_BATCH_QUERIES) {
+    readStructural(`read-batch-view must contain at most ${MAX_READ_BATCH_QUERIES} entries`);
+  }
+  const out = items.map((item, idx) => {
+    if (item.kind !== "bytes") {
+      readStructural(`read-batch-view[${idx}] must be a byte string`);
+    }
+    return new Uint8Array(item.value);
+  });
+  return Object.freeze(out);
+}
+
+/**
+ * Strictly decodes a canonical `placement-diagnostics-view` payload (read query `13`, `ADR-0029` Item 10).
+ */
+export function decodePlacementDiagnosticsView(
+  bytes: Uint8Array,
+): readonly PlacementDiagnosticView[] {
+  const rawEntries = readExpectArray(
+    decodeCborRoot(bytes),
+    null,
+    "placement-diagnostics-view",
+  );
+  const out: PlacementDiagnosticView[] = [];
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const fields = readExpectArray(rawEntries[i]!, 4, `placement-diagnostic-view[${i}]`);
+    const rawOp = readExpectArray(fields[0]!, 3, `placement-diagnostic[${i}].operation_id`);
+    const actorIdHex = read_expectStrictId(
+      rawOp[0]!,
+      16,
+      `placement-diagnostic[${i}].operation_id.actor_id`,
+    );
+    const actorSequence = readExpectUint(
+      rawOp[1]!,
+      `placement-diagnostic[${i}].operation_id.actor_sequence`,
+    );
+    if (actorSequence < 1) {
+      readStructural("placement-diagnostic operation_id actor_sequence must be at least 1");
+    }
+    const operationIndex = readExpectUint(
+      rawOp[2]!,
+      `placement-diagnostic[${i}].operation_id.operation_index`,
+    );
+    if (operationIndex > 0xffff_ffff) {
+      readStructural("placement-diagnostic operation_id operation_index exceeds u32");
+    }
+    const componentIdHex = read_expectStrictId(
+      fields[1]!,
+      16,
+      `placement-diagnostic[${i}].component_id`,
+    );
+    const reasonCode = readExpectUint(
+      fields[2]!,
+      `placement-diagnostic[${i}].reason`,
+    );
+    const reason = read_PLACEMENT_CONFLICT_REASONS[reasonCode];
+    if (reason === undefined) {
+      readStructural("placement-conflict-reason must be 0..=5");
+    }
+    const rawTarget = fields[3]!;
+    const target = rawTarget.kind === "null" ? null : readTargetOf(rawTarget);
+    out.push(
+      Object.freeze({
+        operationId: Object.freeze({ actorIdHex, actorSequence, operationIndex }),
+        componentIdHex,
+        reason,
+        reasonCode,
+        target,
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+/**
+ * Strictly decodes a canonical `budget-report-view` payload (`ReadRequest [2]` / WASM, `ADR-0029` Item 8).
+ */
+export function decodeBudgetReportView(bytes: Uint8Array): BudgetReportView {
+  const items = readExpectArray(decodeCborRoot(bytes), 3, "budget-report-view");
+  const version = readExpectUint(items[0]!, "budget-report-version");
+  if (version !== BUDGET_REPORT_VIEW_VERSION) {
+    readStructural(`budget-report-view version must be ${BUDGET_REPORT_VIEW_VERSION}`);
+  }
+  const highestTier = readExpectUint(items[1]!, "budget-report-highest-tier");
+  const highestTierName = read_BUDGET_TIER_NAMES[highestTier];
+  if (highestTierName === undefined) {
+    readStructural("budget-tier must be 0..=3");
+  }
+  const rawDims = read_expectArrayMin(items[2]!, 1, "budget-report-dimensions");
+  const dimensions: BudgetDimensionView[] = [];
+  for (let i = 0; i < rawDims.length; i += 1) {
+    const dim = readExpectArray(rawDims[i]!, 5, `budget-dimension-view[${i}]`);
+    const name = readExpectText(dim[0]!, `budget-dimension[${i}].name`);
+    const used = read_expectUint64(dim[1]!, `budget-dimension[${i}].used`);
+    const hardLimit = read_expectUint64(dim[2]!, `budget-dimension[${i}].hard_limit`);
+    const reserveLimit = read_expectUint64(dim[3]!, `budget-dimension[${i}].reserve_limit`);
+    const tier = readExpectUint(dim[4]!, `budget-dimension[${i}].tier`);
+    const tierName = read_BUDGET_TIER_NAMES[tier];
+    if (tierName === undefined) {
+      readStructural("budget-tier must be 0..=3");
+    }
+    dimensions.push(
+      Object.freeze({
+        name,
+        used,
+        hardLimit,
+        reserveLimit,
+        tier,
+        tierName,
+      }),
+    );
+  }
+  return Object.freeze({
+    version,
+    highestTier,
+    highestTierName,
+    dimensions: Object.freeze(dimensions),
+  });
 }

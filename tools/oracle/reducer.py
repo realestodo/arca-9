@@ -20,13 +20,15 @@ Plain tuples are the data model. The caller (grammar.py) converts the snapshot's
 * a target is `("root",)` or `("slot", parent, slot_name)`; a block reference is `("start",)`,
   `("end",)`, or `("component", id)`;
 * a component is `{"created_by": op, "key": (type_id, version), "slots": {...}, "root_placeable": bool}`
-  where each slot is `{"allowed": [(type_id, version)], "min": int, "max": int | None,
-  "family": None | {"prefix": str, "key_slot": str, "key_definition": (type_id, version)}}`.
+  (and optionally `"capabilities"`, `"unique_fields"`, `"immutable_fields"`, `"immutable_field_names"`
+  for ADR-0027 / ADR-0028) where each slot is `{"allowed": [(type_id, version)], "min": int,
+  "max": int | None, "family": None | {"prefix": str, "key_slot": str,
+  "key_definition": (type_id, version)}, "allowed_capabilities": [...]}`.
 
 The result is `(states, diagnostics)`: `states` maps each component to `("attached", target, index)`,
 `("detached",)`, or `("tombstoned",)`, and each diagnostic is `(op, component, reason)` with the
 reason codes of the canonical state (0 cycle, 1 target unavailable, 2 slot constraint violation, 3
-invalid anchor order, 4 invalid lifecycle transition).
+invalid anchor order, 4 invalid lifecycle transition, 5 duplicate sibling key).
 """
 
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -36,6 +38,7 @@ UNAVAILABLE = 1
 SLOT = 2
 ANCHOR = 3
 LIFECYCLE = 4
+DUPLICATE_SIBLING_KEY = 5
 
 Op = Tuple[bytes, int, int]
 Entry = Tuple[Op, bytes, Tuple[Any, ...]]
@@ -113,7 +116,13 @@ def slot_rules(component: Dict[str, Any], slot: str) -> Optional[Dict[str, Any]]
 
     declared = component["slots"].get(slot)
     if declared is not None and declared["family"] is None:
-        return {"allowed": declared["allowed"], "max": declared["max"], "family_key": None, "rule": None}
+        return {
+            "allowed": declared["allowed"],
+            "allowed_capabilities": declared.get("allowed_capabilities", ()),
+            "max": declared["max"],
+            "family_key": None,
+            "rule": None,
+        }
     member = family_member(slot)
     if member is None:
         return None
@@ -121,7 +130,27 @@ def slot_rules(component: Dict[str, Any], slot: str) -> Optional[Dict[str, Any]]
     entry = component["slots"].get(prefix)
     if entry is None or entry["family"] is None:
         return None
-    return {"allowed": entry["allowed"], "max": entry["max"], "family_key": key, "rule": entry["family"]}
+    return {
+        "allowed": entry["allowed"],
+        "allowed_capabilities": entry.get("allowed_capabilities", ()),
+        "max": entry["max"],
+        "family_key": key,
+        "rule": entry["family"],
+    }
+
+
+def _slot_admits(child: Dict[str, Any], rules: Dict[str, Any]) -> bool:
+    """ADR-0028 deterministic slot admission: explicit definition key OR capability intersection."""
+
+    if child["key"] in rules["allowed"]:
+        return True
+    allowed_caps = rules.get("allowed_capabilities")
+    if not allowed_caps:
+        return False
+    child_caps = child.get("capabilities")
+    if not child_caps:
+        return False
+    return any(cap in child_caps for cap in allowed_caps)
 
 
 class _State:
@@ -183,6 +212,7 @@ def reduce_log(
     entries: Sequence[Entry],
     components: Dict[bytes, Dict[str, Any]],
     happens_before: Callable[[Op, Op], bool],
+    effective_scope_policy: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[bytes, Tuple[Any, ...]], List[Tuple[Op, bytes, int]]]:
     """Orders the log by Kahn-min and replays it. Returns (states, diagnostics)."""
 
@@ -190,9 +220,68 @@ def reduce_log(
     state = _State()
     # The accepted tombstones: component -> (index in `ordered`, cascade as (descendant, slot, order)).
     tombstones: Dict[bytes, Tuple[int, List[Tuple[bytes, Tuple[Any, ...], List[bytes]]]]] = {}
+    scope_root_policy: Optional[Dict[str, Any]] = (
+        effective_scope_policy.get("scope_root") if effective_scope_policy else None
+    )
 
     def refuse(op: Op, component: bytes, reason: int) -> None:
         state.diagnostics.append((op, component, reason))
+
+    def has_duplicate_sibling_key(component_id: bytes, siblings: Sequence[bytes]) -> bool:
+        """ADR-0027 §3.1: identical canonical CBOR value on any unique_among_siblings field
+        among attached siblings of the same (type_id, schema_version) definition key."""
+
+        comp = components[component_id]
+        unique_fields = comp.get("unique_fields")
+        if not unique_fields:
+            return False
+        comp_key = comp["key"]
+        for sibling_id in siblings:
+            if sibling_id == component_id:
+                continue
+            sibling = components[sibling_id]
+            if sibling["key"] != comp_key:
+                continue
+            sib_unique = sibling.get("unique_fields") or {}
+            for field_name, field_bytes in unique_fields.items():
+                if sib_unique.get(field_name) == field_bytes:
+                    return True
+        return False
+
+    def matches_root_body(component_id: bytes) -> bool:
+        assert scope_root_policy is not None
+        comp = components[component_id]
+        if comp["key"] in scope_root_policy["allowed_definitions"]:
+            return True
+        allowed_caps = scope_root_policy.get("allowed_capabilities")
+        if not allowed_caps:
+            return False
+        comp_caps = comp.get("capabilities")
+        if not comp_caps:
+            return False
+        return any(cap in comp_caps for cap in allowed_caps)
+
+    def matches_root_leading(component_id: bytes) -> bool:
+        """ADR-0027 §3.2 Layer 1: checks definition key and immutable field_equals only."""
+
+        assert scope_root_policy is not None
+        leading = scope_root_policy.get("leading")
+        if leading is None:
+            return False
+        comp = components[component_id]
+        imm_names = comp.get("immutable_field_names") or ()
+        imm_vals = comp.get("immutable_fields") or {}
+        for entry in leading["entries"]:
+            if comp["key"] != entry["definition"]:
+                continue
+            matched = True
+            for field_name, expected_bytes in entry.get("field_equals", {}).items():
+                if field_name in imm_names and imm_vals.get(field_name) != expected_bytes:
+                    matched = False
+                    break
+            if matched:
+                return True
+        return False
 
     def leaving_breaks_minimum(component: bytes, new_slot: Optional[Tuple[Any, ...]]) -> bool:
         current = state.where.get(component)
@@ -251,11 +340,23 @@ def reduce_log(
             continue
 
         slot_key: Tuple[Any, ...]
+        root_matches_body = False
+        root_matches_leading = False
         if target[0] == "root":
             slot_key = ("root",)
             if not components[component]["root_placeable"]:
                 refuse(op, component, SLOT)
                 continue
+            if scope_root_policy is not None:
+                sr_max = scope_root_policy.get("max")
+                if sr_max is not None and state.where.get(component) != slot_key and len(state.kids.get(slot_key, [])) >= sr_max:
+                    refuse(op, component, SLOT)
+                    continue
+                root_matches_body = matches_root_body(component)
+                root_matches_leading = matches_root_leading(component)
+                if not root_matches_body and not root_matches_leading:
+                    refuse(op, component, SLOT)
+                    continue
         else:
             _, parent, slot = target
             slot_key = ("slot", parent, slot)
@@ -267,7 +368,7 @@ def reduce_log(
                 refuse(op, component, UNAVAILABLE)
                 continue
             rules = slot_rules(owner, slot)
-            if rules is None or components[component]["key"] not in rules["allowed"]:
+            if rules is None or not _slot_admits(components[component], rules):
                 refuse(op, component, SLOT)
                 continue
             # The ancestors of the parent: this component among them is a cycle, and the chain
@@ -331,6 +432,26 @@ def reduce_log(
             index = right - 1
         else:
             index = len(siblings)
+        if target[0] == "root" and scope_root_policy is not None and scope_root_policy.get("leading") is not None:
+            leading = scope_root_policy["leading"]
+            prefix_len = 0
+            for sibling_id in siblings:
+                if matches_root_leading(sibling_id):
+                    prefix_len += 1
+                else:
+                    break
+            if root_matches_leading and not root_matches_body:
+                leading_ok = index <= prefix_len and prefix_len < leading["max"]
+            elif root_matches_body and not root_matches_leading:
+                leading_ok = index >= prefix_len
+            else:
+                leading_ok = index >= prefix_len or prefix_len < leading["max"]
+            if not leading_ok:
+                refuse(op, component, SLOT)
+                continue
+        if has_duplicate_sibling_key(component, state.kids.get(slot_key, [])):
+            refuse(op, component, DUPLICATE_SIBLING_KEY)
+            continue
         state.detach(component)
         state.tombstoned.discard(component)
         state.attach(component, slot_key, index)
@@ -351,11 +472,17 @@ def reduce_log(
                 refuse(op, descendant, UNAVAILABLE)
                 continue
             parent_rules = slot_rules(components[prior_parent], prior_slot[2])
-            full = parent_rules is not None and parent_rules["max"] is not None and len(
+            if parent_rules is None or not _slot_admits(components[descendant], parent_rules):
+                refuse(op, descendant, SLOT)
+                continue
+            full = parent_rules["max"] is not None and len(
                 state.kids.get(prior_slot, [])
             ) >= parent_rules["max"]
-            if parent_rules is None or components[descendant]["key"] not in parent_rules["allowed"] or full:
+            if full:
                 refuse(op, descendant, SLOT)
+                continue
+            if has_duplicate_sibling_key(descendant, state.kids.get(prior_slot, [])):
+                refuse(op, descendant, DUPLICATE_SIBLING_KEY)
                 continue
             earlier = prior_order[: prior_order.index(descendant)]
             anchor = next((sibling for sibling in reversed(earlier) if state.where.get(sibling) == prior_slot), None)

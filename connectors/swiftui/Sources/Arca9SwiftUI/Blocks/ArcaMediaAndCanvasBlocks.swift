@@ -1,19 +1,55 @@
 import Arca9Client
 import Foundation
 import SwiftUI
+#if canImport(WebKit)
+import WebKit
+#endif
 
 // MARK: - Shared Media Metadata & Container Helpers
 
-internal struct ArcaResolvedMediaInfo {
+/// Parsed media width supporting both `decimal_percent` (`10%..100%`) and
+/// `positive_decimal` points (`80..960` pt), matching React `parseMediaWidth` (`ADR-0023` Amd. 1).
+internal enum ArcaMediaWidth: Equatable, Sendable {
+    case pixels(CGFloat)
+    case percent(CGFloat)
+}
+
+internal struct ArcaResolvedMediaInfo: Equatable, Sendable {
     let url: URL?
     let displayURLString: String?
+    let assetRef: String?
+    /// Explicit `alt` field value: `nil` when unset, `""` when explicitly decorative (WCAG),
+    /// or non-empty descriptive text.
+    let alt: String?
     let provider: String?
     let sourceKind: String?
     let fileName: String?
     let mediaType: String?
     let byteLength: Int64?
-    let width: CGFloat?
+    let mediaWidth: ArcaMediaWidth?
     let alignment: Alignment
+    let embedPlayer: ArcaResolvedEmbedPlayer?
+
+    /// Fixed pixel/point width when `mediaWidth == .pixels(px)`, else `nil`.
+    var width: CGFloat? {
+        if case .pixels(let px) = mediaWidth {
+            return px
+        }
+        return nil
+    }
+
+    /// Proportional width percentage (`10...100`) when `mediaWidth == .percent(pct)`, else `nil`.
+    var widthPercent: CGFloat? {
+        if case .percent(let pct) = mediaWidth {
+            return pct
+        }
+        return nil
+    }
+
+    /// `true` when the block explicitly sets `alt == ""` to mark decorative media.
+    var isDecorativeAlt: Bool {
+        alt == ""
+    }
 
     /// Restricts remote media URL strings strictly to `http` / `https` with a non-empty host,
     /// rejecting `file://`, `javascript:`, `data:`, and schemeless relative paths (`M2`).
@@ -31,9 +67,66 @@ internal struct ArcaResolvedMediaInfo {
         return url
     }
 
+    /// Parses canonical media `width` field into either `.percent(10...100)` (`decimal_percent`,
+    /// e.g. `"50%"`) or `.pixels(80...960)` (`positive_decimal`, e.g. `"320"`). Returns `nil` for
+    /// `core.audio` or invalid/non-positive values.
+    internal static func parseMediaWidth(from block: ArcaBlockNodeSnapshot) -> ArcaMediaWidth? {
+        guard block.typeId != "core.audio" else {
+            return nil
+        }
+        if let rawWidthStr = block.stringField("width") {
+            let trimmed = rawWidthStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasSuffix("%") {
+                let numericPart = String(trimmed.dropLast())
+                if isStrictUnsignedDecimal(numericPart),
+                   let parsedPct = Double(numericPart),
+                   parsedPct.isFinite,
+                   parsedPct > 0 {
+                    let clampedPct = min(max(parsedPct, 10.0), 100.0)
+                    return .percent(CGFloat(clampedPct))
+                }
+                return nil
+            }
+        }
+        if let rawWidth = block.decimalField("width"), rawWidth.isFinite, rawWidth > 0 {
+            let clampedPx = min(max(rawWidth, 80.0), 960.0)
+            return .pixels(CGFloat(clampedPx))
+        }
+        return nil
+    }
+
+    private static func isStrictUnsignedDecimal(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        var seenDot = false
+        var digitsBeforeDot = 0
+        var digitsAfterDot = 0
+        for scalar in value.unicodeScalars {
+            if scalar >= "0" && scalar <= "9" {
+                if seenDot {
+                    digitsAfterDot += 1
+                } else {
+                    digitsBeforeDot += 1
+                }
+            } else if scalar == "." {
+                if seenDot { return false }
+                seenDot = true
+            } else {
+                return false
+            }
+        }
+        if seenDot {
+            return digitsBeforeDot > 0 && digitsAfterDot > 0
+        }
+        return digitsBeforeDot > 0
+    }
+
     @MainActor
     static func resolve(from context: ArcaBlockRenderContext) -> ArcaResolvedMediaInfo {
         let block = context.block
+        // Preserve explicit empty string `""` for decorative WCAG media (`alt != nil`).
+        let alt = block.stringField("alt")
+        let rawAssetRef = block.stringField("asset_ref")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assetRef = (rawAssetRef?.isEmpty == false) ? rawAssetRef : nil
         let directURLStr = block.stringField("url")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceURLStr = block.stringField("source_url")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let provider = block.stringField("provider")?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -62,53 +155,241 @@ internal struct ArcaResolvedMediaInfo {
             }
         }
 
+        let normalizedMediaType = (blobMediaType?.isEmpty == false) ? blobMediaType : nil
+        let policy = context.actions.effectiveMediaUrlPolicy.mode(
+            forTypeId: block.typeId,
+            schemaVersion: block.schemaVersion
+        )
+
+        // Precedence (ADR-0023 Amd. 1 + ArcaMediaURLPolicy):
+        // 1. asset_ref via host resolveAssetURL (strict http:/https: with non-empty host)
+        // 2. (.allowExternal ONLY) validated direct url -> source_url -> blob.external_url
+        // 3. (.allowExternal or .resolvedOnly ONLY) host resolveBlobURL(blob.sha256, blob.media_type)
+        let resolvedAssetURL: URL?
+        if let assetRef, let resolver = context.actions.resolveAssetURL {
+            let resContext = ArcaAssetResolutionContext(
+                blockId: context.blockId,
+                typeId: block.typeId,
+                fieldName: "asset_ref",
+                mediaType: normalizedMediaType
+            )
+            if let candidate = resolver(assetRef, resContext) {
+                resolvedAssetURL = Self.validatedRemoteMediaURL(from: candidate.absoluteString)
+            } else {
+                resolvedAssetURL = nil
+            }
+        } else {
+            resolvedAssetURL = nil
+        }
+
+        let validatedRemoteURL: URL?
+        if policy == .allowExternal && resolvedAssetURL == nil {
+            let remoteCandidates = [directURLStr, sourceURLStr, blobExternalURL].compactMap { $0 }
+            validatedRemoteURL = remoteCandidates.lazy
+                .compactMap(Self.validatedRemoteMediaURL(from:))
+                .first
+        } else {
+            validatedRemoteURL = nil
+        }
+
         let resolvedBlobURL: URL?
-        if let sha = blobSha256, let mediaType = blobMediaType {
+        if (policy == .allowExternal || policy == .resolvedOnly)
+            && resolvedAssetURL == nil
+            && validatedRemoteURL == nil,
+           let sha = blobSha256,
+           let mediaType = blobMediaType {
             resolvedBlobURL = context.actions.resolveBlobURL?(sha, mediaType)
         } else {
             resolvedBlobURL = nil
         }
 
-        let remoteCandidates = [directURLStr, sourceURLStr, blobExternalURL].compactMap { $0 }
-        let validatedRemoteURL = remoteCandidates.lazy
-            .compactMap(Self.validatedRemoteMediaURL(from:))
-            .first
+        let resolvedURL = resolvedAssetURL ?? validatedRemoteURL ?? resolvedBlobURL
 
-        let resolvedURL = validatedRemoteURL ?? resolvedBlobURL
-
+        // Under .assetRefOnly, displayURLString NEVER leaks external URLs or blob identifiers.
         let displayLabel: String?
-        if let validatedRemoteURL {
-            displayLabel = validatedRemoteURL.absoluteString
-        } else if let resolvedBlobURL {
-            displayLabel = resolvedBlobURL.absoluteString
-        } else if let sha = blobSha256 {
+        if let resolvedURL {
+            displayLabel = resolvedURL.absoluteString
+        } else if let assetRef {
+            displayLabel = "asset:\(assetRef)"
+        } else if policy != .assetRefOnly, let sha = blobSha256 {
             let shortHex = sha.prefix(6).map { String(format: "%02x", $0) }.joined()
             displayLabel = "blob:\(shortHex)…"
         } else {
             displayLabel = nil
         }
 
-        let clampedWidth: CGFloat? = block.decimalField("width").flatMap { raw in
-            guard raw.isFinite, raw > 0 else { return nil }
-            return CGFloat(min(max(raw, 80), 960))
+        let embedPlayer: ArcaResolvedEmbedPlayer?
+        if resolvedAssetURL == nil,
+           let externalURL = validatedRemoteURL,
+           (block.typeId == "core.video" || block.typeId == "core.media-embed") {
+            embedPlayer = resolveArcaEmbedPlayer(
+                url: externalURL,
+                allowedProviders: context.actions.effectiveAllowedEmbedProviders
+            )
+        } else {
+            embedPlayer = nil
         }
 
         return ArcaResolvedMediaInfo(
             url: resolvedURL,
             displayURLString: displayLabel,
-            provider: (provider?.isEmpty == false) ? provider : nil,
+            assetRef: assetRef,
+            alt: alt,
+            provider: (provider?.isEmpty == false) ? provider : embedPlayer?.provider.rawValue,
             sourceKind: (sourceKind?.isEmpty == false) ? sourceKind : nil,
             fileName: (fileName?.isEmpty == false) ? fileName : nil,
-            mediaType: (blobMediaType?.isEmpty == false) ? blobMediaType : nil,
+            mediaType: normalizedMediaType,
             byteLength: blobByteLength,
-            width: clampedWidth,
-            alignment: context.style.mediaAlign?.frameAlignment ?? .leading
+            mediaWidth: Self.parseMediaWidth(from: block),
+            alignment: context.style.mediaAlign?.frameAlignment ?? .leading,
+            embedPlayer: embedPlayer
         )
     }
 
     var formattedByteLength: String? {
         guard let byteLength, byteLength >= 0 else { return nil }
         return ByteCountFormatter.string(fromByteCount: byteLength, countStyle: .file)
+    }
+}
+
+/// Custom SwiftUI `Layout` that sizes a single child to a fixed horizontal fraction of the
+/// container's proposed width without collapsing vertical height inside `LazyVStack`/`ScrollView`.
+internal struct ArcaProportionalWidthLayout: Layout {
+    let fraction: CGFloat
+    let alignment: Alignment
+
+    internal static func normalizedFraction(_ fraction: CGFloat) -> CGFloat {
+        guard fraction.isFinite else { return 1.0 }
+        return min(max(fraction, 0.1), 1.0)
+    }
+
+    internal static func sanitizeHeightProposal(_ height: CGFloat?) -> CGFloat? {
+        guard let height, height.isFinite, height >= 0 else { return nil }
+        return height
+    }
+
+    internal static func resolveSize(
+        fraction: CGFloat,
+        proposal: ProposedViewSize,
+        measureChild: (ProposedViewSize) -> CGSize
+    ) -> CGSize {
+        let clampedFraction = normalizedFraction(fraction)
+        let safeHeight = sanitizeHeightProposal(proposal.height)
+        if let w = proposal.width, w.isFinite, w > 0 {
+            let targetWidth = min(w, max(1, w * clampedFraction))
+            let childProposal = ProposedViewSize(width: targetWidth, height: safeHeight)
+            let childSize = measureChild(childProposal)
+            let safeChildHeight: CGFloat = (childSize.height.isFinite && childSize.height >= 0) ? childSize.height : 0
+            return CGSize(width: w, height: safeChildHeight)
+        }
+        if let w = proposal.width, w.isFinite, w == 0 {
+            let childProposal = ProposedViewSize(width: 0, height: safeHeight)
+            let childSize = measureChild(childProposal)
+            let safeChildHeight: CGFloat = (childSize.height.isFinite && childSize.height >= 0) ? childSize.height : 0
+            return CGSize(width: 0, height: safeChildHeight)
+        }
+        let childProposal = ProposedViewSize(width: nil, height: safeHeight)
+        let childSize = measureChild(childProposal)
+        let safeChildWidth: CGFloat = (childSize.width.isFinite && childSize.width >= 0) ? childSize.width : 0
+        let safeChildHeight: CGFloat = (childSize.height.isFinite && childSize.height >= 0) ? childSize.height : 0
+        return CGSize(width: safeChildWidth, height: safeChildHeight)
+    }
+
+    internal static func resolvePlacement(
+        fraction: CGFloat,
+        alignment: Alignment,
+        bounds: CGRect,
+        measureChild: (ProposedViewSize) -> CGSize
+    ) -> (origin: CGPoint, proposal: ProposedViewSize) {
+        let clampedFraction = normalizedFraction(fraction)
+        let safeMinX: CGFloat = bounds.minX.isFinite ? bounds.minX : 0
+        let safeMinY: CGFloat = bounds.minY.isFinite ? bounds.minY : 0
+        let safeBoundsWidth: CGFloat = (bounds.width.isFinite && bounds.width > 0) ? bounds.width : 0
+        let safeBoundsHeight: CGFloat? = (bounds.height.isFinite && bounds.height >= 0) ? bounds.height : nil
+
+        let targetWidth: CGFloat
+        if safeBoundsWidth > 0 {
+            targetWidth = min(safeBoundsWidth, max(0, safeBoundsWidth * clampedFraction))
+        } else {
+            targetWidth = 0
+        }
+        let childProposal = ProposedViewSize(width: targetWidth, height: safeBoundsHeight)
+        let rawChildSize = measureChild(childProposal)
+        let finiteChildWidth: CGFloat = (rawChildSize.width.isFinite && rawChildSize.width >= 0) ? rawChildSize.width : 0
+        let clampedChildWidth = min(safeBoundsWidth, finiteChildWidth)
+        let clampedChildHeight: CGFloat = (rawChildSize.height.isFinite && rawChildSize.height >= 0) ? rawChildSize.height : 0
+        let safeMaxX = safeMinX + safeBoundsWidth
+
+        let rawX: CGFloat
+        switch alignment {
+        case .center:
+            rawX = safeMinX + (safeBoundsWidth - clampedChildWidth) / 2.0
+        case .trailing:
+            rawX = safeMaxX - clampedChildWidth
+        default:
+            rawX = safeMinX
+        }
+        let safeX = rawX.isFinite ? min(max(rawX, safeMinX), safeMaxX) : safeMinX
+        return (
+            origin: CGPoint(x: safeX, y: safeMinY),
+            proposal: ProposedViewSize(width: targetWidth, height: clampedChildHeight)
+        )
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let child = subviews.first else {
+            return .zero
+        }
+        return Self.resolveSize(fraction: fraction, proposal: proposal) { child.sizeThatFits($0) }
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let child = subviews.first else { return }
+        let placement = Self.resolvePlacement(
+            fraction: fraction,
+            alignment: alignment,
+            bounds: bounds
+        ) { child.sizeThatFits($0) }
+        child.place(
+            at: placement.origin,
+            anchor: .topLeading,
+            proposal: placement.proposal
+        )
+    }
+}
+
+/// Applies WCAG `alt` accessibility semantics to media views:
+/// - `alt == ""` -> `.accessibilityHidden(true)` (explicitly decorative);
+/// - non-empty `alt` -> `.accessibilityLabel(alt)`;
+/// - `alt == nil` -> default SwiftUI accessibility unchanged.
+private struct ArcaMediaAccessibilityModifier: ViewModifier {
+    let alt: String?
+
+    func body(content: Content) -> some View {
+        if let alt {
+            if alt.isEmpty {
+                content.accessibilityHidden(true)
+            } else {
+                content.accessibilityLabel(Text(alt))
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private extension View {
+    func arcaMediaAccessibility(alt: String?) -> some View {
+        modifier(ArcaMediaAccessibilityModifier(alt: alt))
     }
 }
 
@@ -167,19 +448,35 @@ private struct ArcaMediaFrameContainer<Content: View>: View {
 
     var body: some View {
         let captionTextId = context.block.ownedTextId("caption")
+        let innerStack = VStack(alignment: .leading, spacing: 6) {
+            content()
+
+            if let captionTextId {
+                ArcaMediaCaptionView(captionTextId: captionTextId, context: context)
+            }
+        }
 
         ArcaStyledListContainer(context: context, supportsListGutter: false) {
-            VStack(alignment: .leading, spacing: 6) {
-                VStack(alignment: .leading, spacing: 6) {
-                    content()
-
-                    if let captionTextId {
-                        ArcaMediaCaptionView(captionTextId: captionTextId, context: context)
-                    }
+            switch info.mediaWidth {
+            case .percent(let pct):
+                ArcaProportionalWidthLayout(fraction: pct / 100.0, alignment: info.alignment) {
+                    innerStack
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: info.width ?? .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: info.alignment)
+            case .pixels(let px):
+                VStack(alignment: .leading, spacing: 6) {
+                    innerStack
+                        .frame(maxWidth: px, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: info.alignment)
+            case nil:
+                VStack(alignment: .leading, spacing: 6) {
+                    innerStack
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: info.alignment)
             }
-            .frame(maxWidth: .infinity, alignment: info.alignment)
         }
     }
 }
@@ -213,6 +510,7 @@ internal struct ArcaImageBlockView: View {
                     imageFallbackCard(info: info)
                 }
             }
+            .arcaMediaAccessibility(alt: info.alt)
             .clipShape(RoundedRectangle(cornerRadius: context.theme.cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: context.theme.cornerRadius, style: .continuous)
@@ -267,6 +565,49 @@ internal struct ArcaImageBlockView: View {
 
 // MARK: - 2..5. core.video@1, core.audio@1, core.file@1, core.media-embed@1
 
+#if canImport(WebKit)
+#if os(macOS)
+@MainActor
+internal struct ArcaEmbedWebPlayerView: NSViewRepresentable {
+    let embed: ArcaResolvedEmbedPlayer
+
+    func makeNSView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.load(URLRequest(url: embed.embedURL))
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        if webView.url != embed.embedURL {
+            webView.load(URLRequest(url: embed.embedURL))
+        }
+    }
+}
+#elseif os(iOS)
+@MainActor
+internal struct ArcaEmbedWebPlayerView: UIViewRepresentable {
+    let embed: ArcaResolvedEmbedPlayer
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        config.allowsInlineMediaPlayback = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.load(URLRequest(url: embed.embedURL))
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        if webView.url != embed.embedURL {
+            webView.load(URLRequest(url: embed.embedURL))
+        }
+    }
+}
+#endif
+#endif
+
 @MainActor
 internal struct ArcaMediaCardBlockView: View {
     let context: ArcaBlockRenderContext
@@ -281,7 +622,21 @@ internal struct ArcaMediaCardBlockView: View {
             ?? defaultTitle
 
         ArcaMediaFrameContainer(context: context, info: info) {
-            HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                #if canImport(WebKit) && (os(macOS) || os(iOS))
+                if let embedPlayer = info.embedPlayer {
+                    ArcaEmbedWebPlayerView(embed: embedPlayer)
+                        .aspectRatio(embedPlayer.aspectRatio, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: context.theme.cornerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: context.theme.cornerRadius, style: .continuous)
+                                .strokeBorder(context.theme.borderColor, lineWidth: 1)
+                        )
+                        .accessibilityLabel(info.alt ?? embedPlayer.title)
+                }
+                #endif
+                HStack(spacing: 12) {
                 Image(systemName: iconName)
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(accentColor)
@@ -326,15 +681,18 @@ internal struct ArcaMediaCardBlockView: View {
 
                 Spacer(minLength: 8)
 
-                Button {
-                    context.actions.onOpenMedia?(context.blockId, info.url)
-                } label: {
-                    Label("Open", systemImage: "arrow.up.right.square")
-                        .font(.caption.weight(.medium))
+                if info.url != nil || context.actions.onOpenMedia != nil {
+                    Button {
+                        context.actions.onOpenMedia?(context.blockId, info.url)
+                    } label: {
+                        Label("Open", systemImage: "arrow.up.right.square")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(info.url == nil && context.actions.effectiveMediaUrlPolicy == .assetRefOnly)
                 }
-                .buttonStyle(.bordered)
-                .disabled(info.url == nil && context.actions.onOpenMedia == nil)
             }
+            .arcaMediaAccessibility(alt: info.alt)
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -345,6 +703,7 @@ internal struct ArcaMediaCardBlockView: View {
                 RoundedRectangle(cornerRadius: context.theme.cornerRadius, style: .continuous)
                     .strokeBorder(context.theme.borderColor, lineWidth: 1)
             )
+            }
         }
     }
 
@@ -579,7 +938,7 @@ internal struct ArcaExcalidrawBlockView: View {
         }
         for (k, v) in pairs where k == "viewBackgroundColor" {
             if case .text(let css) = v {
-                return ArcaRichTextAttributes.parseSwiftUIColor(css)
+                return ArcaRichTextAttributes.adaptiveCanvasColor(css: css)
             }
         }
         return nil

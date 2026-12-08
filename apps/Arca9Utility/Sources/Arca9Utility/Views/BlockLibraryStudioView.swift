@@ -89,16 +89,16 @@ private struct BlockLibraryToolbarView: View {
                 }
             }
 
-            // Live Formatting Bar + Undo/Redo + Quick Insert
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    BlockLibraryFormattingBarView(
-                        store: store,
-                        showingLinkPopover: $showingLinkPopover
-                    )
+            // Row 1: Live Formatting Bar + Undo/Redo + Authoring Inserts (fits cleanly down to 1120pt)
+            HStack(spacing: 8) {
+                BlockLibraryFormattingBarView(
+                    store: store,
+                    showingLinkPopover: $showingLinkPopover
+                )
 
-                    Divider().frame(height: 16)
+                Divider().frame(height: 16)
 
+                HStack(spacing: 4) {
                     Button {
                         Task { await store.undo() }
                     } label: {
@@ -116,172 +116,167 @@ private struct BlockLibraryToolbarView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(!(store.replicaA?.canRedo ?? false))
+                }
 
-                    Divider().frame(height: 16)
+                Divider().frame(height: 16)
 
-                    Menu {
-                        ForEach(BlockLibraryStore.slashCatalog) { item in
-                            Button {
-                                Task { await store.applySlashCommand(item) }
-                            } label: {
-                                Label(item.title, systemImage: item.symbolName)
-                            }
+                Menu {
+                    ForEach(BlockLibraryStore.slashCatalog) { item in
+                        Button {
+                            Task { await store.applySlashCommand(item) }
+                        } label: {
+                            Label(item.title, systemImage: item.symbolName)
                         }
-                    } label: {
-                        Label("/ Insert", systemImage: "plus.square.on.square")
                     }
-                    .controlSize(.small)
+                } label: {
+                    Label("/ Insert", systemImage: "plus.square.on.square")
+                }
+                .controlSize(.small)
+                .fixedSize()
 
-                    Menu {
-                        ForEach(BlockLibraryStore.mentionCatalog) { person in
-                            Button {
-                                Task { await store.applyMention(person) }
-                            } label: {
-                                Text("@\(person.label) — \(person.role)")
-                            }
+                Menu {
+                    ForEach(BlockLibraryStore.mentionCatalog) { person in
+                        Button {
+                            Task { await store.applyMention(person) }
+                        } label: {
+                            Text("@\(person.label) — \(person.role)")
                         }
-                    } label: {
-                        Label("@ Mention", systemImage: "at")
                     }
-                    .controlSize(.small)
+                } label: {
+                    Label("@ Mention", systemImage: "at")
+                }
+                .controlSize(.small)
+                .fixedSize()
 
+                Menu {
                     Button {
                         Task { await store.appendParagraph() }
                     } label: {
                         Label("Add Paragraph", systemImage: "text.badge.plus")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
                     Button {
                         Task { await store.appendCallout() }
                     } label: {
                         Label("Add Callout", systemImage: "lightbulb.min")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        Task { await store.appendCustomMentionCard() }
-                    } label: {
-                        Label("Custom 131", systemImage: "puzzlepiece.extension")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
+                    Divider()
                     Button {
                         Task { await store.toggleFirstTask() }
                     } label: {
-                        Label("Toggle Task", systemImage: "checklist")
+                        Label("Toggle First Task", systemImage: "checklist")
+                    }
+                } label: {
+                    Label("Quick Blocks", systemImage: "square.stack.3d.up")
+                }
+                .controlSize(.small)
+                .fixedSize()
+
+                Button {
+                    Task { await store.appendCustomMentionCard() }
+                } label: {
+                    Label("Custom 131", systemImage: "puzzlepiece.extension")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Spacer(minLength: 0)
+            }
+
+            // Row 2: Block Structure, Grouped Table/Column Menu, Replica B Toggle + Status Banner
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Button {
+                        Task { await store.moveSelectedBlock(delta: -1) }
+                    } label: {
+                        Label("Up", systemImage: "arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Move active block up (Option+Up)")
+
+                    Button {
+                        Task { await store.moveSelectedBlock(delta: 1) }
+                    } label: {
+                        Label("Down", systemImage: "arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Move active block down (Option+Down)")
+
+                    Button {
+                        store.toggleLockSelectedBlock()
+                    } label: {
+                        Label(
+                            store.isSelectedBlockLocked ? "Locked" : "Lock",
+                            systemImage: store.isSelectedBlockLocked ? "lock.fill" : "lock.open"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(store.isSelectedBlockLocked ? .orange : nil)
+                    .controlSize(.small)
+                    .help("Guard active block with onBeforeBlockDelete")
+
+                    Button(role: .destructive) {
+                        Task { _ = await store.deleteSelectedBlock() }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-            }
 
-            // Block, Lock, Table & Column Controls + Live Banner
-            HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Button {
-                            Task { await store.moveSelectedBlock(delta: -1) }
-                        } label: {
-                            Label("Up", systemImage: "arrow.up")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("Move active block up (Option+Up)")
+                Divider().frame(height: 16)
 
-                        Button {
-                            Task { await store.moveSelectedBlock(delta: 1) }
-                        } label: {
-                            Label("Down", systemImage: "arrow.down")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("Move active block down (Option+Down)")
-
-                        Button {
-                            store.toggleLockSelectedBlock()
-                        } label: {
-                            Label(
-                                store.isSelectedBlockLocked ? "Locked" : "Lock",
-                                systemImage: store.isSelectedBlockLocked ? "lock.fill" : "lock.open"
-                            )
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(store.isSelectedBlockLocked ? .orange : nil)
-                        .controlSize(.small)
-                        .help("Guard active block with onBeforeBlockDelete")
-
-                        Button(role: .destructive) {
-                            Task { _ = await store.deleteSelectedBlock() }
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Divider().frame(height: 16)
-
+                Menu {
+                    Section("Table") {
                         Button {
                             Task { await store.addRowToActiveTable() }
                         } label: {
-                            Label("+ Row", systemImage: "tablecells.badge.ellipsis")
+                            Label("Add Row", systemImage: "plus.rectangle.on.rectangle")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
                         Button {
                             Task { await store.removeLastRowFromActiveTable() }
                         } label: {
-                            Text("- Row")
+                            Label("Remove Last Row", systemImage: "minus.rectangle")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
                         Button {
                             Task { await store.addColumnToActiveTable() }
                         } label: {
-                            Text("+ Tbl Col")
+                            Label("Add Table Column", systemImage: "rectangle.split.3x1")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
                         Button {
                             Task { await store.removeLastColumnFromActiveTable() }
                         } label: {
-                            Text("- Tbl Col")
+                            Label("Remove Last Column", systemImage: "rectangle.split.2x1")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
                         Button {
                             Task { await store.toggleHeaderOnActiveTable() }
                         } label: {
-                            Text("Header")
+                            Label("Toggle Header Row", systemImage: "tablecells")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
+                    }
+                    Section("Layout Columns") {
                         Button {
                             Task { await store.addColumnToActiveColumnGroup() }
                         } label: {
-                            Label("+ Layout Col", systemImage: "rectangle.split.3x1")
+                            Label("Add Layout Column", systemImage: "rectangle.split.3x1.fill")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Divider().frame(height: 16)
-
-                        Toggle("Replica B Editable", isOn: $store.replicaBEditable)
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .font(.caption)
                     }
+                } label: {
+                    Label("Table & Columns", systemImage: "tablecells")
                 }
+                .controlSize(.small)
+                .fixedSize()
 
-                Spacer(minLength: 8)
+                Divider().frame(height: 16)
+
+                Toggle("Replica B Editable", isOn: $store.replicaBEditable)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.caption)
+                    .fixedSize()
+
+                Spacer(minLength: 12)
 
                 Text(store.lastActionBanner)
                     .font(.caption)
@@ -291,6 +286,7 @@ private struct BlockLibraryToolbarView: View {
             }
         }
         .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 }
@@ -316,6 +312,8 @@ private struct BlockLibraryFormattingBarView: View {
                 }
             } label: {
                 Image(systemName: marks.linkUrl != nil ? "link.badge.minus" : "link")
+                    .font(.caption)
+                    .frame(minWidth: 20, minHeight: 14)
             }
             .buttonStyle(.bordered)
             .tint(marks.linkUrl != nil ? .accentColor : nil)
@@ -370,7 +368,7 @@ private struct BlockLibraryFormattingBarView: View {
                 .italic(isItalic)
                 .underline(isUnderline)
                 .strikethrough(isStrike)
-                .frame(minWidth: 18)
+                .frame(minWidth: 20, minHeight: 14)
         }
         .buttonStyle(.bordered)
         .tint(isActive ? .accentColor : nil)
@@ -547,6 +545,7 @@ private struct BlockLibraryReplicaPaneView: View {
             )
         }
         .padding(12)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
     }
 }

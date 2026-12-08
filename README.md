@@ -1,6 +1,6 @@
 # Arca-9
 
-**Arca-9** (`v0.1.0-alpha.3`) is a deterministic, provider-agnostic,
+**Arca-9** (`v0.1.0-alpha.8`) is a deterministic, provider-agnostic,
 native-first collaborative backoffice engine paired with lightweight native and
 web clients so humans and AI agents collaborate over one canonical document
 graph.
@@ -23,13 +23,14 @@ component-specific semantics.
 
 ## Project status
 
-Arca-9 `0.1.0-alpha.3` is built on a single current contract (`ADR-0021`):
+Arca-9 `0.1.0-alpha.8` is built on a single current contract (`ADR-0021`):
 `change-body` `2`, `canonical-state` `4`, `snapshot-blob` `4`,
-`sync-protocol-frame` `4`, and `native-abi` `1.2` (`58` exports, `13` structs,
-`5` capability flags, including `arca_runtime_transact_host_command`,
-`arca_runtime_read`, non-exclusive `RwLock` reads, R0 projection patch batches,
-and session undo/redo). Contracts, canonical bytes, protocol frames, and the
-native ABI may still evolve during pre-release until `1.0`.
+`sync-protocol-frame` `4`, and `native-abi` `1.3` (`87` exports, `17` structs,
+`6` capability flags, including `arca_runtime_transact_host_command`,
+`arca_runtime_read`, deferred-hash chunked commits and tombstones, principal
+attribution, exact budget reports, non-exclusive `RwLock` reads, R0 projection
+patch batches, and session undo/redo). Post-release `ADR-0012` contract
+compatibility policy is reinstated (`ADR-0021` §7).
 
 Implemented today:
 
@@ -175,7 +176,7 @@ ADR-0014.
 
 - `specs/`: normative behavior of the runtime.
 - `api/`: language-neutral public API sketches.
-- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.3`) for codec,
+- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.8`) for codec,
   history, runtime, durable authoring, snapshots, text, conformance,
   memory/filesystem/PostgreSQL providers, transport-independent relay room,
   native C ABI, WebAssembly binding, deterministic replay debugger
@@ -208,7 +209,7 @@ ADR-0014.
   `release-export-manifest.json`).
 - `adrs/`: architectural decisions and rationale.
 - `tests/conformance/`: provider, replica and semantic vector requirements.
-- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.3` usage guide
+- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.8` usage guide
   covering relay setup, Docker, Swift, TypeScript/React, custom `131` blocks,
   and AI agents.
 - `docs/auth-room-tickets.md`: provider-agnostic `SPEC-013` Room Ticket JWT v1
@@ -569,8 +570,10 @@ both topologies:
   `seedSuccessor` / `applyReapplyPlan`), incremental `patch-list` v1 UTF-16
   stream, `text-anchor-v1` selection remapping, and `sync-protocol-frame` v4
   `ArcaRelaySyncSession` (automatic delta and snapshot-plus-tail catch-up,
-  quiescent `stateHashHex` verification, `resynchronizeFromRoom` rejected-change
-  retention, and live `sealDocument` / `queryLineage` /
+  opt-in automatic reconnection with backoff, jitter and ticket refresh
+  (`autoReconnect`, `refreshAndReconnect`), quiescent `stateHashHex`
+  verification, `resynchronizeFromRoom` rejected-change retention, and live
+  `sealDocument` / `queryLineage` /
   `planRejectedChangesReapplication`).
 
 Run it with:

@@ -28,6 +28,186 @@ public enum ArcaWireFrameType: UInt64, Equatable, Sendable {
     case scopeLineage = 23
     case planReapplyRequest = 24
     case planReapplyResponse = 25
+    case conditionalChangeBatch = 26
+    case feedSubscribe = 27
+    case feedBatch = 28
+    case feedCursorExpired = 29
+    case feedUnsubscribe = 30
+    case readStreamStart = 31
+    case readStreamChunk = 32
+    case bulkCommandStart = 33
+    case bulkCommandChunk = 34
+    case bulkCommandCommit = 35
+    case changeGroupStart = 36
+    case changeGroupChunk = 37
+    case changeGroupCommit = 38
+    case checkpointRequest = 39
+    case checkpointResponse = 40
+    case sealFromCheckpointRequest = 41
+    case undoMarkResponse = 42
+    case successorIdMapRequest = 43
+    case successorIdMapResponse = 44
+    case multiFeedSubscribe = 45
+    case multiFeedBatch = 46
+    case multiFeedCursorExpired = 47
+    case multiFeedUnsubscribe = 48
+}
+
+/// Thin-client actor mode negotiated via `ClientOpen` options map key `1` (ADR-0029 Q(a)).
+public enum ArcaThinActorMode: String, Equatable, Sendable {
+    case session = "session"
+    case serviceWriter = "service-writer"
+
+    internal var wireCode: UInt64 {
+        switch self {
+        case .session: return 0
+        case .serviceWriter: return 1
+        }
+    }
+
+    internal init?(wireCode: UInt64) {
+        switch wireCode {
+        case 0: self = .session
+        case 1: self = .serviceWriter
+        default: return nil
+        }
+    }
+}
+
+/// Change feed delivery mode (`FeedSubscribe` payload element `1`, ADR-0029 Wave 4).
+public enum ArcaFeedMode: String, Equatable, Sendable {
+    case changes = "changes"
+    case metadataOnly = "metadata-only"
+
+    internal var wireCode: UInt64 {
+        switch self {
+        case .changes: return 0
+        case .metadataOnly: return 1
+        }
+    }
+
+    internal init?(wireCode: UInt64) {
+        switch wireCode {
+        case 0: self = .changes
+        case 1: self = .metadataOnly
+        default: return nil
+        }
+    }
+}
+
+/// Structured attribution metadata on `FeedEntry` and `MultiFeedEvent` (`0.1.0-alpha.5` Item 9).
+public struct ArcaChangeAttribution: Equatable, Sendable {
+    public let principalId: String?
+    public let origin: String?
+    public let actingFor: String?
+
+    public init(principalId: String? = nil, origin: String? = nil, actingFor: String? = nil) {
+        self.principalId = principalId
+        self.origin = origin
+        self.actingFor = actingFor
+    }
+}
+
+/// One event in a `MultiFeedBatch` (frame `46`, `0.1.0-alpha.5` Item 4).
+public enum ArcaMultiFeedEvent: Equatable, Sendable {
+    case change(
+        globalCursor: UInt64,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        scopeCursor: UInt64,
+        changeId: ArcaStateHash,
+        actorId: ArcaId,
+        actorSequence: UInt64,
+        transactionId: ArcaId,
+        canonicalBytes: Data?,
+        attribution: ArcaChangeAttribution?
+    )
+    case scopeSealed(
+        globalCursor: UInt64,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        sealedStateHash: ArcaStateHash,
+        isCheckpointRestore: Bool
+    )
+    case scopePurged(
+        globalCursor: UInt64,
+        documentId: ArcaId,
+        scopeId: ArcaId
+    )
+}
+
+/// One durable change entry emitted in `FeedBatch` (`feed-entry`, ADR-0029 Wave 4).
+public struct ArcaFeedEntry: Equatable, Sendable {
+    public let ingestCursor: UInt64
+    public let changeId: ArcaStateHash
+    public let actorId: ArcaId
+    public let actorSequence: UInt64
+    public let transactionId: ArcaId
+    public let canonicalBytes: Data?
+    public let attribution: ArcaChangeAttribution?
+
+    public init(
+        ingestCursor: UInt64,
+        changeId: ArcaStateHash,
+        actorId: ArcaId,
+        actorSequence: UInt64,
+        transactionId: ArcaId,
+        canonicalBytes: Data?,
+        attribution: ArcaChangeAttribution? = nil
+    ) {
+        self.ingestCursor = ingestCursor
+        self.changeId = changeId
+        self.actorId = actorId
+        self.actorSequence = actorSequence
+        self.transactionId = transactionId
+        self.canonicalBytes = canonicalBytes
+        self.attribution = attribution
+    }
+}
+
+/// Named checkpoint metadata returned by `CheckpointResponse` (`checkpoint-metadata`, ADR-0029 Wave 4).
+public struct ArcaCheckpointMetadata: Equatable, Sendable {
+    public let checkpointId: ArcaId
+    public let snapshotGeneration: UInt64
+    public let stateHash: ArcaStateHash
+    public let ingestCursor: UInt64
+    public let label: String
+    public let createdBy: String?
+    public let createdAtUnixSecs: UInt64
+
+    public init(
+        checkpointId: ArcaId,
+        snapshotGeneration: UInt64,
+        stateHash: ArcaStateHash,
+        ingestCursor: UInt64,
+        label: String,
+        createdBy: String?,
+        createdAtUnixSecs: UInt64
+    ) {
+        self.checkpointId = checkpointId
+        self.snapshotGeneration = snapshotGeneration
+        self.stateHash = stateHash
+        self.ingestCursor = ingestCursor
+        self.label = label
+        self.createdBy = createdBy
+        self.createdAtUnixSecs = createdAtUnixSecs
+    }
+}
+
+/// Checkpoint request variants (`CheckpointRequest` frame 39, ADR-0029 Wave 4).
+public enum ArcaWireCheckpointRequest: Equatable, Sendable {
+    case create(label: String)
+    case list
+    case delete(checkpointId: ArcaId)
+}
+
+/// Checkpoint response variants (`CheckpointResponse` frame 40, ADR-0029 Wave 4).
+public enum ArcaWireCheckpointResponse: Equatable, Sendable {
+    case created(ArcaCheckpointMetadata)
+    case listed([ArcaCheckpointMetadata])
+    case deleted(checkpointId: ArcaId, deleted: Bool)
 }
 
 /// Artifact kinds negotiated at Hello and named by `UnsupportedArtifactVersion`
@@ -170,12 +350,16 @@ public enum ArcaWireCommandRequest: Equatable, Sendable {
     case redo
     case closeUndoGroup
     case executeReapplyPlan(planBytes: Data, undoable: Bool, undoGroup: String?)
+    case createUndoMark
+    case undoToMark(markId: UInt64)
 }
 
 /// Thin-client read request variants (`schemas/wire-protocol.cddl#read-request-payload`).
 public enum ArcaWireReadRequest: Equatable, Sendable {
     case query(queryBytes: Data)
     case registryKeys
+    case budgetReport
+    case asOfCheckpoint(checkpointId: ArcaId, queryBytes: Data)
 }
 
 /// Re-application planning request variants (`schemas/wire-protocol.cddl#plan-reapply-request-payload`).
@@ -193,7 +377,8 @@ public enum ArcaWireFramePayload: Equatable, Sendable {
         canonicalStateEpochs: [UInt16],
         snapshotBlobVersions: [UInt16],
         officialRegistry: ArcaStateHash,
-        stateProfiles: [String]
+        stateProfiles: [String],
+        deviceId: String? = nil
     )
     case serverHello(
         maxFrameBytes: UInt64,
@@ -201,11 +386,12 @@ public enum ArcaWireFramePayload: Equatable, Sendable {
         artifacts: ArcaArtifactTuple,
         stateHash: ArcaStateHash,
         officialRegistry: ArcaStateHash,
-        stateProfiles: [String]
+        stateProfiles: [String],
+        assignedActorId: ArcaId? = nil
     )
     case versionSummary(mode: ArcaCatchUpMode, actorMax: [ArcaActorMaxEntry], heads: [ArcaStateHash])
     case catchUpBatch(changes: [Data], done: Bool, stateHash: ArcaStateHash)
-    case changeBatch(changes: [Data])
+    case changeBatch(changes: [Data], clientOperationId: String? = nil)
     case snapshotStart(generation: UInt64, snapshotBlobHash: ArcaStateHash, totalBytes: UInt64, stateHash: ArcaStateHash)
     case snapshotChunk(offset: UInt64, data: Data, done: Bool)
     case ack(durableIds: [ArcaStateHash], existingIds: [ArcaStateHash])
@@ -214,7 +400,7 @@ public enum ArcaWireFramePayload: Equatable, Sendable {
     case ping
     case pong
     case close
-    case clientOpen(maxFrameBytes: UInt64, presence: Bool)
+    case clientOpen(maxFrameBytes: UInt64, presence: Bool, deviceId: String? = nil, actorMode: ArcaThinActorMode = .session)
     case serverOpen(maxFrameBytes: UInt64, presence: Bool, stateHash: ArcaStateHash, registryKeys: Data)
     case commandRequest(ArcaWireCommandRequest)
     case commandResponse(
@@ -226,13 +412,115 @@ public enum ArcaWireFramePayload: Equatable, Sendable {
         canRedo: Bool
     )
     case readRequest(ArcaWireReadRequest)
-    case readResponse(stateHash: ArcaStateHash, viewBytes: Data)
+    case readResponse(
+        stateHash: ArcaStateHash,
+        viewBytes: Data,
+        ingestCursor: UInt64? = nil,
+        logId: ArcaId? = nil,
+        globalFeedCursor: UInt64? = nil
+    )
     case patchPush(changeIds: [ArcaStateHash], stateHash: ArcaStateHash, patches: Data)
-    case sealRequest(successorDocumentId: ArcaId, successorScopeId: ArcaId)
+    case sealRequest(
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        expectedStateHash: ArcaStateHash? = nil,
+        expectedCursor: UInt64? = nil
+    )
     case lineageRequest
-    case scopeLineage(predecessor: ArcaPredecessorLink?, seal: ArcaDocumentSeal?)
+    case scopeLineage(predecessor: ArcaPredecessorLink?, seal: ArcaDocumentSeal?, successorIdMapBytes: Data? = nil)
     case planReapplyRequest(ArcaWirePlanReapplyRequest)
     case planReapplyResponse(planBytes: Data)
+    case conditionalChangeBatch(
+        changes: [Data],
+        preconditions: [ArcaHostPrecondition],
+        clientOperationId: String? = nil
+    )
+    case feedSubscribe(
+        afterCursor: UInt64?,
+        mode: ArcaFeedMode,
+        maxBatchChanges: UInt64,
+        expectedLogId: ArcaId? = nil
+    )
+    case feedBatch(
+        entries: [ArcaFeedEntry],
+        nextCursor: UInt64,
+        caughtUp: Bool,
+        stateHash: ArcaStateHash,
+        logId: ArcaId? = nil
+    )
+    case feedCursorExpired(
+        prunedThroughCursor: UInt64,
+        latestCursor: UInt64,
+        stateHash: ArcaStateHash,
+        logId: ArcaId? = nil
+    )
+    case feedUnsubscribe
+    case readStreamStart(
+        stateHash: ArcaStateHash,
+        totalBytes: UInt64,
+        viewSha256: ArcaStateHash,
+        ingestCursor: UInt64? = nil,
+        logId: ArcaId? = nil,
+        globalFeedCursor: UInt64? = nil
+    )
+    case readStreamChunk(offset: UInt64, data: Data, done: Bool)
+    case bulkCommandStart(uploadId: UInt64, totalBytes: UInt64, sha256: ArcaStateHash, undoable: Bool, undoGroup: String?)
+    case bulkCommandChunk(uploadId: UInt64, offset: UInt64, data: Data, done: Bool)
+    case bulkCommandCommit(uploadId: UInt64)
+    case changeGroupStart(
+        groupId: ArcaId,
+        totalChanges: UInt64,
+        totalBytes: UInt64,
+        preconditions: [ArcaHostPrecondition]? = nil,
+        clientOperationId: String? = nil
+    )
+    case changeGroupChunk(groupId: ArcaId, index: UInt64, changes: [Data], done: Bool)
+    case changeGroupCommit(groupId: ArcaId)
+    case checkpointRequest(ArcaWireCheckpointRequest)
+    case checkpointResponse(ArcaWireCheckpointResponse)
+    case sealFromCheckpointRequest(
+        checkpointId: ArcaId,
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        expectedStateHash: ArcaStateHash? = nil,
+        expectedCursor: UInt64? = nil,
+        sourceScopeId: ArcaId? = nil
+    )
+    case undoMarkResponse(
+        markId: UInt64,
+        undoDepth: UInt64,
+        redoDepth: UInt64,
+        changeIds: [ArcaStateHash],
+        stateHash: ArcaStateHash,
+        patches: Data,
+        canUndo: Bool,
+        canRedo: Bool
+    )
+    case successorIdMapRequest
+    case successorIdMapResponse(
+        sealedStateHash: ArcaStateHash,
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        mapBytes: Data
+    )
+    case multiFeedSubscribe(
+        afterCursor: UInt64?,
+        mode: ArcaFeedMode,
+        maxBatchEvents: UInt64,
+        expectedLogId: ArcaId? = nil
+    )
+    case multiFeedBatch(
+        events: [ArcaMultiFeedEvent],
+        nextCursor: UInt64,
+        caughtUp: Bool,
+        logId: ArcaId
+    )
+    case multiFeedCursorExpired(
+        prunedThroughCursor: UInt64,
+        latestCursor: UInt64,
+        logId: ArcaId
+    )
+    case multiFeedUnsubscribe
 
     public var frameType: ArcaWireFrameType {
         switch self {
@@ -286,6 +574,52 @@ public enum ArcaWireFramePayload: Equatable, Sendable {
             return .planReapplyRequest
         case .planReapplyResponse:
             return .planReapplyResponse
+        case .conditionalChangeBatch:
+            return .conditionalChangeBatch
+        case .feedSubscribe:
+            return .feedSubscribe
+        case .feedBatch:
+            return .feedBatch
+        case .feedCursorExpired:
+            return .feedCursorExpired
+        case .feedUnsubscribe:
+            return .feedUnsubscribe
+        case .readStreamStart:
+            return .readStreamStart
+        case .readStreamChunk:
+            return .readStreamChunk
+        case .bulkCommandStart:
+            return .bulkCommandStart
+        case .bulkCommandChunk:
+            return .bulkCommandChunk
+        case .bulkCommandCommit:
+            return .bulkCommandCommit
+        case .changeGroupStart:
+            return .changeGroupStart
+        case .changeGroupChunk:
+            return .changeGroupChunk
+        case .changeGroupCommit:
+            return .changeGroupCommit
+        case .checkpointRequest:
+            return .checkpointRequest
+        case .checkpointResponse:
+            return .checkpointResponse
+        case .sealFromCheckpointRequest:
+            return .sealFromCheckpointRequest
+        case .undoMarkResponse:
+            return .undoMarkResponse
+        case .successorIdMapRequest:
+            return .successorIdMapRequest
+        case .successorIdMapResponse:
+            return .successorIdMapResponse
+        case .multiFeedSubscribe:
+            return .multiFeedSubscribe
+        case .multiFeedBatch:
+            return .multiFeedBatch
+        case .multiFeedCursorExpired:
+            return .multiFeedCursorExpired
+        case .multiFeedUnsubscribe:
+            return .multiFeedUnsubscribe
         }
     }
 }
@@ -296,6 +630,11 @@ public struct ArcaWireFrame: Equatable, Sendable {
     public static let supportedProtocolVersion: UInt16 = 4
     public static let defaultMaxFrameBytes: UInt64 = 4 * 1024 * 1024
     public static let maxSnapshotChunkDataBytes: Int = 16_777_216
+    public static let maxReadStreamBytes: UInt64 = 128 * 1024 * 1024
+    public static let maxDeviceIdBytes: Int = 128
+    public static let maxCheckpointLabelBytes: Int = 128
+    public static let maxFeedBatchChanges: UInt64 = 1024
+    public static let defaultFeedBatchChanges: UInt64 = 128
     private static let snapshotBlobDomainPrefix = Data("collab-runtime/snapshot-blob/v4\0".utf8)
     private static let changeIdDomainPrefix = Data("collab-runtime/change/v2\0".utf8)
 
@@ -365,7 +704,8 @@ public struct ArcaWireFrame: Equatable, Sendable {
         stateProfiles: [String],
         requestId: UInt64 = 1,
         maxFrameBytes: UInt64 = Self.defaultMaxFrameBytes,
-        presence: Bool = true
+        presence: Bool = true,
+        deviceId: String? = nil
     ) -> ArcaWireFrame {
         let tuple = ArcaArtifactTuple.executable
         return ArcaWireFrame(
@@ -381,7 +721,8 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 canonicalStateEpochs: [tuple.canonicalStateEpoch],
                 snapshotBlobVersions: [tuple.snapshotBlobVersion],
                 officialRegistry: officialRegistry,
-                stateProfiles: stateProfiles
+                stateProfiles: stateProfiles,
+                deviceId: deviceId
             )
         )
     }
@@ -554,7 +895,9 @@ public struct ArcaWireFrame: Equatable, Sendable {
         scopeId: ArcaId,
         requestId: UInt64 = 1,
         maxFrameBytes: UInt64 = Self.defaultMaxFrameBytes,
-        presence: Bool = true
+        presence: Bool = true,
+        deviceId: String? = nil,
+        actorMode: ArcaThinActorMode = .session
     ) -> ArcaWireFrame {
         ArcaWireFrame(
             frameType: .clientOpen,
@@ -562,7 +905,12 @@ public struct ArcaWireFrame: Equatable, Sendable {
             documentId: documentId,
             scopeId: scopeId,
             requestId: requestId,
-            payload: .clientOpen(maxFrameBytes: maxFrameBytes, presence: presence)
+            payload: .clientOpen(
+                maxFrameBytes: maxFrameBytes,
+                presence: presence,
+                deviceId: deviceId,
+                actorMode: actorMode
+            )
         )
     }
 
@@ -685,13 +1033,356 @@ public struct ArcaWireFrame: Equatable, Sendable {
         )
     }
 
+    public static func commandCreateUndoMark(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .commandRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .commandRequest(.createUndoMark)
+        )
+    }
+
+    public static func commandUndoToMark(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        markId: UInt64
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .commandRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .commandRequest(.undoToMark(markId: markId))
+        )
+    }
+
+    public static func readBudgetReport(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .readRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .readRequest(.budgetReport)
+        )
+    }
+
+    public static func readAsOfCheckpoint(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        checkpointId: ArcaId,
+        queryBytes: Data
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .readRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .readRequest(.asOfCheckpoint(checkpointId: checkpointId, queryBytes: Data(queryBytes)))
+        )
+    }
+
+    public static func conditionalChangeBatch(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        changes: [Data],
+        preconditions: [ArcaHostPrecondition]
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .conditionalChangeBatch,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .conditionalChangeBatch(changes: changes.map { Data($0) }, preconditions: preconditions)
+        )
+    }
+
+    public static func feedSubscribe(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        afterCursor: UInt64? = nil,
+        mode: ArcaFeedMode = .changes,
+        maxBatchChanges: UInt64 = Self.defaultFeedBatchChanges
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .feedSubscribe,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .feedSubscribe(afterCursor: afterCursor, mode: mode, maxBatchChanges: maxBatchChanges)
+        )
+    }
+
+    public static func feedUnsubscribe(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .feedUnsubscribe,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .feedUnsubscribe
+        )
+    }
+
+    public static func bulkCommandStart(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        uploadId: UInt64,
+        totalBytes: UInt64,
+        sha256: ArcaStateHash,
+        undoable: Bool = true,
+        undoGroup: String? = nil
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .bulkCommandStart,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .bulkCommandStart(
+                uploadId: uploadId,
+                totalBytes: totalBytes,
+                sha256: sha256,
+                undoable: undoable,
+                undoGroup: undoGroup
+            )
+        )
+    }
+
+    public static func bulkCommandChunk(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        uploadId: UInt64,
+        offset: UInt64,
+        data: Data,
+        done: Bool
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .bulkCommandChunk,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .bulkCommandChunk(uploadId: uploadId, offset: offset, data: Data(data), done: done)
+        )
+    }
+
+    public static func bulkCommandCommit(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        uploadId: UInt64
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .bulkCommandCommit,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .bulkCommandCommit(uploadId: uploadId)
+        )
+    }
+
+    public static func changeGroupStart(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        groupId: ArcaId,
+        totalChanges: UInt64,
+        totalBytes: UInt64,
+        preconditions: [ArcaHostPrecondition]? = nil
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .changeGroupStart,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .changeGroupStart(
+                groupId: groupId,
+                totalChanges: totalChanges,
+                totalBytes: totalBytes,
+                preconditions: preconditions
+            )
+        )
+    }
+
+    public static func changeGroupChunk(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        groupId: ArcaId,
+        index: UInt64,
+        changes: [Data],
+        done: Bool
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .changeGroupChunk,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .changeGroupChunk(groupId: groupId, index: index, changes: changes.map { Data($0) }, done: done)
+        )
+    }
+
+    public static func changeGroupCommit(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        groupId: ArcaId
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .changeGroupCommit,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .changeGroupCommit(groupId: groupId)
+        )
+    }
+
+    public static func checkpointCreate(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        label: String
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .checkpointRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .checkpointRequest(.create(label: label))
+        )
+    }
+
+    public static func checkpointList(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .checkpointRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .checkpointRequest(.list)
+        )
+    }
+
+    public static func checkpointDelete(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        checkpointId: ArcaId
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .checkpointRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .checkpointRequest(.delete(checkpointId: checkpointId))
+        )
+    }
+
+    public static func sealFromCheckpointRequest(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64,
+        checkpointId: ArcaId,
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        expectedStateHash: ArcaStateHash? = nil,
+        expectedCursor: UInt64? = nil,
+        sourceScopeId: ArcaId? = nil
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .sealFromCheckpointRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .sealFromCheckpointRequest(
+                checkpointId: checkpointId,
+                successorDocumentId: successorDocumentId,
+                successorScopeId: successorScopeId,
+                expectedStateHash: expectedStateHash,
+                expectedCursor: expectedCursor,
+                sourceScopeId: sourceScopeId
+            )
+        )
+    }
+
+    public static func successorIdMapRequest(
+        sessionId: ArcaId,
+        documentId: ArcaId,
+        scopeId: ArcaId,
+        requestId: UInt64
+    ) -> ArcaWireFrame {
+        ArcaWireFrame(
+            frameType: .successorIdMapRequest,
+            sessionId: sessionId,
+            documentId: documentId,
+            scopeId: scopeId,
+            requestId: requestId,
+            payload: .successorIdMapRequest
+        )
+    }
+
     public static func sealRequest(
         sessionId: ArcaId,
         documentId: ArcaId,
         scopeId: ArcaId,
         requestId: UInt64,
         successorDocumentId: ArcaId,
-        successorScopeId: ArcaId
+        successorScopeId: ArcaId,
+        expectedStateHash: ArcaStateHash? = nil,
+        expectedCursor: UInt64? = nil
     ) -> ArcaWireFrame {
         ArcaWireFrame(
             frameType: .sealRequest,
@@ -699,7 +1390,12 @@ public struct ArcaWireFrame: Equatable, Sendable {
             documentId: documentId,
             scopeId: scopeId,
             requestId: requestId,
-            payload: .sealRequest(successorDocumentId: successorDocumentId, successorScopeId: successorScopeId)
+            payload: .sealRequest(
+                successorDocumentId: successorDocumentId,
+                successorScopeId: successorScopeId,
+                expectedStateHash: expectedStateHash,
+                expectedCursor: expectedCursor
+            )
         )
     }
 
@@ -725,7 +1421,8 @@ public struct ArcaWireFrame: Equatable, Sendable {
         scopeId: ArcaId,
         requestId: UInt64?,
         predecessor: ArcaPredecessorLink?,
-        seal: ArcaDocumentSeal?
+        seal: ArcaDocumentSeal?,
+        successorIdMapBytes: Data? = nil
     ) -> ArcaWireFrame {
         ArcaWireFrame(
             frameType: .scopeLineage,
@@ -733,7 +1430,7 @@ public struct ArcaWireFrame: Equatable, Sendable {
             documentId: documentId,
             scopeId: scopeId,
             requestId: requestId,
-            payload: .scopeLineage(predecessor: predecessor, seal: seal)
+            payload: .scopeLineage(predecessor: predecessor, seal: seal, successorIdMapBytes: successorIdMapBytes)
         )
     }
 
@@ -793,11 +1490,11 @@ public struct ArcaWireFrame: Equatable, Sendable {
     /// official registry SHA-256 (rule H5), and a room profile set that the
     /// client executes (rule H5).
     public func validateServerHello(against clientHello: ArcaWireFrame) throws {
-        guard case .clientHello(_, _, let offeredChange, let offeredEpoch, let offeredSnapshot, let offeredRegistry, let offeredProfiles) =
+        guard case .clientHello(_, _, let offeredChange, let offeredEpoch, let offeredSnapshot, let offeredRegistry, let offeredProfiles, _) =
             clientHello.payload else {
             throw ArcaError.invalidCbor("ClientHello frame does not carry a ClientHello payload")
         }
-        guard case .serverHello(_, _, let selected, _, let requiredRegistry, let roomProfiles) = payload else {
+        guard case .serverHello(_, _, let selected, _, let requiredRegistry, let roomProfiles, _) = payload else {
             throw ArcaError.invalidCbor("ServerHello frame does not carry a ServerHello payload")
         }
         let executable = ArcaArtifactTuple.executable
@@ -858,13 +1555,14 @@ public struct ArcaWireFrame: Equatable, Sendable {
             let canonicalStateEpochs,
             let snapshotBlobVersions,
             let officialRegistry,
-            let stateProfiles
+            let stateProfiles,
+            let deviceId
         ):
             try Self.validateCanonicalVersions(changeBodyVersions, allowEmpty: false, label: "change-body-versions")
             try Self.validateCanonicalVersions(canonicalStateEpochs, allowEmpty: false, label: "canonical-state-epochs")
             try Self.validateCanonicalVersions(snapshotBlobVersions, allowEmpty: false, label: "snapshot-blob-versions")
             try Self.validateStateProfiles(stateProfiles, allowEmpty: false, label: "state-profiles")
-            return .array([
+            var items: [ArcaCborCodec.Value] = [
                 .uint(maxFrameBytes),
                 .bool(presence),
                 Self.encodeVersions(changeBodyVersions),
@@ -872,10 +1570,23 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 Self.encodeVersions(snapshotBlobVersions),
                 .bytes(officialRegistry.data),
                 Self.encodeStateProfiles(stateProfiles),
-            ])
-        case .serverHello(let maxFrameBytes, let presence, let artifacts, let stateHash, let officialRegistry, let stateProfiles):
+            ]
+            if let deviceId {
+                try Self.validateDeviceId(deviceId)
+                items.append(.map([(.uint(0), .text(deviceId))]))
+            }
+            return .array(items)
+        case .serverHello(
+            let maxFrameBytes,
+            let presence,
+            let artifacts,
+            let stateHash,
+            let officialRegistry,
+            let stateProfiles,
+            let assignedActorId
+        ):
             try Self.validateStateProfiles(stateProfiles, allowEmpty: false, label: "state-profiles")
-            return .array([
+            var items: [ArcaCborCodec.Value] = [
                 .uint(maxFrameBytes),
                 .bool(presence),
                 .uint(UInt64(artifacts.changeBodyVersion)),
@@ -884,7 +1595,14 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 .bytes(stateHash.data),
                 .bytes(officialRegistry.data),
                 Self.encodeStateProfiles(stateProfiles),
-            ])
+            ]
+            if let assignedActorId {
+                guard !assignedActorId.isZero else {
+                    throw ArcaError.invalidCbor("ServerHello assigned_actor_id must be non-zero")
+                }
+                items.append(.bytes(assignedActorId.data))
+            }
+            return .array(items)
         case .versionSummary(let mode, let actorMax, let heads):
             try Self.validateCanonicalActorMax(actorMax, label: "VersionSummary.actor_max")
             try Self.validateCanonicalHeads(heads, label: "VersionSummary.heads")
@@ -899,7 +1617,10 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 .bool(done),
                 .bytes(stateHash.data),
             ])
-        case .changeBatch(let changes):
+        case .changeBatch(let changes, let clientOperationId):
+            if let clientOp = clientOperationId {
+                return .array([.array(changes.map { .bytes($0) }), .text(clientOp)])
+            }
             return .array(changes.map { .bytes($0) })
         case .snapshotStart(let generation, let snapshotBlobHash, let totalBytes, let stateHash):
             guard totalBytes >= 1 else {
@@ -944,10 +1665,25 @@ public struct ArcaWireFrame: Equatable, Sendable {
             ])
         case .ping, .pong, .close:
             return .null
-        case .clientOpen(let maxFrameBytes, let presence):
+        case .clientOpen(let maxFrameBytes, let presence, let deviceId, let actorMode):
+            if deviceId == nil && actorMode == .session {
+                return .array([
+                    .uint(maxFrameBytes),
+                    .bool(presence),
+                ])
+            }
+            var options: [(ArcaCborCodec.Value, ArcaCborCodec.Value)] = []
+            if let deviceId {
+                try Self.validateDeviceId(deviceId)
+                options.append((.uint(0), .text(deviceId)))
+            }
+            if actorMode == .serviceWriter {
+                options.append((.uint(1), .uint(actorMode.wireCode)))
+            }
             return .array([
                 .uint(maxFrameBytes),
                 .bool(presence),
+                .map(options),
             ])
         case .serverOpen(let maxFrameBytes, let presence, let stateHash, let registryKeys):
             return .array([
@@ -978,6 +1714,10 @@ public struct ArcaWireFrame: Equatable, Sendable {
                     .bool(undoable),
                     undoGroup.map { .text($0) } ?? .null,
                 ])
+            case .createUndoMark:
+                return .array([.uint(5)])
+            case .undoToMark(let markId):
+                return .array([.uint(6), .uint(markId)])
             }
         case .commandResponse(let changeId, let stateHash, let patches, let created, let canUndo, let canRedo):
             return .array([
@@ -997,12 +1737,30 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 ])
             case .registryKeys:
                 return .array([.uint(1)])
+            case .budgetReport:
+                return .array([.uint(2)])
+            case .asOfCheckpoint(let checkpointId, let queryBytes):
+                return .array([
+                    .uint(3),
+                    .bytes(checkpointId.data),
+                    .bytes(queryBytes),
+                ])
             }
-        case .readResponse(let stateHash, let viewBytes):
-            return .array([
+        case .readResponse(let stateHash, let viewBytes, let ingestCursor, let logId, let globalFeedCursor):
+            var items: [ArcaCborCodec.Value] = [
                 .bytes(stateHash.data),
                 .bytes(viewBytes),
-            ])
+            ]
+            if ingestCursor != nil || logId != nil || globalFeedCursor != nil {
+                items.append(ingestCursor.map { .uint($0) } ?? .null)
+                if logId != nil || globalFeedCursor != nil {
+                    items.append(logId.map { .bytes($0.data) } ?? .null)
+                    if let gfc = globalFeedCursor {
+                        items.append(.uint(gfc))
+                    }
+                }
+            }
+            return .array(items)
         case .patchPush(let changeIds, let stateHash, let patches):
             guard !changeIds.isEmpty else {
                 throw ArcaError.invalidCbor("PatchPush changeIds must not be empty")
@@ -1012,16 +1770,26 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 .bytes(stateHash.data),
                 .bytes(patches),
             ])
-        case .sealRequest(let successorDocumentId, let successorScopeId):
-            return .array([
+        case .sealRequest(let successorDocumentId, let successorScopeId, let expectedStateHash, let expectedCursor):
+            var items: [ArcaCborCodec.Value] = [
                 .bytes(successorDocumentId.data),
                 .bytes(successorScopeId.data),
-            ])
+            ]
+            if expectedStateHash != nil || expectedCursor != nil {
+                items.append(expectedStateHash.map { .bytes($0.data) } ?? .null)
+                if let expectedCursor {
+                    items.append(.uint(expectedCursor))
+                }
+            }
+            return .array(items)
         case .lineageRequest:
             return .null
-        case .scopeLineage(let predecessor, let seal):
+        case .scopeLineage(let predecessor, let seal, let successorIdMapBytes):
             let predVal = try predecessor.map { try ArcaReapplyPlanCodec.encodePredecessorLinkValue($0) } ?? .null
             let sealVal = try seal.map { try ArcaReapplyPlanCodec.encodeDocumentSealValue($0) } ?? .null
+            if let mapBytes = successorIdMapBytes {
+                return .array([predVal, sealVal, .bytes(mapBytes)])
+            }
             return .array([predVal, sealVal])
         case .planReapplyRequest(let req):
             switch req {
@@ -1038,6 +1806,246 @@ public struct ArcaWireFrame: Equatable, Sendable {
             }
         case .planReapplyResponse(let planBytes):
             return .array([.bytes(Data(planBytes))])
+        case .conditionalChangeBatch(let changes, let preconditions, let clientOperationId):
+            guard !changes.isEmpty else {
+                throw ArcaError.invalidCbor("ConditionalChangeBatch changes must not be empty")
+            }
+            guard !preconditions.isEmpty, preconditions.count <= ArcaHostCommandCodec.maxHostPreconditions else {
+                throw ArcaError.invalidCbor("ConditionalChangeBatch preconditions must have 1..=\(ArcaHostCommandCodec.maxHostPreconditions) items")
+            }
+            var items: [ArcaCborCodec.Value] = [
+                .array(changes.map { .bytes($0) }),
+                .array(try preconditions.map { try ArcaHostCommandCodec.encodeHostPreconditionValue($0) }),
+            ]
+            if let clientOp = clientOperationId {
+                items.append(.text(clientOp))
+            }
+            return .array(items)
+        case .feedSubscribe(let afterCursor, let mode, let maxBatchChanges, let expectedLogId):
+            guard (1...Self.maxFeedBatchChanges).contains(maxBatchChanges) else {
+                throw ArcaError.invalidCbor("FeedSubscribe maxBatchChanges must be in 1..=\(Self.maxFeedBatchChanges)")
+            }
+            var items: [ArcaCborCodec.Value] = [
+                afterCursor.map { .uint($0) } ?? .null,
+                .uint(mode.wireCode),
+                .uint(maxBatchChanges),
+            ]
+            if let expectedLogId {
+                items.append(.bytes(expectedLogId.data))
+            }
+            return .array(items)
+        case .feedBatch(let entries, let nextCursor, let caughtUp, let stateHash, let logId):
+            let encodedEntries = try entries.map { entry -> ArcaCborCodec.Value in
+                guard entry.actorSequence >= 1 else {
+                    throw ArcaError.invalidCbor("FeedEntry actorSequence must be >= 1")
+                }
+                var tuple: [ArcaCborCodec.Value] = [
+                    .uint(entry.ingestCursor),
+                    .bytes(entry.changeId.data),
+                    .bytes(entry.actorId.data),
+                    .uint(entry.actorSequence),
+                    .bytes(entry.transactionId.data),
+                    entry.canonicalBytes.map { .bytes($0) } ?? .null,
+                ]
+                if let attr = entry.attribution {
+                    tuple.append(Self.encodeChangeAttribution(attr))
+                }
+                return .array(tuple)
+            }
+            var items: [ArcaCborCodec.Value] = [
+                .array(encodedEntries),
+                .uint(nextCursor),
+                .bool(caughtUp),
+                .bytes(stateHash.data),
+            ]
+            if let logId {
+                items.append(.bytes(logId.data))
+            }
+            return .array(items)
+        case .feedCursorExpired(let prunedThroughCursor, let latestCursor, let stateHash, let logId):
+            var items: [ArcaCborCodec.Value] = [
+                .uint(prunedThroughCursor),
+                .uint(latestCursor),
+                .bytes(stateHash.data),
+            ]
+            if let logId {
+                items.append(.bytes(logId.data))
+            }
+            return .array(items)
+        case .feedUnsubscribe:
+            return .null
+        case .readStreamStart(let stateHash, let totalBytes, let viewSha256, let ingestCursor, let logId, let globalFeedCursor):
+            guard (1...Self.maxReadStreamBytes).contains(totalBytes) else {
+                throw ArcaError.invalidCbor("ReadStreamStart totalBytes must be in 1..=\(Self.maxReadStreamBytes)")
+            }
+            var items: [ArcaCborCodec.Value] = [
+                .bytes(stateHash.data),
+                .uint(totalBytes),
+                .bytes(viewSha256.data),
+            ]
+            if ingestCursor != nil || logId != nil || globalFeedCursor != nil {
+                items.append(ingestCursor.map { .uint($0) } ?? .null)
+                if logId != nil || globalFeedCursor != nil {
+                    items.append(logId.map { .bytes($0.data) } ?? .null)
+                    if let gfc = globalFeedCursor {
+                        items.append(.uint(gfc))
+                    }
+                }
+            }
+            return .array(items)
+        case .readStreamChunk(let offset, let data, let done):
+            guard (1...Self.maxSnapshotChunkDataBytes).contains(data.count) else {
+                throw ArcaError.invalidCbor("ReadStreamChunk data length must be in 1..=\(Self.maxSnapshotChunkDataBytes)")
+            }
+            return .array([
+                .uint(offset),
+                .bytes(data),
+                .bool(done),
+            ])
+        case .bulkCommandStart(let uploadId, let totalBytes, let sha256, let undoable, let undoGroup):
+            guard totalBytes >= 1 else {
+                throw ArcaError.invalidCbor("BulkCommandStart totalBytes must be >= 1")
+            }
+            return .array([
+                .uint(uploadId),
+                .uint(totalBytes),
+                .bytes(sha256.data),
+                .bool(undoable),
+                undoGroup.map { .text($0) } ?? .null,
+            ])
+        case .bulkCommandChunk(let uploadId, let offset, let data, let done):
+            guard (1...Self.maxSnapshotChunkDataBytes).contains(data.count) else {
+                throw ArcaError.invalidCbor("BulkCommandChunk data length must be in 1..=\(Self.maxSnapshotChunkDataBytes)")
+            }
+            return .array([
+                .uint(uploadId),
+                .uint(offset),
+                .bytes(data),
+                .bool(done),
+            ])
+        case .bulkCommandCommit(let uploadId):
+            return .array([.uint(uploadId)])
+        case .changeGroupStart(let groupId, let totalChanges, let totalBytes, let preconditions, let clientOperationId):
+            guard totalChanges >= 1, totalBytes >= 1 else {
+                throw ArcaError.invalidCbor("ChangeGroupStart totalChanges and totalBytes must be >= 1")
+            }
+            var items: [ArcaCborCodec.Value] = [
+                .bytes(groupId.data),
+                .uint(totalChanges),
+                .uint(totalBytes),
+            ]
+            if preconditions != nil || clientOperationId != nil {
+                if let preconditions {
+                    guard !preconditions.isEmpty, preconditions.count <= ArcaHostCommandCodec.maxHostPreconditions else {
+                        throw ArcaError.invalidCbor(
+                            "ChangeGroupStart preconditions must have 1..=\(ArcaHostCommandCodec.maxHostPreconditions) items"
+                        )
+                    }
+                    items.append(.array(try preconditions.map { try ArcaHostCommandCodec.encodeHostPreconditionValue($0) }))
+                } else {
+                    items.append(.null)
+                }
+                if let clientOperationId {
+                    items.append(.text(clientOperationId))
+                }
+            }
+            return .array(items)
+        case .changeGroupChunk(let groupId, let index, let changes, let done):
+            guard !changes.isEmpty else {
+                throw ArcaError.invalidCbor("ChangeGroupChunk changes must not be empty")
+            }
+            return .array([
+                .bytes(groupId.data),
+                .uint(index),
+                .array(changes.map { .bytes($0) }),
+                .bool(done),
+            ])
+        case .changeGroupCommit(let groupId):
+            return .array([.bytes(groupId.data)])
+        case .checkpointRequest(let req):
+            switch req {
+            case .create(let label):
+                try Self.validateCheckpointLabel(label)
+                return .array([.uint(0), .text(label)])
+            case .list:
+                return .array([.uint(1)])
+            case .delete(let checkpointId):
+                return .array([.uint(2), .bytes(checkpointId.data)])
+            }
+        case .checkpointResponse(let resp):
+            switch resp {
+            case .created(let meta):
+                return .array([.uint(0), try Self.encodeCheckpointMetadata(meta)])
+            case .listed(let list):
+                return .array([.uint(1), .array(try list.map { try Self.encodeCheckpointMetadata($0) })])
+            case .deleted(let checkpointId, let deleted):
+                return .array([.uint(2), .bytes(checkpointId.data), .bool(deleted)])
+            }
+        case .sealFromCheckpointRequest(let checkpointId, let successorDocumentId, let successorScopeId, let expectedStateHash, let expectedCursor, let sourceScopeId):
+            var items: [ArcaCborCodec.Value] = [
+                .bytes(checkpointId.data),
+                .bytes(successorDocumentId.data),
+                .bytes(successorScopeId.data),
+            ]
+            if expectedStateHash != nil || expectedCursor != nil || sourceScopeId != nil {
+                items.append(expectedStateHash.map { .bytes($0.data) } ?? .null)
+                if expectedCursor != nil || sourceScopeId != nil {
+                    items.append(expectedCursor.map { .uint($0) } ?? .null)
+                    if let sourceScopeId {
+                        items.append(.bytes(sourceScopeId.data))
+                    }
+                }
+            }
+            return .array(items)
+        case .undoMarkResponse(let markId, let undoDepth, let redoDepth, let changeIds, let stateHash, let patches, let canUndo, let canRedo):
+            return .array([
+                .uint(markId),
+                .uint(undoDepth),
+                .uint(redoDepth),
+                .array(changeIds.map { .bytes($0.data) }),
+                .bytes(stateHash.data),
+                .bytes(patches),
+                .bool(canUndo),
+                .bool(canRedo),
+            ])
+        case .successorIdMapRequest:
+            return .null
+        case .successorIdMapResponse(let sealedStateHash, let successorDocumentId, let successorScopeId, let mapBytes):
+            return .array([
+                .bytes(sealedStateHash.data),
+                .bytes(successorDocumentId.data),
+                .bytes(successorScopeId.data),
+                .bytes(mapBytes),
+            ])
+        case .multiFeedSubscribe(let afterCursor, let mode, let maxBatchEvents, let expectedLogId):
+            guard (1...Self.maxFeedBatchChanges).contains(maxBatchEvents) else {
+                throw ArcaError.invalidCbor("MultiFeedSubscribe maxBatchEvents must be in 1..=\(Self.maxFeedBatchChanges)")
+            }
+            var items: [ArcaCborCodec.Value] = [
+                afterCursor.map { .uint($0) } ?? .null,
+                .uint(mode.wireCode),
+                .uint(maxBatchEvents),
+            ]
+            if let expectedLogId {
+                items.append(.bytes(expectedLogId.data))
+            }
+            return .array(items)
+        case .multiFeedBatch(let events, let nextCursor, let caughtUp, let logId):
+            let encodedEvents = events.map { Self.encodeMultiFeedEvent($0) }
+            return .array([
+                .array(encodedEvents),
+                .uint(nextCursor),
+                .bool(caughtUp),
+                .bytes(logId.data),
+            ])
+        case .multiFeedCursorExpired(let prunedThroughCursor, let latestCursor, let logId):
+            return .array([
+                .uint(prunedThroughCursor),
+                .uint(latestCursor),
+                .bytes(logId.data),
+            ])
+        case .multiFeedUnsubscribe:
+            return .null
         }
     }
 
@@ -1125,10 +2133,30 @@ public struct ArcaWireFrame: Equatable, Sendable {
     ) throws -> ArcaWireFramePayload {
         switch frameType {
         case .clientHello:
-            guard case .array(let items) = value, items.count == 7,
+            guard case .array(let items) = value, (items.count == 7 || items.count == 8),
                   case .uint(let maxBytes) = items[0],
                   case .bool(let presence) = items[1] else {
                 throw ArcaError.invalidCbor("Invalid ClientHello payload")
+            }
+            var deviceId: String?
+            if items.count == 8 {
+                guard case .map(let optEntries) = items[7] else {
+                    throw ArcaError.invalidCbor("ClientHello options must be a map")
+                }
+                var seenKeys: Set<UInt64> = []
+                for (k, v) in optEntries {
+                    guard case .uint(let keyNum) = k, keyNum == 0 else {
+                        throw ArcaError.invalidCbor("ClientHello options map accepts only key 0")
+                    }
+                    guard seenKeys.insert(keyNum).inserted else {
+                        throw ArcaError.invalidCbor("Duplicate ClientHello options key")
+                    }
+                    guard case .text(let rawDev) = v else {
+                        throw ArcaError.invalidCbor("ClientHello options[0] device_id must be text")
+                    }
+                    try validateDeviceId(rawDev)
+                    deviceId = rawDev
+                }
             }
             return .clientHello(
                 maxFrameBytes: maxBytes,
@@ -1137,10 +2165,11 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 canonicalStateEpochs: try decodeVersions(items[3], allowEmpty: false, label: "canonical-state-epochs"),
                 snapshotBlobVersions: try decodeVersions(items[4], allowEmpty: false, label: "snapshot-blob-versions"),
                 officialRegistry: try decodeOfficialRegistry(items[5]),
-                stateProfiles: try decodeStateProfiles(items[6], allowEmpty: false, label: "state-profiles")
+                stateProfiles: try decodeStateProfiles(items[6], allowEmpty: false, label: "state-profiles"),
+                deviceId: deviceId
             )
         case .serverHello:
-            guard case .array(let items) = value, items.count == 8,
+            guard case .array(let items) = value, (items.count == 8 || items.count == 9),
                   case .uint(let maxBytes) = items[0],
                   case .bool(let presence) = items[1],
                   case .uint(let cbv) = items[2],
@@ -1152,6 +2181,19 @@ public struct ArcaWireFrame: Equatable, Sendable {
                   let sbv16 = UInt16(exactly: sbv) else {
                 throw ArcaError.invalidCbor("Invalid ServerHello payload")
             }
+            let assignedActorId: ArcaId?
+            if items.count == 9 {
+                guard case .bytes(let actorBytes) = items[8], actorBytes.count == 16 else {
+                    throw ArcaError.invalidCbor("ServerHello assigned_actor_id must be a non-zero 16-byte actor id")
+                }
+                let decodedActorId = try ArcaId(data: actorBytes)
+                guard !decodedActorId.isZero else {
+                    throw ArcaError.invalidCbor("ServerHello assigned_actor_id must be a non-zero 16-byte actor id")
+                }
+                assignedActorId = decodedActorId
+            } else {
+                assignedActorId = nil
+            }
             return .serverHello(
                 maxFrameBytes: maxBytes,
                 presence: presence,
@@ -1162,7 +2204,8 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 ),
                 stateHash: try ArcaStateHash(data: hashBytes),
                 officialRegistry: try decodeOfficialRegistry(items[6]),
-                stateProfiles: try decodeStateProfiles(items[7], allowEmpty: false, label: "state-profiles")
+                stateProfiles: try decodeStateProfiles(items[7], allowEmpty: false, label: "state-profiles"),
+                assignedActorId: assignedActorId
             )
         case .versionSummary:
             guard case .array(let items) = value, items.count == 3,
@@ -1192,6 +2235,15 @@ public struct ArcaWireFrame: Equatable, Sendable {
         case .changeBatch:
             guard case .array(let items) = value else {
                 throw ArcaError.invalidCbor("Invalid ChangeBatch payload")
+            }
+            if items.count == 2, case .array(let rawChanges) = items[0], case .text(let clientOp) = items[1] {
+                let changes = try rawChanges.map { item -> Data in
+                    guard case .bytes(let b) = item else {
+                        throw ArcaError.invalidCbor("Expected byte string in ChangeBatch")
+                    }
+                    return b
+                }
+                return .changeBatch(changes: changes, clientOperationId: clientOp)
             }
             let changes = try items.map { item -> Data in
                 guard case .bytes(let b) = item else {
@@ -1295,12 +2347,40 @@ public struct ArcaWireFrame: Equatable, Sendable {
             }
             return .close
         case .clientOpen:
-            guard case .array(let items) = value, items.count == 2,
+            guard case .array(let items) = value, (items.count == 2 || items.count == 3),
                   case .uint(let maxBytes) = items[0],
                   case .bool(let presence) = items[1] else {
                 throw ArcaError.invalidCbor("Invalid ClientOpen payload")
             }
-            return .clientOpen(maxFrameBytes: maxBytes, presence: presence)
+            var deviceId: String?
+            var actorMode: ArcaThinActorMode = .session
+            if items.count == 3 {
+                guard case .map(let optEntries) = items[2] else {
+                    throw ArcaError.invalidCbor("ClientOpen options must be a map")
+                }
+                var seenKeys: Set<UInt64> = []
+                for (k, v) in optEntries {
+                    guard case .uint(let keyNum) = k, (keyNum == 0 || keyNum == 1) else {
+                        throw ArcaError.invalidCbor("ClientOpen options map accepts only keys 0 and 1")
+                    }
+                    guard seenKeys.insert(keyNum).inserted else {
+                        throw ArcaError.invalidCbor("Duplicate ClientOpen options key")
+                    }
+                    if keyNum == 0 {
+                        guard case .text(let rawDev) = v else {
+                            throw ArcaError.invalidCbor("ClientOpen deviceId must be text")
+                        }
+                        try Self.validateDeviceId(rawDev)
+                        deviceId = rawDev
+                    } else {
+                        guard case .uint(let modeCode) = v, let parsed = ArcaThinActorMode(wireCode: modeCode) else {
+                            throw ArcaError.invalidCbor("ClientOpen actorMode must be 0 or 1")
+                        }
+                        actorMode = parsed
+                    }
+                }
+            }
+            return .clientOpen(maxFrameBytes: maxBytes, presence: presence, deviceId: deviceId, actorMode: actorMode)
         case .serverOpen:
             guard case .array(let items) = value, items.count == 4,
                   case .uint(let maxBytes) = items[0],
@@ -1359,6 +2439,13 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 return .commandRequest(
                     .executeReapplyPlan(planBytes: Data(planBytes), undoable: undoable, undoGroup: undoGroup)
                 )
+            case (5, 1):
+                return .commandRequest(.createUndoMark)
+            case (6, 2):
+                guard case .uint(let markId) = items[1] else {
+                    throw ArcaError.invalidCbor("Invalid CommandRequest.undoToMark markId")
+                }
+                return .commandRequest(.undoToMark(markId: markId))
             default:
                 throw ArcaError.invalidCbor("Invalid CommandRequest variant")
             }
@@ -1401,18 +2488,62 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 return .readRequest(.query(queryBytes: queryBytes))
             case (1, 1):
                 return .readRequest(.registryKeys)
+            case (2, 1):
+                return .readRequest(.budgetReport)
+            case (3, 3):
+                guard case .bytes(let checkpointBytes) = items[1],
+                      case .bytes(let queryBytes) = items[2] else {
+                    throw ArcaError.invalidCbor("Invalid ReadRequest.asOfCheckpoint fields")
+                }
+                return .readRequest(.asOfCheckpoint(
+                    checkpointId: try ArcaId(data: checkpointBytes),
+                    queryBytes: queryBytes
+                ))
             default:
                 throw ArcaError.invalidCbor("Invalid ReadRequest variant")
             }
         case .readResponse:
-            guard case .array(let items) = value, items.count == 2,
+            guard case .array(let items) = value, (2...5).contains(items.count),
                   case .bytes(let hashBytes) = items[0],
                   case .bytes(let viewBytes) = items[1] else {
                 throw ArcaError.invalidCbor("Invalid ReadResponse payload")
             }
+            let ingestCursor: UInt64?
+            if items.count >= 3 {
+                switch items[2] {
+                case .null: ingestCursor = nil
+                case .uint(let c): ingestCursor = c
+                default: throw ArcaError.invalidCbor("Invalid ReadResponse.ingestCursor")
+                }
+            } else {
+                ingestCursor = nil
+            }
+            let logId: ArcaId?
+            if items.count >= 4 {
+                switch items[3] {
+                case .null: logId = nil
+                case .bytes(let b): logId = try ArcaId(data: b)
+                default: throw ArcaError.invalidCbor("Invalid ReadResponse.logId")
+                }
+            } else {
+                logId = nil
+            }
+            let globalFeedCursor: UInt64?
+            if items.count >= 5 {
+                switch items[4] {
+                case .null: globalFeedCursor = nil
+                case .uint(let c): globalFeedCursor = c
+                default: throw ArcaError.invalidCbor("Invalid ReadResponse.globalFeedCursor")
+                }
+            } else {
+                globalFeedCursor = nil
+            }
             return .readResponse(
                 stateHash: try ArcaStateHash(data: hashBytes),
-                viewBytes: viewBytes
+                viewBytes: viewBytes,
+                ingestCursor: ingestCursor,
+                logId: logId,
+                globalFeedCursor: globalFeedCursor
             )
         case .patchPush:
             guard case .array(let items) = value, items.count == 3,
@@ -1434,14 +2565,36 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 patches: patches
             )
         case .sealRequest:
-            guard case .array(let items) = value, items.count == 2,
+            guard case .array(let items) = value, (2...4).contains(items.count),
                   case .bytes(let succDocBytes) = items[0],
                   case .bytes(let succScopeBytes) = items[1] else {
                 throw ArcaError.invalidCbor("Invalid SealRequest payload")
             }
+            let expectedStateHash: ArcaStateHash?
+            if items.count >= 3 {
+                switch items[2] {
+                case .null: expectedStateHash = nil
+                case .bytes(let b): expectedStateHash = try ArcaStateHash(data: b)
+                default: throw ArcaError.invalidCbor("Invalid SealRequest.expectedStateHash")
+                }
+            } else {
+                expectedStateHash = nil
+            }
+            let expectedCursor: UInt64?
+            if items.count >= 4 {
+                switch items[3] {
+                case .null: expectedCursor = nil
+                case .uint(let c): expectedCursor = c
+                default: throw ArcaError.invalidCbor("Invalid SealRequest.expectedCursor")
+                }
+            } else {
+                expectedCursor = nil
+            }
             return .sealRequest(
                 successorDocumentId: try ArcaId(data: Data(succDocBytes)),
-                successorScopeId: try ArcaId(data: Data(succScopeBytes))
+                successorScopeId: try ArcaId(data: Data(succScopeBytes)),
+                expectedStateHash: expectedStateHash,
+                expectedCursor: expectedCursor
             )
         case .lineageRequest:
             guard case .null = value else {
@@ -1449,7 +2602,7 @@ public struct ArcaWireFrame: Equatable, Sendable {
             }
             return .lineageRequest
         case .scopeLineage:
-            guard case .array(let items) = value, items.count == 2 else {
+            guard case .array(let items) = value, (items.count == 2 || items.count == 3) else {
                 throw ArcaError.invalidCbor("Invalid ScopeLineage payload")
             }
             let predecessor: ArcaPredecessorLink?
@@ -1464,7 +2617,19 @@ public struct ArcaWireFrame: Equatable, Sendable {
             } else {
                 seal = try ArcaReapplyPlanCodec.decodeDocumentSealValue(items[1])
             }
-            return .scopeLineage(predecessor: predecessor, seal: seal)
+            var successorIdMapBytes: Data?
+            if items.count == 3 {
+                switch items[2] {
+                case .null:
+                    successorIdMapBytes = nil
+                case .bytes(let rawMap):
+                    _ = try ArcaReapplyPlanCodec.decodeSuccessorIdMap(rawMap)
+                    successorIdMapBytes = rawMap
+                default:
+                    throw ArcaError.invalidCbor("ScopeLineage successor-id-map must be bytes or null")
+                }
+            }
+            return .scopeLineage(predecessor: predecessor, seal: seal, successorIdMapBytes: successorIdMapBytes)
         case .planReapplyRequest:
             guard case .array(let items) = value, items.count == 2,
                   case .uint(let tag) = items[0],
@@ -1491,7 +2656,708 @@ public struct ArcaWireFrame: Equatable, Sendable {
                 throw ArcaError.invalidCbor("Invalid PlanReapplyResponse payload")
             }
             return .planReapplyResponse(planBytes: Data(planBytes))
+        case .conditionalChangeBatch:
+            guard case .array(let items) = value, (items.count == 2 || items.count == 3),
+                  case .array(let rawChanges) = items[0], !rawChanges.isEmpty,
+                  case .array(let rawPreconds) = items[1],
+                  !rawPreconds.isEmpty, rawPreconds.count <= ArcaHostCommandCodec.maxHostPreconditions else {
+                throw ArcaError.invalidCbor("Invalid ConditionalChangeBatch payload")
+            }
+            let changes = try rawChanges.map { item -> Data in
+                guard case .bytes(let b) = item else {
+                    throw ArcaError.invalidCbor("Expected byte string in ConditionalChangeBatch.changes")
+                }
+                return b
+            }
+            let preconditions = try rawPreconds.map { try ArcaHostCommandCodec.decodeHostPreconditionValue($0) }
+            let clientOperationId: String?
+            if items.count == 3 {
+                switch items[2] {
+                case .null: clientOperationId = nil
+                case .text(let s): clientOperationId = s
+                default: throw ArcaError.invalidCbor("Invalid ConditionalChangeBatch.clientOperationId")
+                }
+            } else {
+                clientOperationId = nil
+            }
+            return .conditionalChangeBatch(changes: changes, preconditions: preconditions, clientOperationId: clientOperationId)
+        case .feedSubscribe:
+            guard case .array(let items) = value, (items.count == 3 || items.count == 4),
+                  case .uint(let modeCode) = items[1],
+                  let mode = ArcaFeedMode(wireCode: modeCode),
+                  case .uint(let maxBatch) = items[2],
+                  (1...Self.maxFeedBatchChanges).contains(maxBatch) else {
+                throw ArcaError.invalidCbor("Invalid FeedSubscribe payload")
+            }
+            let afterCursor: UInt64?
+            switch items[0] {
+            case .null:
+                afterCursor = nil
+            case .uint(let cursor):
+                afterCursor = cursor
+            default:
+                throw ArcaError.invalidCbor("Invalid FeedSubscribe.afterCursor")
+            }
+            let expectedLogId: ArcaId?
+            if items.count == 4 {
+                switch items[3] {
+                case .null: expectedLogId = nil
+                case .bytes(let b): expectedLogId = try ArcaId(data: b)
+                default: throw ArcaError.invalidCbor("Invalid FeedSubscribe.expectedLogId")
+                }
+            } else {
+                expectedLogId = nil
+            }
+            return .feedSubscribe(afterCursor: afterCursor, mode: mode, maxBatchChanges: maxBatch, expectedLogId: expectedLogId)
+        case .feedBatch:
+            guard case .array(let items) = value, (items.count == 4 || items.count == 5),
+                  case .array(let rawEntries) = items[0],
+                  case .uint(let nextCursor) = items[1],
+                  case .bool(let caughtUp) = items[2],
+                  case .bytes(let hashBytes) = items[3] else {
+                throw ArcaError.invalidCbor("Invalid FeedBatch payload")
+            }
+            let entries = try rawEntries.map { rawItem -> ArcaFeedEntry in
+                guard case .array(let tuple) = rawItem, (tuple.count == 6 || tuple.count == 7),
+                      case .uint(let cursor) = tuple[0],
+                      case .bytes(let changeBytes) = tuple[1],
+                      case .bytes(let actorBytes) = tuple[2],
+                      case .uint(let actorSeq) = tuple[3],
+                      actorSeq >= 1,
+                      case .bytes(let txBytes) = tuple[4] else {
+                    throw ArcaError.invalidCbor("Invalid FeedEntry fields (actorSequence must be >= 1)")
+                }
+                let canonicalBytes: Data?
+                switch tuple[5] {
+                case .null:
+                    canonicalBytes = nil
+                case .bytes(let b):
+                    canonicalBytes = b
+                default:
+                    throw ArcaError.invalidCbor("FeedEntry.canonicalBytes must be bytes or null")
+                }
+                let attribution: ArcaChangeAttribution?
+                if tuple.count == 7 {
+                    attribution = try Self.decodeOptionalChangeAttribution(tuple[6])
+                } else {
+                    attribution = nil
+                }
+                return ArcaFeedEntry(
+                    ingestCursor: cursor,
+                    changeId: try ArcaStateHash(data: changeBytes),
+                    actorId: try ArcaId(data: actorBytes),
+                    actorSequence: actorSeq,
+                    transactionId: try ArcaId(data: txBytes),
+                    canonicalBytes: canonicalBytes,
+                    attribution: attribution
+                )
+            }
+            let logId: ArcaId?
+            if items.count == 5 {
+                switch items[4] {
+                case .null: logId = nil
+                case .bytes(let b): logId = try ArcaId(data: b)
+                default: throw ArcaError.invalidCbor("Invalid FeedBatch.logId")
+                }
+            } else {
+                logId = nil
+            }
+            return .feedBatch(
+                entries: entries,
+                nextCursor: nextCursor,
+                caughtUp: caughtUp,
+                stateHash: try ArcaStateHash(data: hashBytes),
+                logId: logId
+            )
+        case .feedCursorExpired:
+            guard case .array(let items) = value, (items.count == 3 || items.count == 4),
+                  case .uint(let pruned) = items[0],
+                  case .uint(let latest) = items[1],
+                  case .bytes(let hashBytes) = items[2] else {
+                throw ArcaError.invalidCbor("Invalid FeedCursorExpired payload")
+            }
+            let logId: ArcaId?
+            if items.count == 4 {
+                switch items[3] {
+                case .null: logId = nil
+                case .bytes(let b): logId = try ArcaId(data: b)
+                default: throw ArcaError.invalidCbor("Invalid FeedCursorExpired.logId")
+                }
+            } else {
+                logId = nil
+            }
+            return .feedCursorExpired(
+                prunedThroughCursor: pruned,
+                latestCursor: latest,
+                stateHash: try ArcaStateHash(data: hashBytes),
+                logId: logId
+            )
+        case .feedUnsubscribe:
+            guard case .null = value else {
+                throw ArcaError.invalidCbor("FeedUnsubscribe payload must be null")
+            }
+            return .feedUnsubscribe
+        case .readStreamStart:
+            guard case .array(let items) = value, (3...6).contains(items.count),
+                  case .bytes(let hashBytes) = items[0],
+                  case .uint(let totalBytes) = items[1],
+                  (1...Self.maxReadStreamBytes).contains(totalBytes),
+                  case .bytes(let shaBytes) = items[2] else {
+                throw ArcaError.invalidCbor("Invalid ReadStreamStart payload")
+            }
+            let ingestCursor: UInt64?
+            if items.count >= 4 {
+                switch items[3] {
+                case .null: ingestCursor = nil
+                case .uint(let c): ingestCursor = c
+                default: throw ArcaError.invalidCbor("Invalid ReadStreamStart.ingestCursor")
+                }
+            } else {
+                ingestCursor = nil
+            }
+            let logId: ArcaId?
+            if items.count >= 5 {
+                switch items[4] {
+                case .null: logId = nil
+                case .bytes(let b): logId = try ArcaId(data: b)
+                default: throw ArcaError.invalidCbor("Invalid ReadStreamStart.logId")
+                }
+            } else {
+                logId = nil
+            }
+            let globalFeedCursor: UInt64?
+            if items.count >= 6 {
+                switch items[5] {
+                case .null: globalFeedCursor = nil
+                case .uint(let c): globalFeedCursor = c
+                default: throw ArcaError.invalidCbor("Invalid ReadStreamStart.globalFeedCursor")
+                }
+            } else {
+                globalFeedCursor = nil
+            }
+            return .readStreamStart(
+                stateHash: try ArcaStateHash(data: hashBytes),
+                totalBytes: totalBytes,
+                viewSha256: try ArcaStateHash(data: shaBytes),
+                ingestCursor: ingestCursor,
+                logId: logId,
+                globalFeedCursor: globalFeedCursor
+            )
+        case .readStreamChunk:
+            guard case .array(let items) = value, items.count == 3,
+                  case .uint(let offset) = items[0],
+                  case .bytes(let chunkData) = items[1],
+                  (1...Self.maxSnapshotChunkDataBytes).contains(chunkData.count),
+                  case .bool(let done) = items[2] else {
+                throw ArcaError.invalidCbor("Invalid ReadStreamChunk payload")
+            }
+            return .readStreamChunk(offset: offset, data: chunkData, done: done)
+        case .bulkCommandStart:
+            guard case .array(let items) = value, items.count == 5,
+                  case .uint(let uploadId) = items[0],
+                  case .uint(let totalBytes) = items[1],
+                  totalBytes >= 1,
+                  case .bytes(let shaBytes) = items[2],
+                  case .bool(let undoable) = items[3] else {
+                throw ArcaError.invalidCbor("Invalid BulkCommandStart payload")
+            }
+            let undoGroup: String?
+            switch items[4] {
+            case .null:
+                undoGroup = nil
+            case .text(let s):
+                undoGroup = s
+            default:
+                throw ArcaError.invalidCbor("Invalid BulkCommandStart.undoGroup")
+            }
+            return .bulkCommandStart(
+                uploadId: uploadId,
+                totalBytes: totalBytes,
+                sha256: try ArcaStateHash(data: shaBytes),
+                undoable: undoable,
+                undoGroup: undoGroup
+            )
+        case .bulkCommandChunk:
+            guard case .array(let items) = value, items.count == 4,
+                  case .uint(let uploadId) = items[0],
+                  case .uint(let offset) = items[1],
+                  case .bytes(let chunkData) = items[2],
+                  (1...Self.maxSnapshotChunkDataBytes).contains(chunkData.count),
+                  case .bool(let done) = items[3] else {
+                throw ArcaError.invalidCbor("Invalid BulkCommandChunk payload")
+            }
+            return .bulkCommandChunk(uploadId: uploadId, offset: offset, data: chunkData, done: done)
+        case .bulkCommandCommit:
+            guard case .array(let items) = value, items.count == 1,
+                  case .uint(let uploadId) = items[0] else {
+                throw ArcaError.invalidCbor("Invalid BulkCommandCommit payload")
+            }
+            return .bulkCommandCommit(uploadId: uploadId)
+        case .changeGroupStart:
+            guard case .array(let items) = value, (3...5).contains(items.count),
+                  case .bytes(let groupBytes) = items[0],
+                  case .uint(let totalChanges) = items[1], totalChanges >= 1,
+                  case .uint(let totalBytes) = items[2], totalBytes >= 1 else {
+                throw ArcaError.invalidCbor("Invalid ChangeGroupStart payload")
+            }
+            let preconditions: [ArcaHostPrecondition]?
+            if items.count >= 4 {
+                switch items[3] {
+                case .null:
+                    preconditions = nil
+                case .array(let rawPreconds):
+                    guard !rawPreconds.isEmpty,
+                          rawPreconds.count <= ArcaHostCommandCodec.maxHostPreconditions else {
+                        throw ArcaError.invalidCbor(
+                            "Invalid ChangeGroupStart preconditions (must be 1..=\(ArcaHostCommandCodec.maxHostPreconditions) items)"
+                        )
+                    }
+                    preconditions = try rawPreconds.map { try ArcaHostCommandCodec.decodeHostPreconditionValue($0) }
+                default:
+                    throw ArcaError.invalidCbor("Invalid ChangeGroupStart preconditions")
+                }
+            } else {
+                preconditions = nil
+            }
+            let clientOperationId: String?
+            if items.count >= 5 {
+                switch items[4] {
+                case .null: clientOperationId = nil
+                case .text(let s): clientOperationId = s
+                default: throw ArcaError.invalidCbor("Invalid ChangeGroupStart.clientOperationId")
+                }
+            } else {
+                clientOperationId = nil
+            }
+            return .changeGroupStart(
+                groupId: try ArcaId(data: groupBytes),
+                totalChanges: totalChanges,
+                totalBytes: totalBytes,
+                preconditions: preconditions,
+                clientOperationId: clientOperationId
+            )
+        case .changeGroupChunk:
+            guard case .array(let items) = value, items.count == 4,
+                  case .bytes(let groupBytes) = items[0],
+                  case .uint(let index) = items[1],
+                  case .array(let rawChanges) = items[2], !rawChanges.isEmpty,
+                  case .bool(let done) = items[3] else {
+                throw ArcaError.invalidCbor("Invalid ChangeGroupChunk payload")
+            }
+            let changes = try rawChanges.map { item -> Data in
+                guard case .bytes(let b) = item else {
+                    throw ArcaError.invalidCbor("Expected byte string in ChangeGroupChunk.changes")
+                }
+                return b
+            }
+            return .changeGroupChunk(
+                groupId: try ArcaId(data: groupBytes),
+                index: index,
+                changes: changes,
+                done: done
+            )
+        case .changeGroupCommit:
+            guard case .array(let items) = value, items.count == 1,
+                  case .bytes(let groupBytes) = items[0] else {
+                throw ArcaError.invalidCbor("Invalid ChangeGroupCommit payload")
+            }
+            return .changeGroupCommit(groupId: try ArcaId(data: groupBytes))
+        case .checkpointRequest:
+            guard case .array(let items) = value, let first = items.first,
+                  case .uint(let tag) = first else {
+                throw ArcaError.invalidCbor("Invalid CheckpointRequest payload")
+            }
+            switch (tag, items.count) {
+            case (0, 2):
+                guard case .text(let label) = items[1] else {
+                    throw ArcaError.invalidCbor("CheckpointRequest.create label must be text")
+                }
+                try Self.validateCheckpointLabel(label)
+                return .checkpointRequest(.create(label: label))
+            case (1, 1):
+                return .checkpointRequest(.list)
+            case (2, 2):
+                guard case .bytes(let idBytes) = items[1] else {
+                    throw ArcaError.invalidCbor("CheckpointRequest.delete checkpoint_id must be 16 bytes")
+                }
+                return .checkpointRequest(.delete(checkpointId: try ArcaId(data: idBytes)))
+            default:
+                throw ArcaError.invalidCbor("Invalid CheckpointRequest variant")
+            }
+        case .checkpointResponse:
+            guard case .array(let items) = value, items.count >= 2,
+                  case .uint(let tag) = items[0] else {
+                throw ArcaError.invalidCbor("Invalid CheckpointResponse payload")
+            }
+            switch (tag, items.count) {
+            case (0, 2):
+                return .checkpointResponse(.created(try Self.decodeCheckpointMetadata(items[1])))
+            case (1, 2):
+                guard case .array(let rawList) = items[1] else {
+                    throw ArcaError.invalidCbor("CheckpointResponse.listed payload must be an array")
+                }
+                return .checkpointResponse(.listed(try rawList.map { try Self.decodeCheckpointMetadata($0) }))
+            case (2, 3):
+                guard case .bytes(let idBytes) = items[1],
+                      case .bool(let deleted) = items[2] else {
+                    throw ArcaError.invalidCbor("Invalid CheckpointResponse.deleted fields")
+                }
+                return .checkpointResponse(.deleted(checkpointId: try ArcaId(data: idBytes), deleted: deleted))
+            default:
+                throw ArcaError.invalidCbor("Invalid CheckpointResponse variant")
+            }
+        case .sealFromCheckpointRequest:
+            guard case .array(let items) = value, (3...6).contains(items.count),
+                  case .bytes(let ckptBytes) = items[0],
+                  case .bytes(let succDocBytes) = items[1],
+                  case .bytes(let succScopeBytes) = items[2] else {
+                throw ArcaError.invalidCbor("Invalid SealFromCheckpointRequest payload")
+            }
+            let expectedStateHash: ArcaStateHash?
+            if items.count >= 4 {
+                switch items[3] {
+                case .null: expectedStateHash = nil
+                case .bytes(let b): expectedStateHash = try ArcaStateHash(data: b)
+                default: throw ArcaError.invalidCbor("Invalid SealFromCheckpointRequest.expectedStateHash")
+                }
+            } else {
+                expectedStateHash = nil
+            }
+            let expectedCursor: UInt64?
+            if items.count >= 5 {
+                switch items[4] {
+                case .null: expectedCursor = nil
+                case .uint(let c): expectedCursor = c
+                default: throw ArcaError.invalidCbor("Invalid SealFromCheckpointRequest.expectedCursor")
+                }
+            } else {
+                expectedCursor = nil
+            }
+            let sourceScopeId: ArcaId?
+            if items.count >= 6 {
+                switch items[5] {
+                case .null: sourceScopeId = nil
+                case .bytes(let b): sourceScopeId = try ArcaId(data: b)
+                default: throw ArcaError.invalidCbor("Invalid SealFromCheckpointRequest.sourceScopeId")
+                }
+            } else {
+                sourceScopeId = nil
+            }
+            return .sealFromCheckpointRequest(
+                checkpointId: try ArcaId(data: ckptBytes),
+                successorDocumentId: try ArcaId(data: succDocBytes),
+                successorScopeId: try ArcaId(data: succScopeBytes),
+                expectedStateHash: expectedStateHash,
+                expectedCursor: expectedCursor,
+                sourceScopeId: sourceScopeId
+            )
+        case .undoMarkResponse:
+            guard case .array(let items) = value, items.count == 8,
+                  case .uint(let markId) = items[0],
+                  case .uint(let undoDepth) = items[1],
+                  case .uint(let redoDepth) = items[2],
+                  case .array(let rawChangeIds) = items[3],
+                  case .bytes(let hashBytes) = items[4],
+                  case .bytes(let patches) = items[5],
+                  case .bool(let canUndo) = items[6],
+                  case .bool(let canRedo) = items[7] else {
+                throw ArcaError.invalidCbor("Invalid UndoMarkResponse payload")
+            }
+            let changeIds = try rawChangeIds.map { item -> ArcaStateHash in
+                guard case .bytes(let b) = item else {
+                    throw ArcaError.invalidCbor("Expected 32-byte ChangeId in UndoMarkResponse.changeIds")
+                }
+                return try ArcaStateHash(data: b)
+            }
+            return .undoMarkResponse(
+                markId: markId,
+                undoDepth: undoDepth,
+                redoDepth: redoDepth,
+                changeIds: changeIds,
+                stateHash: try ArcaStateHash(data: hashBytes),
+                patches: patches,
+                canUndo: canUndo,
+                canRedo: canRedo
+            )
+        case .successorIdMapRequest:
+            guard case .null = value else {
+                throw ArcaError.invalidCbor("SuccessorIdMapRequest payload must be null")
+            }
+            return .successorIdMapRequest
+        case .successorIdMapResponse:
+            guard case .array(let items) = value, items.count == 4,
+                  case .bytes(let hashBytes) = items[0],
+                  case .bytes(let succDocBytes) = items[1],
+                  case .bytes(let succScopeBytes) = items[2],
+                  case .bytes(let mapBytes) = items[3] else {
+                throw ArcaError.invalidCbor("Invalid SuccessorIdMapResponse payload")
+            }
+            return .successorIdMapResponse(
+                sealedStateHash: try ArcaStateHash(data: hashBytes),
+                successorDocumentId: try ArcaId(data: succDocBytes),
+                successorScopeId: try ArcaId(data: succScopeBytes),
+                mapBytes: mapBytes
+            )
+        case .multiFeedSubscribe:
+            guard case .array(let items) = value, (items.count == 3 || items.count == 4),
+                  case .uint(let modeCode) = items[1],
+                  let mode = ArcaFeedMode(wireCode: modeCode),
+                  case .uint(let maxBatch) = items[2],
+                  (1...Self.maxFeedBatchChanges).contains(maxBatch) else {
+                throw ArcaError.invalidCbor("Invalid MultiFeedSubscribe payload")
+            }
+            let afterCursor: UInt64?
+            switch items[0] {
+            case .null: afterCursor = nil
+            case .uint(let c): afterCursor = c
+            default: throw ArcaError.invalidCbor("Invalid MultiFeedSubscribe.afterCursor")
+            }
+            let expectedLogId: ArcaId?
+            if items.count == 4 {
+                switch items[3] {
+                case .null: expectedLogId = nil
+                case .bytes(let b): expectedLogId = try ArcaId(data: b)
+                default: throw ArcaError.invalidCbor("Invalid MultiFeedSubscribe.expectedLogId")
+                }
+            } else {
+                expectedLogId = nil
+            }
+            return .multiFeedSubscribe(
+                afterCursor: afterCursor,
+                mode: mode,
+                maxBatchEvents: maxBatch,
+                expectedLogId: expectedLogId
+            )
+        case .multiFeedBatch:
+            guard case .array(let items) = value, items.count == 4,
+                  case .array(let rawEvents) = items[0],
+                  case .uint(let nextCursor) = items[1],
+                  case .bool(let caughtUp) = items[2],
+                  case .bytes(let logBytes) = items[3] else {
+                throw ArcaError.invalidCbor("Invalid MultiFeedBatch payload")
+            }
+            let events = try rawEvents.map { try Self.decodeMultiFeedEvent($0) }
+            return .multiFeedBatch(
+                events: events,
+                nextCursor: nextCursor,
+                caughtUp: caughtUp,
+                logId: try ArcaId(data: logBytes)
+            )
+        case .multiFeedCursorExpired:
+            guard case .array(let items) = value, items.count == 3,
+                  case .uint(let pruned) = items[0],
+                  case .uint(let latest) = items[1],
+                  case .bytes(let logBytes) = items[2] else {
+                throw ArcaError.invalidCbor("Invalid MultiFeedCursorExpired payload")
+            }
+            return .multiFeedCursorExpired(
+                prunedThroughCursor: pruned,
+                latestCursor: latest,
+                logId: try ArcaId(data: logBytes)
+            )
+        case .multiFeedUnsubscribe:
+            guard case .null = value else {
+                throw ArcaError.invalidCbor("MultiFeedUnsubscribe payload must be null")
+            }
+            return .multiFeedUnsubscribe
         }
+    }
+
+    private static func encodeChangeAttribution(_ attr: ArcaChangeAttribution) -> ArcaCborCodec.Value {
+        .array([
+            attr.principalId.map { .text($0) } ?? .null,
+            attr.origin.map { .text($0) } ?? .null,
+            attr.actingFor.map { .text($0) } ?? .null,
+        ])
+    }
+
+    private static func decodeOptionalChangeAttribution(_ value: ArcaCborCodec.Value) throws -> ArcaChangeAttribution? {
+        if case .null = value { return nil }
+        guard case .array(let tuple) = value, tuple.count == 3 else {
+            throw ArcaError.invalidCbor("Invalid ChangeAttribution tuple")
+        }
+        let principalId: String?
+        switch tuple[0] {
+        case .null: principalId = nil
+        case .text(let s): principalId = s
+        default: throw ArcaError.invalidCbor("Invalid ChangeAttribution.principalId")
+        }
+        let origin: String?
+        switch tuple[1] {
+        case .null: origin = nil
+        case .text(let s): origin = s
+        default: throw ArcaError.invalidCbor("Invalid ChangeAttribution.origin")
+        }
+        let actingFor: String?
+        switch tuple[2] {
+        case .null: actingFor = nil
+        case .text(let s): actingFor = s
+        default: throw ArcaError.invalidCbor("Invalid ChangeAttribution.actingFor")
+        }
+        return ArcaChangeAttribution(principalId: principalId, origin: origin, actingFor: actingFor)
+    }
+
+    private static func encodeMultiFeedEvent(_ event: ArcaMultiFeedEvent) -> ArcaCborCodec.Value {
+        switch event {
+        case .change(let globalCursor, let docId, let scopeId, let scopeCursor, let changeId, let actorId, let actorSeq, let txId, let bytes, let attr):
+            return .array([
+                .uint(globalCursor),
+                .uint(0),
+                .bytes(docId.data),
+                .bytes(scopeId.data),
+                .array([
+                    .uint(scopeCursor),
+                    .bytes(changeId.data),
+                    .bytes(actorId.data),
+                    .uint(actorSeq),
+                    .bytes(txId.data),
+                    bytes.map { .bytes($0) } ?? .null,
+                    attr.map { Self.encodeChangeAttribution($0) } ?? .null,
+                ]),
+            ])
+        case .scopeSealed(let globalCursor, let docId, let scopeId, let succDocId, let succScopeId, let sealedHash, let isRestore):
+            return .array([
+                .uint(globalCursor),
+                .uint(1),
+                .bytes(docId.data),
+                .bytes(scopeId.data),
+                .array([
+                    .bytes(succDocId.data),
+                    .bytes(succScopeId.data),
+                    .bytes(sealedHash.data),
+                    .bool(isRestore),
+                ]),
+            ])
+        case .scopePurged(let globalCursor, let docId, let scopeId):
+            return .array([
+                .uint(globalCursor),
+                .uint(2),
+                .bytes(docId.data),
+                .bytes(scopeId.data),
+                .null,
+            ])
+        }
+    }
+
+    private static func decodeMultiFeedEvent(_ value: ArcaCborCodec.Value) throws -> ArcaMultiFeedEvent {
+        guard case .array(let tuple) = value, tuple.count == 5,
+              case .uint(let globalCursor) = tuple[0],
+              case .uint(let kind) = tuple[1],
+              case .bytes(let docBytes) = tuple[2],
+              case .bytes(let scopeBytes) = tuple[3] else {
+            throw ArcaError.invalidCbor("Invalid MultiFeedEvent tuple")
+        }
+        let docId = try ArcaId(data: docBytes)
+        let scopeId = try ArcaId(data: scopeBytes)
+        switch kind {
+        case 0:
+            guard case .array(let body) = tuple[4], (body.count == 6 || body.count == 7),
+                  case .uint(let scopeCursor) = body[0],
+                  case .bytes(let changeBytes) = body[1],
+                  case .bytes(let actorBytes) = body[2],
+                  case .uint(let actorSeq) = body[3],
+                  case .bytes(let txBytes) = body[4] else {
+                throw ArcaError.invalidCbor("Invalid MultiFeedEvent.change payload")
+            }
+            let canonicalBytes: Data?
+            switch body[5] {
+            case .null: canonicalBytes = nil
+            case .bytes(let b): canonicalBytes = b
+            default: throw ArcaError.invalidCbor("Invalid MultiFeedEvent.change canonicalBytes")
+            }
+            let attribution = body.count == 7 ? try Self.decodeOptionalChangeAttribution(body[6]) : nil
+            return .change(
+                globalCursor: globalCursor,
+                documentId: docId,
+                scopeId: scopeId,
+                scopeCursor: scopeCursor,
+                changeId: try ArcaStateHash(data: changeBytes),
+                actorId: try ArcaId(data: actorBytes),
+                actorSequence: actorSeq,
+                transactionId: try ArcaId(data: txBytes),
+                canonicalBytes: canonicalBytes,
+                attribution: attribution
+            )
+        case 1:
+            guard case .array(let body) = tuple[4], body.count == 4,
+                  case .bytes(let succDocBytes) = body[0],
+                  case .bytes(let succScopeBytes) = body[1],
+                  case .bytes(let sealedHashBytes) = body[2],
+                  case .bool(let isRestore) = body[3] else {
+                throw ArcaError.invalidCbor("Invalid MultiFeedEvent.scopeSealed payload")
+            }
+            return .scopeSealed(
+                globalCursor: globalCursor,
+                documentId: docId,
+                scopeId: scopeId,
+                successorDocumentId: try ArcaId(data: succDocBytes),
+                successorScopeId: try ArcaId(data: succScopeBytes),
+                sealedStateHash: try ArcaStateHash(data: sealedHashBytes),
+                isCheckpointRestore: isRestore
+            )
+        case 2:
+            return .scopePurged(globalCursor: globalCursor, documentId: docId, scopeId: scopeId)
+        default:
+            throw ArcaError.invalidCbor("Invalid MultiFeedEvent kind \(kind)")
+        }
+    }
+
+    internal static func validateDeviceId(_ deviceId: String) throws {
+        let len = deviceId.utf8.count
+        guard (1...Self.maxDeviceIdBytes).contains(len) else {
+            throw ArcaError.invalidCbor("ClientOpen deviceId must be 1..=\(Self.maxDeviceIdBytes) UTF-8 bytes")
+        }
+    }
+
+    internal static func validateCheckpointLabel(_ label: String) throws {
+        let len = label.utf8.count
+        guard len <= Self.maxCheckpointLabelBytes else {
+            throw ArcaError.invalidCbor("Checkpoint label must be <= \(Self.maxCheckpointLabelBytes) UTF-8 bytes")
+        }
+    }
+
+    private static func encodeCheckpointMetadata(_ meta: ArcaCheckpointMetadata) throws -> ArcaCborCodec.Value {
+        try validateCheckpointLabel(meta.label)
+        return .array([
+            .bytes(meta.checkpointId.data),
+            .uint(meta.snapshotGeneration),
+            .bytes(meta.stateHash.data),
+            .uint(meta.ingestCursor),
+            .text(meta.label),
+            meta.createdBy.map { .text($0) } ?? .null,
+            .uint(meta.createdAtUnixSecs),
+        ])
+    }
+
+    private static func decodeCheckpointMetadata(_ value: ArcaCborCodec.Value) throws -> ArcaCheckpointMetadata {
+        guard case .array(let items) = value, items.count == 7,
+              case .bytes(let idBytes) = items[0],
+              case .uint(let gen) = items[1],
+              case .bytes(let hashBytes) = items[2],
+              case .uint(let cursor) = items[3],
+              case .text(let label) = items[4],
+              case .uint(let createdAt) = items[6] else {
+            throw ArcaError.invalidCbor("Invalid CheckpointMetadata tuple")
+        }
+        try validateCheckpointLabel(label)
+        let createdBy: String?
+        switch items[5] {
+        case .null:
+            createdBy = nil
+        case .text(let s):
+            createdBy = s
+        default:
+            throw ArcaError.invalidCbor("CheckpointMetadata.createdBy must be text or null")
+        }
+        return ArcaCheckpointMetadata(
+            checkpointId: try ArcaId(data: idBytes),
+            snapshotGeneration: gen,
+            stateHash: try ArcaStateHash(data: hashBytes),
+            ingestCursor: cursor,
+            label: label,
+            createdBy: createdBy,
+            createdAtUnixSecs: createdAt
+        )
     }
 
     internal static func validateCanonicalActorMax(
@@ -1691,5 +3557,25 @@ public enum ArcaNackClass: Equatable, Sendable {
 
     public init(code: String) {
         self = Self.transientCodes.contains(code) ? .transient : .terminal
+    }
+}
+
+public extension ArcaWireNack {
+    /// Parses `retry_after_ms` from a `BlockingCapacityExhausted` room-lease-held Nack
+    /// (`reason=room_lease_held; retry_after_ms=<ms>;`, `0.1.0-alpha.5` Item 2).
+    var roomLeaseRetryAfterMs: UInt64? {
+        guard code == "BlockingCapacityExhausted",
+              diagnostic.contains("reason=room_lease_held") else {
+            return nil
+        }
+        for part in diagnostic.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("retry_after_ms="),
+               let val = UInt64(trimmed.dropFirst("retry_after_ms=".count)),
+               val >= 1 {
+                return val
+            }
+        }
+        return nil
     }
 }

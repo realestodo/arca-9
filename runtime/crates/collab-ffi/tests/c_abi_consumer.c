@@ -500,37 +500,216 @@ static int visible_equals(const ArcaRuntime *runtime, ArcaId16 text, const char 
     return ok;
 }
 
+/* Minimal canonical CBOR reader helpers for v1.3 consumer checks (`[* bstr]`, `successor-id-map`,
+ * `budget-report-view`). Strict bounds checking ensures zero ASan/UBSan violations. */
+static int cbor_read_head(
+    const uint8_t *buf,
+    size_t len,
+    size_t *pos,
+    uint8_t *out_major,
+    uint64_t *out_val
+) {
+    uint8_t b;
+    uint8_t ai;
+    if (*pos >= len) {
+        return 0;
+    }
+    b = buf[(*pos)++];
+    *out_major = (uint8_t)(b >> 5);
+    ai = (uint8_t)(b & 0x1fu);
+    if (ai < 24u) {
+        *out_val = (uint64_t)ai;
+        return 1;
+    }
+    if (ai == 24u) {
+        if (*pos + 1u > len) {
+            return 0;
+        }
+        *out_val = (uint64_t)buf[(*pos)++];
+        return 1;
+    }
+    if (ai == 25u) {
+        if (*pos + 2u > len) {
+            return 0;
+        }
+        *out_val = ((uint64_t)buf[*pos] << 8) | (uint64_t)buf[*pos + 1u];
+        *pos += 2u;
+        return 1;
+    }
+    if (ai == 26u) {
+        if (*pos + 4u > len) {
+            return 0;
+        }
+        *out_val = ((uint64_t)buf[*pos] << 24) | ((uint64_t)buf[*pos + 1u] << 16) |
+                   ((uint64_t)buf[*pos + 2u] << 8) | (uint64_t)buf[*pos + 3u];
+        *pos += 4u;
+        return 1;
+    }
+    return 0;
+}
+
+static int cbor_read_bstr(
+    const uint8_t *buf,
+    size_t len,
+    size_t *pos,
+    const uint8_t **out_ptr,
+    size_t *out_len
+) {
+    uint8_t major = 0u;
+    uint64_t n = 0u;
+    if (!cbor_read_head(buf, len, pos, &major, &n) || major != 2u || n > (uint64_t)(len - *pos)) {
+        return 0;
+    }
+    *out_ptr = buf + *pos;
+    *out_len = (size_t)n;
+    *pos += (size_t)n;
+    return 1;
+}
+
+/* Parses a CBOR array of byte strings (`[* bstr]`) into a heap-allocated ArcaByteSlice array.
+ * Caller frees `*out_slices` with `free()`. */
+static int cbor_parse_bstr_array(
+    const ArcaByteBuffer *cbor,
+    ArcaByteSlice **out_slices,
+    uint64_t *out_count
+) {
+    size_t pos = 0u;
+    uint8_t major = 0u;
+    uint64_t count = 0u;
+    uint64_t i;
+    ArcaByteSlice *slices = NULL;
+    *out_slices = NULL;
+    *out_count = 0u;
+    if (cbor->ptr == NULL || cbor->len == 0u) {
+        return 0;
+    }
+    if (!cbor_read_head(cbor->ptr, (size_t)cbor->len, &pos, &major, &count) || major != 4u) {
+        return 0;
+    }
+    if (count > 0u) {
+        slices = (ArcaByteSlice *)malloc((size_t)count * sizeof(ArcaByteSlice));
+        if (slices == NULL) {
+            return 0;
+        }
+        for (i = 0u; i < count; ++i) {
+            const uint8_t *item_ptr = NULL;
+            size_t item_len = 0u;
+            if (!cbor_read_bstr(cbor->ptr, (size_t)cbor->len, &pos, &item_ptr, &item_len)) {
+                free(slices);
+                return 0;
+            }
+            slices[i].ptr = item_ptr;
+            slices[i].len = (uint64_t)item_len;
+        }
+    }
+    if (pos != (size_t)cbor->len) {
+        free(slices);
+        return 0;
+    }
+    *out_slices = slices;
+    *out_count = count;
+    return 1;
+}
+
+/* Looks up `old_id` in a canonical `[* [id16, id16]]` array starting at `*pos`, advancing `*pos`
+ * past the array. Sets `*found = 1` and writes `*out_new` if matched. */
+static int cbor_scan_id_pairs(
+    const uint8_t *buf,
+    size_t len,
+    size_t *pos,
+    const ArcaId16 *old_id,
+    ArcaId16 *out_new,
+    int *found,
+    uint64_t *out_count
+) {
+    uint8_t major = 0u;
+    uint64_t count = 0u;
+    uint64_t i;
+    *found = 0;
+    if (!cbor_read_head(buf, len, pos, &major, &count) || major != 4u) {
+        return 0;
+    }
+    *out_count = count;
+    for (i = 0u; i < count; ++i) {
+        uint64_t pair_len = 0u;
+        const uint8_t *k_ptr = NULL;
+        const uint8_t *v_ptr = NULL;
+        size_t k_len = 0u;
+        size_t v_len = 0u;
+        if (!cbor_read_head(buf, len, pos, &major, &pair_len) || major != 4u || pair_len != 2u) {
+            return 0;
+        }
+        if (!cbor_read_bstr(buf, len, pos, &k_ptr, &k_len) || k_len != 16u ||
+            !cbor_read_bstr(buf, len, pos, &v_ptr, &v_len) || v_len != 16u) {
+            return 0;
+        }
+        if (memcmp(k_ptr, old_id->bytes, 16u) == 0) {
+            memcpy(out_new->bytes, v_ptr, 16u);
+            *found = 1;
+        }
+    }
+    return 1;
+}
+
+/* Encodes an AttachComponent (tag 9) host command for either ScopeRoot (`slot_name == NULL`) or
+ * ComponentSlot (`parent_id` + `slot_name`). */
+static void build_attach_component(
+    CborBuf *buffer,
+    const ArcaId16 *comp_id,
+    const ArcaId16 *parent_id,
+    const char *slot_name
+) {
+    buffer->len = 0u;
+    cb_head(buffer, 4u, 2u);
+    cb_head(buffer, 0u, 9u);
+    cb_head(buffer, 4u, 4u);
+    cb_bytes(buffer, comp_id->bytes, 16u);
+    if (slot_name == NULL) {
+        cb_head(buffer, 4u, 1u);
+        cb_head(buffer, 0u, 0u);
+    } else {
+        cb_head(buffer, 4u, 3u);
+        cb_head(buffer, 0u, 1u);
+        cb_bytes(buffer, parent_id->bytes, 16u);
+        cb_text(buffer, slot_name);
+    }
+    cb_head(buffer, 4u, 1u);
+    cb_head(buffer, 0u, 0u);
+    cb_head(buffer, 4u, 1u);
+    cb_head(buffer, 0u, 1u);
+}
+
 int main(void) {
     /* 1. Version & capability negotiation */
     ArcaAbiVersion ver = arca_abi_version();
     CHECK(ARCA_ABI_VERSION_MAJOR == 1u, "ARCA_ABI_VERSION_MAJOR == 1");
-    CHECK(ARCA_ABI_VERSION_MINOR == 2u, "ARCA_ABI_VERSION_MINOR == 2");
+    CHECK(ARCA_ABI_VERSION_MINOR == 3u, "ARCA_ABI_VERSION_MINOR == 3");
     CHECK(ver.major == 1u, "abi major == 1");
-    CHECK(ver.minor == 2u, "abi minor == 2");
+    CHECK(ver.minor == 3u, "abi minor == 3");
 
     ArcaAbiVersion actual;
     uint16_t minimum_minor;
-    for (minimum_minor = 0u; minimum_minor <= 2u; ++minimum_minor) {
+    for (minimum_minor = 0u; minimum_minor <= 3u; ++minimum_minor) {
         memset(&actual, 0, sizeof(actual));
         CHECK(
             arca_abi_check_version(1u, minimum_minor, &actual) == ARCA_STATUS_OK,
-            "arca_abi_check_version(1, 0..=2)"
+            "arca_abi_check_version(1, 0..=3)"
         );
-        CHECK(actual.major == 1u && actual.minor == 2u, "actual version 1.2 for min 1.0..=1.2");
+        CHECK(actual.major == 1u && actual.minor == 3u, "actual version 1.3 for min 1.0..=1.3");
         CHECK(
             arca_abi_check_version(1u, minimum_minor, NULL) == ARCA_STATUS_OK,
-            "arca_abi_check_version(1, 0..=2, NULL)"
+            "arca_abi_check_version(1, 0..=3, NULL)"
         );
     }
 
     ArcaAbiVersion bad_minor_actual;
     memset(&bad_minor_actual, 0, sizeof(bad_minor_actual));
     CHECK(
-        arca_abi_check_version(1u, 3u, &bad_minor_actual) ==
+        arca_abi_check_version(1u, 4u, &bad_minor_actual) ==
             ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION,
-        "minimum_minor 3 rejected"
+        "minimum_minor 4 rejected"
     );
-    CHECK(bad_minor_actual.major == 1u && bad_minor_actual.minor == 2u, "actual populated on minor mismatch");
+    CHECK(bad_minor_actual.major == 1u && bad_minor_actual.minor == 3u, "actual populated on minor mismatch");
 
     ArcaErrorDetail minor_err;
     memset(&minor_err, 0, sizeof(minor_err));
@@ -538,8 +717,8 @@ int main(void) {
     CHECK(
         minor_err.status == ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION &&
             minor_err.subcode == ARCA_SUBCODE_ARTIFACT_NATIVE_ABI &&
-            minor_err.primary_value == ((1ull << 16) | 3ull) &&
-            minor_err.secondary_value == ((1ull << 16) | 2ull),
+            minor_err.primary_value == ((1ull << 16) | 4ull) &&
+            minor_err.secondary_value == ((1ull << 16) | 3ull),
         "minor mismatch detail values"
     );
 
@@ -550,7 +729,7 @@ int main(void) {
             ARCA_STATUS_UNSUPPORTED_ARTIFACT_VERSION,
         "mismatch major version rejected"
     );
-    CHECK(bad_actual.major == 1u && bad_actual.minor == 2u, "actual populated on mismatch");
+    CHECK(bad_actual.major == 1u && bad_actual.minor == 3u, "actual populated on mismatch");
 
     ArcaErrorDetail thread_err;
     memset(&thread_err, 0, sizeof(thread_err));
@@ -565,14 +744,14 @@ int main(void) {
     );
     CHECK(
         thread_err.primary_value == (2ull << 16) &&
-            thread_err.secondary_value == ((1ull << 16) | 2ull),
+            thread_err.secondary_value == ((1ull << 16) | 3ull),
         "major mismatch detail values"
     );
 
     ArcaAbiCapabilities caps;
     memset(&caps, 0, sizeof(caps));
     CHECK(arca_abi_capabilities(&caps) == ARCA_STATUS_OK, "arca_abi_capabilities");
-    CHECK(caps.abi_version.major == 1u && caps.abi_version.minor == 2u, "caps.abi_version 1.2");
+    CHECK(caps.abi_version.major == 1u && caps.abi_version.minor == 3u, "caps.abi_version 1.3");
     /* ADR-0021: one current version per artifact. */
     CHECK(caps.default_change_body_version == 2u, "default_change_body_version == 2");
     CHECK(caps.default_canonical_state_epoch == 4u, "default_canonical_state_epoch == 4");
@@ -590,8 +769,9 @@ int main(void) {
     );
     CHECK(caps.patch_format_version == ARCA_PATCH_FORMAT_VERSION_V1, "patch_format_version");
     CHECK(caps.text_anchor_version == ARCA_TEXT_ANCHOR_VERSION_V1, "text_anchor_version");
-    CHECK(ARCA_CAP_ALL == 0x000000E5u, "ARCA_CAP_ALL == 0x000000E5u");
-    CHECK(caps.capability_flags == 0x000000E5u, "capability_flags == 0x000000E5u");
+    CHECK(ARCA_CAP_NATIVE_ABI_V1_3 == (1u << 8), "ARCA_CAP_NATIVE_ABI_V1_3 == (1u << 8)");
+    CHECK(ARCA_CAP_ALL == 0x000001E5u, "ARCA_CAP_ALL == 0x000001E5u");
+    CHECK(caps.capability_flags == 0x000001E5u, "capability_flags == 0x000001E5u");
     CHECK((caps.capability_flags & (1u << 1)) == 0u, "bit 1 durable authoring sessions is not set");
     CHECK(
         (caps.capability_flags & ARCA_CAP_GENERIC_HOST_COMMANDS) != 0u,
@@ -600,6 +780,10 @@ int main(void) {
     CHECK(
         (caps.capability_flags & ARCA_CAP_GENERIC_READS) != 0u,
         "the generic read capability is advertised"
+    );
+    CHECK(
+        (caps.capability_flags & ARCA_CAP_NATIVE_ABI_V1_3) != 0u,
+        "the native-abi 1.3 capability is advertised"
     );
     CHECK(caps.reserved == 0u, "caps.reserved == 0");
 
@@ -2226,6 +2410,741 @@ int main(void) {
         arca_buffer_free(&b2);
         CHECK(arca_runtime_destroy(&v11_b) == ARCA_STATUS_OK, "destroy v11_b");
         CHECK(arca_runtime_destroy(&v11_a) == ARCA_STATUS_OK, "destroy v11_a");
+    }
+
+    /* 15. Native C ABI v1.3 (ADR-0019 Amendment 1): all 21 additive symbols, 4 move-only structs,
+     * subcodes (12, 3) & (12, 4), deferred-hash equivalence, >4,096-op chunked commits,
+     * tombstone_subtree, budget_report, SuccessorIdMap seeding, structural privileges,
+     * sanitized last_error_message, and ASan/UBSan leak-free destructors. */
+    {
+        ArcaId16 v13_doc = make_id(0x71u);
+        ArcaId16 v13_scope = make_id(0x72u);
+        ArcaId16 v13_actor_a = make_id(0x73u);
+        ArcaId16 v13_actor_b = make_id(0x74u);
+        ArcaRuntime *v13_a = NULL;
+        ArcaRuntime *v13_b = NULL;
+        ArcaByteBuffer keys;
+        uint8_t quote_hash[32];
+        uint8_t para_hash[32];
+        uint8_t row_hash[32];
+        CborBuf empty_map;
+        CborBuf cmd;
+        uint8_t structural_flag = 9u;
+        ArcaByteBuffer err_msg;
+        ArcaErrorDetail err;
+        uint64_t tx_h = 0u;
+        ArcaByteBuffer p_buf;
+        ArcaByteBuffer c_buf;
+        ArcaId16 quote_id;
+        ArcaId16 para_id;
+        ArcaId16 para_text_id;
+        ArcaId16 comment_id;
+        ArcaId16 row_id;
+        ArcaDeferredCommitResult def_commit;
+        ArcaDeferredApplyResult def_apply;
+        ArcaHash32 h_a;
+        ArcaHash32 h_b;
+        uint64_t u_depth = 99u;
+        uint64_t r_depth = 99u;
+        uint64_t mark_id = 0u;
+        uint8_t performed = 9u;
+
+        /* Compile-time verification of v1.3 constants & struct sizes */
+        CHECK(sizeof(ArcaDeferredCommitResult) == 112u, "sizeof(ArcaDeferredCommitResult) == 112");
+        CHECK(sizeof(ArcaDeferredApplyResult) == 48u, "sizeof(ArcaDeferredApplyResult) == 48");
+        CHECK(sizeof(ArcaChunkedCommitResult) == 152u, "sizeof(ArcaChunkedCommitResult) == 152");
+        CHECK(sizeof(ArcaUndoToMarkResult) == 136u, "sizeof(ArcaUndoToMarkResult) == 136");
+        CHECK(ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED == 3u, "subcode UndoMarkEvicted == 3");
+        CHECK(ARCA_SUBCODE_STALE_UNDO_MARK_STALE == 4u, "subcode UndoMarkStale == 4");
+
+        CHECK(arca_runtime_new(v13_doc, v13_scope, v13_actor_a, &v13_a) == ARCA_STATUS_OK, "v13_a new");
+        CHECK(arca_runtime_new(v13_doc, v13_scope, v13_actor_b, &v13_b) == ARCA_STATUS_OK, "v13_b new");
+
+        /* Authoring privileges */
+        CHECK(
+            arca_runtime_has_structural_privilege(v13_a, &structural_flag) == ARCA_STATUS_OK &&
+                structural_flag == 0u,
+            "v13 default structural privilege == 0"
+        );
+        CHECK(
+            arca_runtime_set_authoring_privileges(v13_a, 2u) == ARCA_STATUS_INVALID_ARGUMENT,
+            "v13 invalid boolean > 1 rejected"
+        );
+        CHECK(
+            arca_runtime_set_authoring_privileges(v13_a, 1u) == ARCA_STATUS_OK,
+            "v13 set structural privilege = 1"
+        );
+        CHECK(
+            arca_runtime_has_structural_privilege(v13_a, &structural_flag) == ARCA_STATUS_OK &&
+                structural_flag == 1u,
+            "v13 structural privilege == 1"
+        );
+        CHECK(
+            arca_runtime_set_authoring_privileges(v13_a, 0u) == ARCA_STATUS_OK,
+            "v13 set structural privilege = 0"
+        );
+
+        /* Resolve official definitions */
+        memset(&keys, 0, sizeof(keys));
+        CHECK(arca_runtime_registry_keys(v13_a, &keys) == ARCA_STATUS_OK, "v13 registry_keys");
+        CHECK(find_definition_hash(&keys, "core.blockquote", quote_hash), "v13 blockquote hash");
+        CHECK(find_definition_hash(&keys, "core.paragraph", para_hash), "v13 paragraph hash");
+        CHECK(find_definition_hash(&keys, "core.table-row", row_hash), "v13 table-row hash");
+        arca_buffer_free(&keys);
+
+        empty_map.len = 0u;
+        cb_head(&empty_map, 5u, 0u);
+
+        /* Placement refusal -> primary_value 1..=6 + sanitized last_error_message + clearing */
+        CHECK(arca_runtime_begin_transaction(v13_a, 1u, &tx_h) == ARCA_STATUS_OK, "v13 bad tx begin");
+        build_create_component(&cmd, "core.table-row", row_hash, &empty_map, &empty_map);
+        memset(&p_buf, 0, sizeof(p_buf));
+        memset(&c_buf, 0, sizeof(c_buf));
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_OK &&
+                created_entry(&c_buf, 0u, 0u, &row_id),
+            "v13 create table-row"
+        );
+        arca_buffer_free(&p_buf);
+        arca_buffer_free(&c_buf);
+
+        build_attach_component(&cmd, &row_id, NULL, NULL);
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_INVALID_COMPONENT_PLACEMENT,
+            "v13 attaching table-row at ScopeRoot fails InvalidPlacement"
+        );
+        memset(&err, 0, sizeof(err));
+        CHECK(arca_runtime_last_error(v13_a, &err) == ARCA_STATUS_OK, "v13 last_error");
+        CHECK(
+            err.status == ARCA_STATUS_INVALID_COMPONENT_PLACEMENT &&
+                err.subcode == ARCA_SUBCODE_KERNEL_INVALID_PLACEMENT &&
+                err.primary_value >= 1u && err.primary_value <= 6u,
+            "v13 InvalidPlacement populates primary_value in 1..=6"
+        );
+        memset(&err_msg, 0, sizeof(err_msg));
+        CHECK(
+            arca_runtime_last_error_message(v13_a, &err_msg) == ARCA_STATUS_OK &&
+                err_msg.len > 0u && err_msg.ptr != NULL,
+            "v13 last_error_message returns non-empty sanitized detail"
+        );
+        CHECK(
+            memcmp(err_msg.ptr, "reason=", 7u) == 0,
+            "v13 last_error_message starts with reason="
+        );
+        arca_buffer_free(&err_msg);
+
+        /* Malformed CBOR call must clear prior last_error_message */
+        {
+            static const uint8_t bad_cbor[] = {0xffu};
+            CHECK(
+                arca_runtime_execute_host_command(
+                    v13_a, tx_h, bad_cbor, 1u, &p_buf, &c_buf
+                ) == ARCA_STATUS_CODEC_ERROR,
+                "v13 bad CBOR fails CodecError"
+            );
+            CHECK(
+                arca_runtime_last_error_message(v13_a, &err_msg) == ARCA_STATUS_OK &&
+                    err_msg.len == 0u && err_msg.owner == NULL,
+                "v13 last_error_message cleared on subsequent fallible call"
+            );
+        }
+        CHECK(arca_runtime_abort_transaction(v13_a, tx_h) == ARCA_STATUS_OK, "v13 abort bad tx");
+
+        /* Build blockquote -> paragraph -> text("hello v1.3") -> comment via
+         * arca_runtime_commit_transaction_deferred_hash. */
+        CHECK(arca_runtime_begin_transaction(v13_a, 1u, &tx_h) == ARCA_STATUS_OK, "v13 tree tx begin");
+        build_create_component(&cmd, "core.blockquote", quote_hash, &empty_map, &empty_map);
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_OK &&
+                created_entry(&c_buf, 0u, 0u, &quote_id),
+            "v13 create blockquote"
+        );
+        arca_buffer_free(&p_buf);
+        arca_buffer_free(&c_buf);
+
+        build_attach_component(&cmd, &quote_id, NULL, NULL);
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_OK,
+            "v13 attach blockquote at root"
+        );
+        arca_buffer_free(&p_buf);
+        arca_buffer_free(&c_buf);
+
+        build_create_component(&cmd, "core.paragraph", para_hash, &empty_map, &empty_map);
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_OK &&
+                created_entry(&c_buf, 0u, 0u, &para_id) &&
+                created_entry(&c_buf, 1u, 1u, &para_text_id),
+            "v13 create paragraph + owned text"
+        );
+        arca_buffer_free(&p_buf);
+        arca_buffer_free(&c_buf);
+
+        build_attach_component(&cmd, &para_id, &quote_id, "content");
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_OK,
+            "v13 attach paragraph into blockquote.content"
+        );
+        arca_buffer_free(&p_buf);
+        arca_buffer_free(&c_buf);
+
+        /* InsertText (tag 1): [1, [text_id, 0, "hello v1.3"]] */
+        cmd.len = 0u;
+        cb_head(&cmd, 4u, 2u);
+        cb_head(&cmd, 0u, 1u);
+        cb_head(&cmd, 4u, 3u);
+        cb_bytes(&cmd, para_text_id.bytes, 16u);
+        cb_head(&cmd, 0u, 0u);
+        cb_text(&cmd, "hello v1.3");
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_OK,
+            "v13 insert text into paragraph"
+        );
+        arca_buffer_free(&p_buf);
+        arca_buffer_free(&c_buf);
+
+        /* CreateComment (tag 5): [5, [text_id, 0, 5, "note", "user-1", "hello"]] */
+        cmd.len = 0u;
+        cb_head(&cmd, 4u, 2u);
+        cb_head(&cmd, 0u, 5u);
+        cb_head(&cmd, 4u, 6u);
+        cb_bytes(&cmd, para_text_id.bytes, 16u);
+        cb_head(&cmd, 0u, 0u);
+        cb_head(&cmd, 0u, 5u);
+        cb_text(&cmd, "note");
+        cb_text(&cmd, "user-1");
+        cb_text(&cmd, "hello");
+        CHECK(
+            arca_runtime_execute_host_command(
+                v13_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+            ) == ARCA_STATUS_OK &&
+                created_entry(&c_buf, 0u, 2u, &comment_id),
+            "v13 create comment on paragraph text"
+        );
+        arca_buffer_free(&p_buf);
+        arca_buffer_free(&c_buf);
+
+        memset(&def_commit, 0, sizeof(def_commit));
+        CHECK(
+            arca_runtime_commit_transaction_deferred_hash(v13_a, tx_h, &def_commit) ==
+                ARCA_STATUS_OK,
+            "v13 commit_transaction_deferred_hash"
+        );
+        CHECK(
+            def_commit.patch_format_version == ARCA_PATCH_FORMAT_VERSION_V1 &&
+                def_commit.outbound_change.len > 0u,
+            "v13 deferred commit populated"
+        );
+
+        /* Apply to v13_b via arca_runtime_apply_changes_deferred_hash */
+        {
+            ArcaByteSlice s;
+            s.ptr = def_commit.outbound_change.ptr;
+            s.len = def_commit.outbound_change.len;
+            memset(&def_apply, 0, sizeof(def_apply));
+            CHECK(
+                arca_runtime_apply_changes_deferred_hash(v13_b, &s, 1u, &def_apply) ==
+                    ARCA_STATUS_OK &&
+                    def_apply.accepted_changes == 1u && def_apply.pending_changes == 0u &&
+                    def_apply.patch_format_version == ARCA_PATCH_FORMAT_VERSION_V1,
+                "v13 apply_changes_deferred_hash"
+            );
+            arca_deferred_apply_result_free(&def_apply);
+            arca_deferred_apply_result_free(&def_apply);
+            arca_deferred_apply_result_free(NULL);
+        }
+        arca_deferred_commit_result_free(&def_commit);
+        arca_deferred_commit_result_free(&def_commit);
+        arca_deferred_commit_result_free(NULL);
+
+        memset(&h_a, 0, sizeof(h_a));
+        memset(&h_b, 0, sizeof(h_b));
+        CHECK(arca_runtime_state_hash(v13_a, &h_a) == ARCA_STATUS_OK, "v13_a state_hash");
+        CHECK(arca_runtime_state_hash(v13_b, &h_b) == ARCA_STATUS_OK, "v13_b state_hash");
+        CHECK(memcmp(h_a.bytes, h_b.bytes, 32u) == 0, "v13 deferred commit+apply state_hash converges");
+
+        /* Budget report CBOR: [1, highest-tier, dimensions] */
+        {
+            ArcaByteBuffer rep;
+            size_t pos = 0u;
+            uint8_t major = 0u;
+            uint64_t arr_len = 0u;
+            uint64_t ver_num = 0u;
+            memset(&rep, 0, sizeof(rep));
+            CHECK(arca_runtime_budget_report(v13_a, &rep) == ARCA_STATUS_OK, "v13 budget_report");
+            CHECK(
+                cbor_read_head(rep.ptr, (size_t)rep.len, &pos, &major, &arr_len) &&
+                    major == 4u && arr_len == 3u &&
+                    cbor_read_head(rep.ptr, (size_t)rep.len, &pos, &major, &ver_num) &&
+                    major == 0u && ver_num == 1u,
+                "v13 budget_report decodes canonical budget-report-view v1"
+            );
+            arca_buffer_free(&rep);
+        }
+
+        /* Seed successor with SuccessorIdMap (Addition A): verify every component, text,
+         * comment, and seed_text_run entry, then replay seed_changes on a fresh runtime! */
+        {
+            ArcaId16 s_doc = make_id(0x81u);
+            ArcaId16 s_scope = make_id(0x82u);
+            ArcaId16 s_actor = make_id(0x83u);
+            ArcaByteBuffer seed_changes;
+            ArcaByteBuffer id_map;
+            ArcaByteSlice *seed_slices = NULL;
+            uint64_t seed_count = 0u;
+            size_t pos = 0u;
+            uint8_t major = 0u;
+            uint64_t top_len = 0u;
+            uint64_t ver_num = 0u;
+            ArcaId16 new_quote_id;
+            ArcaId16 new_para_id;
+            ArcaId16 new_text_id;
+            ArcaId16 new_comment_id;
+            int found_quote = 0;
+            int found_para = 0;
+            int found_text = 0;
+            int found_comment = 0;
+            uint64_t comp_cnt = 0u;
+            uint64_t text_cnt = 0u;
+            uint64_t cmt_cnt = 0u;
+            uint64_t runs_cnt = 0u;
+            ArcaRuntime *succ_rt = NULL;
+
+            memset(&seed_changes, 0, sizeof(seed_changes));
+            memset(&id_map, 0, sizeof(id_map));
+            CHECK(
+                arca_runtime_seed_successor_with_id_map(
+                    v13_a, s_doc, s_scope, s_actor, &seed_changes, &id_map
+                ) == ARCA_STATUS_OK,
+                "v13 seed_successor_with_id_map"
+            );
+            CHECK(
+                cbor_parse_bstr_array(&seed_changes, &seed_slices, &seed_count) && seed_count >= 1u,
+                "v13 seed_changes_cbor is non-empty [* bstr]"
+            );
+            CHECK(
+                cbor_read_head(id_map.ptr, (size_t)id_map.len, &pos, &major, &top_len) &&
+                    major == 4u && top_len == 5u &&
+                    cbor_read_head(id_map.ptr, (size_t)id_map.len, &pos, &major, &ver_num) &&
+                    major == 0u && ver_num == 1u,
+                "v13 successor-id-map header [1, ...]"
+            );
+            {
+                size_t comp_pos = pos;
+                CHECK(
+                    cbor_scan_id_pairs(
+                        id_map.ptr, (size_t)id_map.len, &comp_pos, &quote_id, &new_quote_id,
+                        &found_quote, &comp_cnt
+                    ) && found_quote && comp_cnt == 2u,
+                    "v13 id_map maps blockquote component"
+                );
+                CHECK(
+                    cbor_scan_id_pairs(
+                        id_map.ptr, (size_t)id_map.len, &pos, &para_id, &new_para_id,
+                        &found_para, &comp_cnt
+                    ) && found_para,
+                    "v13 id_map maps paragraph component"
+                );
+            }
+            CHECK(
+                cbor_scan_id_pairs(
+                    id_map.ptr, (size_t)id_map.len, &pos, &para_text_id, &new_text_id,
+                    &found_text, &text_cnt
+                ) && found_text && text_cnt == 1u,
+                "v13 id_map maps owned text"
+            );
+            CHECK(
+                cbor_scan_id_pairs(
+                    id_map.ptr, (size_t)id_map.len, &pos, &comment_id, &new_comment_id,
+                    &found_comment, &cmt_cnt
+                ) && found_comment && cmt_cnt == 1u,
+                "v13 id_map maps comment"
+            );
+            /* Verify seed_text_runs array has 1 entry keyed by new_text_id */
+            CHECK(
+                cbor_read_head(id_map.ptr, (size_t)id_map.len, &pos, &major, &runs_cnt) &&
+                    major == 4u && runs_cnt == 1u,
+                "v13 id_map has 1 seed_text_runs entry"
+            );
+            {
+                uint64_t entry_len = 0u;
+                const uint8_t *run_tid = NULL;
+                size_t run_tid_len = 0u;
+                uint64_t spans_len = 0u;
+                CHECK(
+                    cbor_read_head(id_map.ptr, (size_t)id_map.len, &pos, &major, &entry_len) &&
+                        major == 4u && entry_len == 2u &&
+                        cbor_read_bstr(id_map.ptr, (size_t)id_map.len, &pos, &run_tid, &run_tid_len) &&
+                        run_tid_len == 16u && memcmp(run_tid, new_text_id.bytes, 16u) == 0 &&
+                        cbor_read_head(id_map.ptr, (size_t)id_map.len, &pos, &major, &spans_len) &&
+                        major == 4u && spans_len >= 1u,
+                    "v13 id_map seed_text_runs maps new_text_id with >=1 span"
+                );
+            }
+
+            CHECK(arca_runtime_new(s_doc, s_scope, s_actor, &succ_rt) == ARCA_STATUS_OK, "v13 succ_rt new");
+            memset(&def_apply, 0, sizeof(def_apply));
+            CHECK(
+                arca_runtime_apply_changes_deferred_hash(
+                    succ_rt, seed_slices, seed_count, &def_apply
+                ) == ARCA_STATUS_OK && def_apply.accepted_changes == seed_count,
+                "v13 replay seed_changes on successor"
+            );
+            arca_deferred_apply_result_free(&def_apply);
+            CHECK(visible_equals(succ_rt, new_text_id, "hello v1.3"), "v13 successor text preserved");
+            CHECK(arca_runtime_destroy(&succ_rt) == ARCA_STATUS_OK, "v13 destroy succ_rt");
+            free(seed_slices);
+            arca_buffer_free(&seed_changes);
+            arca_buffer_free(&id_map);
+        }
+
+        /* undo_mark + tombstone_subtree_deferred_hash + undo/redo_depth + undo/redo_deferred_hash
+         * + undo_to_mark_deferred_hash + UndoMarkStale (12, 4). */
+        CHECK(arca_runtime_close_undo_group(v13_a) == ARCA_STATUS_OK, "v13 close_undo_group before mark");
+        CHECK(arca_runtime_undo_mark(v13_a, &mark_id) == ARCA_STATUS_OK && mark_id >= 1u, "v13 undo_mark");
+        memset(&def_commit, 0, sizeof(def_commit));
+        CHECK(
+            arca_runtime_tombstone_subtree_deferred_hash(v13_a, quote_id, 1u, &def_commit) ==
+                ARCA_STATUS_OK && def_commit.outbound_change.len > 0u,
+            "v13 tombstone_subtree_deferred_hash"
+        );
+        arca_deferred_commit_result_free(&def_commit);
+
+        CHECK(arca_runtime_undo_depth(v13_a, &u_depth) == ARCA_STATUS_OK && u_depth == 2u, "v13 undo_depth == 2");
+        CHECK(arca_runtime_redo_depth(v13_a, &r_depth) == ARCA_STATUS_OK && r_depth == 0u, "v13 redo_depth == 0");
+
+        memset(&def_commit, 0, sizeof(def_commit));
+        CHECK(
+            arca_runtime_undo_deferred_hash(v13_a, &performed, &def_commit) == ARCA_STATUS_OK &&
+                performed == 1u && def_commit.outbound_change.len > 0u,
+            "v13 undo_deferred_hash performed == 1"
+        );
+        arca_deferred_commit_result_free(&def_commit);
+        CHECK(arca_runtime_undo_depth(v13_a, &u_depth) == ARCA_STATUS_OK && u_depth == 1u, "v13 undo_depth == 1");
+        CHECK(arca_runtime_redo_depth(v13_a, &r_depth) == ARCA_STATUS_OK && r_depth == 1u, "v13 redo_depth == 1");
+
+        memset(&def_commit, 0, sizeof(def_commit));
+        CHECK(
+            arca_runtime_redo_deferred_hash(v13_a, &performed, &def_commit) == ARCA_STATUS_OK &&
+                performed == 1u && def_commit.outbound_change.len > 0u,
+            "v13 redo_deferred_hash performed == 1"
+        );
+        arca_deferred_commit_result_free(&def_commit);
+
+        /* Empty redo stack -> performed == 0 and zeroed struct */
+        CHECK(
+            arca_runtime_redo_deferred_hash(v13_a, &performed, &def_commit) == ARCA_STATUS_OK &&
+                performed == 0u && def_commit.outbound_change.owner == NULL &&
+                def_commit.patch_format_version == 0u,
+            "v13 redo_deferred_hash empty stack performed == 0"
+        );
+
+        {
+            ArcaUndoToMarkResult um_res;
+            ArcaByteSlice *um_ids = NULL;
+            uint64_t um_id_cnt = 0u;
+            memset(&um_res, 0, sizeof(um_res));
+            CHECK(
+                arca_runtime_undo_to_mark_deferred_hash(v13_a, mark_id, &um_res) == ARCA_STATUS_OK &&
+                    um_res.mark_id == mark_id && um_res.undo_depth == 1u &&
+                    um_res.redo_depth == 1u && um_res.can_undo == 1u && um_res.can_redo == 1u &&
+                    um_res.has_state_hash == 0u &&
+                    um_res.patch_format_version == ARCA_PATCH_FORMAT_VERSION_V1,
+                "v13 undo_to_mark_deferred_hash"
+            );
+            CHECK(
+                cbor_parse_bstr_array(&um_res.change_ids_cbor, &um_ids, &um_id_cnt) &&
+                    um_id_cnt == 1u && um_ids[0].len == 32u,
+                "v13 undo_to_mark_deferred_hash produced 1 change_id"
+            );
+            free(um_ids);
+            arca_undo_to_mark_result_free(&um_res);
+            arca_undo_to_mark_result_free(&um_res);
+            arca_undo_to_mark_result_free(NULL);
+
+            /* Non-existent mark -> ARCA_STATUS_STALE_TRANSACTION + ARCA_SUBCODE_STALE_UNDO_MARK_STALE */
+            CHECK(
+                arca_runtime_undo_to_mark_deferred_hash(v13_a, 999999ull, &um_res) ==
+                    ARCA_STATUS_STALE_TRANSACTION,
+                "v13 stale mark rejected"
+            );
+            CHECK(
+                arca_runtime_last_error(v13_a, &err) == ARCA_STATUS_OK &&
+                    err.status == ARCA_STATUS_STALE_TRANSACTION &&
+                    err.subcode == ARCA_SUBCODE_STALE_UNDO_MARK_STALE,
+                "v13 stale mark subcode == 4"
+            );
+        }
+
+        /* UndoMarkEvicted (12, 3) after >1,000 undo groups via transact_host_command_deferred_hash */
+        {
+            ArcaRuntime *ev_rt = NULL;
+            ArcaId16 ev_text;
+            uint64_t ev_mark = 0u;
+            ArcaUndoToMarkResult ev_res;
+            uint32_t step_i;
+            CHECK(
+                arca_runtime_new(make_id(0x88u), make_id(0x89u), make_id(0x8au), &ev_rt) ==
+                    ARCA_STATUS_OK,
+                "v13 ev_rt new"
+            );
+            CHECK(create_root_text(ev_rt, &ev_text, NULL), "v13 ev_rt root text");
+            CHECK(arca_runtime_undo_mark(ev_rt, &ev_mark) == ARCA_STATUS_OK, "v13 ev_rt undo_mark");
+            cmd.len = 0u;
+            cb_head(&cmd, 4u, 2u);
+            cb_head(&cmd, 0u, 1u);
+            cb_head(&cmd, 4u, 3u);
+            cb_bytes(&cmd, ev_text.bytes, 16u);
+            cb_head(&cmd, 0u, 0u);
+            cb_text(&cmd, "z");
+            for (step_i = 0u; step_i < 1005u; ++step_i) {
+                CHECK(arca_runtime_close_undo_group(ev_rt) == ARCA_STATUS_OK, "v13 ev close group");
+                memset(&def_commit, 0, sizeof(def_commit));
+                CHECK(
+                    arca_runtime_transact_host_command_deferred_hash(
+                        ev_rt, 1u, cmd.bytes, (uint64_t)cmd.len, &def_commit
+                    ) == ARCA_STATUS_OK,
+                    "v13 transact_host_command_deferred_hash"
+                );
+                arca_deferred_commit_result_free(&def_commit);
+            }
+            memset(&ev_res, 0, sizeof(ev_res));
+            CHECK(
+                arca_runtime_undo_to_mark_deferred_hash(ev_rt, ev_mark, &ev_res) ==
+                    ARCA_STATUS_STALE_TRANSACTION,
+                "v13 evicted mark rejected"
+            );
+            CHECK(
+                arca_runtime_last_error(ev_rt, &err) == ARCA_STATUS_OK &&
+                    err.status == ARCA_STATUS_STALE_TRANSACTION &&
+                    err.subcode == ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED,
+                "v13 evicted mark subcode == 3"
+            );
+            CHECK(arca_runtime_destroy(&ev_rt) == ARCA_STATUS_OK, "v13 destroy ev_rt");
+        }
+
+        /* Chunked commits (>4,096 ops) via BOTH:
+         * 1. arca_runtime_commit_transaction_chunked_deferred_hash
+         * 2. arca_runtime_transact_host_command_chunked_deferred_hash */
+        {
+            ArcaId16 ch_doc = make_id(0x91u);
+            ArcaId16 ch_scope = make_id(0x92u);
+            ArcaRuntime *ch_a = NULL;
+            ArcaRuntime *ch_b = NULL;
+            ArcaId16 ch_text;
+            ArcaCommitResult root_c;
+            ArcaByteSlice root_s;
+            ArcaChunkedCommitResult ch_res;
+            ArcaByteSlice *ch_slices = NULL;
+            uint64_t ch_count = 0u;
+            uint32_t op_i;
+
+            CHECK(arca_runtime_new(ch_doc, ch_scope, make_id(0x93u), &ch_a) == ARCA_STATUS_OK, "ch_a");
+            CHECK(arca_runtime_new(ch_doc, ch_scope, make_id(0x94u), &ch_b) == ARCA_STATUS_OK, "ch_b");
+            memset(&root_c, 0, sizeof(root_c));
+            CHECK(create_root_text(ch_a, &ch_text, &root_c), "ch_a create root text");
+            root_s.ptr = root_c.outbound_change.ptr;
+            root_s.len = root_c.outbound_change.len;
+            memset(&def_apply, 0, sizeof(def_apply));
+            CHECK(
+                arca_runtime_apply_changes_deferred_hash(ch_b, &root_s, 1u, &def_apply) ==
+                    ARCA_STATUS_OK,
+                "ch_b apply root text"
+            );
+            arca_deferred_apply_result_free(&def_apply);
+            arca_commit_result_free(&root_c);
+
+            /* (a) 4,200 staged steps committed via arca_runtime_commit_transaction_chunked_deferred_hash */
+            cmd.len = 0u;
+            cb_head(&cmd, 4u, 2u);
+            cb_head(&cmd, 0u, 1u);
+            cb_head(&cmd, 4u, 3u);
+            cb_bytes(&cmd, ch_text.bytes, 16u);
+            cb_head(&cmd, 0u, 0u);
+            cb_text(&cmd, "a");
+            CHECK(arca_runtime_begin_transaction(ch_a, 1u, &tx_h) == ARCA_STATUS_OK, "ch_a begin tx");
+            for (op_i = 0u; op_i < 4200u; ++op_i) {
+                CHECK(
+                    arca_runtime_execute_host_command(
+                        ch_a, tx_h, cmd.bytes, (uint64_t)cmd.len, &p_buf, &c_buf
+                    ) == ARCA_STATUS_OK,
+                    "ch_a execute step"
+                );
+                arca_buffer_free(&p_buf);
+                arca_buffer_free(&c_buf);
+            }
+            memset(&ch_res, 0, sizeof(ch_res));
+            CHECK(
+                arca_runtime_commit_transaction_chunked_deferred_hash(ch_a, tx_h, &ch_res) ==
+                    ARCA_STATUS_OK &&
+                    ch_res.patch_format_version == ARCA_PATCH_FORMAT_VERSION_V1 &&
+                    ch_res.has_state_hash == 0u,
+                "v13 commit_transaction_chunked_deferred_hash >4,096 ops"
+            );
+            CHECK(
+                cbor_parse_bstr_array(&ch_res.changes_cbor, &ch_slices, &ch_count) &&
+                    ch_count >= 3u,
+                "v13 chunked commit split into >=3 chunks"
+            );
+            memset(&def_apply, 0, sizeof(def_apply));
+            CHECK(
+                arca_runtime_apply_changes_deferred_hash(ch_b, ch_slices, ch_count, &def_apply) ==
+                    ARCA_STATUS_OK && def_apply.accepted_changes == ch_count,
+                "ch_b apply chunked commit"
+            );
+            arca_deferred_apply_result_free(&def_apply);
+            free(ch_slices);
+            arca_chunked_commit_result_free(&ch_res);
+            arca_chunked_commit_result_free(&ch_res);
+            arca_chunked_commit_result_free(NULL);
+
+            /* (b) 4,200 steps encoded as one bulk host-transaction (tag 14: [14, [step * 4200]])
+             * committed via arca_runtime_transact_host_command_chunked_deferred_hash */
+            {
+                const uint32_t bulk_n = 4200u;
+                size_t bulk_cap = 16u + (size_t)bulk_n * cmd.len;
+                uint8_t *bulk_buf = (uint8_t *)malloc(bulk_cap);
+                size_t bulk_pos = 0u;
+                CHECK(bulk_buf != NULL, "alloc bulk_buf");
+                /* [14, array(4200)] -> 0x82 0x0e 0x99 0x10 0x68 */
+                bulk_buf[bulk_pos++] = 0x82u;
+                bulk_buf[bulk_pos++] = 0x0eu;
+                bulk_buf[bulk_pos++] = 0x99u;
+                bulk_buf[bulk_pos++] = (uint8_t)((bulk_n >> 8) & 0xffu);
+                bulk_buf[bulk_pos++] = (uint8_t)(bulk_n & 0xffu);
+                for (op_i = 0u; op_i < bulk_n; ++op_i) {
+                    memcpy(bulk_buf + bulk_pos, cmd.bytes, cmd.len);
+                    bulk_pos += cmd.len;
+                }
+                memset(&ch_res, 0, sizeof(ch_res));
+                CHECK(
+                    arca_runtime_transact_host_command_chunked_deferred_hash(
+                        ch_a, 1u, bulk_buf, (uint64_t)bulk_pos, &ch_res
+                    ) == ARCA_STATUS_OK &&
+                        ch_res.patch_format_version == ARCA_PATCH_FORMAT_VERSION_V1 &&
+                        ch_res.has_state_hash == 0u,
+                    "v13 transact_host_command_chunked_deferred_hash >4,096 ops"
+                );
+                free(bulk_buf);
+                CHECK(
+                    cbor_parse_bstr_array(&ch_res.changes_cbor, &ch_slices, &ch_count) &&
+                        ch_count >= 3u,
+                    "v13 bulk host command split into >=3 chunks"
+                );
+                memset(&def_apply, 0, sizeof(def_apply));
+                CHECK(
+                    arca_runtime_apply_changes_deferred_hash(
+                        ch_b, ch_slices, ch_count, &def_apply
+                    ) == ARCA_STATUS_OK && def_apply.accepted_changes == ch_count,
+                    "ch_b apply bulk chunked commit"
+                );
+                arca_deferred_apply_result_free(&def_apply);
+                free(ch_slices);
+                arca_chunked_commit_result_free(&ch_res);
+            }
+
+            CHECK(arca_runtime_state_hash(ch_a, &h_a) == ARCA_STATUS_OK, "ch_a state_hash");
+            CHECK(arca_runtime_state_hash(ch_b, &h_b) == ARCA_STATUS_OK, "ch_b state_hash");
+            CHECK(memcmp(h_a.bytes, h_b.bytes, 32u) == 0, "chunked peers converge bit-for-bit");
+            CHECK(arca_runtime_destroy(&ch_b) == ARCA_STATUS_OK, "destroy ch_b");
+            CHECK(arca_runtime_destroy(&ch_a) == ARCA_STATUS_OK, "destroy ch_a");
+        }
+
+        /* Wave D additive v1.3 entry points:
+         * arca_runtime_set_principal_id, arca_runtime_principal_id,
+         * arca_runtime_exact_budget_report, and
+         * arca_runtime_tombstone_subtree_chunked_deferred_hash. */
+        {
+            const char *principal_str = "user:c-abi-wave-d";
+            ArcaByteBuffer principal_buf;
+            ArcaByteBuffer exact_rep;
+            ArcaChunkedCommitResult tomb_chunked;
+            ArcaByteSlice *tomb_slices = NULL;
+            uint64_t tomb_count = 0u;
+            uint8_t bad_utf8[2] = {0xffu, 0xfeu};
+
+            memset(&principal_buf, 0, sizeof(principal_buf));
+            CHECK(
+                arca_runtime_principal_id(v13_a, &principal_buf) == ARCA_STATUS_OK &&
+                    principal_buf.ptr == NULL && principal_buf.len == 0u &&
+                    principal_buf.owner == NULL,
+                "v13 principal_id initially empty"
+            );
+            CHECK(
+                arca_runtime_set_principal_id(v13_a, NULL, 4u) == ARCA_STATUS_NULL_POINTER,
+                "v13 set_principal_id rejects (NULL, >0)"
+            );
+            CHECK(
+                arca_runtime_set_principal_id(v13_a, bad_utf8, 2u) == ARCA_STATUS_INVALID_UTF8,
+                "v13 set_principal_id rejects invalid UTF-8"
+            );
+            CHECK(
+                arca_runtime_set_principal_id(
+                    v13_a, (const uint8_t *)principal_str, (uint64_t)strlen(principal_str)
+                ) == ARCA_STATUS_OK,
+                "v13 set_principal_id valid UTF-8"
+            );
+            CHECK(
+                arca_runtime_principal_id(v13_a, &principal_buf) == ARCA_STATUS_OK &&
+                    principal_buf.len == (uint64_t)strlen(principal_str) &&
+                    memcmp(principal_buf.ptr, principal_str, (size_t)principal_buf.len) == 0,
+                "v13 principal_id round-trips UTF-8"
+            );
+            arca_buffer_free(&principal_buf);
+            CHECK(
+                arca_runtime_set_principal_id(v13_a, NULL, 0u) == ARCA_STATUS_OK,
+                "v13 set_principal_id clears with (NULL, 0)"
+            );
+            CHECK(
+                arca_runtime_principal_id(v13_a, &principal_buf) == ARCA_STATUS_OK &&
+                    principal_buf.len == 0u && principal_buf.ptr == NULL,
+                "v13 principal_id cleared to empty"
+            );
+
+            memset(&exact_rep, 0, sizeof(exact_rep));
+            CHECK(
+                arca_runtime_exact_budget_report(v13_a, &exact_rep) == ARCA_STATUS_OK &&
+                    exact_rep.len > 0u,
+                "v13 exact_budget_report returns canonical CBOR"
+            );
+            arca_buffer_free(&exact_rep);
+
+            memset(&tomb_chunked, 0, sizeof(tomb_chunked));
+            CHECK(
+                arca_runtime_tombstone_subtree_chunked_deferred_hash(
+                    v13_a, quote_id, 1u, &tomb_chunked
+                ) == ARCA_STATUS_OK &&
+                    tomb_chunked.has_state_hash == 0u &&
+                    tomb_chunked.patch_format_version == ARCA_PATCH_FORMAT_VERSION_V1,
+                "v13 tombstone_subtree_chunked_deferred_hash"
+            );
+            CHECK(
+                cbor_parse_bstr_array(&tomb_chunked.changes_cbor, &tomb_slices, &tomb_count) &&
+                    tomb_count >= 1u,
+                "v13 tombstone_subtree_chunked_deferred_hash emitted >=1 change"
+            );
+            free(tomb_slices);
+            arca_chunked_commit_result_free(&tomb_chunked);
+            arca_chunked_commit_result_free(&tomb_chunked);
+            arca_chunked_commit_result_free(NULL);
+        }
+
+        CHECK(arca_runtime_destroy(&v13_b) == ARCA_STATUS_OK, "destroy v13_b");
+        CHECK(arca_runtime_destroy(&v13_a) == ARCA_STATUS_OK, "destroy v13_a");
     }
 
     return 0;

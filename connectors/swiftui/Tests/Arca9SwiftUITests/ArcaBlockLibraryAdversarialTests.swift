@@ -837,4 +837,579 @@ final class ArcaBlockLibraryAdversarialTests: XCTestCase {
         XCTAssertFalse(ArcaCalloutBlockView.isValidSystemSymbol("🔥"))
         XCTAssertTrue(ArcaCalloutBlockView.isValidSystemSymbol("exclamationmark.triangle"))
     }
+
+    // MARK: - Wave D (Items 3b, 14, 17): Media URL Policy, asset_ref, alt a11y, %/px Width & core.toc Color
+
+    @MainActor
+    func testWaveD_MediaURLPolicyAssetRefAltPercentPxWidthAndTocColor() {
+        let mock = MockDataSource()
+        let blobSha = Data([0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45])
+        let externalURL = "https://cdn.external.example/leak.png"
+        let sourceURL = "https://source.external.example/leak-src.png"
+        let blobExternalURL = "https://blob-ext.external.example/leak-blob.png"
+        let resolvedAssetURL = URL(string: "https://assets.irrumpe.internal/media/asset-42.png")!
+        let resolvedBlobURL = URL(string: "https://blobs.irrumpe.internal/sha/abcdef")!
+
+        // Raw string values match React ArcaMediaUrlPolicy exactly.
+        XCTAssertEqual(ArcaMediaURLPolicy.allowExternal.rawValue, "allow-external")
+        XCTAssertEqual(ArcaMediaURLPolicy.resolvedOnly.rawValue, "resolved-only")
+        XCTAssertEqual(ArcaMediaURLPolicy.assetRefOnly.rawValue, "asset-ref-only")
+        XCTAssertEqual(ArcaBlockActions.none.effectiveMediaUrlPolicy, .allowExternal)
+
+        // 1. All 5 official media types enforce ArcaMediaURLPolicy identically!
+        let mediaTypes = ["core.image", "core.video", "core.audio", "core.file", "core.media-embed"]
+        for (idx, typeId) in mediaTypes.enumerated() {
+            let blockId = ArcaId(repeating: UInt8(0x90 + idx))
+            let externalOnlyBlock = ArcaBlockNodeSnapshot(
+                id: blockId,
+                typeId: typeId,
+                fields: [
+                    "url": .value(.text(externalURL)),
+                    "source_url": .value(.text(sourceURL)),
+                    "blob": .value(.map([
+                        ("sha256", .bytes(blobSha)),
+                        ("media_type", .text("image/png")),
+                        ("external_url", .text(blobExternalURL)),
+                    ])),
+                ]
+            )
+
+            // Under .assetRefOnly without asset_ref: ZERO external URL or blob URL leaks!
+            let assetOnlyCtx = ArcaBlockRenderContext(
+                blockId: blockId,
+                block: externalOnlyBlock,
+                dataSource: mock,
+                registry: .standard,
+                derived: .empty,
+                localState: ArcaBlockLocalState(),
+                actions: ArcaBlockActions(
+                    resolveBlobURL: { _, _ in resolvedBlobURL },
+                    resolveAssetURL: { _, _ in resolvedAssetURL },
+                    mediaUrlPolicy: .assetRefOnly
+                ),
+                isEditable: false
+            )
+            let assetOnlyInfo = ArcaResolvedMediaInfo.resolve(from: assetOnlyCtx)
+            XCTAssertNil(assetOnlyInfo.url, "\(typeId): .assetRefOnly must block url/source_url/blob.external_url/resolveBlobURL")
+            XCTAssertNil(assetOnlyInfo.displayURLString, "\(typeId): .assetRefOnly without asset_ref must leak no external/blob displayURLString")
+
+            // Under .resolvedOnly without asset_ref: external URLs blocked, resolveBlobURL permitted!
+            let resolvedOnlyCtx = ArcaBlockRenderContext(
+                blockId: blockId,
+                block: externalOnlyBlock,
+                dataSource: mock,
+                registry: .standard,
+                derived: .empty,
+                localState: ArcaBlockLocalState(),
+                actions: ArcaBlockActions(
+                    resolveBlobURL: { _, _ in resolvedBlobURL },
+                    mediaUrlPolicy: .resolvedOnly
+                ),
+                isEditable: false
+            )
+            let resolvedOnlyInfo = ArcaResolvedMediaInfo.resolve(from: resolvedOnlyCtx)
+            XCTAssertEqual(resolvedOnlyInfo.url, resolvedBlobURL, "\(typeId): .resolvedOnly must skip external URLs and use resolveBlobURL")
+
+            // Under .allowExternal: direct url takes precedence over resolveBlobURL when asset_ref is absent.
+            let allowExtCtx = ArcaBlockRenderContext(
+                blockId: blockId,
+                block: externalOnlyBlock,
+                dataSource: mock,
+                registry: .standard,
+                derived: .empty,
+                localState: ArcaBlockLocalState(),
+                actions: ArcaBlockActions(
+                    resolveBlobURL: { _, _ in resolvedBlobURL },
+                    mediaUrlPolicy: .allowExternal
+                ),
+                isEditable: false
+            )
+            let allowExtInfo = ArcaResolvedMediaInfo.resolve(from: allowExtCtx)
+            XCTAssertEqual(allowExtInfo.url?.absoluteString, externalURL, "\(typeId): .allowExternal permits validated http/https url")
+        }
+
+        // 2. asset_ref resolution: passes ArcaAssetResolutionContext, validates strict http/https,
+        // and falls back to "asset:<assetRef>" display label without leaking external URLs under .assetRefOnly!
+        let assetBlockId = ArcaId(repeating: 0xA1)
+        let assetBlock = ArcaBlockNodeSnapshot(
+            id: assetBlockId,
+            typeId: "core.image",
+            fields: [
+                "asset_ref": .value(.text("asset-42")),
+                "url": .value(.text(externalURL)),
+                "alt": .value(.text("Diagram of ArcaNine")),
+                "blob": .value(.map([
+                    ("sha256", .bytes(blobSha)),
+                    ("media_type", .text("image/png")),
+                ])),
+            ]
+        )
+        var capturedRef: String?
+        var capturedCtx: ArcaAssetResolutionContext?
+        let assetResolvedCtx = ArcaBlockRenderContext(
+            blockId: assetBlockId,
+            block: assetBlock,
+            dataSource: mock,
+            registry: .standard,
+            derived: .empty,
+            localState: ArcaBlockLocalState(),
+            actions: ArcaBlockActions(
+                resolveAssetURL: { ref, ctx in
+                    capturedRef = ref
+                    capturedCtx = ctx
+                    return resolvedAssetURL
+                },
+                mediaUrlPolicy: .assetRefOnly
+            ),
+            isEditable: false
+        )
+        let assetInfo = ArcaResolvedMediaInfo.resolve(from: assetResolvedCtx)
+        XCTAssertEqual(capturedRef, "asset-42")
+        XCTAssertEqual(
+            capturedCtx,
+            ArcaAssetResolutionContext(blockId: assetBlockId, typeId: "core.image", fieldName: "asset_ref", mediaType: "image/png")
+        )
+        XCTAssertEqual(assetInfo.url, resolvedAssetURL)
+        XCTAssertEqual(assetInfo.displayURLString, resolvedAssetURL.absoluteString)
+        XCTAssertEqual(assetInfo.assetRef, "asset-42")
+        XCTAssertEqual(assetInfo.alt, "Diagram of ArcaNine")
+        XCTAssertFalse(assetInfo.isDecorativeAlt)
+
+        // Unsafe URL returned by resolveAssetURL (javascript:/file:) MUST be rejected!
+        let unsafeResolverCtx = ArcaBlockRenderContext(
+            blockId: assetBlockId,
+            block: assetBlock,
+            dataSource: mock,
+            registry: .standard,
+            derived: .empty,
+            localState: ArcaBlockLocalState(),
+            actions: ArcaBlockActions(
+                resolveAssetURL: { _, _ in URL(string: "javascript:alert(1)") },
+                mediaUrlPolicy: .assetRefOnly
+            ),
+            isEditable: false
+        )
+        let unsafeInfo = ArcaResolvedMediaInfo.resolve(from: unsafeResolverCtx)
+        XCTAssertNil(unsafeInfo.url, "resolveAssetURL returning non-http/https must be rejected")
+        XCTAssertEqual(unsafeInfo.displayURLString, "asset:asset-42", "Unresolved asset_ref must display asset:<ref> and never leak external url")
+
+        // 3. alt accessibility distinction: decorative "" vs non-empty vs unset nil.
+        let decorativeBlock = ArcaBlockNodeSnapshot(
+            id: ArcaId(repeating: 0xA2),
+            typeId: "core.image",
+            fields: ["alt": .value(.text(""))]
+        )
+        let decorativeInfo = ArcaResolvedMediaInfo.resolve(
+            from: ArcaBlockRenderContext(
+                blockId: decorativeBlock.id,
+                block: decorativeBlock,
+                dataSource: mock,
+                registry: .standard,
+                derived: .empty,
+                localState: ArcaBlockLocalState()
+            )
+        )
+        XCTAssertEqual(decorativeInfo.alt, "")
+        XCTAssertTrue(decorativeInfo.isDecorativeAlt)
+
+        let unsetAltBlock = ArcaBlockNodeSnapshot(id: ArcaId(repeating: 0xA3), typeId: "core.image")
+        let unsetAltInfo = ArcaResolvedMediaInfo.resolve(
+            from: ArcaBlockRenderContext(
+                blockId: unsetAltBlock.id,
+                block: unsetAltBlock,
+                dataSource: mock,
+                registry: .standard,
+                derived: .empty,
+                localState: ArcaBlockLocalState()
+            )
+        )
+        XCTAssertNil(unsetAltInfo.alt)
+        XCTAssertFalse(unsetAltInfo.isDecorativeAlt)
+
+        // 4. Width parsing: decimal_percent (10%..100%) vs positive_decimal px (80..960), audio ignored.
+        func widthFor(_ typeId: String, _ raw: String) -> ArcaMediaWidth? {
+            let blk = ArcaBlockNodeSnapshot(
+                id: ArcaId(repeating: 0xA4),
+                typeId: typeId,
+                fields: ["width": .value(.text(raw))]
+            )
+            return ArcaResolvedMediaInfo.parseMediaWidth(from: blk)
+        }
+        XCTAssertEqual(widthFor("core.image", "50%"), .percent(50))
+        XCTAssertEqual(widthFor("core.image", "33.5%"), .percent(33.5))
+        XCTAssertEqual(widthFor("core.image", "2%"), .percent(10))
+        XCTAssertEqual(widthFor("core.image", "150%"), .percent(100))
+        XCTAssertNil(widthFor("core.image", "0%"))
+        XCTAssertNil(widthFor("core.image", "-25%"))
+        XCTAssertNil(widthFor("core.image", "abc%"))
+        XCTAssertEqual(widthFor("core.image", "320"), .pixels(320))
+        XCTAssertEqual(widthFor("core.image", "40"), .pixels(80))
+        XCTAssertEqual(widthFor("core.image", "1500"), .pixels(960))
+        XCTAssertNil(widthFor("core.audio", "50%"))
+        XCTAssertNil(widthFor("core.audio", "320"))
+
+        // Verify proportional % width layout renders non-zero height without collapsing!
+        let pctImageBlock = ArcaBlockNodeSnapshot(
+            id: ArcaId(repeating: 0xA5),
+            typeId: "core.image",
+            fields: [
+                "asset_ref": .value(.text("hero-banner")),
+                "width": .value(.text("50%")),
+                "alt": .value(.text("Hero banner")),
+                "align": .value(.text("center")),
+            ]
+        )
+        let pctCtx = ArcaBlockRenderContext(
+            blockId: pctImageBlock.id,
+            block: pctImageBlock,
+            dataSource: mock,
+            registry: .standard,
+            derived: .empty,
+            localState: ArcaBlockLocalState(),
+            actions: ArcaBlockActions(mediaUrlPolicy: .assetRefOnly)
+        )
+        let pctSize = Self.hostAndLayout(ArcaImageBlockView(context: pctCtx), width: 640, height: 400)
+        XCTAssertGreaterThan(pctSize.width, 0)
+        XCTAssertGreaterThan(pctSize.height, 0, "Proportional % width media frame must never collapse height")
+
+        // 5. core.toc@1 optional color field (Item 17).
+        let validToc = ArcaBlockNodeSnapshot(
+            id: ArcaId(repeating: 0xA6),
+            typeId: "core.toc",
+            fields: ["color": .value(.text("#2563eb"))]
+        )
+        XCTAssertNotNil(ArcaTocBlockView.resolvedAccentColor(for: validToc))
+        let invalidToc = ArcaBlockNodeSnapshot(
+            id: ArcaId(repeating: 0xA7),
+            typeId: "core.toc",
+            fields: ["color": .value(.text("javascript:alert(1)"))]
+        )
+        XCTAssertNil(ArcaTocBlockView.resolvedAccentColor(for: invalidToc))
+        let unsetToc = ArcaBlockNodeSnapshot(id: ArcaId(repeating: 0xA8), typeId: "core.toc")
+        XCTAssertNil(ArcaTocBlockView.resolvedAccentColor(for: unsetToc))
+
+        let tocCtx = ArcaBlockRenderContext(
+            blockId: validToc.id,
+            block: validToc,
+            dataSource: mock,
+            registry: .standard,
+            derived: .empty,
+            localState: ArcaBlockLocalState()
+        )
+        let tocSize = Self.hostAndLayout(ArcaTocBlockView(context: tocCtx), width: 480, height: 300)
+        XCTAssertGreaterThan(tocSize.width, 0)
+        XCTAssertGreaterThan(tocSize.height, 0)
+    }
+
+    // MARK: - Wave D Fix Red-First Regression (Major #4)
+
+    @MainActor
+    func testWaveDFix_Major4_ProportionalWidthLayoutHandlesNonFiniteAndZeroProposals() {
+        final class ProbeRecorder: @unchecked Sendable {
+            var infinitySize: CGSize?
+            var zeroSize: CGSize?
+            var unspecifiedSize: CGSize?
+            var nanSize: CGSize?
+            var finiteSize: CGSize?
+            var zeroWidthChildOrigin: CGPoint?
+            var zeroWidthChildWidth: CGFloat?
+        }
+
+        struct ChildPlacementSpyLayout: Layout {
+            let onPlace: @Sendable (CGRect) -> Void
+            func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+                CGSize(
+                    width: (proposal.width?.isFinite == true && (proposal.width ?? 0) >= 0) ? (proposal.width ?? 120) : 120,
+                    height: 80
+                )
+            }
+            func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+                onPlace(bounds)
+            }
+        }
+
+        struct ProposalProbeLayout: Layout {
+            let recorder: ProbeRecorder
+            func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+                guard let child = subviews.first else { return .zero }
+                recorder.infinitySize = child.sizeThatFits(.infinity)
+                recorder.zeroSize = child.sizeThatFits(.zero)
+                recorder.unspecifiedSize = child.sizeThatFits(.unspecified)
+                recorder.nanSize = child.sizeThatFits(ProposedViewSize(width: .nan, height: .nan))
+                recorder.finiteSize = child.sizeThatFits(ProposedViewSize(width: 400, height: nil))
+                return CGSize(width: 400, height: 100)
+            }
+            func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+                guard let child = subviews.first else { return }
+                // Place at exact zero width to assert target width clamps to 0 and origin.x >= bounds.minX (never -0.5).
+                child.place(
+                    at: CGPoint(x: bounds.minX, y: bounds.minY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: 0, height: 80)
+                )
+            }
+        }
+
+        for alignment in [Alignment.leading, Alignment.center, Alignment.trailing] {
+            let recorder = ProbeRecorder()
+            let view = ProposalProbeLayout(recorder: recorder) {
+                ArcaProportionalWidthLayout(fraction: 0.5, alignment: alignment) {
+                    ChildPlacementSpyLayout(onPlace: { bounds in
+                        recorder.zeroWidthChildOrigin = bounds.origin
+                        recorder.zeroWidthChildWidth = bounds.width
+                    }) {
+                        Color.clear
+                    }
+                }
+            }
+
+            #if canImport(AppKit)
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 400, height: 100)
+            host.layoutSubtreeIfNeeded()
+            #elseif canImport(UIKit)
+            let controller = UIHostingController(rootView: view)
+            controller.view.frame = CGRect(x: 0, y: 0, width: 400, height: 100)
+            controller.view.setNeedsLayout()
+            controller.view.layoutIfNeeded()
+            #endif
+
+            let inf = recorder.infinitySize
+            XCTAssertNotNil(inf, "Expected .infinity probe to execute")
+            if let inf {
+                XCTAssertTrue(inf.width.isFinite && !inf.width.isNaN && inf.width >= 0, "Expected finite width on .infinity proposal, got \(inf)")
+                XCTAssertTrue(inf.height.isFinite && !inf.height.isNaN && inf.height >= 0, "Expected finite height on .infinity proposal, got \(inf)")
+            }
+
+            let zero = recorder.zeroSize
+            XCTAssertNotNil(zero, "Expected .zero probe to execute")
+            if let zero {
+                XCTAssertTrue(zero.width.isFinite && !zero.width.isNaN && zero.width >= 0, "Expected finite width on .zero proposal, got \(zero)")
+                XCTAssertTrue(zero.height.isFinite && !zero.height.isNaN && zero.height >= 0, "Expected finite height on .zero proposal, got \(zero)")
+            }
+
+            let unspec = recorder.unspecifiedSize
+            XCTAssertNotNil(unspec, "Expected .unspecified probe to execute")
+            if let unspec {
+                XCTAssertTrue(unspec.width.isFinite && !unspec.width.isNaN && unspec.width >= 0, "Expected finite width on .unspecified proposal, got \(unspec)")
+                XCTAssertTrue(unspec.height.isFinite && !unspec.height.isNaN && unspec.height >= 0, "Expected finite height on .unspecified proposal, got \(unspec)")
+            }
+
+            let nan = recorder.nanSize
+            XCTAssertNotNil(nan, "Expected NaN probe to execute")
+            if let nan {
+                XCTAssertTrue(nan.width.isFinite && !nan.width.isNaN && nan.width >= 0, "Expected finite width on NaN proposal, got \(nan)")
+                XCTAssertTrue(nan.height.isFinite && !nan.height.isNaN && nan.height >= 0, "Expected finite height on NaN proposal, got \(nan)")
+            }
+
+            if let finite = recorder.finiteSize {
+                XCTAssertEqual(finite.width, 400, accuracy: 0.5)
+                XCTAssertEqual(finite.height, 80, accuracy: 0.5)
+            }
+
+            if let origin = recorder.zeroWidthChildOrigin, let placedWidth = recorder.zeroWidthChildWidth {
+                XCTAssertTrue(origin.x.isFinite && !origin.x.isNaN, "Zero-width placement origin.x must be finite")
+                XCTAssertGreaterThanOrEqual(origin.x, 0, "Zero-width placement under \(alignment) must never produce negative x (got \(origin.x))")
+                XCTAssertEqual(placedWidth, 0, accuracy: 0.001, "Zero-width placement must clamp target width to 0, not 1")
+            }
+
+            // Direct placement safety check for non-finite (.infinity, NaN) and zero bounds.
+            let nonFiniteBounds: [CGRect] = [
+                CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 100),
+                CGRect(x: 0, y: 0, width: CGFloat.nan, height: 100),
+                CGRect(x: 0, y: 0, width: 0, height: 100),
+                CGRect(x: 10, y: 5, width: 0, height: 100),
+            ]
+            for bounds in nonFiniteBounds {
+                let placement = ArcaProportionalWidthLayout.resolvePlacement(
+                    fraction: 0.5,
+                    alignment: alignment,
+                    bounds: bounds
+                ) { prop in
+                    CGSize(width: prop.width ?? 120, height: 80)
+                }
+                XCTAssertTrue(placement.origin.x.isFinite && !placement.origin.x.isNaN)
+                XCTAssertTrue(placement.origin.y.isFinite && !placement.origin.y.isNaN)
+                XCTAssertEqual(placement.proposal.width ?? -1, 0, accuracy: 0.001)
+                if bounds.minX.isFinite && bounds.width.isFinite {
+                    XCTAssertGreaterThanOrEqual(placement.origin.x, bounds.minX)
+                    XCTAssertLessThanOrEqual(placement.origin.x, bounds.maxX)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testAddendumF_PerDefinitionMediaURLPolicySingleDocumentMatrix() throws {
+        // One document combining:
+        // - core.image with ONLY external url -> blocked (renders nothing external)
+        // - core.image with asset_ref -> resolves via resolveAssetURL
+        // - core.audio & core.file with ONLY external url -> blocked
+        // - core.video (YouTube) & core.media-embed with external url -> allowed!
+        let externalImgId = try ArcaId(repeatingNonZero: 0x61)
+        let assetImgId = try ArcaId(repeatingNonZero: 0x62)
+        let externalAudioId = try ArcaId(repeatingNonZero: 0x63)
+        let externalFileId = try ArcaId(repeatingNonZero: 0x64)
+        let youtubeVideoId = try ArcaId(repeatingNonZero: 0x65)
+        let embedId = try ArcaId(repeatingNonZero: 0x66)
+
+        let blocks: [ArcaBlockNodeSnapshot] = [
+            ArcaBlockNodeSnapshot(
+                id: externalImgId,
+                typeId: "core.image",
+                schemaVersion: 1,
+                fields: ["url": .value(.text("https://evil.example/hotlink.png"))]
+            ),
+            ArcaBlockNodeSnapshot(
+                id: assetImgId,
+                typeId: "core.image",
+                schemaVersion: 1,
+                fields: [
+                    "asset_ref": .value(.text("asset_hero_01")),
+                    "url": .value(.text("https://evil.example/ignored-when-asset-ref.png")),
+                    "alt": .value(.text("Imported hero")),
+                ]
+            ),
+            ArcaBlockNodeSnapshot(
+                id: externalAudioId,
+                typeId: "core.audio",
+                schemaVersion: 1,
+                fields: ["url": .value(.text("https://evil.example/track.mp3"))]
+            ),
+            ArcaBlockNodeSnapshot(
+                id: externalFileId,
+                typeId: "core.file",
+                schemaVersion: 1,
+                fields: ["url": .value(.text("https://evil.example/spec.pdf"))]
+            ),
+            ArcaBlockNodeSnapshot(
+                id: youtubeVideoId,
+                typeId: "core.video",
+                schemaVersion: 1,
+                fields: [
+                    "url": .value(.text("https://www.youtube.com/watch?v=dQw4w9WgXcQ")),
+                    "provider": .value(.text("youtube")),
+                ]
+            ),
+            ArcaBlockNodeSnapshot(
+                id: embedId,
+                typeId: "core.media-embed",
+                schemaVersion: 1,
+                fields: [
+                    "url": .value(.text("https://www.figma.com/embed?embed_host=irrumpe&url=https://figma.com/file/abc")),
+                    "provider": .value(.text("figma")),
+                ]
+            ),
+        ]
+
+        let dataSource = MockDataSource()
+        let actions = ArcaBlockActions(
+            resolveBlobURL: { _, _ in URL(string: "https://blob.internal.test/should-not-fire") },
+            resolveAssetURL: { ref, ctx in
+                XCTAssertEqual(ctx.fieldName, "asset_ref")
+                return URL(string: "https://storage.irrumpe.test/assets/\(ref)")
+            },
+            mediaUrlPolicy: .perDefinition(
+                default: .assetRefOnly,
+                byDefinition: [
+                    "core.video": .allowExternal,
+                    "core.media-embed": .allowExternal,
+                ]
+            )
+        )
+
+        func resolve(_ block: ArcaBlockNodeSnapshot) -> ArcaResolvedMediaInfo {
+            let ctx = ArcaBlockRenderContext(
+                blockId: block.id,
+                block: block,
+                dataSource: dataSource,
+                registry: .standard,
+                derived: .empty,
+                localState: ArcaBlockLocalState(),
+                actions: actions,
+                isEditable: false
+            )
+            return ArcaResolvedMediaInfo.resolve(from: ctx)
+        }
+
+        // 1. External image without asset_ref -> nothing rendered, zero URL leak
+        let extImg = resolve(blocks[0])
+        XCTAssertNil(extImg.url)
+        XCTAssertNil(extImg.displayURLString)
+
+        // 2. Image with asset_ref -> resolves strictly through resolveAssetURL
+        let assetImg = resolve(blocks[1])
+        XCTAssertEqual(assetImg.url?.absoluteString, "https://storage.irrumpe.test/assets/asset_hero_01")
+        XCTAssertEqual(assetImg.alt, "Imported hero")
+
+        // 3. External audio & file without asset_ref -> blocked
+        XCTAssertNil(resolve(blocks[2]).url)
+        XCTAssertNil(resolve(blocks[2]).displayURLString)
+        XCTAssertNil(resolve(blocks[3]).url)
+        XCTAssertNil(resolve(blocks[3]).displayURLString)
+
+        // 4. YouTube video & Figma media-embed -> allowed as external players
+        let yt = resolve(blocks[4])
+        XCTAssertEqual(yt.url?.absoluteString, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        let embed = resolve(blocks[5])
+        XCTAssertEqual(
+            embed.url?.absoluteString,
+            "https://www.figma.com/embed?embed_host=irrumpe&url=https://figma.com/file/abc"
+        )
+
+        // 5. Exact "<typeId>@<schemaVersion>" override takes precedence over bare "<typeId>"
+        let versioned = ArcaMediaURLPolicy.perDefinition(
+            default: .assetRefOnly,
+            byDefinition: [
+                "core.video": .allowExternal,
+                "core.video@1": .resolvedOnly,
+            ]
+        )
+        XCTAssertEqual(versioned.mode(forTypeId: "core.video", schemaVersion: 1), .resolvedOnly)
+        XCTAssertEqual(versioned.mode(forTypeId: "core.video", schemaVersion: 2), .allowExternal)
+        XCTAssertEqual(versioned.mode(forTypeId: "core.image", schemaVersion: 1), .assetRefOnly)
+
+        // 6. Alpha.5 Item 1: allowlisted embed player resolution (YouTube, Vimeo, Loom, Figma)
+        XCTAssertEqual(yt.embedPlayer?.provider, .youtube)
+        XCTAssertEqual(yt.embedPlayer?.embedURL.absoluteString, "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ")
+        XCTAssertEqual(embed.embedPlayer?.provider, .figma)
+        XCTAssertEqual(
+            resolveArcaEmbedPlayer(url: URL(string: "https://vimeo.com/123456789")!)?.embedURL.absoluteString,
+            "https://player.vimeo.com/video/123456789"
+        )
+        XCTAssertEqual(
+            resolveArcaEmbedPlayer(url: URL(string: "https://www.loom.com/share/abcdef123456")!)?.embedURL.absoluteString,
+            "https://www.loom.com/embed/abcdef123456"
+        )
+        XCTAssertNil(resolveArcaEmbedPlayer(url: URL(string: "https://evil.example/video")!))
+        XCTAssertNil(
+            resolveArcaEmbedPlayer(
+                url: URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!,
+                allowedProviders: [.vimeo]
+            )
+        )
+    }
+
+    @MainActor
+    func testAlpha5OriginAndActingForPreservedAcrossActorRotation() async throws {
+        let docId = try ArcaId(repeatingNonZero: 0x71)
+        let scopeId = try ArcaId(repeatingNonZero: 0x72)
+        let actor1 = try ArcaId(repeatingNonZero: 0x73)
+        let actor2 = try ArcaId(repeatingNonZero: 0x74)
+        let doc = try await ArcaObservableDocument.creatingRootText(documentId: docId, scopeId: scopeId, actorId: actor1)
+        try await doc.setPrincipalId("svc:writer")
+        try await doc.setOrigin("service-writer")
+        try await doc.setActingFor("user:77")
+        let originBefore = try await doc.origin()
+        let actingBefore = try await doc.actingFor()
+        XCTAssertEqual(originBefore, "service-writer")
+        XCTAssertEqual(actingBefore, "user:77")
+        _ = try await doc.engine.rotateActorId(actor2)
+        let principalAfter = try await doc.principalId()
+        let originAfter = try await doc.origin()
+        let actingAfter = try await doc.actingFor()
+        XCTAssertEqual(principalAfter, "svc:writer")
+        XCTAssertEqual(originAfter, "service-writer")
+        XCTAssertEqual(actingAfter, "user:77")
+    }
 }

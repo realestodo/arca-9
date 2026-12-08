@@ -84,10 +84,11 @@ impl<K: Ord, V> FromIterator<(K, V)> for SharedMap<K, V> {
 pub const CHANGE_FORMAT_VERSION: u16 = 2;
 /// The single sync-protocol frame version (SPEC-007, ADR-0021).
 pub const SYNC_PROTOCOL_FRAME_VERSION: u16 = 4;
-/// The operation codes of change-body 2 (ADR-0022 decision 1). Operations 96 and 112 to 115 were
-/// removed without a reader (RM4.5 R3), so those tags decode as unknown operation tags.
+/// The operation codes of change-body 2 (ADR-0022 decision 1; ADR-0027 op 132). Operations 96 and
+/// 112 to 115 were removed without a reader (RM4.5 R3), so those tags decode as unknown operation
+/// tags.
 pub const CHANGE_BODY_OPERATION_TAGS: &[u64] =
-    &[0, 32, 33, 34, 35, 36, 80, 81, 82, 128, 129, 130, 131];
+    &[0, 32, 33, 34, 35, 36, 80, 81, 82, 128, 129, 130, 131, 132];
 pub const DEFAULT_SCOPE_BYTES: [u8; 16] = [0; 16];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +332,11 @@ pub enum CollabError {
         successor_document_id: DocumentId,
         successor_scope_id: ScopeId,
     },
+    PermissionDenied {
+        reason: String,
+    },
+    UndoMarkEvicted,
+    UndoMarkStale,
 }
 
 impl CollabError {
@@ -368,6 +374,9 @@ impl CollabError {
             Self::InvalidAnchor => "InvalidAnchor",
             Self::InvalidRange => "InvalidRange",
             Self::DocumentSealed { .. } => "DocumentSealed",
+            Self::PermissionDenied { .. } => "PermissionDenied",
+            Self::UndoMarkEvicted => "UndoMarkEvicted",
+            Self::UndoMarkStale => "UndoMarkStale",
         }
     }
 }
@@ -466,6 +475,9 @@ impl fmt::Display for CollabError {
                 f,
                 "document is sealed; successor is {successor_document_id}/{successor_scope_id}"
             ),
+            Self::PermissionDenied { reason } => write!(f, "permission denied: {reason}"),
+            Self::UndoMarkEvicted => write!(f, "undo mark has been evicted from history"),
+            Self::UndoMarkStale => write!(f, "undo mark is stale"),
         }
     }
 }
@@ -525,8 +537,16 @@ pub mod identifier_cbor;
 pub mod inline_catalog;
 pub mod mark_catalog;
 pub mod profile_register;
+pub mod scope_policy;
+pub use inline_catalog::InlineMask;
+pub use mark_catalog::MarkMask;
 pub use profile_register::{
     Candidate, ProfileCandidate, ProfileRegister, Register, RegisterApplied,
+};
+pub use scope_policy::{
+    AuthoringPrivileges, ProtectedAction, ProtectedDefinitionRule, ScopePolicyEntry,
+    ScopePolicyState, ScopePolicyV1, ScopeRootLeading, ScopeRootLeadingEntry, ScopeRootPolicy,
+    TextPolicyOverride,
 };
 
 pub type Result<T> = std::result::Result<T, CollabError>;
@@ -818,6 +838,10 @@ pub enum CanonicalValue {
     Map(Vec<(CanonicalValue, CanonicalValue)>),
 }
 
+/// Canonical `ChangeMetadata.extension` map key carrying the optional `acting_for` principal
+/// (the human user an agent or service writer acts on behalf of).
+pub const ACTING_FOR_EXTENSION_KEY: &str = "arcanine.acting_for";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeMetadata {
     pub principal_id: Option<MetadataValue>,
@@ -827,6 +851,53 @@ pub struct ChangeMetadata {
     pub intent_label: Option<String>,
     pub timestamp_hint_ms: Option<i64>,
     pub extension: Option<CanonicalValue>,
+}
+
+impl ChangeMetadata {
+    /// Returns the UTF-8 `principal_id` if stored as text.
+    pub fn principal_id_str(&self) -> Option<&str> {
+        match self.principal_id.as_ref() {
+            Some(MetadataValue::Text(text)) if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the optional `acting_for` principal stored under `extension["arcanine.acting_for"]`.
+    pub fn acting_for(&self) -> Option<&str> {
+        let Some(CanonicalValue::Map(entries)) = self.extension.as_ref() else {
+            return None;
+        };
+        for (k, v) in entries {
+            if let (CanonicalValue::Text(key), CanonicalValue::Text(val)) = (k, v) {
+                if key == ACTING_FOR_EXTENSION_KEY && !val.is_empty() {
+                    return Some(val.as_str());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Verified attribution triple carried on a change (`principal_id`, `origin`, `acting_for`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeAttribution {
+    pub principal_id: Option<String>,
+    pub origin: Option<String>,
+    pub acting_for: Option<String>,
+}
+
+impl ChangeAttribution {
+    pub fn from_metadata(meta: &ChangeMetadata) -> Self {
+        Self {
+            principal_id: meta.principal_id_str().map(str::to_owned),
+            origin: meta.origin.clone(),
+            acting_for: meta.acting_for().map(str::to_owned),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.principal_id.is_none() && self.origin.is_none() && self.acting_for.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -857,6 +928,25 @@ pub enum Operation {
     ComponentCreate(ComponentCreate),
     ComponentSetField(ComponentSetField),
     RegistryAppend(RegistryAppend),
+    /// Operation 132 (ADR-0027): attaches the scope policy at document genesis.
+    ScopePolicySet(ScopePolicyV1),
+}
+
+/// Unpinned component definition identity, `{ type_id, schema_version }`
+/// (`component-definition-key` in `schemas/wire-protocol.cddl`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DefinitionKey {
+    pub type_id: String,
+    pub schema_version: u32,
+}
+
+impl DefinitionKey {
+    pub fn new(type_id: impl Into<String>, schema_version: u32) -> Self {
+        Self {
+            type_id: type_id.into(),
+            schema_version,
+        }
+    }
 }
 
 /// The pinned identity of a definition, `[type_id, schema_version, definition_hash]`
@@ -866,6 +956,31 @@ pub struct PinnedDefinitionKey {
     pub type_id: String,
     pub schema_version: u32,
     pub definition_hash: [u8; 32],
+}
+
+impl PinnedDefinitionKey {
+    /// Returns the unpinned `(type_id, schema_version)` definition key.
+    pub fn definition_key(&self) -> DefinitionKey {
+        DefinitionKey {
+            type_id: self.type_id.clone(),
+            schema_version: self.schema_version,
+        }
+    }
+}
+
+impl From<&PinnedDefinitionKey> for DefinitionKey {
+    fn from(value: &PinnedDefinitionKey) -> Self {
+        value.definition_key()
+    }
+}
+
+impl From<PinnedDefinitionKey> for DefinitionKey {
+    fn from(value: PinnedDefinitionKey) -> Self {
+        Self {
+            type_id: value.type_id,
+            schema_version: value.schema_version,
+        }
+    }
 }
 
 /// A component reference, `[target-scope, target-component]` (ADR-0022 decision 2).
@@ -920,7 +1035,13 @@ impl Operation {
             Self::ComponentCreate(_) => 129,
             Self::ComponentSetField(_) => 130,
             Self::RegistryAppend(_) => 131,
+            Self::ScopePolicySet(_) => 132,
         }
+    }
+
+    /// Alias for [`Self::opcode`]: returns the canonical `change-body@2` operation tag.
+    pub fn operation_tag(&self) -> u64 {
+        self.opcode()
     }
 }
 
@@ -957,6 +1078,33 @@ pub struct ComponentPlacementOp {
     pub action: PlacementAction,
 }
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ComponentLifecycleKind {
+    Attached = 0,
+    Detached = 1,
+    Tombstoned = 2,
+}
+
+impl ComponentLifecycleKind {
+    pub const fn as_code(self) -> u8 {
+        match self {
+            Self::Attached => 0,
+            Self::Detached => 1,
+            Self::Tombstoned => 2,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Attached),
+            1 => Some(Self::Detached),
+            2 => Some(Self::Tombstoned),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ComponentLifecycleState {
     Attached { target: PlacementTarget, index: u32 },
@@ -964,13 +1112,341 @@ pub enum ComponentLifecycleState {
     Tombstoned,
 }
 
+impl ComponentLifecycleState {
+    pub const fn kind(&self) -> ComponentLifecycleKind {
+        match self {
+            Self::Attached { .. } => ComponentLifecycleKind::Attached,
+            Self::Detached => ComponentLifecycleKind::Detached,
+            Self::Tombstoned => ComponentLifecycleKind::Tombstoned,
+        }
+    }
+}
+
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlacementConflictReason {
-    CycleDetected,
-    TargetUnavailable,
-    SlotConstraintViolation,
-    InvalidAnchorOrder,
-    InvalidLifecycleTransition,
+    CycleDetected = 0,
+    TargetUnavailable = 1,
+    SlotConstraintViolation = 2,
+    InvalidAnchorOrder = 3,
+    InvalidLifecycleTransition = 4,
+    DuplicateSiblingKey = 5,
+}
+
+impl PlacementConflictReason {
+    /// Canonical packed wire code (`0..=5`).
+    pub const fn as_code(self) -> u8 {
+        match self {
+            Self::CycleDetected => 0,
+            Self::TargetUnavailable => 1,
+            Self::SlotConstraintViolation => 2,
+            Self::InvalidAnchorOrder => 3,
+            Self::InvalidLifecycleTransition => 4,
+            Self::DuplicateSiblingKey => 5,
+        }
+    }
+
+    /// Decodes a packed wire code into a [`PlacementConflictReason`].
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::CycleDetected),
+            1 => Some(Self::TargetUnavailable),
+            2 => Some(Self::SlotConstraintViolation),
+            3 => Some(Self::InvalidAnchorOrder),
+            4 => Some(Self::InvalidLifecycleTransition),
+            5 => Some(Self::DuplicateSiblingKey),
+            _ => None,
+        }
+    }
+
+    /// Canonical snake_case diagnostic name for this conflict reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CycleDetected => "cycle_detected",
+            Self::TargetUnavailable => "target_unavailable",
+            Self::SlotConstraintViolation => "slot_constraint_violation",
+            Self::InvalidAnchorOrder => "invalid_anchor_order",
+            Self::InvalidLifecycleTransition => "invalid_lifecycle_transition",
+            Self::DuplicateSiblingKey => "duplicate_sibling_key",
+        }
+    }
+
+    /// 1-based structured error primary value (`1..=6`, where `6 = DuplicateSiblingKey`) used in
+    /// `StructuredRefusalDetail` / WASM / C ABI error details (`0` remains unset).
+    pub const fn primary_value(self) -> u32 {
+        (self.as_code() as u32) + 1
+    }
+}
+
+/// Sanitized structured refusal detail captured on local authoring or kernel failures
+/// (`ADR-0029` Item 10). Contains only bounded protocol identifiers, field/slot names, and reason
+/// tokens — never document text content, comment bodies, or user field values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredRefusalDetail {
+    pub code: &'static str,
+    pub primary_value: u32,
+    pub reason: Option<PlacementConflictReason>,
+    pub component_id: Option<ComponentId>,
+    pub parent_id: Option<ComponentId>,
+    pub slot: Option<String>,
+    pub child_type_id: Option<String>,
+    pub field: Option<String>,
+    pub map_key: Option<String>,
+    pub message: String,
+}
+
+/// Sanitizes an identifier token for inclusion in a `key=value;` refusal message, stripping
+/// delimiters and control characters and clamping to `max_bytes` on a UTF-8 scalar boundary.
+pub fn sanitize_refusal_token(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let safe = if ch.is_control() || matches!(ch, ';' | '=' | '\r' | '\n') {
+            '_'
+        } else {
+            ch
+        };
+        if out.len() + safe.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(safe);
+    }
+    out
+}
+
+impl StructuredRefusalDetail {
+    /// Builds a sanitized placement refusal detail (`primary_value = 1..=6` when `reason` is set).
+    pub fn placement(
+        code: &'static str,
+        reason: Option<PlacementConflictReason>,
+        reason_label: &str,
+        component_id: ComponentId,
+        target: Option<&PlacementTarget>,
+        child_type_id: Option<String>,
+    ) -> Self {
+        let (parent_id, slot) = match target {
+            Some(PlacementTarget::ScopeRoot) => (None, Some("$root".to_owned())),
+            Some(PlacementTarget::ComponentSlot { parent, slot }) => {
+                (Some(*parent), Some(sanitize_refusal_token(slot, 128)))
+            }
+            None => (None, None),
+        };
+        let child_type_id = child_type_id.map(|t| sanitize_refusal_token(&t, 128));
+        let primary_value = reason.map_or(0, PlacementConflictReason::primary_value);
+        let mut message = format!(
+            "reason={}; component={component_id};",
+            sanitize_refusal_token(reason_label, 64)
+        );
+        if let Some(parent) = parent_id {
+            message.push_str(&format!(" parent={parent};"));
+        }
+        if let Some(slot_name) = &slot {
+            message.push_str(&format!(" slot={slot_name};"));
+        }
+        if let Some(child_type) = &child_type_id {
+            message.push_str(&format!(" child_type={child_type};"));
+        }
+        Self {
+            code,
+            primary_value,
+            reason,
+            component_id: Some(component_id),
+            parent_id,
+            slot,
+            child_type_id,
+            field: None,
+            map_key: None,
+            message,
+        }
+    }
+
+    /// Builds a sanitized envelope / field / reference refusal detail (never includes field values).
+    pub fn field_refusal(
+        code: &'static str,
+        reason_label: &str,
+        component_id: Option<ComponentId>,
+        field: Option<&str>,
+        map_key: Option<&str>,
+    ) -> Self {
+        let field = field.map(|f| sanitize_refusal_token(f, 64));
+        let map_key = map_key.map(|k| sanitize_refusal_token(k, 128));
+        let mut message = format!("reason={};", sanitize_refusal_token(reason_label, 64));
+        if let Some(component_id) = component_id {
+            message.push_str(&format!(" component={component_id};"));
+        }
+        if let Some(field_name) = &field {
+            message.push_str(&format!(" field={field_name};"));
+        }
+        if let Some(key_name) = &map_key {
+            message.push_str(&format!(" map_key={key_name};"));
+        }
+        Self {
+            code,
+            primary_value: 0,
+            reason: None,
+            component_id,
+            parent_id: None,
+            slot: None,
+            child_type_id: None,
+            field,
+            map_key,
+            message,
+        }
+    }
+
+    /// Builds a sanitized component manifest refusal detail (never includes raw untrusted values).
+    pub fn manifest_refusal(
+        code: &'static str,
+        reason_label: &str,
+        type_id: Option<&str>,
+        field: Option<&str>,
+        slot: Option<&str>,
+    ) -> Self {
+        let type_id = type_id.map(|t| sanitize_refusal_token(t, 128));
+        let field = field.map(|f| sanitize_refusal_token(f, 64));
+        let slot = slot.map(|s| sanitize_refusal_token(s, 64));
+        let mut message = format!("reason={};", sanitize_refusal_token(reason_label, 64));
+        if let Some(type_name) = &type_id {
+            message.push_str(&format!(" type_id={type_name};"));
+        }
+        if let Some(field_name) = &field {
+            message.push_str(&format!(" field={field_name};"));
+        }
+        if let Some(slot_name) = &slot {
+            message.push_str(&format!(" slot={slot_name};"));
+        }
+        Self {
+            code,
+            primary_value: 0,
+            reason: None,
+            component_id: None,
+            parent_id: None,
+            slot,
+            child_type_id: type_id,
+            field,
+            map_key: None,
+            message,
+        }
+    }
+
+    /// Builds a sanitized text policy refusal detail (`allowed_marks` / `allowed_inlines` or
+    /// `scope_policy.text_policy_overrides`). Never includes document text content, mark values,
+    /// or arbitrary unvalidated mark/inline strings.
+    pub fn text_policy_refusal(
+        code: &'static str,
+        reason_label: &str,
+        component_id: Option<ComponentId>,
+        field: Option<&str>,
+        mark: Option<&str>,
+        inline: Option<&str>,
+    ) -> Self {
+        let field = field.map(|f| sanitize_refusal_token(f, 64));
+        let mark = mark
+            .filter(|m| MarkMask::bit_for_mark_key(m).is_some())
+            .map(|m| sanitize_refusal_token(m, 64));
+        let inline = inline
+            .filter(|i| crate::inline_catalog::InlineKind::from_id(i).is_some())
+            .map(|i| sanitize_refusal_token(i, 64));
+        let mut message = format!("reason={};", sanitize_refusal_token(reason_label, 64));
+        if let Some(component_id) = component_id {
+            message.push_str(&format!(" component={component_id};"));
+        }
+        if let Some(field_name) = &field {
+            message.push_str(&format!(" field={field_name};"));
+        }
+        if let Some(mark_key) = &mark {
+            message.push_str(&format!(" mark={mark_key};"));
+        }
+        if let Some(inline_kind) = &inline {
+            message.push_str(&format!(" inline={inline_kind};"));
+        }
+        Self {
+            code,
+            primary_value: 0,
+            reason: None,
+            component_id,
+            parent_id: None,
+            slot: None,
+            child_type_id: None,
+            field,
+            map_key: None,
+            message,
+        }
+    }
+
+    /// Fallback sanitized detail constructed directly from any [`CollabError`]. Never leaks
+    /// document text content or arbitrary user payloads.
+    pub fn from_collab_error(error: &CollabError) -> Self {
+        let code = error.code();
+        let message = match error {
+            CollabError::LimitExceeded {
+                limit,
+                actual,
+                maximum,
+            } => format!(
+                "reason=limit_exceeded; limit={}; actual={actual}; maximum={maximum};",
+                limit.registry_name()
+            ),
+            CollabError::ComponentKernel(ComponentKernelError::LimitExceeded {
+                resource,
+                actual,
+                maximum,
+            }) => format!(
+                "reason=component_limit_exceeded; resource={}; actual={actual}; maximum={maximum};",
+                sanitize_refusal_token(resource, 64)
+            ),
+            CollabError::PreconditionFailed { reason } => {
+                if reason.starts_with("index=") {
+                    format!("reason=precondition_failed; {reason}")
+                } else {
+                    format!(
+                        "reason=precondition_failed; detail={};",
+                        sanitize_refusal_token(reason, 160)
+                    )
+                }
+            }
+            CollabError::PermissionDenied { reason } => format!(
+                "reason=permission_denied; detail={};",
+                sanitize_refusal_token(reason, 160)
+            ),
+            CollabError::DocumentSealed {
+                successor_document_id,
+                successor_scope_id,
+            } => format!(
+                "reason=document_sealed; successor_document={successor_document_id}; successor_scope={successor_scope_id};"
+            ),
+            CollabError::UndoMarkEvicted => "reason=undo_mark_evicted;".to_owned(),
+            CollabError::UndoMarkStale => "reason=undo_mark_stale;".to_owned(),
+            CollabError::StaleProjectionRevision { expected, actual } => {
+                format!("reason=stale_projection_revision; expected={expected}; actual={actual};")
+            }
+            CollabError::ActorFork {
+                canonical,
+                quarantined,
+            } => format!("reason=actor_fork; canonical={canonical}; quarantined={quarantined};"),
+            CollabError::InvalidSnapshot { invariant } => {
+                format!("reason=invalid_snapshot; invariant={};", invariant.registry_name())
+            }
+            _ => format!("reason={};", sanitize_refusal_token(code, 64)),
+        };
+        Self {
+            code,
+            primary_value: 0,
+            reason: None,
+            component_id: None,
+            parent_id: None,
+            slot: None,
+            child_type_id: None,
+            field: None,
+            map_key: None,
+            message,
+        }
+    }
+}
+
+impl fmt::Display for PlacementConflictReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1610,13 +2086,22 @@ impl TransactionHandle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransactionPrecondition {
     FrontierEquals(BTreeSet<ChangeId>),
+    StateHashEquals(KernelStateHash),
     TextEquals {
         text_id: TextId,
         expected: String,
     },
+    TextHashEquals {
+        text_id: TextId,
+        expected_sha256: [u8; 32],
+    },
     ComponentLifecycle {
         component_id: ComponentId,
         expected: Option<ComponentLifecycleState>,
+    },
+    ComponentLifecycleKind {
+        component_id: ComponentId,
+        expected: ComponentLifecycleKind,
     },
     FieldValueEquals {
         component_id: ComponentId,
@@ -1624,6 +2109,90 @@ pub enum TransactionPrecondition {
         key: Option<String>,
         expected: MarkValue,
     },
+    SlotChildrenEquals {
+        target: PlacementTarget,
+        expected_children: Vec<ComponentId>,
+    },
+    SubtreeHashEquals {
+        component_id: ComponentId,
+        include_texts: bool,
+        include_comments: bool,
+        max_depth: Option<u64>,
+        expected_subtree_sha256: [u8; 32],
+    },
+}
+
+/// One contiguous visible scalar run emitted by `seed_actor_id` into a seeded `RText`
+/// (`ADR-0026`, `ADR-0029` Addition A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeedTextRunSpan {
+    pub start_scalar: usize,
+    pub scalar_len: usize,
+    pub operation_id: OperationId,
+}
+
+/// Deterministic identity mapping from a sealed predecessor to its seeded successor
+/// (`ADR-0026`, `ADR-0029` Addition A).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SuccessorIdMap {
+    pub components: BTreeMap<ComponentId, ComponentId>,
+    pub texts: BTreeMap<TextId, TextId>,
+    pub comments: BTreeMap<CommentId, CommentId>,
+    pub seed_text_runs: BTreeMap<TextId, Vec<SeedTextRunSpan>>,
+}
+
+impl SuccessorIdMap {
+    /// Maps a scalar index `0 <= seed_scalar <= seed_len` on `new_text_id` directly to the exact
+    /// `TextAnchor` referencing the atoms created by `seed_actor_id`.
+    pub fn seed_anchor_at(
+        &self,
+        new_text_id: TextId,
+        seed_scalar: usize,
+        association: AnchorAssociation,
+    ) -> Result<TextAnchor> {
+        let runs = self
+            .seed_text_runs
+            .get(&new_text_id)
+            .ok_or(CollabError::InvalidAnchor)?;
+        let seed_len = runs.last().map_or(0, |r| r.start_scalar + r.scalar_len);
+        if seed_scalar > seed_len {
+            return Err(CollabError::InvalidRange);
+        }
+        let left = if seed_scalar == 0 {
+            AtomRef::Start
+        } else {
+            AtomRef::Atom(atom_at_seed_scalar(runs, seed_scalar - 1)?)
+        };
+        let right = if seed_scalar == seed_len {
+            AtomRef::End
+        } else {
+            AtomRef::Atom(atom_at_seed_scalar(runs, seed_scalar)?)
+        };
+        Ok(TextAnchor {
+            text_id: new_text_id,
+            left,
+            right,
+            association,
+        })
+    }
+}
+
+fn atom_at_seed_scalar(runs: &[SeedTextRunSpan], scalar: usize) -> Result<AtomId> {
+    let idx = runs
+        .binary_search_by(|span| {
+            if scalar < span.start_scalar {
+                std::cmp::Ordering::Greater
+            } else if scalar >= span.start_scalar + span.scalar_len {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .map_err(|_| CollabError::InvalidRange)?;
+    let span = &runs[idx];
+    let offset =
+        u32::try_from(scalar - span.start_scalar).map_err(|_| CollabError::InvalidRange)?;
+    Ok(AtomId::new(span.operation_id, offset))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1788,6 +2357,39 @@ pub enum Command {
         key: Option<String>,
         value: MarkValue,
     },
+    /// Operation 132 (ADR-0027): sets the genesis scope policy (`host-command` tag 19).
+    SetScopePolicy(ScopePolicyV1),
+}
+
+impl Command {
+    /// Returns the canonical `change-body@2` operation tag emitted by this command.
+    pub fn operation_tag(&self) -> u64 {
+        match self {
+            Self::AnchoredText(anchored) => match anchored.as_ref() {
+                AnchoredTextCommand::Insert { .. } => 32,
+                AnchoredTextCommand::Delete { .. } => 33,
+                AnchoredTextCommand::SetMark { .. } | AnchoredTextCommand::ClearMark { .. } => 34,
+                AnchoredTextCommand::Comment { .. } => 80,
+            },
+            Self::InsertText { .. } => 32,
+            Self::DeleteText { .. } => 33,
+            Self::SetMark { .. } | Self::ClearMark { .. } => 34,
+            Self::InsertInline { .. } => 35,
+            Self::CreateRootText => 36,
+            Self::CreateTextComment { .. } => 80,
+            Self::AppendComment { .. } => 81,
+            Self::SetCommentStatus { .. } => 82,
+            Self::AttachComponent { .. }
+            | Self::MoveComponent { .. }
+            | Self::DetachComponent { .. }
+            | Self::TombstoneComponent { .. }
+            | Self::RestoreComponent { .. } => 128,
+            Self::CreateComponent { .. } => 129,
+            Self::SetField { .. } => 130,
+            Self::AppendRegistryDefinitions { .. } => 131,
+            Self::SetScopePolicy(_) => 132,
+        }
+    }
 }
 
 /// An identity created by a commit, in creation order (ADR-0022 decision 2.1): a created
@@ -3070,5 +3672,198 @@ mod tests {
             after_second, after_first,
             "second identical mix must advance entropy state distinctly"
         );
+    }
+
+    #[test]
+    fn scope_policy_operation_command_tags_and_conflict_reason_codes() {
+        assert!(CHANGE_BODY_OPERATION_TAGS.contains(&132));
+        assert_eq!(CHANGE_BODY_OPERATION_TAGS.last(), Some(&132));
+
+        let op = Operation::ScopePolicySet(ScopePolicyV1::default());
+        assert_eq!(op.opcode(), 132);
+        assert_eq!(op.operation_tag(), 132);
+
+        let cmd = Command::SetScopePolicy(ScopePolicyV1::default());
+        assert_eq!(cmd.operation_tag(), 132);
+
+        let pinned = PinnedDefinitionKey {
+            type_id: "com.irrumpe.section".into(),
+            schema_version: 1,
+            definition_hash: [0x55; 32],
+        };
+        assert_eq!(
+            pinned.definition_key(),
+            DefinitionKey::new("com.irrumpe.section", 1)
+        );
+        assert_eq!(DefinitionKey::from(&pinned), pinned.definition_key());
+        assert_eq!(DefinitionKey::from(pinned.clone()), pinned.definition_key());
+
+        let reasons = [
+            (
+                0u8,
+                PlacementConflictReason::CycleDetected,
+                "cycle_detected",
+            ),
+            (
+                1u8,
+                PlacementConflictReason::TargetUnavailable,
+                "target_unavailable",
+            ),
+            (
+                2u8,
+                PlacementConflictReason::SlotConstraintViolation,
+                "slot_constraint_violation",
+            ),
+            (
+                3u8,
+                PlacementConflictReason::InvalidAnchorOrder,
+                "invalid_anchor_order",
+            ),
+            (
+                4u8,
+                PlacementConflictReason::InvalidLifecycleTransition,
+                "invalid_lifecycle_transition",
+            ),
+            (
+                5u8,
+                PlacementConflictReason::DuplicateSiblingKey,
+                "duplicate_sibling_key",
+            ),
+        ];
+        for (code, reason, name) in reasons {
+            assert_eq!(reason.as_code(), code);
+            assert_eq!(PlacementConflictReason::from_code(code), Some(reason));
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(reason.to_string(), name);
+        }
+        assert_eq!(PlacementConflictReason::from_code(6), None);
+        assert_eq!(PlacementConflictReason::from_code(u8::MAX), None);
+    }
+
+    #[test]
+    fn wave3_undo_mark_errors_primary_values_and_refusal_sanitization() {
+        assert_eq!(CollabError::UndoMarkEvicted.code(), "UndoMarkEvicted");
+        assert_eq!(CollabError::UndoMarkStale.code(), "UndoMarkStale");
+        assert!(!CollabError::UndoMarkEvicted.to_string().is_empty());
+        assert!(!CollabError::UndoMarkStale.to_string().is_empty());
+
+        // Primary values 1..=6 (6 = DuplicateSiblingKey).
+        assert_eq!(PlacementConflictReason::CycleDetected.primary_value(), 1);
+        assert_eq!(
+            PlacementConflictReason::TargetUnavailable.primary_value(),
+            2
+        );
+        assert_eq!(
+            PlacementConflictReason::SlotConstraintViolation.primary_value(),
+            3
+        );
+        assert_eq!(
+            PlacementConflictReason::InvalidAnchorOrder.primary_value(),
+            4
+        );
+        assert_eq!(
+            PlacementConflictReason::InvalidLifecycleTransition.primary_value(),
+            5
+        );
+        assert_eq!(
+            PlacementConflictReason::DuplicateSiblingKey.primary_value(),
+            6
+        );
+
+        // ComponentLifecycleKind maps every lifecycle state cleanly.
+        assert_eq!(
+            ComponentLifecycleState::Attached {
+                target: PlacementTarget::ScopeRoot,
+                index: 3,
+            }
+            .kind(),
+            ComponentLifecycleKind::Attached
+        );
+        assert_eq!(
+            ComponentLifecycleState::Detached.kind(),
+            ComponentLifecycleKind::Detached
+        );
+        assert_eq!(
+            ComponentLifecycleState::Tombstoned.kind(),
+            ComponentLifecycleKind::Tombstoned
+        );
+
+        // Sanitization strips ';', '=', and control characters and clamps length on UTF-8 boundary.
+        let sanitized = sanitize_refusal_token("bad;key=val\n\x00ééé", 14);
+        assert!(!sanitized.contains(';'));
+        assert!(!sanitized.contains('='));
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\0'));
+        assert!(sanitized.len() <= 14);
+
+        let placement_target = PlacementTarget::ComponentSlot {
+            parent: ComponentId::from_bytes([0x22; 16]),
+            slot: "body;injected=1".into(),
+        };
+        let placement_detail = StructuredRefusalDetail::placement(
+            "InvalidPlacement",
+            Some(PlacementConflictReason::DuplicateSiblingKey),
+            "duplicate_sibling_key",
+            ComponentId::from_bytes([0x11; 16]),
+            Some(&placement_target),
+            Some("com.irrumpe.section".into()),
+        );
+        assert_eq!(placement_detail.primary_value, 6);
+        assert!(placement_detail
+            .message
+            .contains("reason=duplicate_sibling_key;"));
+        assert!(placement_detail.message.contains("slot=body_injected_1;"));
+        assert!(placement_detail
+            .message
+            .contains("child_type=com.irrumpe.section;"));
+
+        let field_detail = StructuredRefusalDetail::field_refusal(
+            "InvalidEnvelope",
+            "schema_mismatch",
+            Some(ComponentId::from_bytes([0x33; 16])),
+            Some("title"),
+            Some("k=v;bad"),
+        );
+        assert!(field_detail.message.contains("reason=schema_mismatch;"));
+        assert!(field_detail.message.contains("field=title;"));
+        assert!(field_detail.message.contains("map_key=k_v_bad;"));
+
+        // Wave E Major #1: text_policy_refusal only emits validated catalog mark/inline tokens
+        // and never echoes arbitrary untrusted mark keys or dynamic suggestion IDs.
+        let valid_text_policy = StructuredRefusalDetail::text_policy_refusal(
+            "Structural",
+            "text_policy_override_violation",
+            Some(ComponentId::from_bytes([0x44; 16])),
+            Some("caption"),
+            Some("core.bold"),
+            Some("core.mention"),
+        );
+        assert!(valid_text_policy.message.contains("mark=core.bold;"));
+        assert!(valid_text_policy.message.contains("inline=core.mention;"));
+
+        let untrusted_text_policy = StructuredRefusalDetail::text_policy_refusal(
+            "Structural",
+            "text_policy_override_violation",
+            Some(ComponentId::from_bytes([0x44; 16])),
+            Some("caption"),
+            Some("SECRET_PAYLOAD <script>"),
+            Some("evil.secret"),
+        );
+        assert!(!untrusted_text_policy.message.contains("SECRET_PAYLOAD"));
+        assert!(!untrusted_text_policy.message.contains("mark="));
+        assert!(!untrusted_text_policy.message.contains("evil.secret"));
+        assert!(!untrusted_text_policy.message.contains("inline="));
+        let dynamic_suggestion_policy = StructuredRefusalDetail::text_policy_refusal(
+            "Structural",
+            "text_policy_override_violation",
+            Some(ComponentId::from_bytes([0x44; 16])),
+            Some("caption"),
+            Some("core.suggestion:0123456789abcdef0123456789abcdef"),
+            None,
+        );
+        assert!(!dynamic_suggestion_policy
+            .message
+            .contains("0123456789abcdef"));
+        assert!(!dynamic_suggestion_policy.message.contains("mark="));
     }
 }

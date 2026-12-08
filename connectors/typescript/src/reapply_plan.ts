@@ -7,6 +7,7 @@ import {
 } from "./core_types";
 import {
   INLINE_KINDS,
+  SCOPE_POLICY_MARK_CATALOG_KEYS,
   type CommentStatus,
   type FieldValueSpec,
   type InlineKind,
@@ -14,6 +15,33 @@ import {
 } from "./host_command";
 
 export const SUCCESSOR_REAPPLY_PLAN_VERSION = 1;
+export const SUCCESSOR_ID_MAP_VERSION = 1;
+
+/** One seeded text run span recorded in `ArcaSuccessorIdMap.seedTextRuns` (`ADR-0029` Addition A). */
+export interface ArcaSeedTextRunSpan {
+  readonly startScalar: number;
+  readonly scalarLen: number;
+  readonly operationId: {
+    readonly actorIdHex: string;
+    readonly actorSequence: number;
+    readonly operationIndex: number;
+  };
+}
+
+/**
+ * Canonical old-to-new identity mapping produced by clean-genesis successor seeding
+ * (`successor-id-map`, `ADR-0029` Addition A).
+ * `components`, `texts`, and `comments` preserve strictly ascending predecessor identifier key
+ * order (`old -> new`); `seedTextRuns` preserves strictly ascending successor `TextId` key order
+ * (`new -> seed run spans`).
+ */
+export interface ArcaSuccessorIdMap {
+  readonly version: number;
+  readonly components: ReadonlyMap<string, string>;
+  readonly texts: ReadonlyMap<string, string>;
+  readonly comments: ReadonlyMap<string, string>;
+  readonly seedTextRuns: ReadonlyMap<string, readonly ArcaSeedTextRunSpan[]>;
+}
 
 export interface ArcaPredecessorLink {
   readonly predecessorDocumentIdHex: string;
@@ -32,6 +60,8 @@ export interface ArcaDocumentSeal {
 export interface ArcaScopeLineage {
   readonly predecessor: ArcaPredecessorLink | null;
   readonly seal: ArcaDocumentSeal | null;
+  readonly successorIdMapBytes?: Uint8Array | null;
+  readonly successorIdMap?: ArcaSuccessorIdMap | null;
 }
 
 export interface ArcaDocumentSealedDiagnostic {
@@ -513,6 +543,256 @@ export function decodeDocumentSeal(bytes: Uint8Array): ArcaDocumentSeal {
   return decodeDocumentSealValue(decodeCborRoot(bytes));
 }
 
+function reapply_encodeIdPairList(
+  entries: ReadonlyMap<string, string>,
+  what: string,
+): CborValue {
+  const normalized: Array<readonly [string, Uint8Array, Uint8Array]> = [];
+  for (const [oldHex, newHex] of entries.entries()) {
+    const oldBytes = hexToFixedBytes(oldHex, 16, `${what} old id`);
+    const newBytes = hexToFixedBytes(newHex, 16, `${what} new id`);
+    normalized.push([bytesToLowerHex(oldBytes), oldBytes, newBytes]);
+  }
+  normalized.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  for (let i = 1; i < normalized.length; i += 1) {
+    if (normalized[i - 1]![0] === normalized[i]![0]) {
+      reapply_structural(`${what} contains duplicate predecessor id`);
+    }
+  }
+  return Cbor.array(
+    normalized.map(([, oldBytes, newBytes]) =>
+      Cbor.array([Cbor.bytes(oldBytes), Cbor.bytes(newBytes)]),
+    ),
+  );
+}
+
+function reapply_decodeIdPairMap(
+  value: CborValue,
+  what: string,
+): ReadonlyMap<string, string> {
+  const items = reapply_expectArray(value, null, what);
+  const out = new Map<string, string>();
+  let prevOldHex: string | null = null;
+  for (let i = 0; i < items.length; i += 1) {
+    const pair = reapply_expectArray(items[i]!, 2, `${what}[${i}]`);
+    const oldHex = reapply_expectFixedIdHex(pair[0]!, 16, `${what}[${i}].old`);
+    const newHex = reapply_expectFixedIdHex(pair[1]!, 16, `${what}[${i}].new`);
+    if (prevOldHex !== null && oldHex <= prevOldHex) {
+      reapply_structural(`${what} must be strictly ascending by old id`);
+    }
+    prevOldHex = oldHex;
+    out.set(oldHex, newHex);
+  }
+  return out;
+}
+
+/** Encodes a canonical `ArcaSuccessorIdMap` (`successor-id-map`, `ADR-0029` Addition A) as a `CborValue`. */
+export function encodeSuccessorIdMapValue(map: ArcaSuccessorIdMap): CborValue {
+  if (map.version !== SUCCESSOR_ID_MAP_VERSION) {
+    reapply_structural(
+      `successor-id-map version must be ${SUCCESSOR_ID_MAP_VERSION}`,
+    );
+  }
+  const runEntries: Array<
+    readonly [string, Uint8Array, readonly ArcaSeedTextRunSpan[]]
+  > = [];
+  for (const [textIdHex, spans] of map.seedTextRuns.entries()) {
+    const textBytes = hexToFixedBytes(textIdHex, 16, "successor-seed-text-id");
+    runEntries.push([bytesToLowerHex(textBytes), textBytes, spans]);
+  }
+  runEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  for (let i = 1; i < runEntries.length; i += 1) {
+    if (runEntries[i - 1]![0] === runEntries[i]![0]) {
+      reapply_structural("successor-id-map seed-text-runs repeats text-id");
+    }
+  }
+  const encodedRuns = runEntries.map(([, textBytes, spans]) => {
+    let prevEnd: number | null = null;
+    const encodedSpans = spans.map((span) => {
+      const startScalar = reapply_checkSafeUintInput(
+        span.startScalar,
+        "seed-text-run-start",
+      );
+      const scalarLen = reapply_checkSafeUintInput(
+        span.scalarLen,
+        "seed-text-run-len",
+      );
+      if (scalarLen < 1) {
+        reapply_structural("seed-text-run scalar_len must be at least 1");
+      }
+      if (prevEnd !== null && startScalar < prevEnd) {
+        reapply_structural(
+          "successor-id-map seed-text-runs spans must be ascending and non-overlapping",
+        );
+      }
+      const spanEnd = startScalar + scalarLen;
+      if (!Number.isSafeInteger(spanEnd)) {
+        reapply_structural("seed-text-run span end overflows safe integer");
+      }
+      prevEnd = spanEnd;
+      const actorBytes = hexToFixedBytes(
+        span.operationId.actorIdHex,
+        16,
+        "seed-text-run-actor",
+      );
+      const actorSeq = reapply_checkSafeUintInput(
+        span.operationId.actorSequence,
+        "seed-text-run-sequence",
+      );
+      if (actorSeq < 1) {
+        reapply_structural("seed-text-run actor_sequence must be at least 1");
+      }
+      const opIndex = reapply_checkU32Input(
+        span.operationId.operationIndex,
+        "seed-text-run-op-index",
+      );
+      return Cbor.array([
+        Cbor.uint(startScalar),
+        Cbor.uint(scalarLen),
+        Cbor.array([
+          Cbor.bytes(actorBytes),
+          Cbor.uint(actorSeq),
+          Cbor.uint(opIndex),
+        ]),
+      ]);
+    });
+    return Cbor.array([Cbor.bytes(textBytes), Cbor.array(encodedSpans)]);
+  });
+  return Cbor.array([
+    Cbor.uint(SUCCESSOR_ID_MAP_VERSION),
+    reapply_encodeIdPairList(map.components, "successor-id-map.components"),
+    reapply_encodeIdPairList(map.texts, "successor-id-map.texts"),
+    reapply_encodeIdPairList(map.comments, "successor-id-map.comments"),
+    Cbor.array(encodedRuns),
+  ]);
+}
+
+/** Strictly decodes a canonical `successor-id-map` (`ADR-0029` Addition A) from a `CborValue`. */
+export function decodeSuccessorIdMapValue(value: CborValue): ArcaSuccessorIdMap {
+  const items = reapply_expectArray(value, 5, "successor-id-map");
+  const version = reapply_expectSafeUint(items[0]!, "successor-id-map-version");
+  if (version !== SUCCESSOR_ID_MAP_VERSION) {
+    reapply_structural(
+      `successor-id-map version must be ${SUCCESSOR_ID_MAP_VERSION}`,
+    );
+  }
+  const components = reapply_decodeIdPairMap(
+    items[1]!,
+    "successor-id-map.components",
+  );
+  const texts = reapply_decodeIdPairMap(items[2]!, "successor-id-map.texts");
+  const comments = reapply_decodeIdPairMap(
+    items[3]!,
+    "successor-id-map.comments",
+  );
+  const rawRuns = reapply_expectArray(
+    items[4]!,
+    null,
+    "successor-id-map.seed-text-runs",
+  );
+  const seedTextRuns = new Map<string, readonly ArcaSeedTextRunSpan[]>();
+  let prevRunTextHex: string | null = null;
+  for (let i = 0; i < rawRuns.length; i += 1) {
+    const pair = reapply_expectArray(
+      rawRuns[i]!,
+      2,
+      `successor-seed-text-runs[${i}]`,
+    );
+    const textIdHex = reapply_expectFixedIdHex(
+      pair[0]!,
+      16,
+      `successor-seed-text-runs[${i}].text-id`,
+    );
+    if (prevRunTextHex !== null && textIdHex <= prevRunTextHex) {
+      reapply_structural(
+        "successor-id-map seed-text-runs must be strictly ascending by text-id",
+      );
+    }
+    prevRunTextHex = textIdHex;
+    const rawSpans = reapply_expectArray(
+      pair[1]!,
+      null,
+      `successor-seed-text-runs[${i}].spans`,
+    );
+    const spans: ArcaSeedTextRunSpan[] = [];
+    let prevEnd: number | null = null;
+    for (let j = 0; j < rawSpans.length; j += 1) {
+      const spanTuple = reapply_expectArray(
+        rawSpans[j]!,
+        3,
+        `seed-text-run-span[${j}]`,
+      );
+      const startScalar = reapply_expectSafeUint(
+        spanTuple[0]!,
+        "seed-text-run-start",
+      );
+      const scalarLen = reapply_expectSafeUint(
+        spanTuple[1]!,
+        "seed-text-run-len",
+      );
+      if (scalarLen < 1) {
+        reapply_structural("seed-text-run scalar_len must be at least 1");
+      }
+      if (prevEnd !== null && startScalar < prevEnd) {
+        reapply_structural(
+          "successor-id-map seed-text-runs spans must be ascending and non-overlapping",
+        );
+      }
+      const spanEnd = startScalar + scalarLen;
+      if (!Number.isSafeInteger(spanEnd)) {
+        reapply_structural("seed-text-run span end overflows safe integer");
+      }
+      prevEnd = spanEnd;
+      const rawOp = reapply_expectArray(spanTuple[2]!, 3, "seed-text-run-op-id");
+      const actorIdHex = reapply_expectFixedIdHex(
+        rawOp[0]!,
+        16,
+        "seed-text-run-actor",
+      );
+      const actorSequence = reapply_expectSafeUint(
+        rawOp[1]!,
+        "seed-text-run-sequence",
+      );
+      if (actorSequence < 1) {
+        reapply_structural("seed-text-run actor_sequence must be at least 1");
+      }
+      const operationIndex = reapply_expectU32(
+        rawOp[2]!,
+        "seed-text-run-op-index",
+      );
+      spans.push(
+        Object.freeze({
+          startScalar,
+          scalarLen,
+          operationId: Object.freeze({
+            actorIdHex,
+            actorSequence,
+            operationIndex,
+          }),
+        }),
+      );
+    }
+    seedTextRuns.set(textIdHex, Object.freeze(spans));
+  }
+  return Object.freeze({
+    version,
+    components,
+    texts,
+    comments,
+    seedTextRuns,
+  });
+}
+
+/** Encodes a canonical `ArcaSuccessorIdMap` to deterministic CBOR bytes. */
+export function encodeSuccessorIdMap(map: ArcaSuccessorIdMap): Uint8Array {
+  return encodeCborValue(encodeSuccessorIdMapValue(map));
+}
+
+/** Strictly decodes a canonical `successor-id-map` CBOR byte slice (100% WASM-free). */
+export function decodeSuccessorIdMap(bytes: Uint8Array): ArcaSuccessorIdMap {
+  return decodeSuccessorIdMapValue(decodeCborRoot(bytes));
+}
+
 function reapply_decodeTextAnchorTextIdHex(anchorBytes: Uint8Array): string {
   if (anchorBytes.byteLength === 0 || anchorBytes.byteLength > reapply_MAX_TEXT_ANCHOR_BYTES_V1) {
     reapply_invalidAnchor("invalid text-anchor byte length");
@@ -811,11 +1091,27 @@ function reapply_validateComponentFieldShape(value: CborValue, what: string): vo
   }
   switch (kindVal.value) {
     case "owned_resource": {
-      reapply_expectExactKeys(
-        map,
-        ["kind", "primitive", "required", "state_class", "text_policy"],
-        what,
-      );
+      const requiredKeys = [
+        "kind",
+        "primitive",
+        "required",
+        "state_class",
+        "text_policy",
+      ];
+      for (const req of requiredKeys) {
+        if (!map.has(req)) {
+          reapply_structural(`${what} missing required key ${req}`);
+        }
+      }
+      for (const key of map.keys()) {
+        if (
+          !requiredKeys.includes(key) &&
+          key !== "allowed_marks" &&
+          key !== "allowed_inlines"
+        ) {
+          reapply_structural(`${what} has unknown key ${key}`);
+        }
+      }
       if (
         reapply_expectText(map.get("state_class")!, `${what}.state_class`) !== "replicated" ||
         reapply_expectText(map.get("primitive")!, `${what}.primitive`) !== "RText" ||
@@ -827,23 +1123,85 @@ function reapply_validateComponentFieldShape(value: CborValue, what: string): vo
       if (policy !== "rich" && policy !== "plain") {
         reapply_structural(`${what}.text_policy must be rich or plain`);
       }
+      const allowedMarksVal = map.get("allowed_marks");
+      if (allowedMarksVal !== undefined) {
+        if (policy === "plain") {
+          reapply_structural(`${what}.allowed_marks is forbidden on text_policy plain`);
+        }
+        const marks = reapply_expectArray(allowedMarksVal, null, `${what}.allowed_marks`);
+        const seenMarks = new Set<string>();
+        for (let i = 0; i < marks.length; i += 1) {
+          const mk = reapply_expectText(marks[i]!, `${what}.allowed_marks[${i}]`);
+          if (
+            !(SCOPE_POLICY_MARK_CATALOG_KEYS as readonly string[]).includes(mk) ||
+            seenMarks.has(mk)
+          ) {
+            reapply_structural(`${what}.allowed_marks has invalid or duplicate mark key`);
+          }
+          seenMarks.add(mk);
+        }
+      }
+      const allowedInlinesVal = map.get("allowed_inlines");
+      if (allowedInlinesVal !== undefined) {
+        if (policy === "plain") {
+          reapply_structural(`${what}.allowed_inlines is forbidden on text_policy plain`);
+        }
+        const inlines = reapply_expectArray(allowedInlinesVal, null, `${what}.allowed_inlines`);
+        const seenInlines = new Set<string>();
+        for (let i = 0; i < inlines.length; i += 1) {
+          const ik = reapply_expectText(inlines[i]!, `${what}.allowed_inlines[${i}]`);
+          if (
+            !(INLINE_KINDS as readonly string[]).includes(ik) ||
+            seenInlines.has(ik)
+          ) {
+            reapply_structural(`${what}.allowed_inlines has invalid or duplicate inline kind`);
+          }
+          seenInlines.add(ik);
+        }
+      }
       return;
     }
-    case "profile_state":
-      reapply_expectExactKeys(
-        map,
-        ["immutable", "kind", "required", "state_class", "value_schema"],
-        what,
-      );
+    case "profile_state": {
+      const requiredKeys = [
+        "immutable",
+        "kind",
+        "required",
+        "state_class",
+        "value_schema",
+      ];
+      for (const req of requiredKeys) {
+        if (!map.has(req)) {
+          reapply_structural(`${what} missing required key ${req}`);
+        }
+      }
+      for (const key of map.keys()) {
+        if (!requiredKeys.includes(key) && key !== "unique_among_siblings") {
+          reapply_structural(`${what} has unknown key ${key}`);
+        }
+      }
+      const reqNode = map.get("required")!;
+      const immNode = map.get("immutable")!;
       if (
         reapply_expectText(map.get("state_class")!, `${what}.state_class`) !== "replicated" ||
-        map.get("required")!.kind !== "bool" ||
-        map.get("immutable")!.kind !== "bool"
+        reqNode.kind !== "bool" ||
+        immNode.kind !== "bool"
       ) {
         reapply_structural(`${what} has invalid profile_state shape`);
       }
+      const uniqueVal = map.get("unique_among_siblings");
+      if (uniqueVal !== undefined) {
+        if (uniqueVal.kind !== "bool") {
+          reapply_structural(`${what}.unique_among_siblings must be bool`);
+        }
+        if (uniqueVal.value && !(reqNode.value && immNode.value)) {
+          reapply_structural(
+            `${what}.unique_among_siblings requires required=true and immutable=true`,
+          );
+        }
+      }
       reapply_validateValueSchemaShape(map.get("value_schema")!, 1, `${what}.value_schema`);
       return;
+    }
     case "profile_map": {
       reapply_expectExactKeys(
         map,
@@ -951,22 +1309,64 @@ function reapply_validateComponentDefinitionV1Shape(value: CborValue, what: stri
     reapply_validateFieldName(sname);
     const smap = reapply_expectTextMap(sval, `${what}.slots.${sname}`);
     const hasFamily = smap.has("slot_family");
-    reapply_expectExactKeys(
-      smap,
-      hasFamily
-        ? ["allowed_definitions", "max", "min", "slot_family"]
-        : ["allowed_definitions", "max", "min"],
-      `${what}.slots.${sname}`,
-    );
-    const allowed = reapply_expectArrayMin(
+    const hasCaps = smap.has("allowed_capabilities");
+    for (const req of ["allowed_definitions", "max", "min"]) {
+      if (!smap.has(req)) {
+        reapply_structural(`${what}.slots.${sname} missing required key ${req}`);
+      }
+    }
+    for (const k of smap.keys()) {
+      if (
+        k !== "allowed_definitions" &&
+        k !== "allowed_capabilities" &&
+        k !== "max" &&
+        k !== "min" &&
+        k !== "slot_family"
+      ) {
+        reapply_structural(`${what}.slots.${sname} has unknown key ${k}`);
+      }
+    }
+    const allowed = reapply_expectArray(
       smap.get("allowed_definitions")!,
-      1,
+      null,
       `${what}.slots.${sname}.allowed_definitions`,
     );
+    if (allowed.length > 64) {
+      reapply_structural(`${what}.slots.${sname}.allowed_definitions exceeds 64 entries`);
+    }
     for (let i = 0; i < allowed.length; i += 1) {
       reapply_validateDefinitionKeyShape(
         allowed[i]!,
         `${what}.slots.${sname}.allowed_definitions[${i}]`,
+      );
+    }
+    let capCount = 0;
+    if (hasCaps) {
+      const caps = reapply_expectArrayMin(
+        smap.get("allowed_capabilities")!,
+        1,
+        `${what}.slots.${sname}.allowed_capabilities`,
+      );
+      if (caps.length > 64) {
+        reapply_structural(`${what}.slots.${sname}.allowed_capabilities exceeds 64 entries`);
+      }
+      const seenCaps = new Set<string>();
+      for (let i = 0; i < caps.length; i += 1) {
+        const cap = reapply_expectText(
+          caps[i]!,
+          `${what}.slots.${sname}.allowed_capabilities[${i}]`,
+        );
+        reapply_validateTypeId(cap);
+        if (seenCaps.has(cap)) {
+          reapply_structural(`${what}.slots.${sname}.allowed_capabilities entries must be unique`);
+        }
+        seenCaps.add(cap);
+      }
+      capCount = caps.length;
+    }
+    if (allowed.length === 0 && capCount === 0) {
+      reapply_structural(
+        `${what}.slots.${sname} requires non-empty allowed_definitions or allowed_capabilities`,
       );
     }
     const minVal = smap.get("min")!;

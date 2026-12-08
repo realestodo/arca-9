@@ -59,9 +59,27 @@ History or tombstone metadata MUST NOT be pruned while it is still required to:
 
 ## Causal stability
 
-The initial hosted relay MAY use server-known replica leases and a retention window to approximate stability. Pruning policy MUST be explicit and MUST support a `never_prune_automatically` development mode.
+Pruning policy MUST be explicit and MUST default to `PruneChangesPolicy::Never` (`--prune-changes-policy never`). Under [`ADR-0031`](../adrs/0031-relay-and-provider-production-operations.md), production deployments reclaim durable change-log storage via **snapshot-bounded change-log pruning** (`arca_scope_compaction`) without pruning `actor_clock` identity from canonical snapshots.
 
-A client returning after the advertised offline-retention window MAY be required to discard unsent local state or perform a recovery import. The production promise remains an open question.
+Because `snapshot-blob@4` preserves complete `actor_clock` identity and direct dependencies for every included actor sequence (`ADR-0025`), an offline embedded replica returning after change-log pruning falls back cleanly to `SnapshotStart` + `SnapshotChunk` + post-snapshot tail and still merges unsent local changes with full `ActorFork` integrity. Only cursor-indexed change feeds positioned below `pruned_through_cursor` receive `ProviderError::CursorPruned` (surfaced as `FeedCursorExpired` per [`ADR-0030`](../adrs/0030-change-feed-and-pinned-checkpoints.md)) and resync from a full read. In-place canonical-state history or tombstone GC (Level 4/5 within an unsealed scope) remains superseded for hard budget reclamation by clean-genesis successor sealing (`ADR-0026`).
+
+## Snapshot-bounded change-log pruning (ADR-0031)
+
+To bound provider change-log growth (`arca_changes` in PostgreSQL, `changes/*.bin` in `FileSystemProvider`, and in-memory logs in `MemoryProvider`) without breaking recovery, sealing, duplicate suppression, or cursor consumers, providers maintain durable per-scope compaction metadata in `arca_scope_compaction (document_id, scope_id, pruned_through_cursor, high_water_cursor, pruned_actor_max, pruned_at)` under the following invariants:
+
+1. **Verified-snapshot watermark precondition:** Before advancing `pruned_through_cursor` or deleting any change rows, `prune_changes` MUST load the latest covering `SnapshotRecord`, verify its `SnapshotBlobHash`, run full `Snapshot::decode_canonical(&snapshot.snapshot_bytes)` admission, and confirm its canonical state hash. If no snapshot exists, pruning is a zero-row no-op; if the covering snapshot is corrupt or fails admission, pruning MUST fail loudly and leave the change log intact so full-log recovery fallback remains possible.
+2. **Safe cutoff & chunked deletion:** Under `--prune-changes-policy snapshot-age` (`--prune-changes-min-age-secs`, `--prune-changes-retain-tail` default `1024`, or CLI `arca9-relay prune-changes`), rows are deleted strictly at or below:
+   ```text
+   cutoff_cursor = min(
+     verified_snapshot.ingest_cursor,
+     age_eligible_max_cursor,
+     high_water_cursor.saturating_sub(retain_tail)
+   )
+   ```
+   in vacuum-friendly chunks (default `1,000` rows per chunk), advancing `pruned_through_cursor = max(old, cutoff_cursor)` and `high_water_cursor = max(old, current_high_water)`.
+3. **Non-regressing high-water cursor:** `latest_ingest_cursor` and seal/append metadata reads compute `GREATEST(COALESCE(MAX(ingest_cursor), 0), COALESCE(compaction.high_water_cursor, 0))` so `RelayRoom::recover` never rejects a valid snapshot as ahead of the change log and `seal_scope` cursor checks remain exact after pruning.
+4. **Duplicate and fork integrity across pruned prefixes:** `RelayRoom::submit_changes_inner` classifies already-accepted changes from the live runtime's `actor_clock` (matching exact `ChangeId`, while still rejecting differing `ChangeId` at the same `(actor_id, actor_sequence)` as `ActorFork`) before invoking provider append, and providers enforce `pruned_actor_max` inside `append_decoded` so pruned sequences are never re-inserted into `arca_changes`.
+5. **Typed cursor expiration:** `load_after_cursor` returns `ProviderError::CursorPruned { requested_cursor, pruned_through_cursor }` whenever `pruned_through_cursor > 0 && after_cursor < pruned_through_cursor`. Recovery at `snapshot.ingest_cursor >= pruned_through_cursor` succeeds normally, while catch-up or [`ADR-0030`](../adrs/0030-change-feed-and-pinned-checkpoints.md) cursor-feed callers behind the watermark fall back cleanly to snapshot transfer or `FeedCursorExpired` + full `DocumentRead`.
 
 ## Anchor redirects
 
@@ -186,6 +204,14 @@ to runtime restoration. Literal state, blob and registry hashes in
 `block-kernel-v4-goldens.json` and the negative vectors in
 `snapshot-rejections.json` pin admission.
 
-## Clean-genesis successor seeding (`ADR-0026`)
+## Clean-genesis successor seeding (`ADR-0026`, `ADR-0030`)
 
-When an archived scope reaches a hard snapshot or frontier ceiling (`ADR-0022` decision `8.5`), cross-document compaction seals the archived scope without appending to its history and seeds a fresh `(successor_document_id, successor_scope_id)` scope from the archived snapshot via deterministic `seed_actor_id` (`SHA-256("collab-runtime/successor-seed-actor/v1" || 0x00 || ...)[..16]`, clamped non-zero). Seeding emits bounded `change-body` v2 `ChangeRecord`s (`<= 512` operations and `<= 512 KiB` per change, with sequence `1` carrying `arcanine.successor-seed.v1` lineage metadata) that reclaim unreferenced tombstoned and cascade-detached components, unused appended `131` definitions, deleted RText runs and intervals, superseded register/mark candidates, and compacted placement logs while preserving all `Attached` components, transitively `StrongLocal`-referenced `Detached`/`Tombstoned` targets in topological order, live-referenced `131` definitions, `profile_state` and `profile_map` fields (remapping `core.table-row.cell_attributes` column hex keys), `key_slot`-first top-down placements (remapping `cell:<col_hex>` slot-family names), `<= 256 KiB` RText chunks distinguishing inline atoms from literal `U+FFFC`, `Fixed`/`Expanding`/`Explicit` mark edge associations, and `open`/`resolved` multi-message comments. Every resulting successor snapshot passes full `Snapshot::decode_canonical` admission under standard hard budgets.
+When an archived scope reaches a hard snapshot or frontier ceiling (`ADR-0022` decision `8.5`), cross-document compaction seals the archived scope without appending to its history and seeds a fresh `(successor_document_id, successor_scope_id)` scope from the archived snapshot via deterministic `seed_actor_id` (`SHA-256("collab-runtime/successor-seed-actor/v1" || 0x00 || ...)[..16]`, clamped non-zero). Seeding emits bounded `change-body` v2 `ChangeRecord`s (`<= 512` operations and `<= 512 KiB` per change, with sequence `1` carrying `arcanine.successor-seed.v1` lineage metadata) that reclaim unreferenced tombstoned and cascade-detached components, unused appended `131` definitions, deleted RText runs and intervals, superseded register/mark candidates, and compacted placement logs while preserving active `scope_policy` via genesis operation `132` (`ADR-0027`), all `Attached` components, transitively `StrongLocal`-referenced `Detached`/`Tombstoned` targets in topological order, live-referenced `131` definitions, `profile_state` and `profile_map` fields (remapping `core.table-row.cell_attributes` column hex keys), `key_slot`-first top-down placements (remapping `cell:<col_hex>` slot-family names), `<= 256 KiB` RText chunks distinguishing inline atoms from literal `U+FFFC`, `Fixed`/`Expanding`/`Explicit` mark edge associations, and `open`/`resolved` multi-message comments. Every resulting successor snapshot passes full `Snapshot::decode_canonical` admission under standard hard budgets.
+
+## Named pinned checkpoints and checkpoint-seeded restore (`ADR-0030`)
+
+Providers MAY pin individual `SnapshotRecord` generations via named `arca_checkpoints` entries (`SPEC-009`, [`ADR-0030`](../adrs/0030-change-feed-and-pinned-checkpoints.md)):
+
+- **Retention pinning:** `SnapshotRetention::KeepLatest(N)` pruning MUST preserve every snapshot generation referenced by a live checkpoint record until that checkpoint is deleted (or the entire scope is purged).
+- **Off-room as-of snapshot reads:** `read_as_of_checkpoint` loads the pinned generation via `read_snapshot_by_generation`, verifies its `SnapshotBlobHash` and full `Snapshot::decode_canonical` admission (and `KernelStateHash` agreement with the checkpoint record), and evaluates any canonical `read-query` (`1..=13`) on an ephemeral `DocumentRuntime::from_snapshot` without touching live room state.
+- **Checkpoint-seeded restore sealing:** `SealFromCheckpointRequest` reuses `seed_successor_from_snapshot_with_restore_metadata` on the verified pinned snapshot (preserving `scope_policy` op `132`, emitting `arcanine.checkpoint-restore.v1` alongside `arcanine.successor-seed.v1` in sequence `1` `ChangeMetadata.extension`, and persisting `SuccessorIdMap` + `SealReason::CheckpointRestore`), sealing the predecessor archive so pre-restore offline replicas cannot silently merge over the restored document.

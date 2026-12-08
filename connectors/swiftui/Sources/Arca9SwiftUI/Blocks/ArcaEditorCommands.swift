@@ -1134,12 +1134,16 @@ public enum ArcaEditorCommands {
         rowBlock: ArcaBlockNodeSnapshot,
         columnIds: [ArcaId]
     ) -> Bool {
+        isTableRowHeader(cellAttributes: rowBlock.tableCellAttributes, columnIds: columnIds)
+    }
+
+    static func isTableRowHeader(
+        cellAttributes: [String: ArcaMarkValue],
+        columnIds: [ArcaId]
+    ) -> Bool {
         guard !columnIds.isEmpty else { return false }
-        let attrs = Dictionary(
-            uniqueKeysWithValues: rowBlock.mapField("cell_attributes").map { ($0.key.lowercased(), $0.value) }
-        )
         for colId in columnIds {
-            guard let val = attrs[colId.hex.lowercased()], case .map(let pairs) = val else {
+            guard let val = cellAttributes[colId.hex], case .map(let pairs) = val else {
                 return false
             }
             let hasHeader = pairs.contains { k, v in
@@ -1347,7 +1351,7 @@ public struct ArcaParsedRichPaste: Equatable, Sendable {
 /// Pure-Swift inert HTML mark parser and URL validator shared identically on macOS and iOS
 /// without WebKit/AppKit `NSAttributedString(html:)` main-thread or remote-fetch side effects.
 public enum ArcaRichPasteParser {
-    /// Validates a pasted link URL allowing only `http`, `https`, and `mailto` schemes.
+    /// Validates a rich-text link URL allowing only `http`, `https`, and `mailto` schemes.
     public static func validatedSafeLinkURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,

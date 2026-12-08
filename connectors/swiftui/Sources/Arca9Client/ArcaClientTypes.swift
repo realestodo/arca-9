@@ -45,6 +45,24 @@ public struct ArcaId: Hashable, Sendable, CustomStringConvertible {
         bytes.map { String(format: "%02x", $0) }.joined()
     }
 
+    public var isZero: Bool {
+        bytes.allSatisfy { $0 == 0 }
+    }
+
+    /// Generates a cryptographically strong non-zero random 16-byte identifier.
+    public static func randomNonZero() -> ArcaId {
+        var rng = SystemRandomNumberGenerator()
+        while true {
+            var buf = [UInt8](repeating: 0, count: 16)
+            for i in 0..<16 {
+                buf[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+            if buf.contains(where: { $0 != 0 }) {
+                return try! ArcaId(bytes: buf)
+            }
+        }
+    }
+
     public var description: String {
         hex
     }
@@ -103,6 +121,24 @@ public struct ArcaStateHash: Hashable, Sendable, CustomStringConvertible {
 
     public var hex: String {
         bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public var isZero: Bool {
+        bytes.allSatisfy { $0 == 0 }
+    }
+
+    /// Generates a cryptographically strong non-zero random 32-byte state hash.
+    public static func randomNonZero() -> ArcaStateHash {
+        var rng = SystemRandomNumberGenerator()
+        while true {
+            var buf = [UInt8](repeating: 0, count: 32)
+            for i in 0..<32 {
+                buf[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+            if buf.contains(where: { $0 != 0 }) {
+                return try! ArcaStateHash(bytes: buf)
+            }
+        }
     }
 
     public var description: String {
@@ -244,6 +280,10 @@ public struct ArcaErrorDetailInfo: Equatable, Sendable {
                 return "PreconditionFailed"
             case 2: // ARCA_SUBCODE_STALE_DOCUMENT_SEALED
                 return "DocumentSealed"
+            case 3: // ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED
+                return "UndoMarkEvicted"
+            case 4: // ARCA_SUBCODE_STALE_UNDO_MARK_STALE
+                return "UndoMarkStale"
             default: // 0: ARCA_SUBCODE_STALE_TRANSACTION
                 return "StaleTransaction"
             }
@@ -365,6 +405,16 @@ public enum ArcaError: Error, Equatable, Sendable, CustomStringConvertible {
     /// host-allocated struct (ADR-0019 section 6), so reading either would use a stale stride.
     case abiLayoutMismatch(library: ArcaAbiLayoutInfo, header: ArcaAbiLayoutInfo)
 
+    /// Produces a `PreconditionFailed`-coded `ArcaError` (`err.code == "PreconditionFailed"`).
+    public static func preconditionFailed(_ message: String) -> ArcaError {
+        .conformanceFailure("PreconditionFailed: \(message)")
+    }
+
+    /// Produces a `LimitExceeded`-coded `ArcaError` (`err.code == "LimitExceeded"`).
+    public static func limitExceeded(_ message: String) -> ArcaError {
+        .conformanceFailure("LimitExceeded: \(message)")
+    }
+
     private static let canonicalErrorCodes: Set<String> = [
         // CollabError::code()
         "InvalidIdLength",
@@ -388,6 +438,8 @@ public enum ArcaError: Error, Equatable, Sendable, CustomStringConvertible {
         "UnknownTransaction",
         "StaleTransaction",
         "PreconditionFailed",
+        "UndoMarkEvicted",
+        "UndoMarkStale",
         "StaleProjectionRevision",
         "ProjectionInstanceMismatch",
         "RevisionExhausted",
@@ -433,6 +485,17 @@ public enum ArcaError: Error, Equatable, Sendable, CustomStringConvertible {
         "Unauthorized",
         "Forbidden",
         "TokenExpired",
+        // Wave 1-5 relay, stream, checkpoint, policy, and feed errors
+        "ChecksumMismatch",
+        "PolicyRefused",
+        "NotFound",
+        "Superseded",
+        "ProtocolError",
+        "SlowConsumer",
+        "InvalidFrame",
+        "UnexpectedFrame",
+        "OperationNotSupported",
+        "InvalidCursor",
     ]
 
     private static func knownCodePrefix(in message: String) -> String? {
@@ -1007,5 +1070,184 @@ public struct ArcaChartProjection: Equatable, Sendable {
         self.labelFieldId = labelFieldId
         self.valueFieldId = valueFieldId
         self.points = points
+    }
+}
+
+/// SPEC-013 / ADR-0027 room ticket permission strings.
+public enum ArcaRoomTicketPermission: String, CaseIterable, Equatable, Hashable, Sendable {
+    case read = "read"
+    case write = "write"
+    case presence = "presence"
+    case structural = "structural"
+    case seal = "seal"
+    case checkpoint = "checkpoint"
+    case feed = "feed"
+
+    /// Canonical permission string authorizing protected structural edits (ADR-0027).
+    public static let structuralPermission: String = ArcaRoomTicketPermission.structural.rawValue
+}
+
+/// Hash computation strategy for native local mutations (`native-abi` `1.3`, ADR-0029 Item 9).
+public enum ArcaHashMode: Equatable, Sendable {
+    /// Compute canonical `KernelStateHash` eagerly on every commit/apply (default, ABI v1.0-1.2).
+    case eager
+    /// Defer canonical `KernelStateHash` computation on commit/apply and compute on demand via
+    /// `stateHash()` / `stateHashHex()` (`native-abi` `1.3`).
+    case deferred
+}
+
+/// Result of committing a local command or transaction with deferred state hashing (`native-abi` `1.3`).
+public struct ArcaDeferredCommitOutcome: Equatable, Sendable {
+    public let changeId: ArcaStateHash
+    public let patchFormatVersion: UInt16
+    public let outboundChangeBytes: Data
+    public let patchListCbor: Data
+    public let patches: [ArcaPatch]
+    public let createdCbor: Data
+    public let created: [ArcaCreatedIdentity]
+    public let patchDecodeFailure: String?
+
+    public init(
+        changeId: ArcaStateHash,
+        patchFormatVersion: UInt16,
+        outboundChangeBytes: Data,
+        patchListCbor: Data,
+        patches: [ArcaPatch],
+        createdCbor: Data,
+        created: [ArcaCreatedIdentity],
+        patchDecodeFailure: String?
+    ) {
+        self.changeId = changeId
+        self.patchFormatVersion = patchFormatVersion
+        self.outboundChangeBytes = outboundChangeBytes
+        self.patchListCbor = patchListCbor
+        self.patches = patches
+        self.createdCbor = createdCbor
+        self.created = created
+        self.patchDecodeFailure = patchDecodeFailure
+    }
+
+    public var requiresProjectionResync: Bool {
+        projectionResyncReason(patchDecodeFailure, patches) != nil
+    }
+}
+
+/// Result of applying remote changes with deferred state hashing (`native-abi` `1.3`).
+public struct ArcaDeferredApplyOutcome: Equatable, Sendable {
+    public let acceptedChanges: UInt64
+    public let pendingChanges: UInt64
+    public let patchFormatVersion: UInt16
+    public let patchListCbor: Data
+    public let patches: [ArcaPatch]
+    public let patchDecodeFailure: String?
+
+    public init(
+        acceptedChanges: UInt64,
+        pendingChanges: UInt64,
+        patchFormatVersion: UInt16,
+        patchListCbor: Data,
+        patches: [ArcaPatch],
+        patchDecodeFailure: String?
+    ) {
+        self.acceptedChanges = acceptedChanges
+        self.pendingChanges = pendingChanges
+        self.patchFormatVersion = patchFormatVersion
+        self.patchListCbor = patchListCbor
+        self.patches = patches
+        self.patchDecodeFailure = patchDecodeFailure
+    }
+
+    public var requiresProjectionResync: Bool {
+        projectionResyncReason(patchDecodeFailure, patches) != nil
+    }
+}
+
+/// Result of a chunked transaction commit (`native-abi` `1.3`, ADR-0029 Item 7).
+public struct ArcaChunkedCommitOutcome: Equatable, Sendable {
+    public let groupId: ArcaId
+    public let changeIds: [ArcaStateHash]
+    public let changes: [Data]
+    public let createdCbor: Data
+    public let created: [ArcaCreatedIdentity]
+    public let patchFormatVersion: UInt16
+    public let patchListCbor: Data
+    public let patches: [ArcaPatch]
+    public let stateHash: ArcaStateHash?
+    public let patchDecodeFailure: String?
+
+    public init(
+        groupId: ArcaId,
+        changeIds: [ArcaStateHash],
+        changes: [Data],
+        createdCbor: Data,
+        created: [ArcaCreatedIdentity],
+        patchFormatVersion: UInt16,
+        patchListCbor: Data,
+        patches: [ArcaPatch],
+        stateHash: ArcaStateHash?,
+        patchDecodeFailure: String?
+    ) {
+        self.groupId = groupId
+        self.changeIds = changeIds
+        self.changes = changes
+        self.createdCbor = createdCbor
+        self.created = created
+        self.patchFormatVersion = patchFormatVersion
+        self.patchListCbor = patchListCbor
+        self.patches = patches
+        self.stateHash = stateHash
+        self.patchDecodeFailure = patchDecodeFailure
+    }
+
+    public var requiresProjectionResync: Bool {
+        projectionResyncReason(patchDecodeFailure, patches) != nil
+    }
+}
+
+/// Result of `undoToMark` on a native runtime (`native-abi` `1.3`, ADR-0029 Item 10).
+public struct ArcaNativeUndoToMarkOutcome: Equatable, Sendable {
+    public let markId: UInt64
+    public let undoDepth: UInt64
+    public let redoDepth: UInt64
+    public let changeIds: [ArcaStateHash]
+    public let changes: [Data]
+    public let patchFormatVersion: UInt16
+    public let patchListCbor: Data
+    public let patches: [ArcaPatch]
+    public let canUndo: Bool
+    public let canRedo: Bool
+    public let stateHash: ArcaStateHash?
+    public let patchDecodeFailure: String?
+
+    public init(
+        markId: UInt64,
+        undoDepth: UInt64,
+        redoDepth: UInt64,
+        changeIds: [ArcaStateHash],
+        changes: [Data],
+        patchFormatVersion: UInt16,
+        patchListCbor: Data,
+        patches: [ArcaPatch],
+        canUndo: Bool,
+        canRedo: Bool,
+        stateHash: ArcaStateHash?,
+        patchDecodeFailure: String?
+    ) {
+        self.markId = markId
+        self.undoDepth = undoDepth
+        self.redoDepth = redoDepth
+        self.changeIds = changeIds
+        self.changes = changes
+        self.patchFormatVersion = patchFormatVersion
+        self.patchListCbor = patchListCbor
+        self.patches = patches
+        self.canUndo = canUndo
+        self.canRedo = canRedo
+        self.stateHash = stateHash
+        self.patchDecodeFailure = patchDecodeFailure
+    }
+
+    public var requiresProjectionResync: Bool {
+        projectionResyncReason(patchDecodeFailure, patches) != nil
     }
 }

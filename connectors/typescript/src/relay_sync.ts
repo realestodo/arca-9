@@ -1,155 +1,427 @@
-import { createArcaError, hexToFixedBytes, isArcaError } from "./core_types";
+import {
+  createArcaError,
+  hexToFixedBytes,
+  isArcaError,
+  randomNonZeroId16Hex,
+  sha256Hex,
+} from "./core_types";
+import {
+  ArcaDeviceActorLeaseManager,
+  deviceActor_markAmbiguousBeforeSend,
+  type ArcaDeviceActorLease,
+  type ArcaDeviceActorOptions,
+} from "./device_actor";
 import { ArcaDocumentSession } from "./document_session";
 import {
+  MAX_HOST_PRECONDITIONS,
+  extractAtomicGroupExtension,
+  type HostPrecondition,
+} from "./host_command";
+import {
+  decodeDocumentView,
+  decodeReadBatchView,
+  decodeSubtreeView,
+  encodeDocumentReadQuery,
+  encodeReadBatchQuery,
+  encodeReadQuery,
+  encodeSubtreeReadQuery,
+  type DocumentReadOptions,
+  type DocumentView,
+  type ReadQuery,
+  type ReadQuerySingle,
+  type SubtreeReadOptions,
+  type SubtreeView,
+} from "./read_surface";
+import {
+  decodeSuccessorIdMap,
   decodeSuccessorReapplyPlan,
   parseDocumentSealedDiagnostic,
+  type ArcaSuccessorIdMap,
   type ArcaSuccessorReapplyPlan,
 } from "./reapply_plan";
 import {
   ArcaArtifactKind,
   ArcaWireFrameType,
+  ARCANINE_ROOM_TICKET_PERMISSIONS,
   ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
   ARCANINE_WS_SUBPROTOCOL,
   CANONICAL_STATE_EPOCH,
   CHANGE_BODY_VERSION,
   DEFAULT_MAX_FRAME_BYTES,
+  MAX_CHECKPOINT_LABEL_BYTES,
+  MAX_CLIENT_DEVICE_ID_BYTES,
+  MAX_CLIENT_OPERATION_ID_BYTES,
+  MAX_FEED_BATCH_CHANGES,
+  MAX_MULTI_FEED_DOCUMENT_FILTER,
+  MAX_READ_STREAM_BYTES,
   MAX_SNAPSHOT_CHUNK_DATA_BYTES,
   SNAPSHOT_BLOB_VERSION,
   TRANSIENT_NACK_CODES,
+  WIRE_PROTOCOL_FRAME_TAGS,
   WIRE_PROTOCOL_VERSION,
   buildArcaWebSocketProtocols,
   computeChangeIdHex,
   computeSnapshotBlobHashHex,
+  createBulkCommandChunkFrame,
+  createBulkCommandCommitFrame,
+  createBulkCommandStartFrame,
   createCatchUpBatchFrame,
   createChangeBatchFrame,
+  createChangeGroupChunkFrame,
+  createChangeGroupCommitFrame,
+  createChangeGroupStartFrame,
+  createCheckpointCreateFrame,
+  createCheckpointDeleteFrame,
+  createCheckpointListFrame,
+  createCheckpointResponseFrame,
   createClientHelloFrame,
   createClientOpenFrame,
   createCloseFrame,
   createCommandCloseUndoGroupFrame,
+  createCommandCreateUndoMarkFrame,
   createCommandExecuteFrame,
   createCommandExecuteReapplyPlanFrame,
   createCommandRedoFrame,
   createCommandUndoFrame,
+  createCommandUndoToMarkFrame,
+  createConditionalChangeBatchFrame,
+  createFeedBatchFrame,
+  createFeedCursorExpiredFrame,
+  createFeedSubscribeFrame,
+  createFeedUnsubscribeFrame,
   createLineageRequestFrame,
+  createMultiFeedBatchFrame,
+  createMultiFeedCursorExpiredFrame,
+  createMultiFeedSubscribeFrame,
+  createMultiFeedUnsubscribeFrame,
   createPingFrame,
   createPlanReapplyChangesFrame,
   createPlanReapplyCommandsFrame,
   createPlanReapplyResponseFrame,
   createPongFrame,
   createPresenceUpdateFrame,
+  createReadAsOfCheckpointFrame,
+  createReadBudgetReportFrame,
   createReadQueryFrame,
   createReadRegistryKeysFrame,
+  createReadStreamChunkFrame,
+  createReadStreamStartFrame,
   createRelayNackError,
   createScopeLineageFrame,
+  createSealFromCheckpointRequestFrame,
   createSealRequestFrame,
   createSnapshotChunkFrame,
   createSnapshotStartFrame,
+  createSuccessorIdMapRequestFrame,
+  createSuccessorIdMapResponseFrame,
+  createUndoMarkResponseFrame,
   createVersionSummaryFrame,
   decodeWireFrame,
   defaultWebSocketFactory,
+  deriveServiceWriterActorId,
   encodeWireFrame,
   extractBinaryFrameData,
+  extractTicketAttribution,
+  extractTicketSubject,
+  isArcaRoomTicketPermission,
   isStateProfileIdentifier,
   isTransientNackCode,
+  parsePreconditionFailedDiagnostic,
+  parseRoomLeaseHeldDiagnostic,
+  validateArcaRoomTicketPermissions,
   validateServerHello,
   type ArcaActorMaxEntry,
   type ArcaCatchUpMode,
+  type ArcaChangeAttribution,
+  type ArcaCheckpointDeleteResult,
+  type ArcaCheckpointMetadata,
+  type ArcaCheckpointRequest,
+  type ArcaCheckpointResponse,
   type ArcaCommandRequest,
   type ArcaDocumentSeal,
+  type ArcaFeedBatch,
+  type ArcaFeedCursorExpired,
+  type ArcaFeedEntry,
+  type ArcaFeedMode,
+  type ArcaFeedSubscribeOptions,
+  type ArcaFeedSubscribeResult,
+  type ArcaMultiFeedBatch,
+  type ArcaMultiFeedCursorExpired,
+  type ArcaMultiFeedEvent,
   type ArcaPlanReapplyRequest,
+  type ArcaPreconditionFailureDetail,
   type ArcaPredecessorLink,
+  type ArcaPurgeMode,
+  type ArcaReadOutcome,
   type ArcaReadRequest,
   type ArcaRelayConnectionStatus,
   type ArcaRelayNackError,
   type ArcaRetryScheduler,
+  type ArcaRoomTicketClaims,
+  type ArcaRoomTicketPermission,
   type ArcaRoomTicketProvider,
   type ArcaScopeLineage,
+  type ArcaSealFromCheckpointOptions,
+  type ArcaSealPreconditions,
+  type ArcaThinActorMode,
+  type ArcaTicketAttribution,
   type ArcaWireFrame,
   type ArcaWireFramePayload,
   type WebSocketFactory,
   type WebSocketLike,
   type WebSocketMessageEventLike,
 } from "./wire_frames";
+import {
+  classifyArcaReconnectNack,
+  computeArcaReconnectDelayMs,
+  normalizeArcaReconnectPolicy,
+  type ArcaRelayReconnectPolicy,
+  type ArcaResolvedReconnectPolicy,
+} from "./relay_reconnect";
 
 export {
   ArcaArtifactKind,
   ArcaWireFrameType,
+  ARCANINE_ROOM_TICKET_PERMISSIONS,
   ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
   ARCANINE_WS_SUBPROTOCOL,
   CANONICAL_STATE_EPOCH,
   CHANGE_BODY_VERSION,
   DEFAULT_MAX_FRAME_BYTES,
+  MAX_CHECKPOINT_LABEL_BYTES,
+  MAX_CLIENT_DEVICE_ID_BYTES,
+  MAX_CLIENT_OPERATION_ID_BYTES,
+  MAX_FEED_BATCH_CHANGES,
+  MAX_MULTI_FEED_DOCUMENT_FILTER,
+  MAX_READ_STREAM_BYTES,
   MAX_SNAPSHOT_CHUNK_DATA_BYTES,
   SNAPSHOT_BLOB_VERSION,
   TRANSIENT_NACK_CODES,
+  WIRE_PROTOCOL_FRAME_TAGS,
   WIRE_PROTOCOL_VERSION,
   buildArcaWebSocketProtocols,
   computeChangeIdHex,
   computeSnapshotBlobHashHex,
+  createBulkCommandChunkFrame,
+  createBulkCommandCommitFrame,
+  createBulkCommandStartFrame,
   createCatchUpBatchFrame,
   createChangeBatchFrame,
+  createChangeGroupChunkFrame,
+  createChangeGroupCommitFrame,
+  createChangeGroupStartFrame,
+  createCheckpointCreateFrame,
+  createCheckpointDeleteFrame,
+  createCheckpointListFrame,
+  createCheckpointResponseFrame,
   createClientHelloFrame,
   createClientOpenFrame,
   createCloseFrame,
   createCommandCloseUndoGroupFrame,
+  createCommandCreateUndoMarkFrame,
   createCommandExecuteFrame,
   createCommandExecuteReapplyPlanFrame,
   createCommandRedoFrame,
   createCommandUndoFrame,
+  createCommandUndoToMarkFrame,
+  createConditionalChangeBatchFrame,
+  createFeedBatchFrame,
+  createFeedCursorExpiredFrame,
+  createFeedSubscribeFrame,
+  createFeedUnsubscribeFrame,
   createLineageRequestFrame,
+  createMultiFeedBatchFrame,
+  createMultiFeedCursorExpiredFrame,
+  createMultiFeedSubscribeFrame,
+  createMultiFeedUnsubscribeFrame,
   createPingFrame,
   createPlanReapplyChangesFrame,
   createPlanReapplyCommandsFrame,
   createPlanReapplyResponseFrame,
   createPongFrame,
   createPresenceUpdateFrame,
+  createReadAsOfCheckpointFrame,
+  createReadBudgetReportFrame,
   createReadQueryFrame,
   createReadRegistryKeysFrame,
+  createReadStreamChunkFrame,
+  createReadStreamStartFrame,
   createRelayNackError,
   createScopeLineageFrame,
+  createSealFromCheckpointRequestFrame,
   createSealRequestFrame,
   createSnapshotChunkFrame,
   createSnapshotStartFrame,
+  createSuccessorIdMapRequestFrame,
+  createSuccessorIdMapResponseFrame,
+  createUndoMarkResponseFrame,
   createVersionSummaryFrame,
   decodeWireFrame,
   defaultWebSocketFactory,
+  deriveServiceWriterActorId,
   encodeWireFrame,
   extractBinaryFrameData,
+  extractTicketAttribution,
+  extractTicketSubject,
+  isArcaRoomTicketPermission,
   isStateProfileIdentifier,
   isTransientNackCode,
+  parsePreconditionFailedDiagnostic,
+  parseRoomLeaseHeldDiagnostic,
+  validateArcaRoomTicketPermissions,
   validateServerHello,
   type ArcaActorMaxEntry,
   type ArcaCatchUpMode,
+  type ArcaChangeAttribution,
+  type ArcaCheckpointDeleteResult,
+  type ArcaCheckpointMetadata,
+  type ArcaCheckpointRequest,
+  type ArcaCheckpointResponse,
   type ArcaCommandRequest,
   type ArcaDocumentSeal,
+  type ArcaFeedBatch,
+  type ArcaFeedCursorExpired,
+  type ArcaFeedEntry,
+  type ArcaFeedMode,
+  type ArcaFeedSubscribeOptions,
+  type ArcaFeedSubscribeResult,
+  type ArcaMultiFeedBatch,
+  type ArcaMultiFeedCursorExpired,
+  type ArcaMultiFeedEvent,
   type ArcaPlanReapplyRequest,
+  type ArcaPreconditionFailureDetail,
   type ArcaPredecessorLink,
+  type ArcaPurgeMode,
+  type ArcaReadOutcome,
   type ArcaReadRequest,
   type ArcaRelayConnectionStatus,
   type ArcaRelayNackError,
   type ArcaRetryScheduler,
+  type ArcaRoomTicketClaims,
+  type ArcaRoomTicketPermission,
   type ArcaRoomTicketProvider,
   type ArcaScopeLineage,
+  type ArcaSealFromCheckpointOptions,
+  type ArcaSealPreconditions,
+  type ArcaSuccessorIdMap,
+  type ArcaThinActorMode,
+  type ArcaTicketAttribution,
   type ArcaWireFrame,
   type ArcaWireFramePayload,
   type WebSocketFactory,
   type WebSocketLike,
   type WebSocketMessageEventLike,
+  type ArcaRelayReconnectPolicy,
 };
 
 const DEFAULT_TRANSIENT_RETRY_BASE_DELAY_MS = 100;
 const DEFAULT_TRANSIENT_RETRY_MAX_DELAY_MS = 5000;
 const DEFAULT_MAX_ACKED_CHANGE_IDS = 1024;
 const DEFAULT_MAX_TOKEN_REFRESH_ATTEMPTS = 3;
+const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024; // SPEC-002 §15
+const RELAY_ATOMIC_GROUP_MAX_BYTES = 16 * 1024 * 1024;
+const RELAY_ATOMIC_GROUP_MAX_CHANGES = 65_536;
+const RELAY_ATOMIC_GROUP_MAX_CHUNKS = 256;
+const RELAY_ATOMIC_GROUP_TIMEOUT_MS = 5000;
+const MAX_INBOUND_ATOMIC_GROUPS = 32;
+const MAX_INBOUND_ATOMIC_GROUP_TOTAL_BYTES = 32 * 1024 * 1024;
+const RELAY_SYNC_TEXT_ENCODER = new TextEncoder();
+
+function resolveGroupIdForChanges(changes: readonly Uint8Array[]): string {
+  let sharedGroupId: string | null = null;
+  for (const change of changes) {
+    const ext = extractAtomicGroupExtension(change);
+    if (ext === null) {
+      return randomNonZeroId16Hex();
+    }
+    if (sharedGroupId === null) {
+      sharedGroupId = ext.groupIdHex;
+    } else if (sharedGroupId !== ext.groupIdHex) {
+      return randomNonZeroId16Hex();
+    }
+  }
+  return sharedGroupId ?? randomNonZeroId16Hex();
+}
+
+function validateRelayDeviceId(deviceId: string): string {
+  const bytes = RELAY_SYNC_TEXT_ENCODER.encode(deviceId);
+  if (bytes.byteLength < 1 || bytes.byteLength > MAX_CLIENT_DEVICE_ID_BYTES) {
+    throw createArcaError(
+      "InvalidCbor",
+      `ArcaRelaySyncSession deviceId must be 1..=${MAX_CLIENT_DEVICE_ID_BYTES} UTF-8 bytes`,
+    );
+  }
+  return deviceId;
+}
+
+export interface ArcaRelayAckResult {
+  readonly durableIdsHex: readonly string[];
+  readonly existingIdsHex: readonly string[];
+}
+
+export interface ArcaRelaySuccessorIdMapOutcome {
+  readonly sealedStateHashHex: string;
+  readonly successorDocumentIdHex: string | null;
+  readonly successorScopeIdHex: string | null;
+  readonly mapBytes: Uint8Array;
+  readonly successorIdMap: ArcaSuccessorIdMap;
+}
+
+interface RelayActiveReadStream {
+  readonly stateHashHex: string;
+  readonly totalBytes: number;
+  readonly viewSha256Hex: string;
+  readonly ingestCursor?: number;
+  readonly logIdHex?: string;
+  readonly globalFeedCursor?: number;
+  readonly buffer: Uint8Array;
+  receivedBytes: number;
+}
+
+interface RelayInboundAtomicGroupBuffer {
+  readonly key: string;
+  readonly actorIdHex: string;
+  readonly groupIdHex: string;
+  readonly count: number;
+  readonly chunksByIndex: Map<number, Uint8Array>;
+  totalBytes: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
 
 function defaultRetryScheduler(retry: () => void, delayMs: number): () => void {
   const handle = setTimeout(retry, delayMs);
   return () => clearTimeout(handle);
 }
 
+/**
+ * Codes of an `ArcaError` thrown by a ticket function that end automatic reconnection: the set `ArcaThinClient`
+ * treats as terminal (`thin_client.ts`, `TERMINAL_THIN_RECONNECT_ERROR_CODES`). Any other thrown value, including
+ * an `ArcaError` with another code, is retried with the reconnect backoff. This set mirrors
+ * `TERMINAL_THIN_RECONNECT_ERROR_CODES` in `thin_client.ts`; both must change together.
+ */
+const TERMINAL_TICKET_ERROR_CODES: ReadonlySet<string> = new Set([
+  "Forbidden",
+  "PermissionDenied",
+  "PolicyRefused",
+  "DocumentSealed",
+  "InvalidRoomTicket",
+  "UnsupportedVersion",
+  "UnsupportedStateProfile",
+  "RegistryMismatch",
+  "InvalidFrame",
+  "InvalidCbor",
+  "DocumentScopeMismatch",
+  "SessionMismatch",
+  "SlowConsumer",
+  "LimitExceeded",
+  "Unauthorized",
+  "UnexpectedFrame",
+  "ProtocolError",
+]);
+
 export interface ArcaRelaySyncSnapshot {
   readonly status: ArcaRelayConnectionStatus;
-  readonly localStateHashHex: string;
+  readonly localStateHashHex: string | null;
   readonly serverStateHashHex: string | null;
   readonly ackedChangeIdsHex: readonly string[];
   readonly inFlightRequestCount: number;
@@ -159,6 +431,29 @@ export interface ArcaRelaySyncSnapshot {
   readonly lastTerminalNack: ArcaRelayNackError | null;
   readonly lineage: ArcaScopeLineage | null;
   readonly lastRejectedChanges: readonly Uint8Array[];
+  /**
+   * Number of times the session returned to "connected" after a lost connection, an automatic reconnect
+   * attempt, `refreshAndReconnect()` or a mid-session `TokenExpired` ticket refresh. A host `connect()`
+   * is not counted.
+   */
+  readonly reconnectCount: number;
+  /** True while the status is "connecting" because of a reconnect (backoff wait or attempt in flight). */
+  readonly isReconnecting: boolean;
+  /** 1-based number of the reconnect attempt that is waiting or in flight; 0 when not reconnecting. */
+  readonly reconnectAttempt: number;
+  /**
+   * Relay-assigned exclusive embedded actor slot (`ServerHello` optional 9th element) when the
+   * session requested one via `deviceId`, or `null` when none is assigned.
+   */
+  readonly assignedActorIdHex: string | null;
+}
+
+interface RelayActiveFeedSubscription {
+  readonly subscribeRequestId: number;
+  readonly onBatch: (batch: ArcaFeedBatch) => void;
+  readonly onCursorExpired?: (expired: ArcaFeedCursorExpired) => void;
+  readonly onLineage?: (lineage: ArcaScopeLineage) => void;
+  caughtUp: boolean;
 }
 
 type RelayPendingControlRequest =
@@ -174,6 +469,48 @@ type RelayPendingControlRequest =
         readonly planBytes: Uint8Array;
       }) => void;
       readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "ack";
+      readonly resolve: (result: ArcaRelayAckResult) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "successorIdMap";
+      readonly resolve: (outcome: ArcaRelaySuccessorIdMapOutcome) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "read";
+      readonly resolve: (outcome: ArcaReadOutcome) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "feedSubscribe";
+      readonly subscription: RelayActiveFeedSubscription;
+      readonly resolve: (result: ArcaFeedSubscribeResult) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "feedUnsubscribe";
+      readonly unsubscribeRequestId: number;
+      readonly resolve: () => void;
+      readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "checkpointCreate";
+      readonly resolve: (checkpoint: ArcaCheckpointMetadata) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "checkpointList";
+      readonly resolve: (checkpoints: ArcaCheckpointMetadata[]) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  | {
+      readonly kind: "checkpointDelete";
+      readonly resolve: (result: ArcaCheckpointDeleteResult) => void;
+      readonly reject: (error: unknown) => void;
     };
 
 export interface ArcaResyncResult {
@@ -183,6 +520,17 @@ export interface ArcaResyncResult {
 
 export interface ArcaRelayConnectOptions {
   /** Optional per-connect JWT room ticket override (static string or sync/async provider). */
+  readonly ticket?: ArcaRoomTicketProvider;
+  /**
+   * Maximum time in ms to automatically retry initial `connect()` when the relay answers
+   * `BlockingCapacityExhausted` with `reason=room_lease_held; retry_after_ms=...` (`0.1.0-alpha.5` Item 2).
+   * Defaults to `30_000` ms (pass `0` to disable automatic room-lease retry).
+   */
+  readonly roomLeaseRetryDeadlineMs?: number;
+}
+
+export interface ArcaRelayRefreshOptions {
+  /** Optional replacement JWT room ticket (static string or sync/async provider) used from now on. */
   readonly ticket?: ArcaRoomTicketProvider;
 }
 
@@ -196,7 +544,7 @@ export interface ArcaRelaySyncSessionOptions {
   readonly ticket?: ArcaRoomTicketProvider;
   /** Maximum consecutive mid-session `TokenExpired` refresh-reconnect attempts when `ticket` is a function (default: 3). */
   readonly maxTokenRefreshAttempts?: number;
-  /** Schedules resubmission after a transient Nack; defaults to `setTimeout`. */
+  /** Schedules resubmission after a transient Nack and automatic reconnect attempts; defaults to `setTimeout`. */
   readonly retryScheduler?: ArcaRetryScheduler;
   /** First resubmission delay after a transient Nack; it doubles per repeat. */
   readonly transientRetryBaseDelayMs?: number;
@@ -206,6 +554,37 @@ export interface ArcaRelaySyncSessionOptions {
   readonly maxFrameBytes?: number;
   /** Maximum retained durable/existing ChangeId entries in `ackedChangeIdsHex` (FIFO). */
   readonly maxAckedChangeIds?: number;
+  /**
+   * Reconnect automatically, with exponential backoff and jitter, after the socket errors or closes, the relay
+   * sends `Close` or `SlowConsumer`, or a reconnect attempt fails (default: false). Only a connect run that
+   * reached "connected" at least once reconnects. `disconnect()`, `dispose()`, a status of "diverged" and
+   * terminal refusals (`Forbidden`, `Unauthorized`, `DocumentSealed`, unsupported state profile or registry,
+   * an `ArcaError` with a terminal code thrown by a ticket function, a static ticket refused with `TokenExpired`) stop it. When `ticket` is a
+   * function it is called for every attempt.
+   */
+  readonly autoReconnect?: boolean;
+  /** Backoff and jitter of automatic reconnection; ignored unless `autoReconnect` is true. */
+  readonly reconnectPolicy?: ArcaRelayReconnectPolicy;
+  /** Random source in [0, 1) used for jitter; defaults to `Math.random`. Tests inject a fixed function. */
+  readonly random?: () => number;
+  /**
+   * Optional device-level `ActorId` reuse configuration (`ADR-0029` Addition C).
+   * Enforces the fail-closed three-part zero-`ActorFork` invariant (exclusive device lock,
+   * clean non-ambiguous persisted marker, and initial relay catch-up prior to first local edit).
+   */
+  readonly deviceActor?: ArcaDeviceActorOptions | ArcaDeviceActorLeaseManager;
+  /**
+   * Optional relay-managed embedded device identifier (`1..=128` UTF-8 bytes) sent in `ClientHello`
+   * options (`{ 0: deviceId }`). When supplied (and no client-side exclusive `deviceActor` lock is
+   * active), the relay assigns an exclusive per-`(doc, scope, ticket.sub, deviceId)` actor slot in
+   * `ServerHello`, installed after catch-up completes with zero pending outbound changes so
+   * non-browser / server-side embedded writers reuse actors across reconnects with zero `ActorFork`.
+   */
+  readonly deviceId?: string;
+  /** Advisory inbound `arcanine.atomic-group.v1` flush timeout in ms (default: 5000). */
+  readonly atomicGroupFlushTimeoutMs?: number;
+  /** Optional initial connect retry budget in ms on `reason=room_lease_held;` (`0.1.0-alpha.5` Item 2). */
+  readonly roomLeaseRetryDeadlineMs?: number;
 }
 
 interface ActiveCatchUpState {
@@ -254,6 +633,17 @@ export class ArcaRelaySyncSession {
   private negotiatedMaxFrameBytes: number;
   private transientRejections = 0;
   private cancelTransientRetry: (() => void) | null = null;
+  private readonly autoReconnect: boolean;
+  private readonly reconnectPolicy: ArcaResolvedReconnectPolicy;
+  private readonly reconnectRandom: () => number;
+  private cancelReconnectTimer: (() => void) | null = null;
+  /** True once this connect run reached "connected"; reset by `connect()`, `resynchronizeFromRoom()` and `disconnect()`. */
+  private hasConnectedOnce = false;
+  /** True from the loss that starts an outage (or a proactive refresh) until the next "connected"; that completion counts as a reconnect. */
+  private reconnectPending = false;
+  private isReconnecting = false;
+  private reconnectAttempt = 0;
+  private reconnectCount = 0;
   private readonly listeners = new Set<() => void>();
   private readonly unsubscribeOutbound: () => void;
   private readonly unsubscribeDocument: () => void;
@@ -269,6 +659,31 @@ export class ArcaRelaySyncSession {
     number,
     RelayPendingControlRequest
   >();
+  private readonly activeReadStreams = new Map<number, RelayActiveReadStream>();
+  private activeFeedSubscription: RelayActiveFeedSubscription | null = null;
+  private readonly inboundAtomicGroups = new Map<
+    string,
+    RelayInboundAtomicGroupBuffer
+  >();
+  private inboundAtomicGroupsTotalBytes = 0;
+  private readonly atomicGroupFlushTimeoutMs: number;
+  private readonly deviceActorManager: ArcaDeviceActorLeaseManager | null;
+  private readonly relayDeviceId: string | null;
+  private activeDeviceLease: ArcaDeviceActorLease | null = null;
+  private installedDeviceActorIdHex: string | null = null;
+  private pendingRelayAssignedActorIdHex: string | null = null;
+  private installedRelayActorIdHex: string | null = null;
+  private relayAssignedActorBlocked = false;
+  private deferredRelayActorRotationTarget: string | null = null;
+  private deviceLeaseCaughtUp = false;
+  private localCommitBeforeCatchUp = false;
+  private deviceLeaseAmbiguous = false;
+  private deviceLeaseHasRejectedWrite = false;
+  private outboundFlushHoldCount = 0;
+  private pendingHeldAtomicFlush = false;
+  private readonly inFlightHeldAtomicGroups = new Set<number>();
+  private outboundSendChain: Promise<void> = Promise.resolve();
+  private pendingAsyncOutboundSends = 0;
   private receivedFanoutBatches = 0;
   private readonly peerPresenceMap = new Map<string, Uint8Array>();
   private readonly peerPresenceSequences = new Map<string, number>();
@@ -279,6 +694,12 @@ export class ArcaRelaySyncSession {
   private pendingQuiescentCheck = false;
   private nextRequestId = 1;
   private nextPresenceSequence = 1;
+  private readonly defaultRoomLeaseRetryDeadlineMs?: number;
+  private autoStampedPrincipalId: string | null = null;
+  private autoStampedOrigin: string | null = null;
+  private autoStampedActingFor: string | null = null;
+  private lastDocumentRevision: number;
+  private lastLocalStateHashHex: string | null;
   private currentSnapshot: ArcaRelaySyncSnapshot;
 
   constructor(options: ArcaRelaySyncSessionOptions) {
@@ -297,6 +718,9 @@ export class ArcaRelaySyncSession {
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.defaultTicketProvider = options.ticket;
     this.activeTicketProvider = options.ticket;
+    if (typeof options.ticket === "string") {
+      this.applyTicketPrincipalId(options.ticket);
+    }
     this.maxTokenRefreshAttempts = Math.max(
       1,
       Math.trunc(
@@ -314,22 +738,131 @@ export class ArcaRelaySyncSession {
       1,
       Math.trunc(options.maxAckedChangeIds ?? DEFAULT_MAX_ACKED_CHANGE_IDS),
     );
+    this.autoReconnect = options.autoReconnect ?? false;
+    this.reconnectPolicy = normalizeArcaReconnectPolicy(options.reconnectPolicy);
+    this.reconnectRandom = options.random ?? Math.random;
+    this.atomicGroupFlushTimeoutMs =
+      options.atomicGroupFlushTimeoutMs !== undefined &&
+      Number.isFinite(options.atomicGroupFlushTimeoutMs) &&
+      options.atomicGroupFlushTimeoutMs > 0
+        ? options.atomicGroupFlushTimeoutMs
+        : RELAY_ATOMIC_GROUP_TIMEOUT_MS;
+    this.defaultRoomLeaseRetryDeadlineMs = options.roomLeaseRetryDeadlineMs;
+    const deviceActorOptions =
+      options.deviceActor !== undefined &&
+      !(options.deviceActor instanceof ArcaDeviceActorLeaseManager)
+        ? options.deviceActor
+        : undefined;
+    const rawRelayDeviceId = options.deviceId ?? deviceActorOptions?.deviceId;
+    this.relayDeviceId =
+      rawRelayDeviceId !== undefined
+        ? validateRelayDeviceId(rawRelayDeviceId)
+        : null;
+    const isRelayDeviceIdOnlyOption =
+      deviceActorOptions !== undefined &&
+      deviceActorOptions.deviceId !== undefined &&
+      deviceActorOptions.storage === undefined &&
+      deviceActorOptions.lock === undefined &&
+      deviceActorOptions.keyPrefix === undefined &&
+      deviceActorOptions.allocateActorId === undefined;
+    this.deviceActorManager =
+      options.deviceActor === undefined || isRelayDeviceIdOnlyOption
+        ? null
+        : options.deviceActor instanceof ArcaDeviceActorLeaseManager
+          ? options.deviceActor
+          : new ArcaDeviceActorLeaseManager(options.deviceActor);
+    this.lastDocumentRevision = this.document.getSnapshot().revision;
+    this.lastLocalStateHashHex = this.document.isDisposed()
+      ? null
+      : this.document.getSnapshot().stateHashHex;
     this.currentSnapshot = this.buildSnapshot();
 
     this.unsubscribeDocument = this.document.subscribe(() => {
-      const nextHash = this.document.isDisposed()
-        ? ""
-        : this.document.stateHashHex();
-      if (nextHash !== this.currentSnapshot.localStateHashHex) {
+      this.flushDeferredRelayActorRotation();
+      const nextSnapshot = this.document.getSnapshot();
+      const nextRevision = nextSnapshot.revision;
+      if (nextRevision !== this.lastDocumentRevision) {
+        this.lastDocumentRevision = nextRevision;
+        this.lastLocalStateHashHex = this.document.isDisposed()
+          ? null
+          : nextSnapshot.stateHashHex;
         this.publish();
       }
     });
 
     this.unsubscribeOutbound = this.document.subscribeOutboundChanges(() => {
+      this.flushDeferredRelayActorRotation();
+      if (this.activeDeviceLease !== null) {
+        if (!this.deviceLeaseCaughtUp) {
+          this.localCommitBeforeCatchUp = true;
+          const prevLeaseActor = this.activeDeviceLease.actorIdHex;
+          void this.activeDeviceLease.onLocalCommitBeforeCatchUp();
+          if (
+            !this.document.isDisposed() &&
+            this.document.ids.actorIdHex === prevLeaseActor
+          ) {
+            try {
+              this.document.setActor(this.activeDeviceLease.actorIdHex);
+              this.installedDeviceActorIdHex =
+                this.activeDeviceLease.actorIdHex;
+            } catch {
+              this.markDeviceLeaseAmbiguousForce(false);
+            }
+          }
+        } else if (this.status !== "connected" || this.activeCatchUp !== null) {
+          this.markDeviceLeaseAmbiguousForce(false);
+        }
+      }
+      if (this.outboundFlushHoldCount > 0) {
+        this.pendingHeldAtomicFlush = true;
+        return;
+      }
       if (this.status === "connected" && this.activeCatchUp === null) {
         this.flushOutboundChanges();
       }
     });
+  }
+
+  /** Returns the active device-actor reuse lease (`ADR-0029` Addition C), or `null` when inactive. */
+  deviceActorLease(): ArcaDeviceActorLease | null {
+    return this.activeDeviceLease;
+  }
+
+  /**
+   * Acquires a ref-counted hold that pauses automatic outbound flushing so multiple local commits
+   * (including multiple chunked commits) can be accumulated and shipped atomically once the final
+   * hold is released. Returns an idempotent release function.
+   */
+  holdOutboundFlush(): () => void {
+    this.outboundFlushHoldCount += 1;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.outboundFlushHoldCount = Math.max(0, this.outboundFlushHoldCount - 1);
+      if (
+        this.outboundFlushHoldCount === 0 &&
+        this.status === "connected" &&
+        this.activeCatchUp === null
+      ) {
+        this.flushOutboundChanges();
+      }
+    };
+  }
+
+  /**
+   * Runs `fn` while holding automatic outbound flushing, always releasing the hold in `finally`
+   * and flushing any accumulated outbound changes when the outermost hold ends.
+   */
+  async withOutboundFlushHeld<T>(fn: () => T | Promise<T>): Promise<T> {
+    const release = this.holdOutboundFlush();
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -353,10 +886,62 @@ export class ArcaRelaySyncSession {
   ): Promise<ArcaRelaySyncSnapshot> {
     this.tokenRefreshAttempts = 0;
     this.isRefreshingToken = false;
-    return this.openSessionAndSync(url, {
-      forceSnapshotResync: false,
-      ticket: options?.ticket,
-    });
+    this.resetReconnectState();
+    const rawLeaseBudget =
+      options?.roomLeaseRetryDeadlineMs !== undefined
+        ? options.roomLeaseRetryDeadlineMs
+        : this.defaultRoomLeaseRetryDeadlineMs;
+    const leaseDeadlineMs =
+      rawLeaseBudget !== undefined && Number.isFinite(rawLeaseBudget)
+        ? Math.max(0, rawLeaseBudget)
+        : 30_000;
+    const deadlineAt = leaseDeadlineMs > 0 ? Date.now() + leaseDeadlineMs : 0;
+    while (true) {
+      try {
+        return await this.openSessionAndSync(url, {
+          forceSnapshotResync: false,
+          ticket: options?.ticket,
+        });
+      } catch (error) {
+        const retryAfterMs =
+          typeof error === "object" &&
+          error !== null &&
+          "nack" in error &&
+          (error as ArcaRelayNackError).nack?.code === "BlockingCapacityExhausted"
+            ? (error as ArcaRelayNackError).retryAfterMs ?? null
+            : null;
+        const remainingMs = deadlineAt > 0 ? deadlineAt - Date.now() : 0;
+        if (retryAfterMs === null || remainingMs <= 0) {
+          throw error;
+        }
+        const waitMs = Math.min(Math.max(100, retryAfterMs), Math.min(2000, remainingMs));
+        const expectedGen = this.connectGeneration;
+        await new Promise<void>((resolve, reject) => {
+          const cancel = this.retryScheduler(() => {
+            this.cancelReconnectTimer = null;
+            if (this.connectGeneration !== expectedGen) {
+              reject(
+                createArcaError(
+                  "Disconnected",
+                  "Relay sync session disconnected while waiting for room lease handoff",
+                ),
+              );
+              return;
+            }
+            resolve();
+          }, waitMs);
+          this.cancelReconnectTimer = () => {
+            cancel();
+            reject(
+              createArcaError(
+                "Disconnected",
+                "Relay sync session disconnected while waiting for room lease handoff",
+              ),
+            );
+          };
+        });
+      }
+    }
   }
 
   /**
@@ -395,6 +980,9 @@ export class ArcaRelaySyncSession {
   ): Promise<ArcaResyncResult> {
     this.tokenRefreshAttempts = 0;
     this.isRefreshingToken = false;
+    this.resetReconnectState();
+    this.markDeviceLeaseAmbiguousIfUnacked();
+    this.clearInboundAtomicGroups();
     this.abortActiveCatchUp(
       createArcaError("Disconnected", "Session resynchronizing from room"),
     );
@@ -409,6 +997,11 @@ export class ArcaRelaySyncSession {
     const rejectedChanges = this.document
       .drainOutboundChanges()
       .map((c) => new Uint8Array(c));
+    this.pendingHeldAtomicFlush = false;
+    this.inFlightHeldAtomicGroups.clear();
+    if (rejectedChanges.length > 0) {
+      this.markDeviceLeaseAmbiguousForce(true);
+    }
     let snapshotReplaced = false;
 
     try {
@@ -435,6 +1028,45 @@ export class ArcaRelaySyncSession {
     }
   }
 
+  /**
+   * Proactively rotates the room ticket: tears the current socket down (sending `Close` when connected),
+   * requeues in-flight changes, calls the ticket provider afresh, reconnects, and catches up. A successful
+   * refresh increments `reconnectCount`. The returned promise reports this attempt only: when
+   * `autoReconnect` is enabled and the attempt fails for a retryable reason, the session keeps retrying
+   * with the configured backoff after the promise rejects. Rejects with `InvalidState` before `connect(url)`.
+   * `options.ticket` replaces the provider for this and later reconnects.
+   */
+  async refreshAndReconnect(
+    options?: ArcaRelayRefreshOptions,
+  ): Promise<ArcaRelaySyncSnapshot> {
+    const url = this.lastConnectUrl;
+    if (url === null) {
+      throw createArcaError(
+        "InvalidState",
+        "Cannot call refreshAndReconnect() before connect(url)",
+      );
+    }
+    const ticket =
+      options?.ticket !== undefined ? options.ticket : this.activeTicketProvider;
+    const attemptGeneration = this.connectGeneration + 1;
+    this.tokenRefreshAttempts = 0;
+    this.isRefreshingToken = true;
+    this.reconnectPending = true;
+    this.isReconnecting = true;
+    this.reconnectAttempt = 1;
+    try {
+      return await this.openSessionAndSync(url, {
+        forceSnapshotResync: false,
+        ticket,
+      });
+    } catch (error) {
+      if (this.connectGeneration === attemptGeneration) {
+        this.isRefreshingToken = false;
+      }
+      throw error;
+    }
+  }
+
   clearRejectedChanges(): void {
     this.lastRejectedChanges = Object.freeze([]);
     this.publish();
@@ -443,6 +1075,7 @@ export class ArcaRelaySyncSession {
   async sealDocument(
     successorDocumentIdHex: string,
     successorScopeIdHex: string,
+    options?: ArcaSealPreconditions,
   ): Promise<ArcaScopeLineage> {
     if (this.status !== "connected" || !this.socket) {
       throw createArcaError(
@@ -459,6 +1092,8 @@ export class ArcaRelaySyncSession {
       requestId,
       successorDocumentIdHex,
       successorScopeIdHex,
+      expectedStateHashHex: options?.expectedStateHashHex ?? null,
+      expectedCursor: options?.expectedCursor ?? null,
     });
     const encoded = encodeWireFrame(frame);
     return new Promise<ArcaScopeLineage>((resolve, reject) => {
@@ -474,6 +1109,342 @@ export class ArcaRelaySyncSession {
         reject(error);
       }
     });
+  }
+
+  /**
+   * Seals the current scope and seeds a successor scope from a named pinned checkpoint
+   * (`SealFromCheckpointRequest` 41 -> `ScopeLineage` 23, `ADR-0030` Item 9 + `0.1.0-alpha.5` Items 12 & 13).
+   */
+  async sealFromCheckpoint(
+    checkpointIdHex: string,
+    successorDocumentIdHex: string,
+    successorScopeIdHex: string,
+    options?: ArcaSealFromCheckpointOptions,
+  ): Promise<ArcaScopeLineage> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling sealFromCheckpoint()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createSealFromCheckpointRequestFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+      checkpointIdHex,
+      successorDocumentIdHex,
+      successorScopeIdHex,
+      expectedStateHashHex: options?.expectedStateHashHex ?? null,
+      expectedCursor: options?.expectedCursor ?? null,
+      sourceScopeIdHex: options?.sourceScopeIdHex ?? null,
+    });
+    const encoded = encodeWireFrame(frame);
+    return new Promise<ArcaScopeLineage>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "lineage",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Subscribes to the per-scope protocol cursor change feed (`FeedSubscribe` 27 -> `FeedBatch` 28 /
+   * `FeedCursorExpired` 29, `ADR-0030` Item 5 + `0.1.0-alpha.5` Item 6).
+   */
+  async subscribeFeed(
+    options: ArcaFeedSubscribeOptions,
+  ): Promise<ArcaFeedSubscribeResult> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling subscribeFeed()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createFeedSubscribeFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+      afterCursor: options.afterCursor ?? null,
+      mode: options.mode ?? "changes",
+      maxBatchChanges: options.maxBatchChanges ?? 256,
+      expectedLogIdHex: options.expectedLogIdHex ?? null,
+    });
+    const encoded = encodeWireFrame(frame);
+
+    if (this.activeFeedSubscription !== null) {
+      const prevReqId = this.activeFeedSubscription.subscribeRequestId;
+      const prevPending = this.pendingControlRequests.get(prevReqId);
+      if (prevPending && prevPending.kind === "feedSubscribe") {
+        this.pendingControlRequests.delete(prevReqId);
+        prevPending.reject(
+          createArcaError(
+            "Superseded",
+            "Feed subscription was replaced by a newer subscribeFeed() call",
+          ),
+        );
+      }
+    }
+
+    const subscription: RelayActiveFeedSubscription = {
+      subscribeRequestId: requestId,
+      onBatch: options.onBatch,
+      onCursorExpired: options.onCursorExpired,
+      onLineage: options.onLineage,
+      caughtUp: false,
+    };
+    this.activeFeedSubscription = subscription;
+
+    return new Promise<ArcaFeedSubscribeResult>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "feedSubscribe",
+        subscription,
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        if (this.activeFeedSubscription === subscription) {
+          this.activeFeedSubscription = null;
+        }
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Unsubscribes from the per-scope change feed (`FeedUnsubscribe` 30), awaits the echoed
+   * barrier `30`, and clears the local handler without closing the WebSocket session.
+   */
+  async unsubscribeFeed(): Promise<void> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling unsubscribeFeed()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createFeedUnsubscribeFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+    });
+    const encoded = encodeWireFrame(frame);
+    return new Promise<void>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "feedUnsubscribe",
+        unsubscribeRequestId: requestId,
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  /** Creates a named pinned checkpoint (`CheckpointRequest [0, label]`, `ADR-0030` Item 9). */
+  async createCheckpoint(label: string): Promise<ArcaCheckpointMetadata> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling createCheckpoint()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createCheckpointCreateFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+      label,
+    });
+    const encoded = encodeWireFrame(frame);
+    return new Promise<ArcaCheckpointMetadata>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "checkpointCreate",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  /** Lists all named pinned checkpoints (`CheckpointRequest [1]`, `ADR-0030` Item 9). */
+  async listCheckpoints(): Promise<ArcaCheckpointMetadata[]> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling listCheckpoints()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createCheckpointListFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+    });
+    const encoded = encodeWireFrame(frame);
+    return new Promise<ArcaCheckpointMetadata[]>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "checkpointList",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  /** Deletes (unpins) a named checkpoint idempotently (`CheckpointRequest [2, checkpointId]`). */
+  async deleteCheckpoint(
+    checkpointIdHex: string,
+  ): Promise<ArcaCheckpointDeleteResult> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling deleteCheckpoint()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createCheckpointDeleteFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+      checkpointIdHex,
+    });
+    const encoded = encodeWireFrame(frame);
+    return new Promise<ArcaCheckpointDeleteResult>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "checkpointDelete",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Evaluates a canonical `read-query` CBOR payload off-room against a named pinned checkpoint
+   * (`ReadRequest [3, checkpointId, queryBytes]`, `ADR-0030` Item 9), seamlessly handling both
+   * inline `ReadResponse` (`19`) and streamed `ReadStreamStart`/`ReadStreamChunk` (`31..=32`).
+   */
+  async readAsOfCheckpoint(
+    checkpointIdHex: string,
+    queryBytes: Uint8Array,
+  ): Promise<ArcaReadOutcome> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling readAsOfCheckpoint()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createReadAsOfCheckpointFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+      checkpointIdHex,
+      queryBytes,
+    });
+    const encoded = encodeWireFrame(frame);
+    return new Promise<ArcaReadOutcome>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "read",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  async readQueryAsOfCheckpoint(
+    checkpointIdHex: string,
+    query: ReadQuery,
+  ): Promise<ArcaReadOutcome> {
+    return this.readAsOfCheckpoint(checkpointIdHex, encodeReadQuery(query));
+  }
+
+  /** Reads the full document snapshot view as of a pinned checkpoint (`ADR-0030` Item 9). */
+  async readDocumentAsOfCheckpoint(
+    checkpointIdHex: string,
+    options?: DocumentReadOptions,
+  ): Promise<DocumentView> {
+    const res = await this.readAsOfCheckpoint(
+      checkpointIdHex,
+      encodeDocumentReadQuery(options),
+    );
+    return decodeDocumentView(res.viewBytes);
+  }
+
+  /** Reads a component subtree view as of a pinned checkpoint (`ADR-0030` Item 9). */
+  async readSubtreeAsOfCheckpoint(
+    checkpointIdHex: string,
+    componentIdHex: string,
+    options?: SubtreeReadOptions,
+  ): Promise<SubtreeView> {
+    const res = await this.readAsOfCheckpoint(
+      checkpointIdHex,
+      encodeSubtreeReadQuery(componentIdHex, options),
+    );
+    return decodeSubtreeView(res.viewBytes);
+  }
+
+  /** Evaluates `1..=256` single read queries against a pinned checkpoint (`ADR-0030` Item 9). */
+  async readBatchAsOfCheckpoint(
+    checkpointIdHex: string,
+    queries: readonly ReadQuerySingle[],
+  ): Promise<readonly Uint8Array[]> {
+    const res = await this.readAsOfCheckpoint(
+      checkpointIdHex,
+      encodeReadBatchQuery(queries),
+    );
+    return decodeReadBatchView(res.viewBytes);
   }
 
   async queryLineage(): Promise<ArcaScopeLineage> {
@@ -549,90 +1520,554 @@ export class ArcaRelaySyncSession {
   }
 
   /**
+   * Fetches the durable old-to-new `SuccessorIdMap` for a sealed scope (`SuccessorIdMapRequest` 43 ->
+   * `SuccessorIdMapResponse` 44 or streamed `ReadStreamStart`/`ReadStreamChunk` 31..32, `ADR-0029` Addition A).
+   */
+  async readSuccessorIdMap(): Promise<ArcaRelaySuccessorIdMapOutcome> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling readSuccessorIdMap()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createSuccessorIdMapRequestFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+    });
+    const encoded = encodeWireFrame(frame);
+    return new Promise<ArcaRelaySuccessorIdMapOutcome>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "successorIdMap",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Sends a `ChangeBatch` (frame `5`) directly and awaits its `Ack`, optionally attaching a
+   * `clientOperationId` (`0.1.0-alpha.5` Item 8) for idempotent retry deduplication. Automatically
+   * promotes to `sendChangeGroup` when the encoded `ChangeBatch` exceeds `negotiatedMaxFrameBytes`.
+   */
+  async sendChanges(
+    changes: readonly Uint8Array[],
+    options?: { readonly clientOperationId?: string | null },
+  ): Promise<ArcaRelayAckResult> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling sendChanges()",
+      );
+    }
+    if (changes.length === 0) {
+      throw createArcaError("InvalidCbor", "sendChanges requires at least one change");
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createChangeBatchFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+      changes,
+      clientOperationId: options?.clientOperationId ?? null,
+    });
+    const encoded = encodeWireFrame(frame);
+    if (encoded.byteLength > this.negotiatedMaxFrameBytes) {
+      const groupIdHex = resolveGroupIdForChanges(changes);
+      return this.sendChangeGroup(groupIdHex, changes, {
+        clientOperationId: options?.clientOperationId ?? null,
+      });
+    }
+    if (this.activeDeviceLease !== null) {
+      this.deviceLeaseAmbiguous = true;
+      await this.activeDeviceLease.markAmbiguous().catch(() => {});
+      if (this.status !== "connected" || this.socket !== ws) {
+        throw createArcaError(
+          "Disconnected",
+          "Relay sync session disconnected before sending ChangeBatch",
+        );
+      }
+    }
+    return new Promise<ArcaRelayAckResult>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "ack",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        this.markDeviceLeaseAmbiguousForce(true);
+        this.rotateAwayFromRelayAssignedActor(false);
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Sends a relay-checked `ConditionalChangeBatch` (frame `26`, `ADR-0029` Item 4), automatically
+   * promoting to an atomic conditional `ChangeGroup` (`36..=38` with `preconditions` on
+   * `ChangeGroupStart`) when the encoded `ConditionalChangeBatch` exceeds `negotiatedMaxFrameBytes`.
+   * Optionally attaches `clientOperationId` (`0.1.0-alpha.5` Item 8) for idempotent retry deduplication.
+   */
+  async sendConditionalChanges(
+    changes: readonly Uint8Array[],
+    preconditions: readonly HostPrecondition[],
+    options?: { readonly clientOperationId?: string | null },
+  ): Promise<ArcaRelayAckResult> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling sendConditionalChanges()",
+      );
+    }
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const frame = createConditionalChangeBatchFrame({
+      sessionIdHex: this.sessionIdHex,
+      documentIdHex: this.documentIdHex,
+      scopeIdHex: this.scopeIdHex,
+      requestId,
+      changes,
+      preconditions,
+      clientOperationId: options?.clientOperationId ?? null,
+    });
+    const encoded = encodeWireFrame(frame);
+    if (encoded.byteLength > this.negotiatedMaxFrameBytes) {
+      const groupIdHex = resolveGroupIdForChanges(changes);
+      return this.sendChangeGroup(groupIdHex, changes, {
+        preconditions,
+        clientOperationId: options?.clientOperationId ?? null,
+      });
+    }
+    if (this.activeDeviceLease !== null) {
+      this.deviceLeaseAmbiguous = true;
+      await this.activeDeviceLease.markAmbiguous().catch(() => {});
+      if (this.status !== "connected" || this.socket !== ws) {
+        throw createArcaError(
+          "Disconnected",
+          "Relay sync session disconnected before sending ConditionalChangeBatch",
+        );
+      }
+    }
+    return new Promise<ArcaRelayAckResult>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "ack",
+        resolve,
+        reject,
+      });
+      try {
+        ws.send(encoded);
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        this.markDeviceLeaseAmbiguousForce(true);
+        this.rotateAwayFromRelayAssignedActor(false);
+        reject(error);
+      }
+    });
+  }
+
+  /**
+   * Streams a multi-change atomic commit across `ChangeGroupStart` / `ChangeGroupChunk` /
+   * `ChangeGroupCommit` (frames `36..=38`, `ADR-0029` Item 7) respecting negotiated `maxFrameBytes`,
+   * optionally attaching `1..=64` atomic host preconditions and/or `clientOperationId` (`0.1.0-alpha.5` Item 8).
+   */
+  async sendChangeGroup(
+    groupIdHex: string,
+    changes: readonly Uint8Array[],
+    options?: {
+      readonly preconditions?: readonly HostPrecondition[];
+      readonly clientOperationId?: string | null;
+    },
+  ): Promise<ArcaRelayAckResult> {
+    if (this.status !== "connected" || !this.socket) {
+      throw createArcaError(
+        "Disconnected",
+        "Relay sync session must be connected before calling sendChangeGroup()",
+      );
+    }
+    if (changes.length === 0) {
+      throw createArcaError(
+        "InvalidCbor",
+        "sendChangeGroup requires at least one change",
+      );
+    }
+    const preconditions = options?.preconditions;
+    if (
+      preconditions !== undefined &&
+      (preconditions.length === 0 || preconditions.length > MAX_HOST_PRECONDITIONS)
+    ) {
+      throw createArcaError(
+        "InvalidCbor",
+        `sendChangeGroup preconditions must have 1..=${MAX_HOST_PRECONDITIONS} items`,
+      );
+    }
+    hexToFixedBytes(groupIdHex, 16, "groupIdHex");
+    const ws = this.socket;
+    const requestId = this.allocateRequestId();
+    const encodedFrames = this.buildChangeGroupFrames(
+      requestId,
+      groupIdHex,
+      changes,
+      preconditions,
+      options?.clientOperationId ?? null,
+    );
+    if (encodedFrames === null) {
+      this.markDeviceLeaseAmbiguousForce(true);
+      throw createArcaError(
+        "LimitExceeded",
+        `ChangeGroup frame exceeds negotiated maxFrameBytes (${this.negotiatedMaxFrameBytes})`,
+      );
+    }
+
+    if (this.activeDeviceLease !== null) {
+      this.deviceLeaseAmbiguous = true;
+      await this.activeDeviceLease.markAmbiguous().catch(() => {});
+      if (this.status !== "connected" || this.socket !== ws) {
+        throw createArcaError(
+          "Disconnected",
+          "Relay sync session disconnected before sending ChangeGroup",
+        );
+      }
+    }
+
+    return new Promise<ArcaRelayAckResult>((resolve, reject) => {
+      this.pendingControlRequests.set(requestId, {
+        kind: "ack",
+        resolve,
+        reject,
+      });
+      try {
+        for (const frameBytes of encodedFrames) {
+          ws.send(frameBytes);
+        }
+      } catch (error) {
+        this.pendingControlRequests.delete(requestId);
+        this.markDeviceLeaseAmbiguousForce(true);
+        this.rotateAwayFromRelayAssignedActor(false);
+        reject(error);
+      }
+    });
+  }
+
+  private buildChangeGroupFrames(
+    requestId: number,
+    groupIdHex: string,
+    changes: readonly Uint8Array[],
+    preconditions?: readonly HostPrecondition[],
+    clientOperationId?: string | null,
+  ): readonly Uint8Array[] | null {
+    const totalBytes = changes.reduce((sum, c) => sum + c.byteLength, 0);
+    const chunkBatches: Uint8Array[][] = [];
+    let current: Uint8Array[] = [];
+    for (let i = 0; i < changes.length; i += 1) {
+      const change = changes[i]!;
+      const candidate = [...current, change];
+      const probe = encodeWireFrame(
+        createChangeGroupChunkFrame({
+          sessionIdHex: this.sessionIdHex,
+          documentIdHex: this.documentIdHex,
+          scopeIdHex: this.scopeIdHex,
+          requestId,
+          groupIdHex,
+          index: chunkBatches.length,
+          changes: candidate,
+          done: i === changes.length - 1,
+        }),
+      );
+      if (probe.byteLength <= this.negotiatedMaxFrameBytes) {
+        current.push(change);
+      } else if (current.length > 0) {
+        chunkBatches.push(current);
+        const singleProbe = encodeWireFrame(
+          createChangeGroupChunkFrame({
+            sessionIdHex: this.sessionIdHex,
+            documentIdHex: this.documentIdHex,
+            scopeIdHex: this.scopeIdHex,
+            requestId,
+            groupIdHex,
+            index: chunkBatches.length,
+            changes: [change],
+            done: i === changes.length - 1,
+          }),
+        );
+        if (singleProbe.byteLength > this.negotiatedMaxFrameBytes) {
+          return null;
+        }
+        current = [change];
+      } else {
+        return null;
+      }
+    }
+    if (current.length > 0) {
+      chunkBatches.push(current);
+    }
+
+    const startEncoded = encodeWireFrame(
+      createChangeGroupStartFrame({
+        sessionIdHex: this.sessionIdHex,
+        documentIdHex: this.documentIdHex,
+        scopeIdHex: this.scopeIdHex,
+        requestId,
+        groupIdHex,
+        totalChanges: changes.length,
+        totalBytes,
+        ...(preconditions !== undefined ? { preconditions } : {}),
+        ...(clientOperationId !== undefined && clientOperationId !== null
+          ? { clientOperationId }
+          : {}),
+      }),
+    );
+    if (startEncoded.byteLength > this.negotiatedMaxFrameBytes) {
+      return null;
+    }
+    const chunkEncoded = chunkBatches.map((batch, idx) =>
+      encodeWireFrame(
+        createChangeGroupChunkFrame({
+          sessionIdHex: this.sessionIdHex,
+          documentIdHex: this.documentIdHex,
+          scopeIdHex: this.scopeIdHex,
+          requestId,
+          groupIdHex,
+          index: idx,
+          changes: batch,
+          done: idx === chunkBatches.length - 1,
+        }),
+      ),
+    );
+    const commitEncoded = encodeWireFrame(
+      createChangeGroupCommitFrame({
+        sessionIdHex: this.sessionIdHex,
+        documentIdHex: this.documentIdHex,
+        scopeIdHex: this.scopeIdHex,
+        requestId,
+        groupIdHex,
+      }),
+    );
+    if (commitEncoded.byteLength > this.negotiatedMaxFrameBytes) {
+      return null;
+    }
+    return [startEncoded, ...chunkEncoded, commitEncoded];
+  }
+
+  /**
    * Drains any pending local outbound changes from `document` and transmits them
-   * asynchronously in 1..=N SPEC-007 `ChangeBatch` frames honoring negotiated `maxFrameBytes`.
+   * asynchronously, honoring negotiated `maxFrameBytes`. Multi-change atomic batches
+   * (`arcanine.atomic-group.v1` or held batches exceeding a single `ChangeBatch` frame) are
+   * automatically shipped as one atomic `ChangeGroup` (`36..=38`) instead of splitting into
+   * separate `ChangeBatch` frames.
    */
   flushOutboundChanges(): number {
     if (
       this.status !== "connected" ||
       !this.socket ||
       this.cancelTransientRetry !== null ||
-      this.activeCatchUp !== null
+      this.activeCatchUp !== null ||
+      this.outboundFlushHoldCount > 0
     ) {
       return 0;
     }
     const pending = this.document.drainOutboundChanges();
     if (pending.length === 0) {
+      this.pendingHeldAtomicFlush = false;
       return 0;
     }
+    const fromHold = this.pendingHeldAtomicFlush;
+    this.pendingHeldAtomicFlush = false;
 
-    const chunks: Uint8Array[][] = [];
-    let currentChunk: Uint8Array[] = [];
-    for (let i = 0; i < pending.length; i += 1) {
-      const change = pending[i]!;
-      const candidate = [...currentChunk, change];
-      const probeFrame = createChangeBatchFrame({
-        sessionIdHex: this.sessionIdHex,
-        documentIdHex: this.documentIdHex,
-        scopeIdHex: this.scopeIdHex,
-        requestId: this.nextRequestId + chunks.length,
-        changes: candidate,
+    const ws = this.socket;
+    const totalBytes = pending.reduce((sum, c) => sum + c.byteLength, 0);
+    const hasAtomicGroup = pending.some(
+      (c) => extractAtomicGroupExtension(c) !== null,
+    );
+    let singleBatchFits = false;
+    if (
+      totalBytes < this.negotiatedMaxFrameBytes &&
+      (pending.length === 1 || fromHold || !hasAtomicGroup)
+    ) {
+      const singleProbe = encodeWireFrame(
+        createChangeBatchFrame({
+          sessionIdHex: this.sessionIdHex,
+          documentIdHex: this.documentIdHex,
+          scopeIdHex: this.scopeIdHex,
+          requestId: this.nextRequestId,
+          changes: pending,
+        }),
+      );
+      singleBatchFits = singleProbe.byteLength <= this.negotiatedMaxFrameBytes;
+    }
+    const useChangeGroup =
+      pending.length > 1 &&
+      totalBytes <= RELAY_ATOMIC_GROUP_MAX_BYTES &&
+      pending.length <= RELAY_ATOMIC_GROUP_MAX_CHANGES &&
+      (hasAtomicGroup || (fromHold && !singleBatchFits));
+
+    const prepared: Array<{
+      readonly requestId: number;
+      readonly chunk: readonly Uint8Array[];
+      readonly frames: readonly Uint8Array[];
+      readonly heldAtomicGroup: boolean;
+    }> = [];
+
+    if (useChangeGroup) {
+      const requestId = this.allocateRequestId();
+      const groupIdHex = resolveGroupIdForChanges(pending);
+      const groupFrames = this.buildChangeGroupFrames(
+        requestId,
+        groupIdHex,
+        pending,
+      );
+      if (groupFrames === null) {
+        if (fromHold) {
+          this.pendingHeldAtomicFlush = true;
+        }
+        this.failOutboundFrameLimit(pending);
+        return 0;
+      }
+      prepared.push({
+        requestId,
+        chunk: Object.freeze([...pending]),
+        frames: groupFrames,
+        heldAtomicGroup: fromHold,
       });
-      const probeLen = encodeWireFrame(probeFrame).byteLength;
-      if (probeLen <= this.negotiatedMaxFrameBytes) {
-        currentChunk.push(change);
-      } else if (currentChunk.length > 0) {
-        chunks.push(currentChunk);
-        const singleProbe = createChangeBatchFrame({
+    } else {
+      const chunks: Uint8Array[][] = [];
+      let currentChunk: Uint8Array[] = [];
+      for (let i = 0; i < pending.length; i += 1) {
+        const change = pending[i]!;
+        const candidate = [...currentChunk, change];
+        const probeFrame = createChangeBatchFrame({
           sessionIdHex: this.sessionIdHex,
           documentIdHex: this.documentIdHex,
           scopeIdHex: this.scopeIdHex,
           requestId: this.nextRequestId + chunks.length,
-          changes: [change],
+          changes: candidate,
         });
-        if (
-          encodeWireFrame(singleProbe).byteLength > this.negotiatedMaxFrameBytes
-        ) {
+        const probeLen = encodeWireFrame(probeFrame).byteLength;
+        if (probeLen <= this.negotiatedMaxFrameBytes) {
+          currentChunk.push(change);
+        } else if (currentChunk.length > 0) {
+          chunks.push(currentChunk);
+          const singleProbe = createChangeBatchFrame({
+            sessionIdHex: this.sessionIdHex,
+            documentIdHex: this.documentIdHex,
+            scopeIdHex: this.scopeIdHex,
+            requestId: this.nextRequestId + chunks.length,
+            changes: [change],
+          });
+          if (
+            encodeWireFrame(singleProbe).byteLength >
+            this.negotiatedMaxFrameBytes
+          ) {
+            this.failOutboundFrameLimit(pending);
+            return 0;
+          }
+          currentChunk = [change];
+        } else {
           this.failOutboundFrameLimit(pending);
           return 0;
         }
-        currentChunk = [change];
-      } else {
-        this.failOutboundFrameLimit(pending);
-        return 0;
+      }
+      if (currentChunk.length > 0) {
+        chunks.push(currentChunk);
+      }
+      for (const chunk of chunks) {
+        const requestId = this.allocateRequestId();
+        const frame = createChangeBatchFrame({
+          sessionIdHex: this.sessionIdHex,
+          documentIdHex: this.documentIdHex,
+          scopeIdHex: this.scopeIdHex,
+          requestId,
+          changes: chunk,
+        });
+        prepared.push({
+          requestId,
+          chunk: Object.freeze(chunk),
+          frames: [encodeWireFrame(frame)],
+          heldAtomicGroup: fromHold && chunks.length === 1,
+        });
       }
     }
-    if (currentChunk.length > 0) {
-      chunks.push(currentChunk);
-    }
 
-    const ws = this.socket;
-    const prepared: Array<{
-      readonly requestId: number;
-      readonly chunk: readonly Uint8Array[];
-      readonly encoded: Uint8Array;
-    }> = [];
-    for (const chunk of chunks) {
-      const requestId = this.allocateRequestId();
-      const frame = createChangeBatchFrame({
-        sessionIdHex: this.sessionIdHex,
-        documentIdHex: this.documentIdHex,
-        scopeIdHex: this.scopeIdHex,
-        requestId,
-        changes: chunk,
-      });
-      prepared.push({
-        requestId,
-        chunk: Object.freeze(chunk),
-        encoded: encodeWireFrame(frame),
-      });
-    }
     for (const item of prepared) {
       this.inFlightRequests.set(item.requestId, item.chunk);
+      if (item.heldAtomicGroup) {
+        this.inFlightHeldAtomicGroups.add(item.requestId);
+      }
     }
+    const pendingAmbiguousPersist = this.persistDeviceLeaseAmbiguousBeforeSend();
     this.publish();
-    for (const item of prepared) {
-      ws.send(item.encoded);
+    const failOutboundSend = (error: unknown) => {
+      if (this.socket !== ws) {
+        return;
+      }
+      this.markDeviceLeaseAmbiguousForce(false);
+      this.clearInboundAtomicGroups();
+      this.pendingQuiescentCheck = false;
+      this.cancelPendingRetry();
+      this.requeueInFlightChanges();
+      this.teardownSocket(false);
+      this.peerPresenceMap.clear();
+      this.peerPresenceSequences.clear();
+      const msg = this.formatErrorMessage(error);
+      if (!this.scheduleAutoReconnect(msg)) {
+        this.releaseDeviceLease();
+        this.status = "failed";
+        this.lastError = msg;
+        this.publish();
+      }
+    };
+    if (
+      pendingAmbiguousPersist === null &&
+      this.pendingAsyncOutboundSends === 0
+    ) {
+      try {
+        for (const item of prepared) {
+          for (const frameBytes of item.frames) {
+            ws.send(frameBytes);
+          }
+        }
+      } catch (error) {
+        failOutboundSend(error);
+        return 0;
+      }
+    } else {
+      const waitPersist = pendingAmbiguousPersist ?? Promise.resolve();
+      this.pendingAsyncOutboundSends += 1;
+      this.outboundSendChain = this.outboundSendChain
+        .then(() => waitPersist.catch(() => {}))
+        .then(() => {
+          this.pendingAsyncOutboundSends = Math.max(
+            0,
+            this.pendingAsyncOutboundSends - 1,
+          );
+          if (this.socket !== ws || this.status !== "connected") {
+            return;
+          }
+          try {
+            for (const item of prepared) {
+              if (this.inFlightRequests.has(item.requestId)) {
+                for (const frameBytes of item.frames) {
+                  ws.send(frameBytes);
+                }
+              }
+            }
+          } catch (error) {
+            failOutboundSend(error);
+          }
+        });
     }
     return pending.length;
   }
@@ -670,6 +2105,9 @@ export class ArcaRelaySyncSession {
     this.connectGeneration += 1;
     this.isRefreshingToken = false;
     this.tokenRefreshAttempts = 0;
+    this.resetReconnectState();
+    this.markDeviceLeaseAmbiguousIfUnacked();
+    this.clearInboundAtomicGroups();
     this.abortActiveCatchUp(
       createArcaError("Disconnected", "Relay sync session disconnected"),
     );
@@ -680,6 +2118,7 @@ export class ArcaRelaySyncSession {
     this.pendingQuiescentCheck = false;
     this.cancelPendingRetry();
     this.requeueInFlightChanges();
+    this.releaseDeviceLease();
     this.status = "disconnected";
     this.publish();
   }
@@ -689,16 +2128,488 @@ export class ArcaRelaySyncSession {
     this.unsubscribeDocument();
     this.disconnect();
     this.listeners.clear();
+    if (
+      this.deferredRelayActorRotationTarget !== null &&
+      !this.document.isDisposed()
+    ) {
+      const target = this.deferredRelayActorRotationTarget;
+      const unsub = this.document.subscribe(() => {
+        if (this.document.isDisposed()) {
+          this.deferredRelayActorRotationTarget = null;
+          this.installedRelayActorIdHex = null;
+          unsub();
+          return;
+        }
+        try {
+          this.document.setActor(target);
+          this.deferredRelayActorRotationTarget = null;
+          this.installedRelayActorIdHex = null;
+          unsub();
+        } catch {
+          // Open interactive transaction still active; retry on next drain.
+        }
+      });
+    }
+  }
+
+  /** Cancels the pending reconnect timer, if any. */
+  private cancelAutoReconnectTimer(): void {
+    if (this.cancelReconnectTimer !== null) {
+      const cancel = this.cancelReconnectTimer;
+      this.cancelReconnectTimer = null;
+      cancel();
+    }
+  }
+
+  /** Starts a new connect run: no timer, nothing connected yet, no reconnect pending. `reconnectCount` is kept. */
+  private resetReconnectState(): void {
+    this.cancelAutoReconnectTimer();
+    this.hasConnectedOnce = false;
+    this.reconnectPending = false;
+    this.isReconnecting = false;
+    this.reconnectAttempt = 0;
+  }
+
+  /**
+   * The single place where the status becomes "connected" (the caller publishes). Finishing a reconnect
+   * (automatic attempt, `refreshAndReconnect()` or the `TokenExpired` refresh) counts once.
+   */
+  private markConnected(): void {
+    this.completeDeviceLeaseOnCatchUp();
+    this.status = "connected";
+    this.hasConnectedOnce = true;
+    if (this.reconnectPending) {
+      this.reconnectCount += 1;
+    }
+    this.reconnectPending = false;
+    this.isReconnecting = false;
+    this.reconnectAttempt = 0;
+    this.tryInstallRelayAssignedActor();
+  }
+
+  /**
+   * Installs the relay-managed exclusive embedded actor slot (`ServerHello` optional 9th element)
+   * ONLY AFTER catch-up completes and no outbound/in-flight edits remain, guaranteeing zero
+   * `ActorFork` across reconnects and 14f failovers.
+   */
+  private tryInstallRelayAssignedActor(): void {
+    if (!this.flushDeferredRelayActorRotation()) {
+      return;
+    }
+    const assigned = this.pendingRelayAssignedActorIdHex;
+    if (
+      assigned === null ||
+      this.relayAssignedActorBlocked ||
+      this.installedRelayActorIdHex === assigned ||
+      this.status !== "connected" ||
+      this.activeCatchUp !== null ||
+      this.pendingQuiescentCheck ||
+      this.document.isDisposed() ||
+      this.document.pendingOutboundChangeCount() > 0 ||
+      this.inFlightRequests.size > 0 ||
+      this.hasPendingAckControlRequests()
+    ) {
+      return;
+    }
+    try {
+      this.document.setActor(assigned);
+      this.installedRelayActorIdHex = assigned;
+    } catch {
+      // E.g. an open interactive transaction prevented immediate actor switch;
+      // fail closed until the next quiescent point or reconnect.
+    }
+  }
+
+  /**
+   * Flushes any deferred rotation away from a previously installed relay-assigned actor once
+   * `openTxCount === 0`. Returns `true` when no deferred rotation remains pending.
+   */
+  private flushDeferredRelayActorRotation(): boolean {
+    const target = this.deferredRelayActorRotationTarget;
+    if (target === null) {
+      return true;
+    }
+    if (this.document.isDisposed()) {
+      this.deferredRelayActorRotationTarget = null;
+      this.installedRelayActorIdHex = null;
+      return true;
+    }
+    this.deferredRelayActorRotationTarget = null;
+    try {
+      this.document.setActor(target);
+      this.installedRelayActorIdHex = null;
+      if (this.pendingRelayAssignedActorIdHex === null) {
+        this.relayAssignedActorBlocked = false;
+      }
+      return true;
+    } catch {
+      this.deferredRelayActorRotationTarget = target;
+      this.relayAssignedActorBlocked = true;
+      return false;
+    }
+  }
+
+  /**
+   * Rotates the local document away from any relay-assigned actor slot back to a fresh random
+   * ephemeral actor on disconnect, socket drop, or ambiguous/rejected write.
+   * When an interactive transaction is open (`setActor` throws `PreconditionFailed`), keeps
+   * assignment blocked and records `deferredRelayActorRotationTarget` so rotation executes the
+   * moment `openTxCount` drops to `0`.
+   */
+  private rotateAwayFromRelayAssignedActor(clearAssignment = true): void {
+    const installed = this.installedRelayActorIdHex;
+    const assigned = this.pendingRelayAssignedActorIdHex;
+    const target = installed ?? assigned;
+    if (clearAssignment) {
+      this.pendingRelayAssignedActorIdHex = null;
+    }
+    if (
+      target !== null &&
+      !this.document.isDisposed() &&
+      this.document.ids.actorIdHex === target
+    ) {
+      let replacement =
+        this.deferredRelayActorRotationTarget !== null &&
+        this.deferredRelayActorRotationTarget !== target
+          ? this.deferredRelayActorRotationTarget
+          : randomNonZeroId16Hex();
+      while (replacement === target) {
+        replacement = randomNonZeroId16Hex();
+      }
+      try {
+        this.document.setActor(replacement);
+        this.installedRelayActorIdHex = null;
+        this.deferredRelayActorRotationTarget = null;
+        this.relayAssignedActorBlocked = !clearAssignment;
+      } catch {
+        // Open interactive transaction prevented immediate rotation; keep
+        // assignment blocked and defer rotation until openTxCount === 0.
+        this.installedRelayActorIdHex = target;
+        this.deferredRelayActorRotationTarget = replacement;
+        this.relayAssignedActorBlocked = true;
+      }
+      return;
+    }
+    if (this.deferredRelayActorRotationTarget !== null) {
+      if (!this.flushDeferredRelayActorRotation()) {
+        this.relayAssignedActorBlocked = true;
+        return;
+      }
+    }
+    this.installedRelayActorIdHex = null;
+    this.relayAssignedActorBlocked = !clearAssignment;
+  }
+
+  private hasPendingAckControlRequests(): boolean {
+    for (const pending of this.pendingControlRequests.values()) {
+      if (pending.kind === "ack") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private persistDeviceLeaseAmbiguousBeforeSend(): Promise<void> | null {
+    if (this.activeDeviceLease === null) {
+      return null;
+    }
+    this.deviceLeaseAmbiguous = true;
+    return deviceActor_markAmbiguousBeforeSend(this.activeDeviceLease);
+  }
+
+  private markDeviceLeaseAmbiguousForce(rejectedWrite: boolean): void {
+    if (this.activeDeviceLease === null) {
+      return;
+    }
+    this.deviceLeaseAmbiguous = true;
+    if (rejectedWrite) {
+      this.deviceLeaseHasRejectedWrite = true;
+    }
+    void this.activeDeviceLease.markAmbiguous();
+  }
+
+  private markDeviceLeaseAmbiguousIfUnacked(): void {
+    if (this.activeDeviceLease === null) {
+      return;
+    }
+    if (
+      this.deviceLeaseAmbiguous ||
+      this.inFlightRequests.size > 0 ||
+      this.hasPendingAckControlRequests() ||
+      (!this.document.isDisposed() &&
+        this.document.pendingOutboundChangeCount() > 0)
+    ) {
+      this.deviceLeaseAmbiguous = true;
+      void this.activeDeviceLease.markAmbiguous();
+    }
+  }
+
+  private completeDeviceLeaseOnCatchUp(): void {
+    const lease = this.activeDeviceLease;
+    if (lease === null || this.deviceLeaseCaughtUp || this.document.isDisposed()) {
+      return;
+    }
+    if (
+      !this.localCommitBeforeCatchUp &&
+      !this.deviceLeaseAmbiguous &&
+      !this.deviceLeaseHasRejectedWrite &&
+      this.document.pendingOutboundChangeCount() === 0 &&
+      this.inFlightRequests.size === 0 &&
+      !this.hasPendingAckControlRequests()
+    ) {
+      this.document.setActor(lease.actorIdHex);
+      this.installedDeviceActorIdHex = lease.actorIdHex;
+      this.deviceLeaseCaughtUp = true;
+      void lease.markCaughtUp();
+    } else {
+      this.localCommitBeforeCatchUp = true;
+      this.deviceLeaseCaughtUp = true;
+      void lease.onLocalCommitBeforeCatchUp();
+      const freshActor = lease.actorIdHex;
+      try {
+        this.document.setActor(freshActor);
+        this.installedDeviceActorIdHex = freshActor;
+      } catch {
+        this.deviceLeaseAmbiguous = true;
+        void lease.markAmbiguous();
+      }
+    }
+  }
+
+  private releaseDeviceLease(): void {
+    const lease = this.activeDeviceLease;
+    const leasedActorIdHex =
+      this.installedDeviceActorIdHex ?? lease?.actorIdHex ?? null;
+    this.activeDeviceLease = null;
+    this.installedDeviceActorIdHex = null;
+    this.deviceLeaseCaughtUp = false;
+    this.localCommitBeforeCatchUp = false;
+    this.deviceLeaseAmbiguous = false;
+    this.deviceLeaseHasRejectedWrite = false;
+    if (
+      lease !== null &&
+      leasedActorIdHex !== null &&
+      !this.document.isDisposed() &&
+      (this.document.ids.actorIdHex === leasedActorIdHex ||
+        this.document.ids.actorIdHex === lease.actorIdHex)
+    ) {
+      let replacement = randomNonZeroId16Hex();
+      while (
+        replacement === leasedActorIdHex ||
+        replacement === lease.actorIdHex
+      ) {
+        replacement = randomNonZeroId16Hex();
+      }
+      try {
+        this.document.setActor(replacement);
+      } catch {
+        // E.g. an open interactive transaction prevented immediate actor rotation:
+        // fail closed by marking the persisted lease ambiguous BEFORE lock release.
+        void lease.markAmbiguous();
+      }
+    }
+    if (lease !== null) {
+      void lease.release();
+    }
+  }
+
+  /**
+   * True when an error thrown by the ticket function should be retried with the reconnect backoff. A code in
+   * `TERMINAL_TICKET_ERROR_CODES` ends reconnection. A `TokenExpired` error counts one refresh against
+   * `maxTokenRefreshAttempts` and ends reconnection once that budget is spent. Any other thrown value is retried.
+   */
+  private shouldRetryTicketError(error: unknown): boolean {
+    if (!isArcaError(error)) {
+      return true;
+    }
+    if (TERMINAL_TICKET_ERROR_CODES.has(error.code)) {
+      return false;
+    }
+    if (error.code === "TokenExpired") {
+      if (this.tokenRefreshAttempts >= this.maxTokenRefreshAttempts) {
+        return false;
+      }
+      this.tokenRefreshAttempts += 1;
+    }
+    return true;
+  }
+
+  /**
+   * True when a Nack seen during the handshake or catch-up of an automatic reconnect should be retried
+   * (counts one `TokenExpired` refresh). Always false when `autoReconnect` is off, this connect run never connected,
+   * or `maxAttempts` is 0.
+   */
+  private shouldRetryNack(code: string): boolean {
+    if (
+      !this.autoReconnect ||
+      !this.hasConnectedOnce ||
+      this.reconnectPolicy.maxAttempts < 1
+    ) {
+      return false;
+    }
+    const disposition = classifyArcaReconnectNack({
+      code,
+      hasTicketFunction: typeof this.activeTicketProvider === "function",
+      tokenRefreshAttempts: this.tokenRefreshAttempts,
+      maxTokenRefreshAttempts: this.maxTokenRefreshAttempts,
+    });
+    if (disposition !== "retry") {
+      return false;
+    }
+    if (code === "TokenExpired") {
+      this.tokenRefreshAttempts += 1;
+    }
+    return true;
+  }
+
+  /**
+   * Hands a lost connection to automatic reconnection. Returns true when the loss was taken over: a timer is
+   * pending and the status is "connecting", or the attempts are exhausted and the status is "failed". Returns
+   * false, changing nothing, when the caller must apply its own terminal status: reconnection is off, this
+   * connect run never reached "connected", `maxAttempts` is 0, or the status is not "connected"/"connecting".
+   */
+  private scheduleAutoReconnect(reason: string): boolean {
+    if (
+      !this.autoReconnect ||
+      !this.hasConnectedOnce ||
+      this.lastConnectUrl === null ||
+      this.reconnectPolicy.maxAttempts < 1 ||
+      (this.status !== "connected" && this.status !== "connecting")
+    ) {
+      return false;
+    }
+    if (this.cancelReconnectTimer !== null) {
+      return true;
+    }
+    const nextAttempt = this.reconnectAttempt + 1;
+    if (nextAttempt > this.reconnectPolicy.maxAttempts) {
+      this.reconnectPending = false;
+      this.isReconnecting = false;
+      this.reconnectAttempt = 0;
+      this.releaseDeviceLease();
+      this.status = "failed";
+      this.lastError = reason;
+      this.publish();
+      return true;
+    }
+    const delayMs = computeArcaReconnectDelayMs(
+      nextAttempt,
+      this.reconnectPolicy,
+      this.reconnectRandom,
+    );
+    const scheduledGeneration = this.connectGeneration;
+    this.reconnectAttempt = nextAttempt;
+    this.isReconnecting = true;
+    this.reconnectPending = true;
+    this.status = "connecting";
+    this.lastError = reason;
+    this.publish();
+    if (this.connectGeneration !== scheduledGeneration) {
+      return true;
+    }
+    let firedSynchronously = false;
+    const cancel = this.retryScheduler(() => {
+      firedSynchronously = true;
+      this.cancelReconnectTimer = null;
+      if (this.connectGeneration !== scheduledGeneration) {
+        return;
+      }
+      this.runAutoReconnectAttempt();
+    }, delayMs);
+    if (firedSynchronously) {
+      return true;
+    }
+    if (this.connectGeneration === scheduledGeneration) {
+      this.cancelReconnectTimer = cancel;
+    } else {
+      cancel();
+    }
+    return true;
+  }
+
+  /**
+   * Runs one reconnect attempt with the active ticket provider. A failure is handled where it happens
+   * (`failHandshake`, `onError`, `onClose`, the catch-up and Nack paths), so the rejection is only swallowed here.
+   */
+  private runAutoReconnectAttempt(): void {
+    const url = this.lastConnectUrl;
+    if (url === null) {
+      return;
+    }
+    try {
+      void this.openSessionAndSync(url, {
+        forceSnapshotResync: false,
+        ticket: this.activeTicketProvider,
+      }).catch(() => {
+        // Retry or terminal status was decided at the failure site.
+      });
+    } catch (error) {
+      // openSessionAndSync throws synchronously only for a disposed document.
+      this.status = "failed";
+      this.lastError = this.formatErrorMessage(error);
+      this.publish();
+    }
+  }
+
+  private applyTicketPrincipalId(ticket: string): void {
+    if (this.document.isDisposed()) {
+      return;
+    }
+    const attr = extractTicketAttribution(ticket);
+    if (attr === null) {
+      return;
+    }
+    if (attr.sub !== null) {
+      const current = this.document.principalId();
+      if (
+        current === null ||
+        (this.autoStampedPrincipalId !== null &&
+          current === this.autoStampedPrincipalId)
+      ) {
+        this.document.setPrincipalId(attr.sub);
+        this.autoStampedPrincipalId = attr.sub;
+      }
+    }
+    if (attr.origin !== null) {
+      const currentOrigin = this.document.origin();
+      if (
+        currentOrigin === null ||
+        (this.autoStampedOrigin !== null &&
+          currentOrigin === this.autoStampedOrigin)
+      ) {
+        this.document.setOrigin(attr.origin);
+        this.autoStampedOrigin = attr.origin;
+      }
+    }
+    if (attr.actingFor !== null) {
+      const currentActingFor = this.document.actingFor();
+      if (
+        currentActingFor === null ||
+        (this.autoStampedActingFor !== null &&
+          currentActingFor === this.autoStampedActingFor)
+      ) {
+        this.document.setActingFor(attr.actingFor);
+        this.autoStampedActingFor = attr.actingFor;
+      }
+    }
   }
 
   private resolveWebSocketProtocolsSyncOrAsync(
     ticketProvider?: ArcaRoomTicketProvider,
-  ): string[] | Promise<string[]> {
+  ):
+    | { readonly protocols: string[]; readonly ticket: string | null }
+    | PromiseLike<{
+        readonly protocols: string[];
+        readonly ticket: string | null;
+      }> {
     if (ticketProvider === undefined) {
-      return buildArcaWebSocketProtocols();
+      return { protocols: buildArcaWebSocketProtocols(), ticket: null };
     }
     if (typeof ticketProvider === "string") {
-      return buildArcaWebSocketProtocols(ticketProvider);
+      return {
+        protocols: buildArcaWebSocketProtocols(ticketProvider),
+        ticket: ticketProvider,
+      };
     }
     const result = ticketProvider();
     if (
@@ -707,9 +2618,16 @@ export class ArcaRelaySyncSession {
       "then" in result &&
       typeof result.then === "function"
     ) {
-      return result.then((resolved) => buildArcaWebSocketProtocols(resolved));
+      return result.then((resolved) => ({
+        protocols: buildArcaWebSocketProtocols(resolved),
+        ticket: resolved,
+      }));
     }
-    return buildArcaWebSocketProtocols(result as string);
+    const resolved = result as string;
+    return {
+      protocols: buildArcaWebSocketProtocols(resolved),
+      ticket: resolved,
+    };
   }
 
   private openSessionAndSync(
@@ -727,7 +2645,9 @@ export class ArcaRelaySyncSession {
       opts.ticket !== undefined ? opts.ticket : this.defaultTicketProvider;
     this.lastConnectUrl = url;
     this.activeTicketProvider = effectiveTicket;
+    this.cancelAutoReconnectTimer();
 
+    this.clearInboundAtomicGroups();
     this.abortActiveCatchUp(
       createArcaError("Disconnected", "Relay sync session reconnecting"),
     );
@@ -745,54 +2665,169 @@ export class ArcaRelaySyncSession {
     this.lineage = null;
     this.publish();
 
-    let protocolsOrPromise: string[] | Promise<string[]>;
-    try {
-      protocolsOrPromise =
-        this.resolveWebSocketProtocolsSyncOrAsync(effectiveTicket);
-    } catch (error) {
-      this.status = "failed";
-      this.lastError = this.formatErrorMessage(error);
-      this.publish();
-      return Promise.reject(error);
+    if (
+      this.deviceActorManager !== null &&
+      this.activeDeviceLease !== null &&
+      (this.deviceLeaseAmbiguous ||
+        this.localCommitBeforeCatchUp ||
+        this.deviceLeaseHasRejectedWrite ||
+        (!this.document.isDisposed() &&
+          this.document.pendingOutboundChangeCount() > 0))
+    ) {
+      this.markDeviceLeaseAmbiguousForce(false);
+      this.releaseDeviceLease();
     }
 
-    if (Array.isArray(protocolsOrPromise)) {
-      return this.openSocketAndHandshake(url, protocolsOrPromise, generation, {
-        officialRegistrySha256Hex,
-        stateProfiles,
-        forceSnapshotResync: opts.forceSnapshotResync,
-        onSnapshotReplaced: opts.onSnapshotReplaced,
-      });
-    }
-
-    return protocolsOrPromise.then(
-      (protocols) => {
-        if (this.connectGeneration !== generation) {
-          throw createArcaError(
+    const proceedAfterLease = (): Promise<ArcaRelaySyncSnapshot> => {
+      if (this.connectGeneration !== generation) {
+        return Promise.reject(
+          createArcaError(
             "Disconnected",
             "Relay sync session disconnected before opening WebSocket",
-          );
-        }
-        return this.openSocketAndHandshake(url, protocols, generation, {
-          officialRegistrySha256Hex,
-          stateProfiles,
-          forceSnapshotResync: opts.forceSnapshotResync,
-          onSnapshotReplaced: opts.onSnapshotReplaced,
-        });
-      },
-      (error: unknown) => {
+          ),
+        );
+      }
+      let resolvedOrPromise:
+        | { readonly protocols: string[]; readonly ticket: string | null }
+        | PromiseLike<{
+            readonly protocols: string[];
+            readonly ticket: string | null;
+          }>;
+      try {
+        resolvedOrPromise =
+          this.resolveWebSocketProtocolsSyncOrAsync(effectiveTicket);
+      } catch (error) {
         if (this.connectGeneration !== generation) {
-          throw createArcaError(
-            "Disconnected",
-            "Relay sync session disconnected while resolving room ticket",
+          return Promise.reject(
+            createArcaError(
+              "Disconnected",
+              "Relay sync session disconnected while resolving room ticket",
+            ),
           );
         }
+        if (
+          this.shouldRetryTicketError(error) &&
+          this.scheduleAutoReconnect(this.formatErrorMessage(error))
+        ) {
+          return Promise.reject(error);
+        }
+        this.releaseDeviceLease();
         this.status = "failed";
         this.lastError = this.formatErrorMessage(error);
         this.publish();
-        throw error;
-      },
-    );
+        return Promise.reject(error);
+      }
+
+      if ("protocols" in resolvedOrPromise) {
+        if (this.connectGeneration !== generation) {
+          return Promise.reject(
+            createArcaError(
+              "Disconnected",
+              "Relay sync session disconnected before opening WebSocket",
+            ),
+          );
+        }
+        if (resolvedOrPromise.ticket !== null) {
+          this.applyTicketPrincipalId(resolvedOrPromise.ticket);
+        }
+        return this.openSocketAndHandshake(
+          url,
+          resolvedOrPromise.protocols,
+          generation,
+          {
+            officialRegistrySha256Hex,
+            stateProfiles,
+            forceSnapshotResync: opts.forceSnapshotResync,
+            onSnapshotReplaced: opts.onSnapshotReplaced,
+          },
+        );
+      }
+
+      return Promise.resolve(resolvedOrPromise).then(
+        (resolved) => {
+          if (this.connectGeneration !== generation) {
+            throw createArcaError(
+              "Disconnected",
+              "Relay sync session disconnected before opening WebSocket",
+            );
+          }
+          if (resolved.ticket !== null) {
+            this.applyTicketPrincipalId(resolved.ticket);
+          }
+          return this.openSocketAndHandshake(
+            url,
+            resolved.protocols,
+            generation,
+            {
+              officialRegistrySha256Hex,
+              stateProfiles,
+              forceSnapshotResync: opts.forceSnapshotResync,
+              onSnapshotReplaced: opts.onSnapshotReplaced,
+            },
+          );
+        },
+        (error: unknown) => {
+          if (this.connectGeneration !== generation) {
+            throw createArcaError(
+              "Disconnected",
+              "Relay sync session disconnected while resolving room ticket",
+            );
+          }
+          if (
+            this.shouldRetryTicketError(error) &&
+            this.scheduleAutoReconnect(this.formatErrorMessage(error))
+          ) {
+            throw error;
+          }
+          this.releaseDeviceLease();
+          this.status = "failed";
+          this.lastError = this.formatErrorMessage(error);
+          this.publish();
+          throw error;
+        },
+      );
+    };
+
+    if (this.deviceActorManager !== null && this.activeDeviceLease === null) {
+      return this.deviceActorManager
+        .acquire(this.documentIdHex, this.scopeIdHex)
+        .then(async (lease) => {
+          if (this.connectGeneration !== generation) {
+            await lease.release();
+            throw createArcaError(
+              "Disconnected",
+              "Relay sync session disconnected while acquiring device actor lease",
+            );
+          }
+          this.activeDeviceLease = lease;
+          this.installedDeviceActorIdHex = null;
+          this.deviceLeaseCaughtUp = false;
+          this.deviceLeaseAmbiguous = false;
+          this.deviceLeaseHasRejectedWrite = false;
+          this.localCommitBeforeCatchUp =
+            !this.document.isDisposed() &&
+            this.document.pendingOutboundChangeCount() > 0;
+          if (this.localCommitBeforeCatchUp) {
+            const prevLeaseActor = lease.actorIdHex;
+            await lease.onLocalCommitBeforeCatchUp();
+            if (
+              !this.document.isDisposed() &&
+              this.document.ids.actorIdHex === prevLeaseActor
+            ) {
+              try {
+                this.document.setActor(lease.actorIdHex);
+                this.installedDeviceActorIdHex = lease.actorIdHex;
+              } catch {
+                this.deviceLeaseAmbiguous = true;
+                void lease.markAmbiguous();
+              }
+            }
+          }
+          return proceedAfterLease();
+        });
+    }
+
+    return proceedAfterLease();
   }
 
   private openSocketAndHandshake(
@@ -811,6 +2846,7 @@ export class ArcaRelaySyncSession {
     try {
       ws = this.webSocketFactory(url, protocols);
     } catch (error) {
+      this.releaseDeviceLease();
       this.status = "failed";
       this.lastError = this.formatErrorMessage(error);
       this.publish();
@@ -824,6 +2860,10 @@ export class ArcaRelaySyncSession {
       let connectSettled = false;
       let inboundChain: Promise<void> = Promise.resolve();
       const helloRequestId = this.allocateRequestId();
+      const sendRelayDeviceId =
+        this.relayDeviceId !== null &&
+        (this.activeDeviceLease === null ||
+          !this.activeDeviceLease.holdsExclusiveLock);
       const clientHello = createClientHelloFrame({
         sessionIdHex: this.sessionIdHex,
         documentIdHex: this.documentIdHex,
@@ -832,6 +2872,7 @@ export class ArcaRelaySyncSession {
         maxFrameBytes: this.localMaxFrameBytes,
         officialRegistrySha256Hex,
         stateProfiles,
+        ...(sendRelayDeviceId ? { deviceId: this.relayDeviceId } : {}),
       });
 
       const resolveConnect = (snap: ArcaRelaySyncSnapshot) => {
@@ -842,17 +2883,29 @@ export class ArcaRelaySyncSession {
         resolve(snap);
       };
 
-      const failHandshake = (reason: string, err?: unknown) => {
+      const failHandshake = (
+        reason: string,
+        err?: unknown,
+        retryable = false,
+        terminalNack: ArcaRelayNackError | null = null,
+      ) => {
         if (connectSettled) {
           return;
         }
         connectSettled = true;
+        this.clearInboundAtomicGroups();
         this.teardownSocket(false);
         this.peerPresenceMap.clear();
         this.peerPresenceSequences.clear();
-        this.status = "failed";
-        this.lastError = reason;
-        this.publish();
+        if (!(retryable && this.scheduleAutoReconnect(reason))) {
+          if (terminalNack !== null) {
+            this.lastTerminalNack = terminalNack;
+          }
+          this.releaseDeviceLease();
+          this.status = "failed";
+          this.lastError = reason;
+          this.publish();
+        }
         reject(err ?? createArcaError("RelayHandshakeFailed", reason));
       };
 
@@ -897,10 +2950,13 @@ export class ArcaRelaySyncSession {
                   frame.payload,
                   "Relay rejected ClientHello",
                 );
-                if (!isTransientNackCode(frame.payload.code)) {
-                  this.lastTerminalNack = error;
-                }
-                failHandshake(error.message, error);
+                const retryNack = this.shouldRetryNack(frame.payload.code);
+                failHandshake(
+                  error.message,
+                  error,
+                  retryNack,
+                  isTransientNackCode(frame.payload.code) ? null : error,
+                );
                 return;
               }
               validateServerHello(frame, clientHello);
@@ -914,19 +2970,67 @@ export class ArcaRelaySyncSession {
                 frame.payload.maxFrameBytes,
               );
               this.serverStateHashHex = frame.payload.stateHashHex;
-
+              const deferredFlushed = this.flushDeferredRelayActorRotation();
+              this.pendingRelayAssignedActorIdHex = sendRelayDeviceId
+                ? (frame.payload.assignedActorIdHex ?? null)
+                : null;
+              if (deferredFlushed) {
+                this.installedRelayActorIdHex = null;
+                this.relayAssignedActorBlocked = false;
+              } else {
+                if (
+                  this.pendingRelayAssignedActorIdHex !== null &&
+                  this.deferredRelayActorRotationTarget ===
+                    this.pendingRelayAssignedActorIdHex
+                ) {
+                  let replacement = randomNonZeroId16Hex();
+                  while (
+                    replacement === this.pendingRelayAssignedActorIdHex ||
+                    replacement === this.installedRelayActorIdHex
+                  ) {
+                    replacement = randomNonZeroId16Hex();
+                  }
+                  this.deferredRelayActorRotationTarget = replacement;
+                }
+                this.relayAssignedActorBlocked = true;
+              }
               if (
-                !opts.forceSnapshotResync &&
-                frame.payload.stateHashHex === this.document.stateHashHex()
+                deferredFlushed &&
+                this.pendingRelayAssignedActorIdHex !== null &&
+                !this.document.isDisposed() &&
+                this.document.ids.actorIdHex ===
+                  this.pendingRelayAssignedActorIdHex &&
+                (opts.forceSnapshotResync ||
+                  frame.payload.stateHashHex !== this.document.stateHashHex() ||
+                  this.document.pendingOutboundChangeCount() > 0)
               ) {
-                this.status = "connected";
-                this.isRefreshingToken = false;
-                this.lastTerminalNack = null;
-                this.lastError = null;
-                this.publish();
-                this.flushOutboundChanges();
-                resolveConnect(this.currentSnapshot);
-                return;
+                let replacement = randomNonZeroId16Hex();
+                while (replacement === this.pendingRelayAssignedActorIdHex) {
+                  replacement = randomNonZeroId16Hex();
+                }
+                try {
+                  this.document.setActor(replacement);
+                } catch {
+                  this.installedRelayActorIdHex =
+                    this.pendingRelayAssignedActorIdHex;
+                  this.deferredRelayActorRotationTarget = replacement;
+                  this.relayAssignedActorBlocked = true;
+                }
+              }
+
+              if (!opts.forceSnapshotResync) {
+                const localHash = this.document.stateHashHex();
+                this.lastLocalStateHashHex = localHash;
+                if (frame.payload.stateHashHex === localHash) {
+                  this.markConnected();
+                  this.isRefreshingToken = false;
+                  this.lastTerminalNack = null;
+                  this.lastError = null;
+                  this.publish();
+                  this.flushOutboundChanges();
+                  resolveConnect(this.currentSnapshot);
+                  return;
+                }
               }
 
               void this.startCatchUpExchange(ws, {
@@ -959,10 +3063,13 @@ export class ArcaRelaySyncSession {
             } else if (this.activeCatchUp !== null) {
               this.failActiveCatchUpProtocol(msg, error);
             } else {
+              this.markDeviceLeaseAmbiguousIfUnacked();
+              this.clearInboundAtomicGroups();
               this.pendingQuiescentCheck = false;
               this.cancelPendingRetry();
               this.requeueInFlightChanges();
               this.teardownSocket(false);
+              this.releaseDeviceLease();
               this.peerPresenceMap.clear();
               this.peerPresenceSequences.clear();
               if (this.status !== "diverged") {
@@ -978,11 +3085,17 @@ export class ArcaRelaySyncSession {
         if (this.socket !== ws) {
           return;
         }
+        this.markDeviceLeaseAmbiguousIfUnacked();
+        this.clearInboundAtomicGroups();
         this.pendingQuiescentCheck = false;
         this.cancelPendingRetry();
         this.requeueInFlightChanges();
         if (!handshakeCompleted) {
-          failHandshake("WebSocket transport error during handshake");
+          failHandshake(
+            "WebSocket transport error during handshake",
+            undefined,
+            true,
+          );
         } else if (this.activeCatchUp !== null) {
           this.failActiveCatchUpProtocol(
             "WebSocket transport error during catch-up",
@@ -990,12 +3103,17 @@ export class ArcaRelaySyncSession {
               "Disconnected",
               "WebSocket transport error during catch-up",
             ),
+            true,
           );
         } else {
           this.teardownSocket(false);
           this.peerPresenceMap.clear();
           this.peerPresenceSequences.clear();
           if (this.status !== "diverged") {
+            if (this.scheduleAutoReconnect("WebSocket transport error")) {
+              return;
+            }
+            this.releaseDeviceLease();
             this.status = "failed";
             this.lastError = "WebSocket transport error";
           }
@@ -1007,6 +3125,9 @@ export class ArcaRelaySyncSession {
         if (this.socket !== ws) {
           return;
         }
+        this.markDeviceLeaseAmbiguousIfUnacked();
+        this.rotateAwayFromRelayAssignedActor(true);
+        this.clearInboundAtomicGroups();
         this.socket = null;
         this.detachSocketListeners = null;
         this.peerPresenceMap.clear();
@@ -1021,22 +3142,34 @@ export class ArcaRelaySyncSession {
           ),
         );
         if (!handshakeCompleted) {
-          failHandshake("WebSocket closed before ServerHello handshake");
+          failHandshake(
+            "WebSocket closed before ServerHello handshake",
+            undefined,
+            true,
+          );
         } else if (this.activeCatchUp !== null) {
           const active = this.activeCatchUp;
           this.activeCatchUp = null;
-          if (this.status !== "failed" && this.status !== "diverged") {
-            this.status = this.status === "connecting" ? "failed" : "disconnected";
-            this.lastError = "WebSocket closed during catch-up";
+          if (!this.scheduleAutoReconnect("WebSocket closed during catch-up")) {
+            this.releaseDeviceLease();
+            if (this.status !== "failed" && this.status !== "diverged") {
+              this.status = this.status === "connecting" ? "failed" : "disconnected";
+              this.lastError = "WebSocket closed during catch-up";
+            }
+            this.publish();
           }
-          this.publish();
           active.reject(
             createArcaError("Disconnected", "WebSocket closed during catch-up"),
           );
         } else if (this.status === "connected") {
+          if (this.scheduleAutoReconnect("WebSocket closed unexpectedly")) {
+            return;
+          }
+          this.releaseDeviceLease();
           this.status = "disconnected";
           this.publish();
         } else {
+          this.releaseDeviceLease();
           this.publish();
         }
       };
@@ -1098,7 +3231,10 @@ export class ArcaRelaySyncSession {
         ws.send(encodeWireFrame(versionSummaryFrame));
       } catch (error) {
         this.activeCatchUp = null;
+        this.markDeviceLeaseAmbiguousIfUnacked();
+        this.clearInboundAtomicGroups();
         this.teardownSocket(false);
+        this.releaseDeviceLease();
         this.peerPresenceMap.clear();
         this.peerPresenceSequences.clear();
         this.status = "failed";
@@ -1147,6 +3283,30 @@ export class ArcaRelaySyncSession {
       case "scopeLineage":
         this.recordScopeLineage(frame.payload, frame.requestId);
         return;
+      case "successorIdMapResponse":
+        this.handleSuccessorIdMapResponse(frame.payload, frame.requestId);
+        return;
+      case "readResponse":
+        this.handleReadResponse(frame.payload, frame.requestId);
+        return;
+      case "feedBatch":
+        this.handleFeedBatch(frame.payload, frame.requestId);
+        return;
+      case "feedCursorExpired":
+        this.handleFeedCursorExpired(frame.payload, frame.requestId);
+        return;
+      case "feedUnsubscribe":
+        this.handleFeedUnsubscribe(frame.requestId);
+        return;
+      case "checkpointResponse":
+        this.handleCheckpointResponse(frame.payload, frame.requestId);
+        return;
+      case "readStreamStart":
+        this.handleReadStreamStart(frame.payload, frame.requestId);
+        return;
+      case "readStreamChunk":
+        this.handleReadStreamChunk(frame.payload, frame.requestId);
+        return;
       case "planReapplyResponse": {
         if (frame.requestId === null) {
           return;
@@ -1188,17 +3348,24 @@ export class ArcaRelaySyncSession {
             "Relay rejected catch-up",
           );
           this.activeCatchUp = null;
+          this.markDeviceLeaseAmbiguousIfUnacked();
+          this.clearInboundAtomicGroups();
           this.cancelPendingRetry();
           this.requeueInFlightChanges();
           this.teardownSocket(false);
           this.peerPresenceMap.clear();
           this.peerPresenceSequences.clear();
-          if (!isTransientNackCode(frame.payload.code)) {
-            this.lastTerminalNack = nackErr;
+          const retryNack = this.shouldRetryNack(frame.payload.code);
+          const nackReason = `${frame.payload.code}: ${frame.payload.diagnostic}`;
+          if (!(retryNack && this.scheduleAutoReconnect(nackReason))) {
+            if (!isTransientNackCode(frame.payload.code)) {
+              this.lastTerminalNack = nackErr;
+            }
+            this.releaseDeviceLease();
+            this.lastError = nackReason;
+            this.status = "failed";
+            this.publish();
           }
-          this.lastError = `${frame.payload.code}: ${frame.payload.diagnostic}`;
-          this.status = "failed";
-          this.publish();
           active.reject(nackErr);
           return;
         }
@@ -1207,34 +3374,48 @@ export class ArcaRelaySyncSession {
       }
       case "close": {
         this.activeCatchUp = null;
+        this.markDeviceLeaseAmbiguousIfUnacked();
+        this.clearInboundAtomicGroups();
         this.teardownSocket(false);
         this.peerPresenceMap.clear();
         this.peerPresenceSequences.clear();
         this.cancelPendingRetry();
         this.requeueInFlightChanges();
-        if (this.status !== "failed" && this.status !== "diverged") {
-          this.status = this.status === "connecting" ? "failed" : "disconnected";
-          this.lastError = "Relay closed session during catch-up";
+        if (!this.scheduleAutoReconnect("Relay closed session during catch-up")) {
+          this.releaseDeviceLease();
+          if (this.status !== "failed" && this.status !== "diverged") {
+            this.status = this.status === "connecting" ? "failed" : "disconnected";
+            this.lastError = "Relay closed session during catch-up";
+          }
+          this.publish();
         }
-        this.publish();
         active.reject(
           createArcaError("Disconnected", "Relay closed session during catch-up"),
         );
         return;
       }
       case "snapshotStart": {
+        this.clearInboundAtomicGroups();
         if (
           frame.requestId !== active.requestId ||
           active.snapshotStart !== null ||
-          active.catchUpBatchStarted
+          active.catchUpBatchStarted ||
+          frame.payload.totalBytes < 1
         ) {
           this.failActiveCatchUpProtocol(
             "Unexpected SnapshotStart frame during catch-up",
           );
           return;
         }
+        if (frame.payload.totalBytes > MAX_SNAPSHOT_BYTES) {
+          const message = `SnapshotStart totalBytes exceeds the ${MAX_SNAPSHOT_BYTES}-byte snapshot limit`;
+          this.failActiveCatchUpProtocol(
+            message,
+            createArcaError("LimitExceeded", message),
+          );
+          return;
+        }
         active.snapshotStart = frame.payload;
-        active.snapshotBuffer = new Uint8Array(frame.payload.totalBytes);
         active.snapshotOffset = 0;
         active.snapshotComplete = false;
         return;
@@ -1243,7 +3424,6 @@ export class ArcaRelaySyncSession {
         if (
           frame.requestId !== active.requestId ||
           active.snapshotStart === null ||
-          active.snapshotBuffer === null ||
           active.snapshotComplete
         ) {
           this.failActiveCatchUpProtocol(
@@ -1262,6 +3442,8 @@ export class ArcaRelaySyncSession {
           );
           return;
         }
+        // An announcement alone needs no buffer. Allocate only on the first valid chunk.
+        active.snapshotBuffer ??= new Uint8Array(active.snapshotStart.totalBytes);
         active.snapshotBuffer.set(chunk.data, active.snapshotOffset);
         active.snapshotOffset += chunk.data.byteLength;
         if (chunk.done) {
@@ -1307,6 +3489,11 @@ export class ArcaRelaySyncSession {
           return;
         }
 
+        if (active.snapshotStart !== null) {
+          this.clearInboundAtomicGroups();
+        } else {
+          this.flushAllInboundAtomicGroups(true);
+        }
         this.activeCatchUp = null;
         this.serverStateHashHex = frame.payload.stateHashHex;
 
@@ -1317,7 +3504,7 @@ export class ArcaRelaySyncSession {
             ? []
             : this.document.drainOutboundChanges();
           try {
-            this.document.replaceFromSnapshot(
+            const replaced = this.document.replaceFromSnapshot(
               active.snapshotBuffer!,
               active.catchUpChanges,
               localToKeep,
@@ -1327,6 +3514,7 @@ export class ArcaRelaySyncSession {
                 requireNonDestructive: !active.isResync,
               },
             );
+            this.lastLocalStateHashHex = replaced.finalStateHashHex;
           } catch (error) {
             if (!active.isResync && localToKeep.length > 0) {
               this.document.requeueOutboundChanges(localToKeep);
@@ -1351,8 +3539,11 @@ export class ArcaRelaySyncSession {
             ) {
               this.failUnsupportedStateProfile(error.message);
             } else {
+              this.markDeviceLeaseAmbiguousIfUnacked();
+              this.clearInboundAtomicGroups();
               this.cancelPendingRetry();
               this.teardownSocket(false);
+              this.releaseDeviceLease();
               this.peerPresenceMap.clear();
               this.peerPresenceSequences.clear();
               this.status = "failed";
@@ -1369,10 +3560,13 @@ export class ArcaRelaySyncSession {
               "InvalidCbor",
               "Room resynchronization required SnapshotStart before CatchUpBatch",
             );
+            this.markDeviceLeaseAmbiguousIfUnacked();
+            this.clearInboundAtomicGroups();
             this.pendingQuiescentCheck = false;
             this.cancelPendingRetry();
             this.requeueInFlightChanges();
             this.teardownSocket(false);
+            this.releaseDeviceLease();
             this.peerPresenceMap.clear();
             this.peerPresenceSequences.clear();
             this.status = "failed";
@@ -1393,10 +3587,13 @@ export class ArcaRelaySyncSession {
                 active.reject(error);
                 return;
               }
+              this.markDeviceLeaseAmbiguousIfUnacked();
+              this.clearInboundAtomicGroups();
               this.pendingQuiescentCheck = false;
               this.cancelPendingRetry();
               this.requeueInFlightChanges();
               this.teardownSocket(false);
+              this.releaseDeviceLease();
               this.peerPresenceMap.clear();
               this.peerPresenceSequences.clear();
               this.status = "failed";
@@ -1412,6 +3609,7 @@ export class ArcaRelaySyncSession {
           ) {
             this.pendingQuiescentCheck = false;
             const localHash = this.document.stateHashHex();
+            this.lastLocalStateHashHex = localHash;
             if (localHash !== frame.payload.stateHashHex) {
               this.enterDivergedState(localHash, frame.payload.stateHashHex);
               active.reject(
@@ -1441,10 +3639,13 @@ export class ArcaRelaySyncSession {
                   active.reject(error);
                   return;
                 }
+                this.markDeviceLeaseAmbiguousIfUnacked();
+                this.clearInboundAtomicGroups();
                 this.pendingQuiescentCheck = false;
                 this.cancelPendingRetry();
                 this.requeueInFlightChanges();
                 this.teardownSocket(false);
+                this.releaseDeviceLease();
                 this.peerPresenceMap.clear();
                 this.peerPresenceSequences.clear();
                 this.status = "failed";
@@ -1460,11 +3661,13 @@ export class ArcaRelaySyncSession {
             this.document.pendingOutboundChangeCount() === 0 &&
             this.inFlightRequests.size === 0
           ) {
-            this.serverStateHashHex = this.document.stateHashHex();
+            const localHash = this.document.stateHashHex();
+            this.lastLocalStateHashHex = localHash;
+            this.serverStateHashHex = localHash;
           }
         }
 
-        this.status = "connected";
+        this.markConnected();
         this.lastTerminalNack = null;
         this.lastError = null;
         this.publish();
@@ -1479,18 +3682,27 @@ export class ArcaRelaySyncSession {
     }
   }
 
-  private failActiveCatchUpProtocol(reason: string, err?: unknown): void {
+  private failActiveCatchUpProtocol(
+    reason: string,
+    err?: unknown,
+    retryable = false,
+  ): void {
     const active = this.activeCatchUp;
     this.activeCatchUp = null;
+    this.markDeviceLeaseAmbiguousIfUnacked();
+    this.clearInboundAtomicGroups();
     this.pendingQuiescentCheck = false;
     this.cancelPendingRetry();
     this.requeueInFlightChanges();
     this.teardownSocket(false);
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
-    this.status = "failed";
-    this.lastError = reason;
-    this.publish();
+    if (!(retryable && this.scheduleAutoReconnect(reason))) {
+      this.releaseDeviceLease();
+      this.status = "failed";
+      this.lastError = reason;
+      this.publish();
+    }
     if (active) {
       active.reject(err ?? createArcaError("InvalidCbor", reason));
     }
@@ -1507,9 +3719,12 @@ export class ArcaRelaySyncSession {
 
   private failOutboundFrameLimit(pending: readonly Uint8Array[]): void {
     this.document.requeueOutboundChanges(pending);
+    this.markDeviceLeaseAmbiguousIfUnacked();
+    this.clearInboundAtomicGroups();
     this.cancelPendingRetry();
     this.requeueInFlightChanges();
     this.teardownSocket(false);
+    this.releaseDeviceLease();
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.status = "failed";
@@ -1524,10 +3739,14 @@ export class ArcaRelaySyncSession {
   ): void {
     this.pendingQuiescentCheck = false;
     this.cancelPendingRetry();
+    this.markDeviceLeaseAmbiguousIfUnacked();
+    this.clearInboundAtomicGroups();
     this.requeueInFlightChanges();
     this.teardownSocket(true);
+    this.releaseDeviceLease();
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
+    this.lastLocalStateHashHex = localHashHex;
     this.serverStateHashHex = serverHashHex;
     this.status = "diverged";
     this.lastError = `StateHashDiverged: local=${localHashHex} server=${serverHashHex}`;
@@ -1535,6 +3754,7 @@ export class ArcaRelaySyncSession {
   }
 
   private teardownSocket(sendCloseFrame: boolean): void {
+    this.rotateAwayFromRelayAssignedActor(true);
     const ws = this.socket;
     this.socket = null;
     if (this.detachSocketListeners) {
@@ -1581,6 +3801,19 @@ export class ArcaRelaySyncSession {
     ) {
       const pending = this.pendingControlRequests.get(requestId)!;
       this.pendingControlRequests.delete(requestId);
+      this.activeReadStreams.delete(requestId);
+      if (
+        pending.kind === "feedSubscribe" &&
+        this.activeFeedSubscription === pending.subscription
+      ) {
+        this.activeFeedSubscription = null;
+      }
+      if (pending.kind === "ack") {
+        this.markDeviceLeaseAmbiguousForce(true);
+        this.rotateAwayFromRelayAssignedActor(false);
+      } else {
+        this.markDeviceLeaseAmbiguousIfUnacked();
+      }
       const err = createRelayNackError(nackPayload);
       this.lastError = `${nackPayload.code}: ${nackPayload.diagnostic}`;
       this.publish();
@@ -1590,9 +3823,11 @@ export class ArcaRelaySyncSession {
     if (requestId !== null && !this.inFlightRequests.has(requestId)) {
       return;
     }
+    this.markDeviceLeaseAmbiguousIfUnacked();
     this.pendingQuiescentCheck = false;
     this.requeueInFlightChanges();
     if (isTransientNackCode(nackPayload.code)) {
+      this.rotateAwayFromRelayAssignedActor(false);
       this.lastError = `${nackPayload.code}: ${nackPayload.diagnostic}`;
       this.scheduleTransientRetry();
       this.publish();
@@ -1607,7 +3842,11 @@ export class ArcaRelaySyncSession {
     ) {
       this.tokenRefreshAttempts += 1;
       this.isRefreshingToken = true;
+      this.reconnectPending = true;
+      this.isReconnecting = true;
+      this.reconnectAttempt = 1;
       this.cancelPendingRetry();
+      this.clearInboundAtomicGroups();
       const reconnectUrl = this.lastConnectUrl;
       const ticketProvider = this.activeTicketProvider;
       const expectedGen = this.connectGeneration;
@@ -1625,16 +3864,27 @@ export class ArcaRelaySyncSession {
       return;
     }
     this.cancelPendingRetry();
-    this.lastTerminalNack = createRelayNackError(nackPayload);
-    this.lastError = `${nackPayload.code}: ${nackPayload.diagnostic}`;
+    this.clearInboundAtomicGroups();
     this.teardownSocket(false);
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
+    // SPEC-007: after SlowConsumer the relay closes and the peer reconnects and catches up.
+    if (
+      nackPayload.code === "SlowConsumer" &&
+      this.scheduleAutoReconnect(`${nackPayload.code}: ${nackPayload.diagnostic}`)
+    ) {
+      return;
+    }
+    this.lastTerminalNack = createRelayNackError(nackPayload);
+    this.lastError = `${nackPayload.code}: ${nackPayload.diagnostic}`;
+    this.releaseDeviceLease();
     this.status = "failed";
     this.publish();
   }
 
   private rejectAllControlRequests(error: unknown): void {
+    this.activeReadStreams.clear();
+    this.activeFeedSubscription = null;
     if (this.pendingControlRequests.size === 0) {
       return;
     }
@@ -1669,20 +3919,37 @@ export class ArcaRelaySyncSession {
         "0".repeat(64),
       sealedHeadsHex: this.lineage?.seal?.sealedHeadsHex ?? Object.freeze([]),
     });
-    this.lineage = Object.freeze({
-      predecessor: this.lineage?.predecessor ?? null,
-      seal,
-    });
+    this.lineage =
+      this.lineage?.successorIdMapBytes != null &&
+      this.lineage?.successorIdMap != null
+        ? Object.freeze({
+            predecessor: this.lineage?.predecessor ?? null,
+            seal,
+            successorIdMapBytes: this.lineage.successorIdMapBytes,
+            successorIdMap: this.lineage.successorIdMap,
+          })
+        : Object.freeze({
+            predecessor: this.lineage?.predecessor ?? null,
+            seal,
+          });
   }
 
   private recordScopeLineage(
     payload: Extract<ArcaWireFramePayload, { kind: "scopeLineage" }>,
     requestId: number | null,
   ): void {
-    const nextLineage: ArcaScopeLineage = Object.freeze({
-      predecessor: payload.predecessor,
-      seal: payload.seal,
-    });
+    const nextLineage: ArcaScopeLineage =
+      payload.successorIdMapBytes != null && payload.successorIdMap != null
+        ? Object.freeze({
+            predecessor: payload.predecessor,
+            seal: payload.seal,
+            successorIdMapBytes: payload.successorIdMapBytes,
+            successorIdMap: payload.successorIdMap,
+          })
+        : Object.freeze({
+            predecessor: payload.predecessor,
+            seal: payload.seal,
+          });
     this.lineage = nextLineage;
     if (requestId !== null) {
       const pending = this.pendingControlRequests.get(requestId);
@@ -1694,6 +3961,667 @@ export class ArcaRelaySyncSession {
       }
     }
     this.publish();
+    if (requestId === null) {
+      const sub = this.activeFeedSubscription;
+      if (sub?.onLineage !== undefined) {
+        try {
+          sub.onLineage(nextLineage);
+        } catch (error) {
+          this.lastError = this.formatErrorMessage(error);
+          this.publish();
+        }
+      }
+    }
+  }
+
+  private handleSuccessorIdMapResponse(
+    payload: Extract<ArcaWireFramePayload, { kind: "successorIdMapResponse" }>,
+    requestId: number | null,
+  ): void {
+    if (requestId === null) {
+      return;
+    }
+    const pending = this.pendingControlRequests.get(requestId);
+    if (!pending || pending.kind !== "successorIdMap") {
+      return;
+    }
+    this.pendingControlRequests.delete(requestId);
+    this.activeReadStreams.delete(requestId);
+    let successorIdMap: ArcaSuccessorIdMap;
+    try {
+      successorIdMap = decodeSuccessorIdMap(payload.mapBytes);
+    } catch (error) {
+      pending.reject(error);
+      return;
+    }
+    pending.resolve(
+      Object.freeze({
+        sealedStateHashHex: payload.sealedStateHashHex,
+        successorDocumentIdHex: payload.successorDocumentIdHex,
+        successorScopeIdHex: payload.successorScopeIdHex,
+        mapBytes: payload.mapBytes,
+        successorIdMap,
+      }),
+    );
+  }
+
+  private handleReadResponse(
+    payload: Extract<ArcaWireFramePayload, { kind: "readResponse" }>,
+    requestId: number | null,
+  ): void {
+    if (requestId === null) {
+      return;
+    }
+    const pending = this.pendingControlRequests.get(requestId);
+    if (!pending || pending.kind !== "read") {
+      return;
+    }
+    this.pendingControlRequests.delete(requestId);
+    this.activeReadStreams.delete(requestId);
+    pending.resolve(
+      Object.freeze({
+        stateHashHex: payload.stateHashHex,
+        viewBytes: payload.viewBytes,
+        ...(payload.ingestCursor !== undefined && payload.ingestCursor !== null
+          ? { ingestCursor: payload.ingestCursor }
+          : {}),
+        ...(payload.logIdHex !== undefined && payload.logIdHex !== null
+          ? { logIdHex: payload.logIdHex }
+          : {}),
+        ...(payload.globalFeedCursor !== undefined &&
+        payload.globalFeedCursor !== null
+          ? { globalFeedCursor: payload.globalFeedCursor }
+          : {}),
+      }),
+    );
+  }
+
+  private handleFeedBatch(
+    payload: Extract<ArcaWireFramePayload, { kind: "feedBatch" }>,
+    requestId: number | null,
+  ): void {
+    const batch: ArcaFeedBatch = Object.freeze({
+      entries: payload.entries,
+      nextCursor: payload.nextCursor,
+      caughtUp: payload.caughtUp,
+      stateHashHex: payload.stateHashHex,
+      ...(payload.logIdHex !== undefined ? { logIdHex: payload.logIdHex } : {}),
+    });
+    if (requestId !== null) {
+      const pending = this.pendingControlRequests.get(requestId);
+      if (
+        !pending ||
+        pending.kind !== "feedSubscribe" ||
+        this.activeFeedSubscription !== pending.subscription
+      ) {
+        return;
+      }
+      if (batch.caughtUp) {
+        this.pendingControlRequests.delete(requestId);
+        pending.subscription.caughtUp = true;
+        try {
+          pending.subscription.onBatch(batch);
+        } catch (error) {
+          if (this.activeFeedSubscription === pending.subscription) {
+            this.activeFeedSubscription = null;
+            if (this.status === "connected" && this.socket) {
+              void this.unsubscribeFeed().catch(() => {});
+            }
+          }
+          pending.reject(error);
+          return;
+        }
+        pending.resolve(
+          Object.freeze({
+            status: "caughtUp" as const,
+            batch,
+            nextCursor: batch.nextCursor,
+            stateHashHex: batch.stateHashHex,
+            ...(batch.logIdHex !== undefined ? { logIdHex: batch.logIdHex } : {}),
+          }),
+        );
+      } else {
+        try {
+          pending.subscription.onBatch(batch);
+        } catch (error) {
+          this.pendingControlRequests.delete(requestId);
+          if (this.activeFeedSubscription === pending.subscription) {
+            this.activeFeedSubscription = null;
+            if (this.status === "connected" && this.socket) {
+              void this.unsubscribeFeed().catch(() => {});
+            }
+          }
+          pending.reject(error);
+          return;
+        }
+      }
+    } else {
+      const sub = this.activeFeedSubscription;
+      if (sub !== null && sub.caughtUp) {
+        try {
+          sub.onBatch(batch);
+        } catch (error) {
+          this.lastError = this.formatErrorMessage(error);
+          this.publish();
+        }
+      }
+    }
+  }
+
+  private handleFeedCursorExpired(
+    payload: Extract<ArcaWireFramePayload, { kind: "feedCursorExpired" }>,
+    requestId: number | null,
+  ): void {
+    if (requestId === null) {
+      return;
+    }
+    const pending = this.pendingControlRequests.get(requestId);
+    if (!pending || pending.kind !== "feedSubscribe") {
+      return;
+    }
+    this.pendingControlRequests.delete(requestId);
+    if (this.activeFeedSubscription === pending.subscription) {
+      this.activeFeedSubscription = null;
+    }
+    const expired: ArcaFeedCursorExpired = Object.freeze({
+      prunedThroughCursor: payload.prunedThroughCursor,
+      latestCursor: payload.latestCursor,
+      stateHashHex: payload.stateHashHex,
+      ...(payload.logIdHex !== undefined ? { logIdHex: payload.logIdHex } : {}),
+    });
+    try {
+      pending.subscription.onCursorExpired?.(expired);
+    } catch (error) {
+      pending.reject(error);
+      return;
+    }
+    pending.resolve(
+      Object.freeze({
+        status: "cursorExpired" as const,
+        expired,
+        prunedThroughCursor: expired.prunedThroughCursor,
+        latestCursor: expired.latestCursor,
+        stateHashHex: expired.stateHashHex,
+        ...(expired.logIdHex !== undefined ? { logIdHex: expired.logIdHex } : {}),
+      }),
+    );
+  }
+
+  private handleFeedUnsubscribe(requestId: number | null): void {
+    if (requestId === null) {
+      return;
+    }
+    const pending = this.pendingControlRequests.get(requestId);
+    if (!pending || pending.kind !== "feedUnsubscribe") {
+      return;
+    }
+    this.pendingControlRequests.delete(requestId);
+    if (
+      this.activeFeedSubscription !== null &&
+      this.activeFeedSubscription.subscribeRequestId <
+        pending.unsubscribeRequestId
+    ) {
+      const staleSubReqId = this.activeFeedSubscription.subscribeRequestId;
+      this.activeFeedSubscription = null;
+      const staleSubPending = this.pendingControlRequests.get(staleSubReqId);
+      if (staleSubPending && staleSubPending.kind === "feedSubscribe") {
+        this.pendingControlRequests.delete(staleSubReqId);
+        staleSubPending.reject(
+          createArcaError(
+            "Disconnected",
+            "Feed subscription unsubscribed before reaching caught-up state",
+          ),
+        );
+      }
+    }
+    pending.resolve();
+  }
+
+  private handleCheckpointResponse(
+    payload: Extract<ArcaWireFramePayload, { kind: "checkpointResponse" }>,
+    requestId: number | null,
+  ): void {
+    if (requestId === null) {
+      return;
+    }
+    const pending = this.pendingControlRequests.get(requestId);
+    if (!pending) {
+      return;
+    }
+    const resp = payload.response;
+    if (pending.kind === "checkpointCreate" && resp.kind === "created") {
+      this.pendingControlRequests.delete(requestId);
+      pending.resolve(resp.checkpoint);
+    } else if (pending.kind === "checkpointList" && resp.kind === "listed") {
+      this.pendingControlRequests.delete(requestId);
+      pending.resolve([...resp.checkpoints]);
+    } else if (pending.kind === "checkpointDelete" && resp.kind === "deleted") {
+      this.pendingControlRequests.delete(requestId);
+      pending.resolve(
+        Object.freeze({
+          checkpointIdHex: resp.checkpointIdHex,
+          deleted: resp.deleted,
+        }),
+      );
+    } else if (
+      pending.kind === "checkpointCreate" ||
+      pending.kind === "checkpointList" ||
+      pending.kind === "checkpointDelete"
+    ) {
+      this.pendingControlRequests.delete(requestId);
+      pending.reject(
+        createArcaError(
+          "ProtocolError",
+          `Mismatched CheckpointResponse variant ${resp.kind} for ${pending.kind}`,
+        ),
+      );
+    }
+  }
+
+  private handleReadStreamStart(
+    payload: Extract<ArcaWireFramePayload, { kind: "readStreamStart" }>,
+    requestId: number | null,
+  ): void {
+    if (requestId === null) {
+      return;
+    }
+    const pending = this.pendingControlRequests.get(requestId);
+    if (
+      !pending ||
+      (pending.kind !== "successorIdMap" && pending.kind !== "read")
+    ) {
+      return;
+    }
+    if (
+      payload.totalBytes < 1 ||
+      payload.totalBytes > MAX_READ_STREAM_BYTES ||
+      this.activeReadStreams.has(requestId)
+    ) {
+      this.pendingControlRequests.delete(requestId);
+      this.activeReadStreams.delete(requestId);
+      pending.reject(
+        createArcaError("ProtocolError", "Invalid or duplicate ReadStreamStart"),
+      );
+      return;
+    }
+    this.activeReadStreams.set(requestId, {
+      stateHashHex: payload.stateHashHex,
+      totalBytes: payload.totalBytes,
+      viewSha256Hex: payload.viewSha256Hex,
+      ...(payload.ingestCursor !== undefined && payload.ingestCursor !== null
+        ? { ingestCursor: payload.ingestCursor }
+        : {}),
+      ...(payload.logIdHex !== undefined && payload.logIdHex !== null
+        ? { logIdHex: payload.logIdHex }
+        : {}),
+      ...(payload.globalFeedCursor !== undefined &&
+      payload.globalFeedCursor !== null
+        ? { globalFeedCursor: payload.globalFeedCursor }
+        : {}),
+      buffer: new Uint8Array(payload.totalBytes),
+      receivedBytes: 0,
+    });
+  }
+
+  private handleReadStreamChunk(
+    payload: Extract<ArcaWireFramePayload, { kind: "readStreamChunk" }>,
+    requestId: number | null,
+  ): void {
+    if (requestId === null) {
+      return;
+    }
+    const stream = this.activeReadStreams.get(requestId);
+    const pending = this.pendingControlRequests.get(requestId);
+    if (!pending) {
+      return;
+    }
+    if (!stream) {
+      this.pendingControlRequests.delete(requestId);
+      const err = createArcaError(
+        "InvalidFrame",
+        `Orphan ReadStreamChunk for request ${requestId} without preceding ReadStreamStart`,
+      );
+      this.lastError = err.message;
+      this.publish();
+      pending.reject(err);
+      return;
+    }
+    if (pending.kind !== "successorIdMap" && pending.kind !== "read") {
+      this.activeReadStreams.delete(requestId);
+      this.pendingControlRequests.delete(requestId);
+      const err = createArcaError(
+        "InvalidFrame",
+        `Unexpected ReadStreamChunk for non-stream request ${requestId}`,
+      );
+      this.lastError = err.message;
+      this.publish();
+      pending.reject(err);
+      return;
+    }
+    if (
+      payload.offset !== stream.receivedBytes ||
+      payload.offset + payload.data.byteLength > stream.totalBytes
+    ) {
+      this.activeReadStreams.delete(requestId);
+      this.pendingControlRequests.delete(requestId);
+      pending.reject(
+        createArcaError("ProtocolError", "ReadStreamChunk offset/length out of bounds"),
+      );
+      return;
+    }
+    stream.buffer.set(payload.data, payload.offset);
+    stream.receivedBytes += payload.data.byteLength;
+    if (!payload.done) {
+      return;
+    }
+    this.activeReadStreams.delete(requestId);
+    this.pendingControlRequests.delete(requestId);
+    if (stream.receivedBytes !== stream.totalBytes) {
+      pending.reject(
+        createArcaError("ProtocolError", "ReadStream truncated before totalBytes"),
+      );
+      return;
+    }
+    const actualSha = sha256Hex(stream.buffer);
+    if (actualSha !== stream.viewSha256Hex) {
+      pending.reject(
+        createArcaError(
+          "ChecksumMismatch",
+          `ReadStream SHA-256 mismatch: expected ${stream.viewSha256Hex}, got ${actualSha}`,
+        ),
+      );
+      return;
+    }
+    if (pending.kind === "read") {
+      pending.resolve(
+        Object.freeze({
+          stateHashHex: stream.stateHashHex,
+          viewBytes: stream.buffer,
+          ...(stream.ingestCursor !== undefined
+            ? { ingestCursor: stream.ingestCursor }
+            : {}),
+          ...(stream.logIdHex !== undefined ? { logIdHex: stream.logIdHex } : {}),
+          ...(stream.globalFeedCursor !== undefined
+            ? { globalFeedCursor: stream.globalFeedCursor }
+            : {}),
+        }),
+      );
+      return;
+    }
+    let successorIdMap: ArcaSuccessorIdMap;
+    try {
+      successorIdMap = decodeSuccessorIdMap(stream.buffer);
+    } catch (error) {
+      pending.reject(error);
+      return;
+    }
+    pending.resolve(
+      Object.freeze({
+        sealedStateHashHex: stream.stateHashHex,
+        successorDocumentIdHex:
+          this.lineage?.seal?.successorDocumentIdHex ?? null,
+        successorScopeIdHex:
+          this.lineage?.seal?.successorScopeIdHex ?? null,
+        mapBytes: stream.buffer,
+        successorIdMap,
+      }),
+    );
+  }
+
+  private applyChangesBatchSafely(changes: readonly Uint8Array[]): boolean {
+    if (changes.length === 0 || this.document.isDisposed()) {
+      return true;
+    }
+    try {
+      this.document.applyChanges(changes);
+      return true;
+    } catch (error) {
+      if (isArcaError(error) && error.code === "UnsupportedStateProfile") {
+        this.failUnsupportedStateProfile(error.message);
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Cancels every pending `arcanine.atomic-group.v1` flush timer and drops all
+   * buffered inbound chunks without applying them.
+   */
+  private clearInboundAtomicGroups(): void {
+    if (this.inboundAtomicGroups.size === 0) {
+      this.inboundAtomicGroupsTotalBytes = 0;
+      return;
+    }
+    for (const group of this.inboundAtomicGroups.values()) {
+      if (group.timer !== null) {
+        clearTimeout(group.timer);
+        group.timer = null;
+      }
+    }
+    this.inboundAtomicGroups.clear();
+    this.inboundAtomicGroupsTotalBytes = 0;
+  }
+
+  private evictInboundAtomicGroupsForBudget(
+    incomingBytes: number,
+    addingNewGroup: boolean,
+    protectKey?: string,
+  ): boolean {
+    const maxGroupsAllowed = addingNewGroup
+      ? MAX_INBOUND_ATOMIC_GROUPS - 1
+      : MAX_INBOUND_ATOMIC_GROUPS;
+    while (
+      this.inboundAtomicGroups.size > 0 &&
+      (this.inboundAtomicGroups.size > maxGroupsAllowed ||
+        this.inboundAtomicGroupsTotalBytes + incomingBytes >
+          MAX_INBOUND_ATOMIC_GROUP_TOTAL_BYTES)
+    ) {
+      let oldestKey: string | null = null;
+      for (const key of this.inboundAtomicGroups.keys()) {
+        if (key !== protectKey) {
+          oldestKey = key;
+          break;
+        }
+      }
+      if (oldestKey === null) {
+        if (
+          protectKey !== undefined &&
+          this.inboundAtomicGroupsTotalBytes + incomingBytes >
+            MAX_INBOUND_ATOMIC_GROUP_TOTAL_BYTES
+        ) {
+          if (!this.flushInboundAtomicGroupByKey(protectKey, true)) {
+            return false;
+          }
+        }
+        break;
+      }
+      if (!this.flushInboundAtomicGroupByKey(oldestKey, true)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private flushInboundAtomicGroupByKey(
+    key: string,
+    applyBuffered: boolean,
+  ): boolean {
+    const group = this.inboundAtomicGroups.get(key);
+    if (!group) {
+      return true;
+    }
+    this.inboundAtomicGroups.delete(key);
+    this.inboundAtomicGroupsTotalBytes = Math.max(
+      0,
+      this.inboundAtomicGroupsTotalBytes - group.totalBytes,
+    );
+    if (group.timer !== null) {
+      clearTimeout(group.timer);
+      group.timer = null;
+    }
+    if (!applyBuffered || group.chunksByIndex.size === 0) {
+      return true;
+    }
+    const ordered = [...group.chunksByIndex.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map((entry) => entry[1]);
+    return this.applyChangesBatchSafely(ordered);
+  }
+
+  private flushAllInboundAtomicGroups(applyBuffered: boolean): boolean {
+    if (this.inboundAtomicGroups.size === 0) {
+      this.inboundAtomicGroupsTotalBytes = 0;
+      return true;
+    }
+    const keys = [...this.inboundAtomicGroups.keys()];
+    for (const key of keys) {
+      if (!this.flushInboundAtomicGroupByKey(key, applyBuffered)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private flushActorInboundAtomicGroups(
+    actorIdHex: string,
+    exceptKey?: string,
+  ): boolean {
+    const matchingKeys: string[] = [];
+    for (const [key, group] of this.inboundAtomicGroups.entries()) {
+      if (group.actorIdHex === actorIdHex && key !== exceptKey) {
+        matchingKeys.push(key);
+      }
+    }
+    for (const key of matchingKeys) {
+      if (!this.flushInboundAtomicGroupByKey(key, true)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private handleInboundChangeBatch(changes: readonly Uint8Array[]): void {
+    const immediate: Uint8Array[] = [];
+    const flushImmediate = (): boolean => {
+      if (immediate.length === 0) {
+        return true;
+      }
+      const batch = immediate.splice(0, immediate.length);
+      return this.applyChangesBatchSafely(batch);
+    };
+
+    for (const change of changes) {
+      const ext = extractAtomicGroupExtension(change);
+      if (ext === null) {
+        immediate.push(change);
+        continue;
+      }
+      if (!flushImmediate()) {
+        return;
+      }
+      const groupKey = `${ext.actorIdHex}:${ext.groupIdHex}`;
+      if (!this.flushActorInboundAtomicGroups(ext.actorIdHex, groupKey)) {
+        return;
+      }
+      const existing = this.inboundAtomicGroups.get(groupKey);
+      if (existing === undefined) {
+        if (
+          ext.count > 1 &&
+          ext.count <= RELAY_ATOMIC_GROUP_MAX_CHUNKS &&
+          change.byteLength <= RELAY_ATOMIC_GROUP_MAX_BYTES &&
+          change.byteLength <= MAX_INBOUND_ATOMIC_GROUP_TOTAL_BYTES
+        ) {
+          if (
+            !this.evictInboundAtomicGroupsForBudget(change.byteLength, true)
+          ) {
+            return;
+          }
+          const chunksByIndex = new Map<number, Uint8Array>([
+            [ext.index, new Uint8Array(change)],
+          ]);
+          const buf: RelayInboundAtomicGroupBuffer = {
+            key: groupKey,
+            actorIdHex: ext.actorIdHex,
+            groupIdHex: ext.groupIdHex,
+            count: ext.count,
+            chunksByIndex,
+            totalBytes: change.byteLength,
+            timer: null,
+          };
+          const scheduledGeneration = this.connectGeneration;
+          buf.timer = setTimeout(() => {
+            buf.timer = null;
+            if (
+              this.connectGeneration !== scheduledGeneration ||
+              this.inboundAtomicGroups.get(groupKey) !== buf
+            ) {
+              return;
+            }
+            this.flushInboundAtomicGroupByKey(groupKey, true);
+            this.publish();
+          }, this.atomicGroupFlushTimeoutMs);
+          if (
+            typeof buf.timer === "object" &&
+            buf.timer !== null &&
+            "unref" in buf.timer &&
+            typeof (buf.timer as { unref?: () => void }).unref === "function"
+          ) {
+            (buf.timer as { unref: () => void }).unref();
+          }
+          this.inboundAtomicGroups.set(groupKey, buf);
+          this.inboundAtomicGroupsTotalBytes += change.byteLength;
+        } else {
+          if (!this.applyChangesBatchSafely([change])) {
+            return;
+          }
+        }
+        continue;
+      }
+
+      if (
+        existing.count === ext.count &&
+        !existing.chunksByIndex.has(ext.index) &&
+        existing.chunksByIndex.size + 1 <= RELAY_ATOMIC_GROUP_MAX_CHUNKS &&
+        existing.totalBytes + change.byteLength <= RELAY_ATOMIC_GROUP_MAX_BYTES
+      ) {
+        if (existing.chunksByIndex.size + 1 < existing.count) {
+          if (
+            !this.evictInboundAtomicGroupsForBudget(
+              change.byteLength,
+              false,
+              groupKey,
+            )
+          ) {
+            return;
+          }
+        }
+        if (this.inboundAtomicGroups.get(groupKey) !== existing) {
+          if (!this.applyChangesBatchSafely([change])) {
+            return;
+          }
+          continue;
+        }
+        existing.chunksByIndex.set(ext.index, new Uint8Array(change));
+        existing.totalBytes += change.byteLength;
+        this.inboundAtomicGroupsTotalBytes += change.byteLength;
+        if (existing.chunksByIndex.size === existing.count) {
+          if (!this.flushInboundAtomicGroupByKey(groupKey, true)) {
+            return;
+          }
+        }
+      } else {
+        // Mismatch, duplicate index, or ceiling exceeded: flush safely so CRDT replication never stalls.
+        if (!this.flushInboundAtomicGroupByKey(groupKey, true)) {
+          return;
+        }
+        if (!this.applyChangesBatchSafely([change])) {
+          return;
+        }
+      }
+    }
+
+    flushImmediate();
   }
 
   private scheduleTransientRetry(): void {
@@ -1729,8 +4657,12 @@ export class ArcaRelaySyncSession {
       if (batch) {
         allChanges.push(...batch);
       }
+      if (this.inFlightHeldAtomicGroups.has(reqId)) {
+        this.pendingHeldAtomicFlush = true;
+      }
     }
     this.inFlightRequests.clear();
+    this.inFlightHeldAtomicGroups.clear();
     if (allChanges.length > 0) {
       this.document.requeueOutboundChanges(allChanges);
     }
@@ -1741,8 +4673,17 @@ export class ArcaRelaySyncSession {
     durableIdsHex: readonly string[],
     existingIdsHex: readonly string[],
   ): void {
+    let resolvedControlAck:
+      | Extract<RelayPendingControlRequest, { kind: "ack" }>
+      | undefined;
     if (requestId !== null) {
       this.inFlightRequests.delete(requestId);
+      this.inFlightHeldAtomicGroups.delete(requestId);
+      const pending = this.pendingControlRequests.get(requestId);
+      if (pending && pending.kind === "ack") {
+        this.pendingControlRequests.delete(requestId);
+        resolvedControlAck = pending;
+      }
     }
     this.transientRejections = 0;
     this.tokenRefreshAttempts = 0;
@@ -1756,7 +4697,28 @@ export class ArcaRelaySyncSession {
       }
       this.cachedAckedChangeIdsHex = Object.freeze([...this.ackedChangeIds]);
     }
+    if (
+      this.activeDeviceLease !== null &&
+      this.deviceLeaseCaughtUp &&
+      !this.deviceLeaseHasRejectedWrite &&
+      this.inFlightRequests.size === 0 &&
+      !this.hasPendingAckControlRequests() &&
+      !this.document.isDisposed() &&
+      this.document.pendingOutboundChangeCount() === 0
+    ) {
+      this.deviceLeaseAmbiguous = false;
+      void this.activeDeviceLease.clearAmbiguous();
+    }
+    this.tryInstallRelayAssignedActor();
     this.publish();
+    if (resolvedControlAck) {
+      resolvedControlAck.resolve(
+        Object.freeze({
+          durableIdsHex: Object.freeze([...durableIdsHex]),
+          existingIdsHex: Object.freeze([...existingIdsHex]),
+        }),
+      );
+    }
   }
 
   private recordPresenceUpdate(
@@ -1782,10 +4744,13 @@ export class ArcaRelaySyncSession {
           "Inbound frame document_id or scope_id mismatch",
         );
       } else {
+        this.markDeviceLeaseAmbiguousIfUnacked();
+        this.clearInboundAtomicGroups();
         this.pendingQuiescentCheck = false;
         this.cancelPendingRetry();
         this.requeueInFlightChanges();
         this.teardownSocket(false);
+        this.releaseDeviceLease();
         this.peerPresenceMap.clear();
         this.peerPresenceSequences.clear();
         if (this.status !== "diverged") {
@@ -1820,15 +4785,7 @@ export class ArcaRelaySyncSession {
         break;
       case "changeBatch":
         if (frame.payload.changes.length > 0) {
-          try {
-            this.document.applyChanges(frame.payload.changes);
-          } catch (error) {
-            if (isArcaError(error) && error.code === "UnsupportedStateProfile") {
-              this.failUnsupportedStateProfile(error.message);
-              return;
-            }
-            throw error;
-          }
+          this.handleInboundChangeBatch(frame.payload.changes);
         }
         this.receivedFanoutBatches += 1;
         this.publish();
@@ -1842,6 +4799,30 @@ export class ArcaRelaySyncSession {
         break;
       case "scopeLineage":
         this.recordScopeLineage(frame.payload, frame.requestId);
+        break;
+      case "successorIdMapResponse":
+        this.handleSuccessorIdMapResponse(frame.payload, frame.requestId);
+        break;
+      case "readResponse":
+        this.handleReadResponse(frame.payload, frame.requestId);
+        break;
+      case "feedBatch":
+        this.handleFeedBatch(frame.payload, frame.requestId);
+        break;
+      case "feedCursorExpired":
+        this.handleFeedCursorExpired(frame.payload, frame.requestId);
+        break;
+      case "feedUnsubscribe":
+        this.handleFeedUnsubscribe(frame.requestId);
+        break;
+      case "checkpointResponse":
+        this.handleCheckpointResponse(frame.payload, frame.requestId);
+        break;
+      case "readStreamStart":
+        this.handleReadStreamStart(frame.payload, frame.requestId);
+        break;
+      case "readStreamChunk":
+        this.handleReadStreamChunk(frame.payload, frame.requestId);
         break;
       case "planReapplyResponse": {
         if (frame.requestId === null) {
@@ -1882,12 +4863,18 @@ export class ArcaRelaySyncSession {
         }
         break;
       case "close":
+        this.markDeviceLeaseAmbiguousIfUnacked();
+        this.clearInboundAtomicGroups();
         this.pendingQuiescentCheck = false;
         this.teardownSocket(false);
         this.peerPresenceMap.clear();
         this.peerPresenceSequences.clear();
         this.cancelPendingRetry();
         this.requeueInFlightChanges();
+        if (this.scheduleAutoReconnect("Relay closed the session")) {
+          break;
+        }
+        this.releaseDeviceLease();
         if (this.status === "connected") {
           this.status = "disconnected";
         }
@@ -1901,7 +4888,10 @@ export class ArcaRelaySyncSession {
   private failUnsupportedStateProfile(message: string): void {
     this.pendingQuiescentCheck = false;
     this.cancelPendingRetry();
+    this.markDeviceLeaseAmbiguousIfUnacked();
+    this.clearInboundAtomicGroups();
     this.teardownSocket(this.status === "connected");
+    this.releaseDeviceLease();
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.requeueInFlightChanges();
@@ -1936,11 +4926,12 @@ export class ArcaRelaySyncSession {
     for (const [k, v] of this.peerPresenceMap.entries()) {
       peerPresence[k] = v;
     }
+    const reconnectingNow = this.isReconnecting && this.status === "connecting";
     return Object.freeze({
       status: this.status,
       localStateHashHex: this.document.isDisposed()
-        ? ""
-        : this.document.stateHashHex(),
+        ? null
+        : this.lastLocalStateHashHex,
       serverStateHashHex: this.serverStateHashHex,
       ackedChangeIdsHex: this.cachedAckedChangeIdsHex,
       inFlightRequestCount: this.inFlightRequests.size,
@@ -1950,6 +4941,10 @@ export class ArcaRelaySyncSession {
       lastTerminalNack: this.lastTerminalNack,
       lineage: this.lineage,
       lastRejectedChanges: this.lastRejectedChanges,
+      reconnectCount: this.reconnectCount,
+      isReconnecting: reconnectingNow,
+      reconnectAttempt: reconnectingNow ? this.reconnectAttempt : 0,
+      assignedActorIdHex: this.pendingRelayAssignedActorIdHex,
     });
   }
 }

@@ -640,7 +640,7 @@ final class ArcaThinClientTests: XCTestCase {
         let clientOpen = try XCTUnwrap(decodedById["client-open"])
         XCTAssertEqual(clientOpen.sessionId, .zero)
         XCTAssertEqual(clientOpen.requestId, 1)
-        guard case .clientOpen(let maxFrameBytes, let presence) = clientOpen.payload,
+        guard case .clientOpen(let maxFrameBytes, let presence, _, _) = clientOpen.payload,
               let openScope = clientOpen.scopeId else {
             return XCTFail("client-open must carry a ClientOpen payload and scopeId")
         }
@@ -692,7 +692,7 @@ final class ArcaThinClientTests: XCTestCase {
         XCTAssertEqual(queryBytes, try ArcaReadCodec.encodeQuery(.rootTexts))
 
         let readResp = try XCTUnwrap(decodedById["read-response"])
-        guard case .readResponse(_, let viewBytes) = readResp.payload else {
+        guard case .readResponse(_, let viewBytes, _, _, _) = readResp.payload else {
             return XCTFail("read-response must carry ReadResponse payload")
         }
         XCTAssertEqual(try ArcaReadCodec.decodeRootTexts(viewBytes).count, 1)
@@ -729,7 +729,7 @@ final class ArcaThinClientTests: XCTestCase {
         // Sealed document & successor frames (tags 21..=25) and CommandRequest.executeReapplyPlan ([4, ...]).
         let sealReq = try XCTUnwrap(decodedById["seal-request"])
         XCTAssertEqual(sealReq.frameType, .sealRequest)
-        guard case .sealRequest(let succDoc, let succScope) = sealReq.payload,
+        guard case .sealRequest(let succDoc, let succScope, _, _) = sealReq.payload,
               let sealReqScope = sealReq.scopeId,
               let sealReqId = sealReq.requestId else {
             return XCTFail("seal-request must carry SealRequest payload, scopeId, and requestId")
@@ -765,7 +765,7 @@ final class ArcaThinClientTests: XCTestCase {
 
         let scopeLineageFrame = try XCTUnwrap(decodedById["scope-lineage"])
         XCTAssertEqual(scopeLineageFrame.frameType, .scopeLineage)
-        guard case .scopeLineage(let predLink, let sealLink) = scopeLineageFrame.payload,
+        guard case .scopeLineage(let predLink, let sealLink, _) = scopeLineageFrame.payload,
               let slScope = scopeLineageFrame.scopeId else {
             return XCTFail("scope-lineage must carry ScopeLineage payload and scopeId")
         }
@@ -1312,15 +1312,15 @@ final class ArcaThinClientTests: XCTestCase {
         XCTAssertEqual(placedCoverage.actorClock.count, 3)
         XCTAssertEqual(
             placedCoverage.actorClock["\(String(repeating: "01", count: 16)):1"]?.hex,
-            "506818ab5402bbcd5e66853876f9ffedddff3fee1df1c1a9260f266ef515813c"
+            "bf24271ae78a3a9be2257105d3e4079d39993f084d52f7890211ee2fe06166fa"
         )
         XCTAssertEqual(
             placedCoverage.actorClock["\(String(repeating: "01", count: 16)):2"]?.hex,
-            "f0ca28d97d5bd77ecbaf4885d272dc0aa588b5e19f24d0f199732bb9ee7586be"
+            "fe0fa0d536ad616e0733eb1972eff196d1c1f7447c00cf6d374d23de36f25702"
         )
         XCTAssertEqual(
             placedCoverage.actorClock["\(String(repeating: "02", count: 16)):1"]?.hex,
-            "9d2a31251ee7a40885a1b66318e695074f1b9e0201d68311dbf50214e7e8c05f"
+            "3ddb8ca85b3c224d56f2b91fbd9a13a385af1f98854c8fa85615ac95a4088ab6"
         )
 
         guard case .map(let baseEntries) = try ArcaCborCodec.decodeRoot(conflictBlobData) else {
@@ -2858,12 +2858,13 @@ final class ArcaThinClientTests: XCTestCase {
                 && storeB.visibleText(of: oldParaId) == "Thin block"
         }
 
-        // 3. Trigger LimitExceeded on storeA (> 262,144 byte insert run), verify refusedCommands retention + clear.
+        // 3. Trigger LimitExceeded on storeA (> 4,096 ops in a raw non-bulk CommandRequest), verify refusedCommands retention + clear.
         do {
-            _ = try await storeA.executeStep(
-                .insertText(textId: oldRootTextId, scalarIndex: 0, text: String(repeating: "x", count: 263_000))
-            )
-            XCTFail("Expected >256 KiB insertText to fail with LimitExceeded")
+            let overOpSteps = (0..<4_097).map { _ in
+                ArcaHostStepCommand.insertText(textId: oldRootTextId, scalarIndex: 0, text: "x")
+            }
+            _ = try await storeA.executeHostCommandBytes(try ArcaHostCommandCodec.encodeTransaction(overOpSteps))
+            XCTFail("Expected >4,096 ops in a single non-bulk transaction to fail with LimitExceeded")
         } catch ArcaError.relayRejected(let nack) {
             XCTAssertEqual(nack.code, "LimitExceeded")
         }
@@ -3651,6 +3652,16 @@ final class ArcaThinClientTests: XCTestCase {
                 throw ArcaError.invalidCbor("effectiveRegistry query expects 1 element")
             }
             return .effectiveRegistry
+        case 9:
+            guard items.count == 1 else {
+                throw ArcaError.invalidCbor("scopePolicy query expects 1 element")
+            }
+            return .scopePolicy
+        case 13:
+            guard items.count == 1 else {
+                throw ArcaError.invalidCbor("placementDiagnostics query expects 1 element")
+            }
+            return .placementDiagnostics
         default:
             throw ArcaError.invalidCbor("unknown read-query tag \(tag)")
         }
@@ -3662,7 +3673,7 @@ final class ArcaThinClientTests: XCTestCase {
         XCTAssertEqual(formatVersion, 1)
 
         let families = try XCTUnwrap(goldens["families"] as? [[String: Any]])
-        XCTAssertEqual(families.count, 49)
+        XCTAssertEqual(families.count, 51)
 
         var totalChanges = 0
         var totalReads = 0
@@ -3758,6 +3769,21 @@ final class ArcaThinClientTests: XCTestCase {
                         24,
                         "family \(familyId) read \(readId) effectiveRegistry count"
                     )
+                case .scopePolicy:
+                    seenQueryTags.insert(9)
+                    _ = try ArcaReadCodec.decodeScopePolicyView(viewBytes)
+                case .subtree:
+                    seenQueryTags.insert(10)
+                    _ = try ArcaReadCodec.decodeSubtreeView(viewBytes)
+                case .document:
+                    seenQueryTags.insert(11)
+                    _ = try ArcaReadCodec.decodeDocumentView(viewBytes)
+                case .batch:
+                    seenQueryTags.insert(12)
+                    _ = try ArcaReadCodec.decodeReadBatchView(viewBytes)
+                case .placementDiagnostics:
+                    seenQueryTags.insert(13)
+                    _ = try ArcaReadCodec.decodePlacementDiagnosticsView(viewBytes)
                 }
                 totalReads += 1
             }
@@ -3796,7 +3822,7 @@ final class ArcaThinClientTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(totalChanges, 165)
         XCTAssertGreaterThanOrEqual(totalReads, 100)
-        XCTAssertEqual(seenQueryTags, Set<UInt64>(1...8))
+        XCTAssertEqual(seenQueryTags, Set<UInt64>(1...9))
         XCTAssertGreaterThanOrEqual(totalTableProjections, 1)
         XCTAssertGreaterThanOrEqual(totalChartProjections, 1)
         XCTAssertGreaterThanOrEqual(totalChartProjectionErrors, 1)

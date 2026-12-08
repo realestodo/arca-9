@@ -756,3 +756,103 @@ fn successor_reapply_plan_enforces_manifest_shape_and_structural_error_parity() 
         Err(CollabError::Structural(_))
     ));
 }
+
+#[test]
+fn successor_id_map_and_atomic_group_extension_round_trip_and_validate() {
+    use collab_history::{
+        decode_atomic_group_extension, decode_successor_id_map, encode_atomic_group_extension,
+        encode_successor_id_map, AtomicGroupExtension, SeedTextRunSpan, SuccessorIdMap,
+        ATOMIC_GROUP_EXTENSION_KIND,
+    };
+    use collab_types::{CommentId, ComponentId};
+
+    let op1 = OperationId::new(ActorId::from_bytes([0xaa; 16]), 1, 0).unwrap();
+    let op2 = OperationId::new(ActorId::from_bytes([0xaa; 16]), 1, 1).unwrap();
+    let map = SuccessorIdMap {
+        components: BTreeMap::from([
+            (
+                ComponentId::from_bytes([1; 16]),
+                ComponentId::from_bytes([11; 16]),
+            ),
+            (
+                ComponentId::from_bytes([2; 16]),
+                ComponentId::from_bytes([12; 16]),
+            ),
+        ]),
+        texts: BTreeMap::from([(TextId::from_bytes([3; 16]), TextId::from_bytes([13; 16]))]),
+        comments: BTreeMap::from([(
+            CommentId::from_bytes([4; 16]),
+            CommentId::from_bytes([14; 16]),
+        )]),
+        seed_text_runs: BTreeMap::from([(
+            TextId::from_bytes([13; 16]),
+            vec![
+                SeedTextRunSpan {
+                    start_scalar: 0,
+                    scalar_len: 5,
+                    operation_id: op1,
+                },
+                SeedTextRunSpan {
+                    start_scalar: 5,
+                    scalar_len: 3,
+                    operation_id: op2,
+                },
+            ],
+        )]),
+    };
+    let encoded = encode_successor_id_map(&map).unwrap();
+    let decoded = decode_successor_id_map(&encoded).unwrap();
+    assert_eq!(decoded, map);
+
+    // Reject wrong version and unsorted component IDs.
+    let bad_ver = encode(&CborValue::Array(vec![
+        CborValue::Int(2),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+    ]))
+    .unwrap();
+    assert!(decode_successor_id_map(&bad_ver).is_err());
+
+    let unsorted = encode(&CborValue::Array(vec![
+        CborValue::Int(1),
+        CborValue::Array(vec![
+            CborValue::Array(vec![
+                CborValue::Bytes(vec![2; 16]),
+                CborValue::Bytes(vec![12; 16]),
+            ]),
+            CborValue::Array(vec![
+                CborValue::Bytes(vec![1; 16]),
+                CborValue::Bytes(vec![11; 16]),
+            ]),
+        ]),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+        CborValue::Array(vec![]),
+    ]))
+    .unwrap();
+    assert!(decode_successor_id_map(&unsorted).is_err());
+
+    // AtomicGroupExtension round-trip & negative cases.
+    let group_id = [0x5a; 16];
+    let ext_val = encode_atomic_group_extension(group_id, 1, 3);
+    assert_eq!(
+        decode_atomic_group_extension(&ext_val).unwrap(),
+        Some(AtomicGroupExtension {
+            group_id,
+            index: 1,
+            count: 3,
+        })
+    );
+    // Non-matching extension kind returns Ok(None).
+    let other = CanonicalValue::Map(vec![(
+        CanonicalValue::Text("kind".into()),
+        CanonicalValue::Text("arcanine.other.v1".into()),
+    )]);
+    assert_eq!(decode_atomic_group_extension(&other).unwrap(), None);
+    // Invalid index >= count or count < 2 returns Err.
+    assert!(decode_atomic_group_extension(&encode_atomic_group_extension(group_id, 3, 3)).is_err());
+    assert!(decode_atomic_group_extension(&encode_atomic_group_extension(group_id, 0, 1)).is_err());
+    assert_eq!(ATOMIC_GROUP_EXTENSION_KIND, "arcanine.atomic-group.v1");
+}

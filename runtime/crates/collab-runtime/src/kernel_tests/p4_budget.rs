@@ -3394,3 +3394,260 @@ fn dictionary_actor_and_slot_shifts_never_exceed_growth_bound() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn tombstone_subtree_1000_children_stays_sound_without_quadratic_budget_blowup() {
+    use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+    use collab_types::{BlockRef, PinnedDefinitionKey, PlacementTarget};
+    use std::collections::BTreeMap;
+
+    let official = ComponentRegistry::official();
+    let pin = |type_id: &str| {
+        let def = official
+            .definition(&ComponentDefinitionKey {
+                type_id: type_id.into(),
+                schema_version: 1,
+            })
+            .unwrap();
+        PinnedDefinitionKey {
+            type_id: type_id.into(),
+            schema_version: 1,
+            definition_hash: def.hash(),
+        }
+    };
+    let quote_pin = pin("core.blockquote");
+    let para_pin = pin("core.paragraph");
+
+    let mut rt = author(0xb0);
+    let q_res = rt
+        .transact_deferred_hash(
+            TransactionMetadata::default(),
+            &[Command::CreateComponent {
+                definition: quote_pin,
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            }],
+        )
+        .unwrap();
+    let CreatedIdentity::Component(quote_id) = q_res.created[0] else {
+        panic!("expected component");
+    };
+    rt.transact_deferred_hash(
+        TransactionMetadata::default(),
+        &[Command::AttachComponent {
+            component_id: quote_id,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        }],
+    )
+    .unwrap();
+
+    // Attach 1,000 child paragraphs inside `quote.children`.
+    let mut prev: Option<ComponentId> = None;
+    let create_cmds: Vec<Command> = (0..1_000)
+        .map(|_| Command::CreateComponent {
+            definition: para_pin.clone(),
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .collect();
+    let created = rt
+        .transact_chunked_deferred_hash(TransactionMetadata::default(), &create_cmds)
+        .unwrap();
+    let child_ids: Vec<ComponentId> = created
+        .created
+        .iter()
+        .filter_map(|id| match id {
+            CreatedIdentity::Component(cid) => Some(*cid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_ids.len(), 1_000);
+    let attach_cmds: Vec<Command> = child_ids
+        .iter()
+        .map(|&cid| {
+            let cmd = Command::AttachComponent {
+                component_id: cid,
+                target: PlacementTarget::ComponentSlot {
+                    parent: quote_id,
+                    slot: "content".into(),
+                },
+                before: prev.map_or(BlockRef::Start, BlockRef::Component),
+                after: BlockRef::End,
+            };
+            prev = Some(cid);
+            cmd
+        })
+        .collect();
+    rt.transact_chunked_deferred_hash(TransactionMetadata::default(), &attach_cmds)
+        .unwrap();
+
+    // Tighten exact baseline before tombstoning all 1,001 components in one transaction.
+    let _ = rt.exact_budget_usage().unwrap();
+    rt.tombstone_subtree_deferred_hash(quote_id, false).unwrap();
+
+    let upper = rt.budget_usage();
+    let exact = rt.exact_budget_usage().unwrap();
+    assert!(
+        upper.values_upper >= exact.values_upper,
+        "values upper bound {} fell below exact {}",
+        upper.values_upper,
+        exact.values_upper
+    );
+    assert!(
+        upper.bytes_upper >= exact.bytes_upper,
+        "bytes upper bound {} fell below exact {}",
+        upper.bytes_upper,
+        exact.bytes_upper
+    );
+    assert!(
+        upper.values_upper < exact.values_upper.saturating_mul(2),
+        "values upper bound {} blew up >= 2x over exact {} (quadratic PlacementTouch overestimate!)",
+        upper.values_upper,
+        exact.values_upper
+    );
+    // Linear O(N) growth (`PLACED_COMPONENT_BYTES = 256` + `2 * change_bytes` + `SIBLING_BYTES * N`)
+    // yields ~2.5x on 1,000 tombstoned components instead of the old ~15.7x quadratic (~4.8 MB) blowup.
+    assert!(
+        upper.bytes_upper < exact.bytes_upper.saturating_mul(3),
+        "bytes upper bound {} blew up >= 3x over exact {} (quadratic PlacementTouch overestimate!)",
+        upper.bytes_upper,
+        exact.bytes_upper
+    );
+}
+
+#[test]
+fn tombstone_subtree_chunked_handles_over_4096_live_components_and_exact_budget_report() {
+    use collab_snapshot::kernel::{ComponentDefinitionKey, ComponentRegistry};
+    use collab_types::{BlockRef, PinnedDefinitionKey, PlacementTarget};
+    use std::collections::BTreeMap;
+
+    let official = ComponentRegistry::official();
+    let pin = |type_id: &str| {
+        let def = official
+            .definition(&ComponentDefinitionKey {
+                type_id: type_id.into(),
+                schema_version: 1,
+            })
+            .unwrap();
+        PinnedDefinitionKey {
+            type_id: type_id.into(),
+            schema_version: 1,
+            definition_hash: def.hash(),
+        }
+    };
+    let quote_pin = pin("core.blockquote");
+    let para_pin = pin("core.paragraph");
+
+    let mut rt = author(0xb1);
+    let q_res = rt
+        .transact_deferred_hash(
+            TransactionMetadata::default(),
+            &[Command::CreateComponent {
+                definition: quote_pin,
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            }],
+        )
+        .unwrap();
+    let CreatedIdentity::Component(quote_id) = q_res.created[0] else {
+        panic!("expected component");
+    };
+    rt.transact_deferred_hash(
+        TransactionMetadata::default(),
+        &[Command::AttachComponent {
+            component_id: quote_id,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        }],
+    )
+    .unwrap();
+
+    // Create and attach 4,200 child paragraphs inside `quote.content` (4,201 live components > 4,096!).
+    const CHILDREN: usize = 4_200;
+    let create_cmds: Vec<Command> = (0..CHILDREN)
+        .map(|_| Command::CreateComponent {
+            definition: para_pin.clone(),
+            initial_fields: BTreeMap::new(),
+            references: BTreeMap::new(),
+        })
+        .collect();
+    let created = rt
+        .transact_chunked_deferred_hash(TransactionMetadata::default(), &create_cmds)
+        .unwrap();
+    let child_ids: Vec<ComponentId> = created
+        .created
+        .iter()
+        .filter_map(|id| match id {
+            CreatedIdentity::Component(cid) => Some(*cid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_ids.len(), CHILDREN);
+
+    let mut prev: Option<ComponentId> = None;
+    let attach_cmds: Vec<Command> = child_ids
+        .iter()
+        .map(|&cid| {
+            let cmd = Command::AttachComponent {
+                component_id: cid,
+                target: PlacementTarget::ComponentSlot {
+                    parent: quote_id,
+                    slot: "content".into(),
+                },
+                before: prev.map_or(BlockRef::Start, BlockRef::Component),
+                after: BlockRef::End,
+            };
+            prev = Some(cid);
+            cmd
+        })
+        .collect();
+    rt.transact_chunked_deferred_hash(TransactionMetadata::default(), &attach_cmds)
+        .unwrap();
+    assert_eq!(rt.budget_usage().live_components, CHILDREN + 1);
+
+    // Sync a second replica before tombstoning.
+    let mut peer = DocumentRuntime::from_snapshot(
+        rt.current_snapshot().validate().unwrap(),
+        ActorId::from_bytes([0xb2; 16]),
+    )
+    .unwrap();
+
+    // Single-change tombstone_subtree fails above 4,096 operations; chunked tombstone succeeds!
+    assert!(rt.tombstone_subtree_deferred_hash(quote_id, false).is_err());
+
+    let tomb = rt
+        .tombstone_subtree_chunked(
+            TransactionMetadata {
+                undoable: false,
+                ..TransactionMetadata::default()
+            },
+            quote_id,
+        )
+        .expect("tombstone_subtree_chunked must split >4,096 live components cleanly");
+    assert!(
+        tomb.changes.len() >= 3,
+        "4,201 TombstoneComponent ops must split across >= 3 chunks, got {}",
+        tomb.changes.len()
+    );
+    assert_eq!(rt.budget_usage().live_components, 0);
+    assert_eq!(rt.budget_usage().tombstoned_components, CHILDREN + 1);
+
+    for ch in &tomb.changes {
+        peer.apply_change_deferred_hash(ch.canonical_bytes())
+            .unwrap();
+    }
+    assert_eq!(peer.state_hash().unwrap(), tomb.state_hash);
+
+    // `exact_budget_report()` returns `exact: true` matching exact snapshot usage!
+    let exact_report = rt.exact_budget_report().unwrap();
+    assert!(
+        exact_report.metrics.iter().all(|m| m.exact),
+        "exact_budget_report must report exact == true on all 5 metrics"
+    );
+    let exact_usage = rt.exact_budget_usage().unwrap();
+    assert_eq!(exact_report.metrics[3].used, exact_usage.values_upper);
+    assert_eq!(exact_report.metrics[4].used, exact_usage.bytes_upper);
+}

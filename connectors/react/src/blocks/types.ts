@@ -10,11 +10,22 @@ import type {
   TextView,
 } from "@arca9/collab/client";
 
+import type { ArcaBlockCommandIntent } from "./command_refusal";
 import type {
   ArcaBlockPasteLocation,
   ArcaEditorSelectionState,
   ArcaMentionTriggerEvent,
   ArcaSlashTriggerEvent,
+} from "./editor_controller";
+import type { ArcaDocumentSelectionState } from "./document_selection";
+import type { ArcaTriggerKeyDownInput } from "./editor_controller";
+
+import type { ReactNode } from "react";
+
+import type {
+  ArcaBlockDropIndicator,
+  ArcaBlockDropPlacement,
+  ArcaDropRefusalReason,
 } from "./editor_controller";
 
 /** Canonical `text_align` values defined by ADR-0023 decision 4. */
@@ -31,6 +42,30 @@ export type ArcaMediaBoxAlignment = "left" | "center" | "right";
 
 /** Flat list item classification defined by ADR-0023 decision 3. */
 export type ArcaListKind = "bulleted" | "numbered" | "task";
+
+/** Markdown block shortcut families recognized before Space (or `---` before Space/Enter). */
+export type ArcaMarkdownShortcutKind =
+  | "heading"
+  | "bulleted-list"
+  | "numbered-list"
+  | "task-list"
+  | "blockquote"
+  | "horizontal-rule";
+
+/**
+ * Per-editor / per-view input shortcut configuration. Every option defaults to `true` when omitted.
+ *
+ * - `markdown`: enables or disables all markdown block shortcuts on Space, or restricts them to an allowlist.
+ * - `horizontalRule`: controls `---` on Space and Enter; inherits `markdown` when omitted.
+ * - `slashTrigger`: enables or disables `/` slash trigger detection (default `true`).
+ * - `mentionTrigger`: enables or disables `@` mention trigger detection (default `true`).
+ */
+export interface ArcaEditorShortcutOptions {
+  readonly markdown?: boolean | readonly ArcaMarkdownShortcutKind[];
+  readonly horizontalRule?: boolean;
+  readonly slashTrigger?: boolean;
+  readonly mentionTrigger?: boolean;
+}
 
 /**
  * Immutable snapshot of a single component block decoupled from embedded vs thin storage.
@@ -179,6 +214,72 @@ export interface ArcaBlockChartProjection {
   readonly points: readonly ArcaBlockChartPoint[];
 }
 
+/**
+ * Data handed to `ArcaBlockActions.renderInlineAtom`. `value` is the raw CBOR payload of the atom
+ * (for a mention a map with `ref` and `label`); `scalarIndex` is the Unicode scalar index of the atom
+ * in the text `textId`; `isEditable` is `true` when the atom is rendered inside a contenteditable editor.
+ */
+export interface ArcaInlineAtomRenderInfo {
+  readonly kind:
+    | "core.mention"
+    | "core.date"
+    | "core.inline-equation"
+    | "core.footnote-reference";
+  readonly value: CborValue;
+  readonly textId: string;
+  readonly scalarIndex: number;
+  readonly isEditable: boolean;
+}
+
+/** Metadata passed to `ArcaBlockActions.resolveAssetURL` for official media blocks (ADR-0023 Amd. 1). */
+export interface ArcaAssetUrlMeta {
+  readonly blockId: string;
+  readonly typeId: string;
+  readonly mediaType: string | null;
+}
+
+/**
+ * Per-block-type media URL resolution mode controlling which media URL sources official media
+ * renderers (`core.image`, `core.video`, `core.audio`, `core.file`, `core.media-embed`) may
+ * resolve and emit into DOM `src`/`href` attributes or display text.
+ *
+ * - `"allow-external"` (default): resolves `asset_ref` via `resolveAssetURL`, then falls back to
+ *   validated `url` / `source_url` / `blob.external_url`, then `resolveBlobURL(blob)`.
+ * - `"resolved-only"`: resolves only via host resolvers `resolveAssetURL(asset_ref)` and
+ *   `resolveBlobURL(blob)`; never falls back to `url`, `source_url`, or `blob.external_url`.
+ * - `"asset-ref-only"`: resolves strictly via `resolveAssetURL(asset_ref)`; never falls back to
+ *   `url`, `source_url`, `blob.external_url`, or `resolveBlobURL(blob)`.
+ */
+export type ArcaMediaUrlMode =
+  | "allow-external"
+  | "resolved-only"
+  | "asset-ref-only";
+
+/**
+ * Per-definition media URL policy (Addendum F). Applies `default` to every official media block
+ * unless `byDefinition` matches `${typeId}@${schemaVersion}` (checked first) or bare `typeId`.
+ */
+export interface ArcaMediaUrlPolicyByDefinition {
+  readonly default: ArcaMediaUrlMode;
+  readonly byDefinition?: Readonly<Record<string, ArcaMediaUrlMode>>;
+}
+
+/**
+ * Allowlisted third-party embed player providers supported natively by `core.video` and
+ * `core.media-embed` (`ADR-0031` Item 1).
+ */
+export type ArcaEmbedProviderId = "youtube" | "vimeo" | "loom" | "figma";
+
+/**
+ * Policy accepted by `ArcaBlockActions.mediaUrlPolicy`: either a single `ArcaMediaUrlMode`
+ * applied globally to every official media block, or a per-definition
+ * `ArcaMediaUrlPolicyByDefinition` object (for example `{ default: "asset-ref-only",
+ * byDefinition: { "core.video": "allow-external", "core.media-embed": "allow-external" } }`).
+ */
+export type ArcaMediaUrlPolicy =
+  | ArcaMediaUrlMode
+  | ArcaMediaUrlPolicyByDefinition;
+
 /** Host-supplied interactive callbacks invoked by block and rich-text renderers. */
 export interface ArcaBlockActions {
   readonly onSelectHeading?: (blockId: string) => void;
@@ -186,7 +287,24 @@ export interface ArcaBlockActions {
   readonly onActivateMention?: (ref: string, label: string | null) => void;
   readonly onActivateFootnote?: (identifier: string) => void;
   readonly onOpenMedia?: (blockId: string, url: string | null) => void;
+  readonly resolveAssetURL?: (
+    assetRef: string,
+    meta: ArcaAssetUrlMeta,
+  ) => string | null | undefined;
   readonly resolveBlobURL?: (sha256: Uint8Array, mediaType: string) => string | null;
+  /**
+   * Controls which media URL sources official media renderers may resolve (defaults to
+   * `"allow-external"` for backward compatibility). Accepts a single `ArcaMediaUrlMode` or a
+   * per-definition `{ default, byDefinition }` policy (e.g. `"asset-ref-only"` by default with
+   * `"allow-external"` for `"core.video"` and `"core.media-embed"`).
+   */
+  readonly mediaUrlPolicy?: ArcaMediaUrlPolicy;
+  /**
+   * Allowlist of third-party embed player providers rendered inside sandboxed `<iframe>` players
+   * on `core.video` and `core.media-embed` blocks. Defaults to `["youtube", "vimeo", "loom", "figma"]`.
+   * Pass `[]` to disable all third-party iframes and render link cards only.
+   */
+  readonly allowedEmbedProviders?: readonly ArcaEmbedProviderId[];
   readonly onError?: (error: unknown) => void;
   readonly onSelectionChange?: (selection: ArcaEditorSelectionState | null) => void;
   readonly onSlashTrigger?: (trigger: ArcaSlashTriggerEvent | null) => void;
@@ -199,7 +317,54 @@ export interface ArcaBlockActions {
     url: string,
     ctx: ArcaBlockPasteLocation,
   ) => boolean | Promise<boolean>;
+  /**
+   * Files dropped on an editable `ArcaDocumentView`. The package cancels the browser default
+   * (no navigation, no native insert) whether or not this hook exists, then calls it with the files
+   * and the resolved placement. The resolved value is awaited so that a rejection reaches `onError`;
+   * it is not used otherwise.
+   */
+  readonly onDropFiles?: (
+    files: readonly File[],
+    placement: ArcaBlockDropPlacement,
+  ) => boolean | Promise<boolean>;
+  /** A drop the package refused (a dragged HTML image, or a drop that resolves to no target). */
+  readonly onDropRefused?: (reason: ArcaDropRefusalReason) => void;
+  /**
+   * The drop line of a block drag started with `ArcaEditorController.startBlockDrag`; `null` clears it.
+   * `rect` is the client rectangle of the anchor block: draw the line on its top edge for
+   * `position: "before"` and on its bottom edge for `"after"`. Give the line `pointer-events: none`.
+   */
+  readonly onBlockDropIndicator?: (indicator: ArcaBlockDropIndicator | null) => void;
+  /**
+   * Renders one inline atom (`core.mention`, `core.date`, `core.inline-equation`,
+   * `core.footnote-reference`) through the host. `defaultNode` is the package's own chip. The returned
+   * node is wrapped by the package in a non-editable span that carries the `data-arca-inline*`
+   * attributes, so offsets and caret exclusion never depend on the host markup. Returning
+   * `undefined` means "use the default chip"; returning `null` renders nothing inside the wrapper.
+   */
+  readonly renderInlineAtom?: (
+    atom: ArcaInlineAtomRenderInfo,
+    defaultNode: ReactNode,
+  ) => ReactNode;
   readonly onBeforeBlockDelete?: (blockId: string) => boolean;
+  /**
+   * Keyboard hook for an open slash or mention menu. Called from the focused editor's `keydown`, before
+   * any other handling, only when that editor owns an open trigger and the key is Enter, ArrowUp,
+   * ArrowDown, Tab or Escape pressed without Ctrl, Meta or Alt. Return `true` to claim the key: the
+   * editor then calls `preventDefault()` and does nothing else (no split, no caret move, no indent).
+   * Return `false` (or omit the hook) to keep the default behaviour. Escape always ends with the trigger
+   * cancelled, whatever the hook returns. Not called during IME composition.
+   */
+  readonly onTriggerKeyDown?: (input: ArcaTriggerKeyDownInput) => boolean;
+  /** Fires when a selection that spans several editors is created, changed or cleared (`null`). */
+  readonly onDocumentSelectionChange?: (
+    selection: ArcaDocumentSelectionState | null,
+  ) => void;
+  /**
+   * Called when the host policy of a guarded data source refused a command that the editor started. The editor treats the
+   * refusal as a silent no-op (it never reaches `onError`); this hook only tells the host which command was refused.
+   */
+  readonly onCommandRefused?: (intent: ArcaBlockCommandIntent) => void;
 }
 
 const EMPTY_STRING_ARRAY: readonly string[] = Object.freeze([]);
@@ -313,6 +478,58 @@ export function readBlockOwnedTextId(
     return null;
   }
   return normalizeArcaHexId(field.textIdHex);
+}
+
+/** Returns `true` when markdown shortcut family `kind` is enabled by `shortcuts`. */
+export function isArcaMarkdownShortcutEnabled(
+  shortcuts: ArcaEditorShortcutOptions | undefined,
+  kind: ArcaMarkdownShortcutKind,
+): boolean {
+  if (kind === "horizontal-rule" && shortcuts?.horizontalRule !== undefined) {
+    return shortcuts.horizontalRule;
+  }
+  const md = shortcuts?.markdown;
+  if (md === undefined || md === true) {
+    return true;
+  }
+  if (md === false) {
+    return false;
+  }
+  return md.includes(kind);
+}
+
+/**
+ * Resolves the owned `RText` field name for `textId` on `block` (when matched), or falls back
+ * to the block's primary owned text field name (`"text"` if owned, else lexicographically first).
+ */
+export function resolveBlockOwnedTextFieldName(
+  block: ArcaBlockNodeSnapshot | null,
+  textId?: string | null,
+): string | undefined {
+  if (block === null) {
+    return undefined;
+  }
+  if (textId !== undefined && textId !== null) {
+    const tid = normalizeArcaHexId(textId);
+    for (const [name, field] of block.fields) {
+      if (field.kind === "ownedText" && normalizeArcaHexId(field.textIdHex) === tid) {
+        return name;
+      }
+    }
+  }
+  const direct = block.fields.get("text");
+  if (direct !== undefined && direct.kind === "ownedText") {
+    return "text";
+  }
+  let bestKey: string | undefined;
+  for (const [key, field] of block.fields) {
+    if (field.kind === "ownedText") {
+      if (bestKey === undefined || key < bestKey) {
+        bestKey = key;
+      }
+    }
+  }
+  return bestKey;
 }
 
 /** Returns `"text"` if owned, otherwise the lexicographically first owned `RText` field id. */

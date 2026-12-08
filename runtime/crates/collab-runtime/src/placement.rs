@@ -1,7 +1,6 @@
 //! Local placement command validation (RM4.2 item 1 split).
 
 use super::*;
-use crate::ordering::block_ref_index;
 use crate::overlay::MaterializedCowReads;
 
 pub(crate) fn validate_local_placement_command(
@@ -67,15 +66,19 @@ pub(crate) fn validate_local_placement_command(
         after,
     } = action
     {
-        let siblings: Vec<ComponentId> = kernel
-            .placement_children(target)
-            .ok_or_else(invalid)?
-            .iter()
-            .copied()
-            .filter(|id| *id != component_id)
-            .collect();
+        if !kernel.placement_is_reduced() {
+            return Err(invalid());
+        }
         for block_ref in [*before, *after] {
-            block_ref_index(block_ref, &siblings).map_err(|_| invalid())?;
+            if let BlockRef::Component(id) = block_ref {
+                if id == component_id
+                    || !kernel
+                        .placement_attached_in(id, target)
+                        .ok_or_else(invalid)?
+                {
+                    return Err(invalid());
+                }
+            }
         }
     }
     Ok(())

@@ -291,141 +291,149 @@ export function computeFlatListOrdinals(
   const result = new Map<string, ArcaListOrdinalEntry>();
   const visited = new Set<string>();
 
-  function walk(siblings: readonly string[], containerKey: string): void {
-    for (const rawId of siblings) {
-      const cid = normalizeArcaHexId(rawId);
-      if (visited.has(cid)) {
-        continue;
-      }
-      visited.add(cid);
-      const block = blockLookup(cid);
-      if (!block) {
-        continue;
-      }
+  const stack: Array<{ readonly rawId: string; readonly containerKey: string }> = [];
+  for (let i = rootChildren.length - 1; i >= 0; i -= 1) {
+    stack.push({ rawId: rootChildren[i]!, containerKey: "scopeRoot" });
+  }
 
-      // L1: no visible valid list_type => non-list item (does not reset counters).
-      const rawType = readBlockStringField(block, "list_type");
-      if (rawType !== null && LIST_KINDS.has(rawType as ArcaListKind)) {
-        const kind = rawType as ArcaListKind;
-        const rawIndent = readBlockBigIntField(block, "indent");
-        const indent = rawIndent !== null ? clampBigIntToInt(rawIndent, 0, 16) : 0;
-        const rawListId = readBlockStringField(block, "list_id");
-        const normalizedListId =
-          rawListId !== null && rawListId.length > 0 ? rawListId : null;
-        const scopeKey =
-          normalizedListId !== null
-            ? `named:${normalizedListId}`
-            : `unnamed:${containerKey}`;
+  while (stack.length > 0) {
+    const { rawId, containerKey } = stack.pop()!;
+    const cid = normalizeArcaHexId(rawId);
+    if (visited.has(cid)) {
+      continue;
+    }
+    visited.add(cid);
+    const block = blockLookup(cid);
+    if (!block) {
+      continue;
+    }
 
-        const listStart = readBlockIntField(block, "list_start");
-        const listRestart = readBlockIntField(block, "list_restart");
-        const listStyle = readBlockStringField(block, "list_style");
-        const checkedRaw = readBlockBoolField(block, "checked");
+    // L1: no visible valid list_type => non-list item (does not reset counters).
+    const rawType = readBlockStringField(block, "list_type");
+    if (rawType !== null && LIST_KINDS.has(rawType as ArcaListKind)) {
+      const kind = rawType as ArcaListKind;
+      const rawIndent = readBlockBigIntField(block, "indent");
+      const indent = rawIndent !== null ? clampBigIntToInt(rawIndent, 0, 16) : 0;
+      const rawListId = readBlockStringField(block, "list_id");
+      const normalizedListId =
+        rawListId !== null && rawListId.length > 0 ? rawListId : null;
+      const scopeKey =
+        normalizedListId !== null
+          ? `named:${normalizedListId}`
+          : `unnamed:${containerKey}`;
 
-        const rawLevels = readBlockFieldValue(block, "list_levels");
-        if (rawLevels !== null && rawLevels.kind === "array") {
-          const parsedLevels: ArcaListLevelConfig[] = [];
-          for (const entry of rawLevels.value) {
-            if (entry.kind === "map") {
-              let startVal: number | null = null;
-              let restartAfterVal: number | null = null;
-              for (const [k, v] of entry.value) {
-                if (k.kind !== "text") {
-                  continue;
-                }
-                if (k.value === "start") {
-                  startVal = cborIntToSafeNumber(v);
-                } else if (k.value === "restart_after") {
-                  restartAfterVal = cborIntToSafeNumber(v);
-                }
+      const listStart = readBlockIntField(block, "list_start");
+      const listRestart = readBlockIntField(block, "list_restart");
+      const listStyle = readBlockStringField(block, "list_style");
+      const checkedRaw = readBlockBoolField(block, "checked");
+
+      const rawLevels = readBlockFieldValue(block, "list_levels");
+      if (rawLevels !== null && rawLevels.kind === "array") {
+        const parsedLevels: ArcaListLevelConfig[] = [];
+        for (const entry of rawLevels.value) {
+          if (entry.kind === "map") {
+            let startVal: number | null = null;
+            let restartAfterVal: number | null = null;
+            for (const [k, v] of entry.value) {
+              if (k.kind !== "text") {
+                continue;
               }
-              parsedLevels.push(
-                Object.freeze({ start: startVal, restartAfter: restartAfterVal }),
-              );
-            } else {
-              parsedLevels.push(Object.freeze({ start: null, restartAfter: null }));
-            }
-          }
-          levelConfigs.set(scopeKey, Object.freeze(parsedLevels));
-        }
-
-        // L2: checked is ignored unless list_type == "task".
-        const effectiveChecked = kind === "task" ? checkedRaw : null;
-
-        // L3: honor list_levels restart_after for deeper levels in the same list scope.
-        const levelsForList = levelConfigs.get(scopeKey) ?? [];
-        const scopeCounters = counters.get(scopeKey);
-        if (scopeCounters) {
-          for (const existingIndent of Array.from(scopeCounters.keys())) {
-            if (existingIndent <= indent) {
-              continue;
-            }
-            if (existingIndent < levelsForList.length) {
-              const restartAfter = levelsForList[existingIndent]!.restartAfter;
-              if (restartAfter !== null && indent <= restartAfter) {
-                scopeCounters.delete(existingIndent);
+              if (k.value === "start") {
+                startVal = cborIntToSafeNumber(v);
+              } else if (k.value === "restart_after") {
+                restartAfterVal = cborIntToSafeNumber(v);
               }
             }
-          }
-        }
-
-        let ordinal: number | null = null;
-        if (kind === "numbered") {
-          let activeCounters = counters.get(scopeKey);
-          if (!activeCounters) {
-            activeCounters = new Map<number, number>();
-            counters.set(scopeKey, activeCounters);
-          }
-          const levelStart =
-            indent < levelsForList.length && levelsForList[indent]!.start !== null
-              ? levelsForList[indent]!.start!
-              : 1;
-          let computed: number;
-          if (listRestart !== null) {
-            computed = listRestart;
-          } else if (activeCounters.has(indent)) {
-            computed = activeCounters.get(indent)! + 1;
-          } else if (listStart !== null) {
-            computed = listStart;
+            parsedLevels.push(
+              Object.freeze({ start: startVal, restartAfter: restartAfterVal }),
+            );
           } else {
-            computed = levelStart;
+            parsedLevels.push(Object.freeze({ start: null, restartAfter: null }));
           }
-          activeCounters.set(indent, computed);
-          ordinal = computed;
         }
-
-        const marker = formatListMarker(
-          kind,
-          ordinal,
-          indent,
-          listStyle,
-          effectiveChecked,
-        );
-        result.set(
-          cid,
-          Object.freeze({
-            componentId: cid,
-            kind,
-            indent,
-            ordinal,
-            marker,
-            checked: effectiveChecked,
-            listId: normalizedListId,
-            listStyle,
-          }),
-        );
+        levelConfigs.set(scopeKey, Object.freeze(parsedLevels));
       }
 
-      for (const slotName of orderedTraversalSlotNames(block)) {
-        const children = slotChildrenLookup(cid, slotName);
-        if (children.length > 0) {
-          walk(children, `slot:${cid}:${slotName}`);
+      // L2: checked is ignored unless list_type == "task".
+      const effectiveChecked = kind === "task" ? checkedRaw : null;
+
+      // L3: honor list_levels restart_after for deeper levels in the same list scope.
+      const levelsForList = levelConfigs.get(scopeKey) ?? [];
+      const scopeCounters = counters.get(scopeKey);
+      if (scopeCounters) {
+        for (const existingIndent of Array.from(scopeCounters.keys())) {
+          if (existingIndent <= indent) {
+            continue;
+          }
+          if (existingIndent < levelsForList.length) {
+            const restartAfter = levelsForList[existingIndent]!.restartAfter;
+            if (restartAfter !== null && indent <= restartAfter) {
+              scopeCounters.delete(existingIndent);
+            }
+          }
+        }
+      }
+
+      let ordinal: number | null = null;
+      if (kind === "numbered") {
+        let activeCounters = counters.get(scopeKey);
+        if (!activeCounters) {
+          activeCounters = new Map<number, number>();
+          counters.set(scopeKey, activeCounters);
+        }
+        const levelStart =
+          indent < levelsForList.length && levelsForList[indent]!.start !== null
+            ? levelsForList[indent]!.start!
+            : 1;
+        let computed: number;
+        if (listRestart !== null) {
+          computed = listRestart;
+        } else if (activeCounters.has(indent)) {
+          computed = activeCounters.get(indent)! + 1;
+        } else if (listStart !== null) {
+          computed = listStart;
+        } else {
+          computed = levelStart;
+        }
+        activeCounters.set(indent, computed);
+        ordinal = computed;
+      }
+
+      const marker = formatListMarker(
+        kind,
+        ordinal,
+        indent,
+        listStyle,
+        effectiveChecked,
+      );
+      result.set(
+        cid,
+        Object.freeze({
+          componentId: cid,
+          kind,
+          indent,
+          ordinal,
+          marker,
+          checked: effectiveChecked,
+          listId: normalizedListId,
+          listStyle,
+        }),
+      );
+    }
+
+    const slotNames = orderedTraversalSlotNames(block);
+    for (let s = slotNames.length - 1; s >= 0; s -= 1) {
+      const slotName = slotNames[s]!;
+      const children = slotChildrenLookup(cid, slotName);
+      if (children.length > 0) {
+        const childContainerKey = `slot:${cid}:${slotName}`;
+        for (let c = children.length - 1; c >= 0; c -= 1) {
+          stack.push({ rawId: children[c]!, containerKey: childContainerKey });
         }
       }
     }
   }
 
-  walk(rootChildren, "scopeRoot");
   return result;
 }
 
@@ -441,41 +449,44 @@ export function computeTableOfContents(
   const entries: ArcaTocEntry[] = [];
   const visited = new Set<string>();
 
-  function walk(ids: readonly string[]): void {
-    for (const rawId of ids) {
-      const cid = normalizeArcaHexId(rawId);
-      if (visited.has(cid)) {
-        continue;
-      }
-      visited.add(cid);
-      const block = blockLookup(cid);
-      if (!block) {
-        continue;
-      }
-      if (block.typeId === "core.heading") {
-        const rawLevel = readBlockBigIntField(block, "level");
-        const level = rawLevel !== null ? clampBigIntToInt(rawLevel, 1, 6) : 1;
-        const textId = readBlockOwnedTextId(block, "text");
-        const title =
-          textId !== null ? (textLookup(textId)?.visibleText ?? "") : "";
-        entries.push(
-          Object.freeze({
-            componentId: cid,
-            level,
-            title,
-          }),
-        );
-      }
-      for (const slotName of orderedTraversalSlotNames(block)) {
-        const children = slotChildrenLookup(cid, slotName);
-        if (children.length > 0) {
-          walk(children);
-        }
+  const stack: string[] = [];
+  for (let i = rootChildren.length - 1; i >= 0; i -= 1) {
+    stack.push(rootChildren[i]!);
+  }
+
+  while (stack.length > 0) {
+    const cid = normalizeArcaHexId(stack.pop()!);
+    if (visited.has(cid)) {
+      continue;
+    }
+    visited.add(cid);
+    const block = blockLookup(cid);
+    if (!block) {
+      continue;
+    }
+    if (block.typeId === "core.heading") {
+      const rawLevel = readBlockBigIntField(block, "level");
+      const level = rawLevel !== null ? clampBigIntToInt(rawLevel, 1, 6) : 1;
+      const textId = readBlockOwnedTextId(block, "text");
+      const title =
+        textId !== null ? (textLookup(textId)?.visibleText ?? "") : "";
+      entries.push(
+        Object.freeze({
+          componentId: cid,
+          level,
+          title,
+        }),
+      );
+    }
+    const slotNames = orderedTraversalSlotNames(block);
+    for (let s = slotNames.length - 1; s >= 0; s -= 1) {
+      const children = slotChildrenLookup(cid, slotNames[s]!);
+      for (let c = children.length - 1; c >= 0; c -= 1) {
+        stack.push(children[c]!);
       }
     }
   }
 
-  walk(rootChildren);
   return Object.freeze(entries);
 }
 
@@ -496,39 +507,42 @@ export function computeFootnoteIndex(
   const byIdentifier = new Map<string, ArcaFootnoteEntry>();
   const visited = new Set<string>();
 
-  function walk(ids: readonly string[]): void {
-    for (const rawId of ids) {
-      const cid = normalizeArcaHexId(rawId);
-      if (visited.has(cid)) {
-        continue;
+  const stack: string[] = [];
+  for (let i = rootChildren.length - 1; i >= 0; i -= 1) {
+    stack.push(rootChildren[i]!);
+  }
+
+  while (stack.length > 0) {
+    const cid = normalizeArcaHexId(stack.pop()!);
+    if (visited.has(cid)) {
+      continue;
+    }
+    visited.add(cid);
+    const block = blockLookup(cid);
+    if (!block) {
+      continue;
+    }
+    if (block.typeId === "core.footnote-definition") {
+      const identifier = readBlockStringField(block, "identifier");
+      if (identifier !== null && identifier.length > 0 && !byIdentifier.has(identifier)) {
+        const entry = Object.freeze({
+          componentId: cid,
+          identifier,
+          ordinal: entries.length + 1,
+        });
+        entries.push(entry);
+        byIdentifier.set(identifier, entry);
       }
-      visited.add(cid);
-      const block = blockLookup(cid);
-      if (!block) {
-        continue;
-      }
-      if (block.typeId === "core.footnote-definition") {
-        const identifier = readBlockStringField(block, "identifier");
-        if (identifier !== null && identifier.length > 0 && !byIdentifier.has(identifier)) {
-          const entry = Object.freeze({
-            componentId: cid,
-            identifier,
-            ordinal: entries.length + 1,
-          });
-          entries.push(entry);
-          byIdentifier.set(identifier, entry);
-        }
-      }
-      for (const slotName of orderedTraversalSlotNames(block)) {
-        const children = slotChildrenLookup(cid, slotName);
-        if (children.length > 0) {
-          walk(children);
-        }
+    }
+    const slotNames = orderedTraversalSlotNames(block);
+    for (let s = slotNames.length - 1; s >= 0; s -= 1) {
+      const children = slotChildrenLookup(cid, slotNames[s]!);
+      for (let c = children.length - 1; c >= 0; c -= 1) {
+        stack.push(children[c]!);
       }
     }
   }
 
-  walk(rootChildren);
   if (entries.length === 0) {
     return EMPTY_FOOTNOTE_INDEX;
   }
@@ -1016,4 +1030,72 @@ export function validateRemoteMediaUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+// MARK: - Link Scheme Allowlist
+
+/** URL schemes a rendered `core.link` mark may use unless the host configures `linkSchemes`. */
+export const DEFAULT_ARCA_LINK_SCHEMES: readonly string[] = Object.freeze([
+  "http",
+  "https",
+  "mailto",
+  "tel",
+]);
+
+/** Schemes that are refused even when a host lists them. */
+const ALWAYS_REFUSED_LINK_SCHEMES: ReadonlySet<string> = new Set([
+  "javascript",
+  "data",
+  "vbscript",
+]);
+
+function normalizeLinkSchemeName(raw: string): string {
+  return raw.trim().toLowerCase().replace(/:$/, "");
+}
+
+/**
+ * The one predicate for link URLs (rendered `core.link` marks, pasted `<a href>`, auto-link over a
+ * selection). The URL is parsed first, so tricks such as embedded tabs or newlines cannot hide a
+ * script scheme; the returned value is the normalized `URL.href`, never the raw input. `http` and
+ * `https` keep the strict rule of `validateRemoteMediaUrl` (explicit `//` and a non-empty host); every
+ * other scheme needs a non-empty remainder (`mailto:` alone is refused). `javascript`, `data` and
+ * `vbscript` are refused whatever the list says. Entries of `schemes` are compared case-insensitively
+ * and a trailing colon is ignored. An empty list refuses every link.
+ */
+export function validateArcaLinkUrl(
+  raw: string,
+  schemes: readonly string[] = DEFAULT_ARCA_LINK_SCHEMES,
+): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+  if (scheme.length === 0 || ALWAYS_REFUSED_LINK_SCHEMES.has(scheme)) {
+    return null;
+  }
+  let allowed = false;
+  for (const entry of schemes) {
+    if (normalizeLinkSchemeName(entry) === scheme) {
+      allowed = true;
+      break;
+    }
+  }
+  if (!allowed) {
+    return null;
+  }
+  if (scheme === "http" || scheme === "https") {
+    if (!/^https?:\/\/[^/\s?#\\]/i.test(trimmed) || parsed.hostname.length === 0) {
+      return null;
+    }
+  } else if (parsed.href.length <= parsed.protocol.length) {
+    return null;
+  }
+  return parsed.href;
 }

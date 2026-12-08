@@ -17,9 +17,9 @@ use collab_text::ProductionTextState;
 use collab_types::{
     ArtifactKind, AtomRef, CanonicalBytesCache, ChangeId, CollabError, CommentId, CommentMessage,
     CommentStatus, CommentThread, DocumentId, FrontierHash, KernelStateHash, LimitKind,
-    MetadataValue, OperationId, Result, ScopeId, SharedMap, SnapshotBlobHash, SnapshotInvariant,
-    TextAnchor, TextId, TextRange, ViewHash, MAX_FRONTIER_HEADS_V1, MAX_OPERATIONS_PER_CHANGE_V1,
-    MAX_SNAPSHOT_BYTES_V1,
+    MetadataValue, OperationId, Result, ScopeId, ScopePolicyState, SharedMap, SnapshotBlobHash,
+    SnapshotInvariant, TextAnchor, TextId, TextRange, ViewHash, MAX_FRONTIER_HEADS_V1,
+    MAX_OPERATIONS_PER_CHANGE_V1, MAX_SNAPSHOT_BYTES_V1,
 };
 use sha2::{Digest, Sha256};
 
@@ -818,6 +818,11 @@ impl Snapshot {
         &self.quarantined
     }
 
+    /// The canonical document scope-policy state (ADR-0027).
+    pub fn scope_policy(&self) -> &ScopePolicyState {
+        self.component_kernel.scope_policy()
+    }
+
     pub fn validate(mut self) -> Result<ValidatedSnapshot> {
         instrumentation::count(instrumentation::Counter::FullSnapshotValidations);
         validate_snapshot(&self, DependencyTopologyProof::RequiresValidation)?;
@@ -1004,7 +1009,14 @@ impl Snapshot {
         let uncovered_root_creator = component_kernel.root_texts().any(|(_, created_by)| {
             !actor_clock.contains_key(&(created_by.actor_id, created_by.actor_sequence))
         });
-        if uncovered_provenance || uncovered_root_creator {
+        // ADR-0027 SP4: every scope-policy operation 132 entry must be covered by the actor clock.
+        let uncovered_scope_policy = component_kernel.scope_policy().entries.iter().any(|entry| {
+            !actor_clock.contains_key(&(
+                entry.operation_id.actor_id,
+                entry.operation_id.actor_sequence,
+            ))
+        });
+        if uncovered_provenance || uncovered_root_creator || uncovered_scope_policy {
             return Err(invalid_snapshot(SnapshotInvariant::OperationIdentity));
         }
         let reencoded_state = CanonicalFragment::encode(&canonical).map_err(codec_error)?;
@@ -5275,7 +5287,7 @@ mod tests {
 
         assert_eq!(
             collab_types::encode_hex(&kernel::official_registry_sha256()),
-            "82e4c0792f2bcf1c181210a839830d41eaf9591640ff1e7609bc756734d76099"
+            "3f3afde04d930dfa24129a179327bced049ae96c8d6fc28372b5a03e9d1a9282"
         );
     }
 }

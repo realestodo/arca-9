@@ -225,7 +225,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "collab-authoring"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
  "collab-history",
@@ -238,14 +238,14 @@ dependencies = [
 
 [[package]]
 name = "collab-codec"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "criterion",
 ]
 
 [[package]]
 name = "collab-conformance"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "cddl-cat",
  "collab-codec",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "collab-debugger"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-history",
  "collab-provider",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "collab-ffi"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
  "collab-conformance",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "collab-history"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
  "collab-types",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "collab-provider"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-history",
  "collab-snapshot",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "collab-relay"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-history",
  "collab-provider",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "collab-runtime"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
  "collab-history",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "collab-snapshot"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
  "collab-history",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "collab-text"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
  "collab-types",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "collab-text-oracle"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
  "collab-text",
@@ -369,14 +369,14 @@ dependencies = [
 
 [[package]]
 name = "collab-types"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-codec",
 ]
 
 [[package]]
 name = "collab-wasm"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "collab-conformance",
  "collab-history",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "collab-ws"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.8"
 dependencies = [
  "base64",
  "collab-codec",
@@ -400,10 +400,13 @@ dependencies = [
  "collab-snapshot",
  "collab-types",
  "futures-util",
+ "httparse",
+ "libc",
  "ring",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -610,6 +613,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "errno"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "escape8259"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -667,6 +680,12 @@ name = "float-ord"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "futures-channel"
@@ -1418,10 +1437,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -1457,6 +1477,16 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "siphasher"
@@ -1672,6 +1702,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

@@ -301,39 +301,67 @@ const DEFINITION_ITEM_VALUES: u64 = 16;
 const APPENDED_DEFINITION_BYTES: u64 = 256;
 const APPENDED_DEFINITION_VALUES: u64 = 16;
 
-/// The components and the sibling slots that a change's placements touched, from the delta of the
-/// reducer (ADR-0022 rule P-I).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The distinct components and per-slot peak sibling counts that a change's placements touched,
+/// from the deltas of the reducer (ADR-0022 rule P-I).
+///
+/// Deduplicating touched components and taking per-slot `.max()` across commands within a single
+/// transaction preserves upper-bound soundness (each component has one lifecycle entry and each
+/// slot has one sibling list whose indices can cross a CBOR integer-width boundary at most once
+/// per change) while avoiding quadratic O(N^2 / 2) blowup on multi-command tombstones/attaches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PlacementTouch {
-    pub(crate) components: u64,
-    pub(crate) siblings: u64,
+    components: BTreeSet<ComponentId>,
+    slot_max_lens: BTreeMap<PlacementTarget, usize>,
 }
 
 impl PlacementTouch {
     /// What the delta of one stretch of inserts touched: every component whose lifecycle it changed
-    /// or whose slot it shifted, and the children of each touched slot (the larger of the two sides,
-    /// so a slot that a cascade emptied still counts).
+    /// or whose slot it shifted, and the peak children count of each touched slot.
     pub(crate) fn of(delta: &PlacementDelta) -> Self {
-        let components = as_usize_u64(delta.after.len());
-        let siblings = delta
-            .slots_after
-            .iter()
-            .map(|(target, after)| {
+        let mut touch = Self::default();
+        touch.record_delta(delta);
+        touch
+    }
+
+    pub(crate) fn record_delta(&mut self, delta: &PlacementDelta) {
+        self.components.extend(delta.after.keys().copied());
+        if !delta.slot_max_lens.is_empty() {
+            for (target, &max_len) in &delta.slot_max_lens {
+                self.slot_max_lens
+                    .entry(target.clone())
+                    .and_modify(|current| *current = (*current).max(max_len))
+                    .or_insert(max_len);
+            }
+        } else {
+            for (target, after) in &delta.slots_after {
                 let before = delta.slots_before.get(target).map_or(0, Vec::len);
-                as_usize_u64(after.len().max(before))
-            })
-            .sum();
-        Self {
-            components,
-            siblings,
+                let max_len = after.len().max(before);
+                self.slot_max_lens
+                    .entry(target.clone())
+                    .and_modify(|current| *current = (*current).max(max_len))
+                    .or_insert(max_len);
+            }
         }
     }
 
-    pub(crate) fn merge(self, other: Self) -> Self {
-        Self {
-            components: self.components.saturating_add(other.components),
-            siblings: self.siblings.saturating_add(other.siblings),
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        self.components.extend(other.components);
+        for (target, max_len) in other.slot_max_lens {
+            self.slot_max_lens
+                .entry(target)
+                .and_modify(|current| *current = (*current).max(max_len))
+                .or_insert(max_len);
         }
+    }
+
+    pub(crate) fn component_count(&self) -> u64 {
+        as_usize_u64(self.components.len())
+    }
+
+    pub(crate) fn sibling_count(&self) -> u64 {
+        self.slot_max_lens.values().fold(0u64, |acc, &max_len| {
+            acc.saturating_add(as_usize_u64(max_len))
+        })
     }
 }
 
@@ -405,6 +433,15 @@ impl Growth {
                         values: APPENDED_DEFINITION_VALUES * definitions,
                     });
                 }
+                Operation::ScopePolicySet(policy) => {
+                    let policy_bytes = collab_history::scope_policy_v1_to_cbor(policy)
+                        .and_then(|cbor| collab_codec::encode(&cbor).map_err(CollabError::from))
+                        .map_or(256u64, |bytes| as_usize_u64(bytes.len()));
+                    self.add(BudgetUpper {
+                        bytes: policy_bytes.saturating_add(64),
+                        values: 64,
+                    });
+                }
                 _ => {}
             }
         }
@@ -413,10 +450,40 @@ impl Growth {
     /// The operations 128 of a stretch of the change, from the components and slots that the reducer
     /// reported touched. When an entry lands in the middle of the log and a suffix is redone, the
     /// delta is the one of the whole insert.
-    pub(crate) fn placement(&mut self, touch: PlacementTouch) {
+    pub(crate) fn placement(&mut self, touch: &PlacementTouch) {
+        let components = touch.component_count();
+        let siblings = touch.sibling_count();
         self.add(BudgetUpper {
-            bytes: PLACED_COMPONENT_BYTES * touch.components + SIBLING_BYTES * touch.siblings,
-            values: PLACED_COMPONENT_VALUES * touch.components + SIBLING_VALUES * touch.siblings,
+            bytes: PLACED_COMPONENT_BYTES
+                .saturating_mul(components)
+                .saturating_add(SIBLING_BYTES.saturating_mul(siblings)),
+            values: PLACED_COMPONENT_VALUES
+                .saturating_mul(components)
+                .saturating_add(SIBLING_VALUES.saturating_mul(siblings)),
+        });
+    }
+
+    /// Zero-allocation fast path for a single `PlacementDelta` (which is already deduplicated by
+    /// component ID and `PlacementTarget`).
+    pub(crate) fn placement_delta(&mut self, delta: &PlacementDelta) {
+        let components = as_usize_u64(delta.after.len());
+        let siblings: u64 = if !delta.slot_max_lens.is_empty() {
+            delta.slot_max_lens.values().fold(0u64, |acc, &max_len| {
+                acc.saturating_add(as_usize_u64(max_len))
+            })
+        } else {
+            delta.slots_after.iter().fold(0u64, |acc, (target, after)| {
+                let before = delta.slots_before.get(target).map_or(0, Vec::len);
+                acc.saturating_add(as_usize_u64(after.len().max(before)))
+            })
+        };
+        self.add(BudgetUpper {
+            bytes: PLACED_COMPONENT_BYTES
+                .saturating_mul(components)
+                .saturating_add(SIBLING_BYTES.saturating_mul(siblings)),
+            values: PLACED_COMPONENT_VALUES
+                .saturating_mul(components)
+                .saturating_add(SIBLING_VALUES.saturating_mul(siblings)),
         });
     }
 
@@ -618,6 +685,106 @@ impl DocumentRuntime {
         Ok(self.budget_report())
     }
 
+    /// Measures exact canonical `SnapshotValues` and `SnapshotBytes` unconditionally and returns a
+    /// `BudgetReport` with `exact == true` on all five metrics.
+    pub fn exact_budget_report(&mut self) -> Result<BudgetReport> {
+        self.exact_budget_usage()?;
+        Ok(self.budget_report())
+    }
+
+    /// Builds the canonical `budget-report-view` across all five ADR-0022 budgets (`ADR-0029`
+    /// Item 8). Tightens the running upper bound via the cached snapshot whenever the bound is
+    /// uninitialized (`u64::MAX`) or conservatively reaches 70% of hard limits, while staying O(1)
+    /// below 70%.
+    pub fn budget_report_view(&self) -> collab_history::BudgetReportView {
+        if !self.budget_upper.is_exact() {
+            let upper = self.budget_upper.get();
+            let values_limit = u128::from(as_usize_u64(self.budgets.values));
+            let bytes_limit = u128::from(as_usize_u64(self.budgets.bytes));
+            let values_at_70 =
+                upper.values == u64::MAX || u128::from(upper.values) * 100 >= values_limit * 70;
+            let bytes_at_70 =
+                upper.bytes == u64::MAX || u128::from(upper.bytes) * 100 >= bytes_limit * 70;
+            if values_at_70 || bytes_at_70 {
+                let snapshot = self.current_snapshot();
+                let _ = self.reset_budget_from(&snapshot);
+            }
+        }
+        let usage = self.budget_usage();
+        let reserve = self.budgets.local_reserve();
+        let classify = |used: u64, hard: u64| -> collab_history::BudgetTier {
+            if used >= hard {
+                collab_history::BudgetTier::HardLimit
+            } else if u128::from(used) * 100 >= u128::from(hard) * 90 {
+                collab_history::BudgetTier::Critical90
+            } else if u128::from(used) * 100 >= u128::from(hard) * 70 {
+                collab_history::BudgetTier::SoftWarning70
+            } else {
+                collab_history::BudgetTier::Ok
+            }
+        };
+        let dim = |kind: LimitKind, used: u64, hard: usize, res: usize| {
+            let hard_limit = as_usize_u64(hard);
+            let reserve_limit = as_usize_u64(res);
+            collab_history::BudgetDimensionView {
+                name: kind.registry_name().to_owned(),
+                used,
+                hard_limit,
+                reserve_limit,
+                tier: classify(used, hard_limit),
+            }
+        };
+        let dimensions = vec![
+            dim(
+                LimitKind::LiveComponents,
+                as_usize_u64(usage.live_components),
+                self.budgets.live_components,
+                reserve.live_components,
+            ),
+            dim(
+                LimitKind::TombstonedComponents,
+                as_usize_u64(usage.tombstoned_components),
+                self.budgets.tombstoned_components,
+                reserve.tombstoned_components,
+            ),
+            dim(
+                LimitKind::ComponentDefinitions,
+                as_usize_u64(usage.definitions),
+                self.budgets.definitions,
+                reserve.definitions,
+            ),
+            dim(
+                LimitKind::SnapshotValues,
+                usage.values_upper,
+                self.budgets.values,
+                reserve.values,
+            ),
+            dim(
+                LimitKind::SnapshotBytes,
+                usage.bytes_upper,
+                self.budgets.bytes,
+                reserve.bytes,
+            ),
+        ];
+        let highest_tier = dimensions
+            .iter()
+            .map(|d| d.tier)
+            .max()
+            .unwrap_or(collab_history::BudgetTier::Ok);
+        collab_history::BudgetReportView {
+            version: collab_history::BUDGET_REPORT_VIEW_VERSION,
+            highest_tier,
+            dimensions,
+        }
+    }
+
+    /// Encodes [`Self::budget_report_view`] as canonical CBOR (`budget-report-view`, `ADR-0029`
+    /// Item 8).
+    pub fn budget_report_cbor(&self) -> Vec<u8> {
+        collab_history::encode_budget_report_view(&self.budget_report_view())
+            .expect("canonical budget-report-view encoding is infallible")
+    }
+
     /// The usage of the budgets with the exact values and bytes of the installed state: encodes the
     /// snapshot blob once (O(document)) unless the running bound already is the exact measure, and
     /// resets the bound to it. It measures the installed state, so no change may be staged on the
@@ -736,7 +903,7 @@ impl DocumentRuntime {
         &self,
         record: &ChangeRecord,
         operations: &[Operation],
-        touch: PlacementTouch,
+        touch: &PlacementTouch,
     ) -> BudgetUpper {
         let (bytes, values) = change_size(record);
         let mut growth = Growth::default();

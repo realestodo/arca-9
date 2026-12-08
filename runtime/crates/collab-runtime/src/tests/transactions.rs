@@ -1995,3 +1995,1444 @@ fn multi_open_transactions_drain_remote_changes_poison_failed_handles_and_scope_
     );
     doomed_replica.abort(h_doomed).unwrap();
 }
+
+fn wave3_official_pinned(type_id: &str) -> collab_types::PinnedDefinitionKey {
+    let key = collab_snapshot::kernel::ComponentDefinitionKey {
+        type_id: type_id.into(),
+        schema_version: 1,
+    };
+    let hash = collab_snapshot::kernel::ComponentRegistry::official()
+        .definition(&key)
+        .expect("official definition exists")
+        .hash();
+    collab_types::PinnedDefinitionKey {
+        type_id: type_id.into(),
+        schema_version: 1,
+        definition_hash: hash,
+    }
+}
+
+#[test]
+fn wave3_item6_bulk_and_batched_reads_and_placement_diagnostics() {
+    use collab_history::{
+        decode_document_view, decode_placement_diagnostics_view, decode_read_batch_view,
+        decode_subtree_view, encode_read_query, ReadQuery,
+    };
+    use collab_types::{BlockRef, ComponentLifecycleState, MetadataValue, PlacementTarget};
+
+    let mut rt = DocumentRuntime::new(
+        DocumentId::from_bytes([0x61; 16]),
+        ScopeId::from_bytes([0x62; 16]),
+        actor("00000000000000000000000000000001"),
+    );
+    let para_def = wave3_official_pinned("core.paragraph");
+    let quote_def = wave3_official_pinned("core.blockquote");
+
+    // Build nested subtree: outer_quote -> inner_quote -> leaf_para (with text + comment)
+    // plus a sibling root paragraph, a detached paragraph, a tombstoned paragraph, and a root text.
+    let root_text = seed_root(&mut rt, "root-text");
+    let h = rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let outer_created = rt
+        .execute(
+            h,
+            Command::CreateComponent {
+                definition: quote_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let outer_id = created_component_of(&outer_created);
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: outer_id,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    let inner_created = rt
+        .execute(
+            h,
+            Command::CreateComponent {
+                definition: quote_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let inner_id = created_component_of(&inner_created);
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: inner_id,
+            target: PlacementTarget::ComponentSlot {
+                parent: outer_id,
+                slot: "content".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    let leaf_created = rt
+        .execute(
+            h,
+            Command::CreateComponent {
+                definition: para_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let (leaf_id, leaf_text) = match leaf_created.created.as_slice() {
+        [CreatedIdentity::Component(c), CreatedIdentity::Text(t)] => (*c, *t),
+        other => panic!("unexpected paragraph created identities: {other:?}"),
+    };
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: leaf_id,
+            target: PlacementTarget::ComponentSlot {
+                parent: inner_id,
+                slot: "content".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    rt.execute(
+        h,
+        Command::InsertText {
+            text_id: leaf_text,
+            scalar_index: 0,
+            text: "deep leaf text".into(),
+        },
+    )
+    .unwrap();
+    let comment_created = rt
+        .execute(
+            h,
+            Command::CreateTextComment {
+                text_id: leaf_text,
+                start_scalar: 0,
+                end_scalar: 4,
+                body: "comment on leaf".into(),
+                created_by: MetadataValue::Text("alice".into()),
+                quoted_context: Some("deep".into()),
+            },
+        )
+        .unwrap();
+    let leaf_comment = match comment_created.created.as_slice() {
+        [CreatedIdentity::Comment(c)] => *c,
+        other => panic!("unexpected comment created: {other:?}"),
+    };
+
+    // Detached and tombstoned paragraphs for DocumentRead filtering.
+    let detached_id = created_component_of(
+        &rt.execute(
+            h,
+            Command::CreateComponent {
+                definition: para_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    let tomb_id = created_component_of(
+        &rt.execute(
+            h,
+            Command::CreateComponent {
+                definition: para_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    rt.execute(
+        h,
+        Command::TombstoneComponent {
+            component_id: tomb_id,
+        },
+    )
+    .unwrap();
+    rt.commit(h).unwrap();
+
+    // 1. SubtreeRead max_depth = Some(0), Some(1), None, and include_texts/include_comments flags.
+    let q_depth0 = encode_read_query(&ReadQuery::SubtreeRead {
+        component_id: outer_id,
+        include_texts: true,
+        include_comments: true,
+        max_depth: Some(0),
+    })
+    .unwrap();
+    let v_depth0 = decode_subtree_view(&rt.read(&q_depth0).unwrap()).unwrap();
+    assert_eq!(v_depth0.root, outer_id);
+    assert_eq!(v_depth0.components.len(), 1);
+    assert_eq!(v_depth0.components[0].component_id, outer_id);
+    assert!(v_depth0.texts.is_empty());
+    assert!(v_depth0.comments.is_empty());
+
+    let q_depth1 = encode_read_query(&ReadQuery::SubtreeRead {
+        component_id: outer_id,
+        include_texts: true,
+        include_comments: true,
+        max_depth: Some(1),
+    })
+    .unwrap();
+    let v_depth1 = decode_subtree_view(&rt.read(&q_depth1).unwrap()).unwrap();
+    assert_eq!(v_depth1.components.len(), 2);
+
+    let q_full = encode_read_query(&ReadQuery::SubtreeRead {
+        component_id: outer_id,
+        include_texts: true,
+        include_comments: true,
+        max_depth: None,
+    })
+    .unwrap();
+    let v_full_bytes = rt.read(&q_full).unwrap();
+    assert_eq!(
+        v_full_bytes,
+        rt.read_subtree_view_cbor(outer_id, true, true, None)
+            .unwrap()
+    );
+    let v_full = decode_subtree_view(&v_full_bytes).unwrap();
+    assert_eq!(v_full.components.len(), 3);
+    assert!(v_full
+        .components
+        .windows(2)
+        .all(|w| w[0].component_id < w[1].component_id));
+    assert_eq!(v_full.texts.len(), 1);
+    assert_eq!(v_full.texts[0].text_id, leaf_text);
+    assert_eq!(v_full.texts[0].visible, "deep leaf text");
+    assert_eq!(v_full.comments.len(), 1);
+    assert_eq!(v_full.comments[0].comment_id, leaf_comment);
+
+    // Unknown component -> CollabError::InvalidRange.
+    let q_unknown = encode_read_query(&ReadQuery::SubtreeRead {
+        component_id: ComponentId::from_bytes([0xee; 16]),
+        include_texts: false,
+        include_comments: false,
+        max_depth: None,
+    })
+    .unwrap();
+    assert_eq!(rt.read(&q_unknown).unwrap_err(), CollabError::InvalidRange);
+
+    // 2. DocumentRead (attached-only vs include_detached, tombstoned excluded, registry optional).
+    let q_doc_attached = encode_read_query(&ReadQuery::DocumentRead {
+        include_texts: true,
+        include_comments: true,
+        include_detached: false,
+        include_registry: false,
+    })
+    .unwrap();
+    let doc_attached = decode_document_view(&rt.read(&q_doc_attached).unwrap()).unwrap();
+    assert_eq!(doc_attached.root_children, vec![outer_id]);
+    assert_eq!(doc_attached.root_texts, vec![root_text]);
+    assert_eq!(doc_attached.components.len(), 3);
+    assert!(doc_attached
+        .components
+        .iter()
+        .all(|c| c.component_id != detached_id && c.component_id != tomb_id));
+    assert_eq!(doc_attached.texts.len(), 2); // root_text + leaf_text
+    assert_eq!(doc_attached.comments.len(), 1);
+    assert!(doc_attached.registry.is_none());
+
+    let q_doc_detached = encode_read_query(&ReadQuery::DocumentRead {
+        include_texts: true,
+        include_comments: false,
+        include_detached: true,
+        include_registry: true,
+    })
+    .unwrap();
+    let doc_detached = decode_document_view(&rt.read(&q_doc_detached).unwrap()).unwrap();
+    assert_eq!(doc_detached.components.len(), 4);
+    assert!(doc_detached
+        .components
+        .iter()
+        .any(|c| c.component_id == detached_id
+            && matches!(c.lifecycle, ComponentLifecycleState::Detached)));
+    assert!(doc_detached
+        .components
+        .iter()
+        .all(|c| c.component_id != tomb_id));
+    assert!(doc_detached.comments.is_empty());
+    assert!(doc_detached
+        .registry
+        .as_ref()
+        .is_some_and(|r| !r.is_empty()));
+
+    // 3. ReadBatch executes all queries against the same immutable state snapshot.
+    let q_batch = encode_read_query(&ReadQuery::ReadBatch {
+        queries: vec![
+            ReadQuery::SubtreeRead {
+                component_id: outer_id,
+                include_texts: true,
+                include_comments: true,
+                max_depth: None,
+            },
+            ReadQuery::RootTexts,
+            ReadQuery::PlacementDiagnostics,
+        ],
+    })
+    .unwrap();
+    let batch_view = decode_read_batch_view(&rt.read(&q_batch).unwrap()).unwrap();
+    assert_eq!(batch_view.0.len(), 3);
+    assert_eq!(batch_view.0[0], v_full_bytes);
+    assert!(decode_placement_diagnostics_view(&batch_view.0[2])
+        .unwrap()
+        .0
+        .is_empty());
+
+    // 4. PlacementDiagnostics (tag 13) reports replicated concurrent placement conflict with target.
+    let mut r1 = DocumentRuntime::new(
+        DocumentId::from_bytes([0x63; 16]),
+        ScopeId::from_bytes([0x64; 16]),
+        actor("00000000000000000000000000000001"),
+    );
+    let mut r2 = DocumentRuntime::new(
+        DocumentId::from_bytes([0x63; 16]),
+        ScopeId::from_bytes([0x64; 16]),
+        actor("00000000000000000000000000000002"),
+    );
+    // Create two blockquotes (q_a, q_b) and sync both replicas.
+    let h_seed = r1
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let q_a = created_component_of(
+        &r1.execute(
+            h_seed,
+            Command::CreateComponent {
+                definition: quote_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    let q_b = created_component_of(
+        &r1.execute(
+            h_seed,
+            Command::CreateComponent {
+                definition: quote_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    r1.execute(
+        h_seed,
+        Command::AttachComponent {
+            component_id: q_a,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    r1.execute(
+        h_seed,
+        Command::AttachComponent {
+            component_id: q_b,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Component(q_a),
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    let seed_commit = r1.commit(h_seed).unwrap();
+    r2.apply_change(&seed_commit.outbound_change).unwrap();
+
+    // Concurrent cycle: r1 moves q_b inside q_a; r2 moves q_a inside q_b!
+    let c_r1 = r1
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::MoveComponent {
+                component_id: q_b,
+                target: PlacementTarget::ComponentSlot {
+                    parent: q_a,
+                    slot: "content".into(),
+                },
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            }],
+        )
+        .unwrap();
+    let c_r2 = r2
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::MoveComponent {
+                component_id: q_a,
+                target: PlacementTarget::ComponentSlot {
+                    parent: q_b,
+                    slot: "content".into(),
+                },
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            }],
+        )
+        .unwrap();
+    r1.apply_change(&c_r2.outbound_change).unwrap();
+    r2.apply_change(&c_r1.outbound_change).unwrap();
+    assert_eq!(r1.state_hash().unwrap(), r2.state_hash().unwrap());
+
+    let diags_r1 = r1.placement_diagnostics();
+    let diags_r2 = r2.placement_diagnostics();
+    assert_eq!(diags_r1, diags_r2);
+    assert_eq!(diags_r1.len(), 1);
+    assert_eq!(
+        diags_r1[0].reason,
+        collab_types::PlacementConflictReason::CycleDetected
+    );
+    assert!(diags_r1[0].target.is_some());
+
+    let q_diags = encode_read_query(&ReadQuery::PlacementDiagnostics).unwrap();
+    let diags_view = decode_placement_diagnostics_view(&r1.read(&q_diags).unwrap()).unwrap();
+    assert_eq!(diags_view.0, diags_r1);
+}
+
+#[test]
+fn wave3_item4_conditional_writes_and_section_subtree_isolation() {
+    use collab_history::encode_host_conditional_transaction;
+    use collab_types::{
+        BlockRef, ComponentLifecycleKind, ComponentLifecycleState, KernelStateHash, MarkValue,
+        PlacementTarget, TransactionPrecondition,
+    };
+
+    let mut rt = DocumentRuntime::new(
+        DocumentId::from_bytes([0x41; 16]),
+        ScopeId::from_bytes([0x42; 16]),
+        actor("00000000000000000000000000000001"),
+    );
+    let quote_def = wave3_official_pinned("core.blockquote");
+    let para_def = wave3_official_pinned("core.paragraph");
+
+    // Create two sibling sections: Section A (with para_a) and Section B (with para_b).
+    let h = rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let sec_a = created_component_of(
+        &rt.execute(
+            h,
+            Command::CreateComponent {
+                definition: quote_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: sec_a,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    let (para_a, text_a) = match rt
+        .execute(
+            h,
+            Command::CreateComponent {
+                definition: para_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+        .created
+        .as_slice()
+    {
+        [CreatedIdentity::Component(c), CreatedIdentity::Text(t)] => (*c, *t),
+        other => panic!("unexpected: {other:?}"),
+    };
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: para_a,
+            target: PlacementTarget::ComponentSlot {
+                parent: sec_a,
+                slot: "content".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    rt.execute(
+        h,
+        Command::InsertText {
+            text_id: text_a,
+            scalar_index: 0,
+            text: "Section A".into(),
+        },
+    )
+    .unwrap();
+
+    let sec_b = created_component_of(
+        &rt.execute(
+            h,
+            Command::CreateComponent {
+                definition: quote_def,
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: sec_b,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Component(sec_a),
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    let (para_b, text_b) = match rt
+        .execute(
+            h,
+            Command::CreateComponent {
+                definition: para_def,
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap()
+        .created
+        .as_slice()
+    {
+        [CreatedIdentity::Component(c), CreatedIdentity::Text(t)] => (*c, *t),
+        other => panic!("unexpected: {other:?}"),
+    };
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: para_b,
+            target: PlacementTarget::ComponentSlot {
+                parent: sec_b,
+                slot: "content".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    rt.execute(
+        h,
+        Command::InsertText {
+            text_id: text_b,
+            scalar_index: 0,
+            text: "Section B".into(),
+        },
+    )
+    .unwrap();
+    rt.commit(h).unwrap();
+
+    // Capture all preconditions before an unrelated edit to Section B.
+    let frontier_before = rt.graph.version().heads.clone();
+    let state_hash_before = rt.state_hash().unwrap();
+    let text_a_hash = rt.text_hash(text_a).unwrap();
+    let subtree_a_hash = rt.subtree_hash(sec_a, true, true, None).unwrap();
+
+    // Verify all 9 TransactionPrecondition variants hold right now.
+    rt.evaluate_preconditions(&[
+        TransactionPrecondition::FrontierEquals(frontier_before.clone()),
+        TransactionPrecondition::StateHashEquals(state_hash_before),
+        TransactionPrecondition::TextEquals {
+            text_id: text_a,
+            expected: "Section A".into(),
+        },
+        TransactionPrecondition::TextHashEquals {
+            text_id: text_a,
+            expected_sha256: text_a_hash,
+        },
+        TransactionPrecondition::ComponentLifecycle {
+            component_id: sec_a,
+            expected: Some(ComponentLifecycleState::Attached {
+                target: PlacementTarget::ScopeRoot,
+                index: 0,
+            }),
+        },
+        TransactionPrecondition::ComponentLifecycleKind {
+            component_id: sec_a,
+            expected: ComponentLifecycleKind::Attached,
+        },
+        TransactionPrecondition::FieldValueEquals {
+            component_id: para_a,
+            field: "indent".into(),
+            key: None,
+            expected: MarkValue::Clear,
+        },
+        TransactionPrecondition::SlotChildrenEquals {
+            target: PlacementTarget::ScopeRoot,
+            expected_children: vec![sec_a, sec_b],
+        },
+        TransactionPrecondition::SubtreeHashEquals {
+            component_id: sec_a,
+            include_texts: true,
+            include_comments: true,
+            max_depth: None,
+            expected_subtree_sha256: subtree_a_hash,
+        },
+    ])
+    .unwrap();
+
+    // Concurrent edit touches Section B only.
+    rt.transact(
+        TransactionMetadata::default(),
+        &[Command::InsertText {
+            text_id: text_b,
+            scalar_index: 9,
+            text: " updated".into(),
+        }],
+    )
+    .unwrap();
+
+    let hash_after_b = rt.state_hash().unwrap();
+    let rev_after_b = rt.projection_cursor().revision();
+    let seq_after_b = rt.next_sequence;
+
+    // 1. StateHashEquals (old hash) fails with PreconditionFailed & zero mutation across all entry points.
+    let stale_host_cmd = encode_host_conditional_transaction(
+        &[TransactionPrecondition::StateHashEquals(state_hash_before)],
+        &[Command::InsertText {
+            text_id: text_a,
+            scalar_index: 9,
+            text: " nope".into(),
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        rt.transact_host_command(TransactionMetadata::default(), &stale_host_cmd),
+        Err(CollabError::PreconditionFailed { .. })
+    ));
+    let cursor = rt.projection_cursor();
+    assert!(matches!(
+        rt.transact_projected_host_command(
+            &cursor,
+            TransactionMetadata::default(),
+            &stale_host_cmd
+        ),
+        Err(CollabError::PreconditionFailed { .. })
+    ));
+    let mut persist_called = false;
+    let gated_err = rt.transact_host_command_gated_deferred_hash(
+        TransactionMetadata::default(),
+        &stale_host_cmd,
+        crate::budget::BudgetLimit::Hard,
+        false,
+        |_| {
+            persist_called = true;
+            Ok::<(), ()>(())
+        },
+    );
+    assert!(matches!(
+        gated_err,
+        Err(crate::StagedCommitError::Runtime(
+            CollabError::PreconditionFailed { .. }
+        ))
+    ));
+    assert!(!persist_called);
+    assert_eq!(rt.state_hash().unwrap(), hash_after_b);
+    assert_eq!(rt.projection_cursor().revision(), rev_after_b);
+    assert_eq!(rt.next_sequence, seq_after_b);
+
+    // 2. Section A isolation: editing Section B broke StateHashEquals and FrontierEquals,
+    //    yet SubtreeHashEquals + TextHashEquals on Section A STILL SUCCEED!
+    let section_a_host_cmd = encode_host_conditional_transaction(
+        &[
+            TransactionPrecondition::SubtreeHashEquals {
+                component_id: sec_a,
+                include_texts: true,
+                include_comments: true,
+                max_depth: None,
+                expected_subtree_sha256: subtree_a_hash,
+            },
+            TransactionPrecondition::TextHashEquals {
+                text_id: text_a,
+                expected_sha256: text_a_hash,
+            },
+            TransactionPrecondition::ComponentLifecycleKind {
+                component_id: sec_a,
+                expected: ComponentLifecycleKind::Attached,
+            },
+            TransactionPrecondition::SlotChildrenEquals {
+                target: PlacementTarget::ScopeRoot,
+                expected_children: vec![sec_a, sec_b],
+            },
+        ],
+        &[Command::InsertText {
+            text_id: text_a,
+            scalar_index: 9,
+            text: " clean".into(),
+        }],
+    )
+    .unwrap();
+    let committed = rt
+        .transact_projected_host_command(
+            &cursor,
+            TransactionMetadata::default(),
+            &section_a_host_cmd,
+        )
+        .unwrap();
+    assert_eq!(rt.visible_text(text_a), "Section A clean");
+    assert!(committed.batch.revision > rev_after_b);
+
+    // 3. Re-running the same SubtreeHashEquals now fails because Section A changed!
+    assert!(matches!(
+        rt.transact_host_command(TransactionMetadata::default(), &section_a_host_cmd),
+        Err(CollabError::PreconditionFailed { .. })
+    ));
+
+    // 4. Negative check for wrong StateHashEquals literal.
+    assert!(matches!(
+        rt.evaluate_preconditions(&[TransactionPrecondition::StateHashEquals(
+            KernelStateHash::from_bytes([0xff; 32]),
+        )]),
+        Err(CollabError::PreconditionFailed { .. })
+    ));
+}
+
+#[test]
+fn wave3_item8_budget_report_tombstone_subtree_and_successor_id_map() {
+    use collab_history::{
+        decode_budget_report_view, decode_successor_id_map, encode_successor_id_map, BudgetTier,
+    };
+    use collab_snapshot::kernel::ComponentDefinition;
+    use collab_types::{
+        AuthoringPrivileges, BlockRef, ComponentLifecycleState, DefinitionKey, PinnedDefinitionKey,
+        PlacementTarget, ProtectedAction, ProtectedDefinitionRule, ScopePolicyV1,
+    };
+
+    // 1. Fresh empty document MUST report BudgetTier::Ok (never HardLimit from BudgetUpper::UNKNOWN!).
+    let mut rt = DocumentRuntime::new(
+        DocumentId::from_bytes([0x81; 16]),
+        ScopeId::from_bytes([0x82; 16]),
+        actor("00000000000000000000000000000001"),
+    );
+    rt.set_authoring_privileges(AuthoringPrivileges::structural());
+    let empty_report = decode_budget_report_view(&rt.budget_report_cbor()).unwrap();
+    assert_eq!(empty_report.highest_tier, BudgetTier::Ok);
+    assert_eq!(empty_report.dimensions.len(), 5);
+    assert!(empty_report
+        .dimensions
+        .iter()
+        .all(|d| d.tier == BudgetTier::Ok && d.hard_limit > 0 && d.reserve_limit <= d.hard_limit));
+
+    // Register a custom min:1 container definition to prove tombstone_subtree handles min > 0 slots.
+    let cv_map = |entries: Vec<(&str, CanonicalValue)>| -> CanonicalValue {
+        let mut mapped: Vec<(CanonicalValue, CanonicalValue)> = entries
+            .into_iter()
+            .map(|(k, v)| (CanonicalValue::Text(k.into()), v))
+            .collect();
+        mapped.sort_by(|(a, _), (b, _)| {
+            let (CanonicalValue::Text(ak), CanonicalValue::Text(bk)) = (a, b) else {
+                unreachable!()
+            };
+            ak.len().cmp(&bk.len()).then_with(|| ak.cmp(bk))
+        });
+        CanonicalValue::Map(mapped)
+    };
+    let min1_manifest = cv_map(vec![
+        ("manifest_format", CanonicalValue::Int(1)),
+        (
+            "type_id",
+            CanonicalValue::Text("com.example.min-container".into()),
+        ),
+        ("schema_version", CanonicalValue::Int(1)),
+        (
+            "state_profile",
+            CanonicalValue::Text("core.generic.v1".into()),
+        ),
+        ("capabilities", CanonicalValue::Array(vec![])),
+        ("fields", cv_map(vec![])),
+        (
+            "slots",
+            cv_map(vec![(
+                "required",
+                cv_map(vec![
+                    (
+                        "allowed_definitions",
+                        CanonicalValue::Array(vec![cv_map(vec![
+                            ("type_id", CanonicalValue::Text("core.paragraph".into())),
+                            ("schema_version", CanonicalValue::Int(1)),
+                        ])]),
+                    ),
+                    ("min", CanonicalValue::Int(1)),
+                    ("max", CanonicalValue::Null),
+                ]),
+            )]),
+        ),
+        ("commands", CanonicalValue::Array(vec![])),
+        ("anchors", CanonicalValue::Array(vec![])),
+        (
+            "migration_policy",
+            CanonicalValue::Text("explicit_only".into()),
+        ),
+    ]);
+    let min1_def = ComponentDefinition::from_manifest(min1_manifest.clone()).unwrap();
+    let min1_pinned = PinnedDefinitionKey {
+        type_id: min1_def.key().type_id.clone(),
+        schema_version: min1_def.key().schema_version,
+        definition_hash: min1_def.hash(),
+    };
+    rt.transact(
+        TransactionMetadata::default(),
+        &[Command::AppendRegistryDefinitions {
+            definitions: vec![min1_manifest],
+        }],
+    )
+    .unwrap();
+
+    let quote_def = wave3_official_pinned("core.blockquote");
+    let para_def = wave3_official_pinned("core.paragraph");
+
+    // 2. Build FLOW blockquote subtree (with nested paragraph), tombstone_subtree, and undo restore!
+    let h = rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let quote_id = created_component_of(
+        &rt.execute(
+            h,
+            Command::CreateComponent {
+                definition: quote_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: quote_id,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    let child_para = created_component_of(
+        &rt.execute(
+            h,
+            Command::CreateComponent {
+                definition: para_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    rt.execute(
+        h,
+        Command::AttachComponent {
+            component_id: child_para,
+            target: PlacementTarget::ComponentSlot {
+                parent: quote_id,
+                slot: "content".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    rt.commit(h).unwrap();
+
+    let doc_read_q = collab_history::encode_read_query(&collab_history::ReadQuery::DocumentRead {
+        include_texts: true,
+        include_comments: true,
+        include_detached: true,
+        include_registry: false,
+    })
+    .unwrap();
+    let doc_view_before_tomb = rt.read(&doc_read_q).unwrap();
+    rt.tombstone_subtree(quote_id, true).unwrap();
+    assert_eq!(
+        rt.component_kernel.placement_lifecycle(quote_id),
+        Some(ComponentLifecycleState::Tombstoned)
+    );
+    assert_eq!(
+        rt.component_kernel.placement_lifecycle(child_para),
+        Some(ComponentLifecycleState::Tombstoned)
+    );
+    // Single undo restores the entire FLOW subtree identically!
+    assert!(rt.undo().unwrap().is_some());
+    assert_eq!(
+        rt.component_kernel.placement_lifecycle(quote_id),
+        Some(ComponentLifecycleState::Attached {
+            target: PlacementTarget::ScopeRoot,
+            index: 0,
+        })
+    );
+    assert_eq!(
+        rt.component_kernel.placement_lifecycle(child_para),
+        Some(ComponentLifecycleState::Attached {
+            target: PlacementTarget::ComponentSlot {
+                parent: quote_id,
+                slot: "content".into(),
+            },
+            index: 0,
+        })
+    );
+    assert_eq!(rt.read(&doc_read_q).unwrap(), doc_view_before_tomb);
+
+    // 3. tombstone_subtree on a min:1 container succeeds cleanly (cascading required child after parent).
+    let h_min = rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let min_parent = created_component_of(
+        &rt.execute(
+            h_min,
+            Command::CreateComponent {
+                definition: min1_pinned,
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    rt.execute(
+        h_min,
+        Command::AttachComponent {
+            component_id: min_parent,
+            target: PlacementTarget::ScopeRoot,
+            before: BlockRef::Component(quote_id),
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    let req_child = created_component_of(
+        &rt.execute(
+            h_min,
+            Command::CreateComponent {
+                definition: para_def.clone(),
+                initial_fields: BTreeMap::new(),
+                references: BTreeMap::new(),
+            },
+        )
+        .unwrap(),
+    );
+    rt.execute(
+        h_min,
+        Command::AttachComponent {
+            component_id: req_child,
+            target: PlacementTarget::ComponentSlot {
+                parent: min_parent,
+                slot: "required".into(),
+            },
+            before: BlockRef::Start,
+            after: BlockRef::End,
+        },
+    )
+    .unwrap();
+    rt.commit(h_min).unwrap();
+
+    rt.tombstone_subtree(min_parent, false).unwrap();
+    assert_eq!(
+        rt.component_kernel.placement_lifecycle(min_parent),
+        Some(ComponentLifecycleState::Tombstoned)
+    );
+    assert_eq!(
+        rt.component_kernel.placement_lifecycle(req_child),
+        Some(ComponentLifecycleState::Tombstoned)
+    );
+
+    // 4. Protected descendant refuses tombstone_subtree atomically (leaving parent AND child intact).
+    let mut guarded = DocumentRuntime::new(
+        DocumentId::from_bytes([0x83; 16]),
+        ScopeId::from_bytes([0x84; 16]),
+        actor("00000000000000000000000000000001"),
+    );
+    guarded.set_authoring_privileges(AuthoringPrivileges::structural());
+    guarded
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::SetScopePolicy(ScopePolicyV1 {
+                scope_root: None,
+                protected_definitions: vec![ProtectedDefinitionRule {
+                    definition: DefinitionKey::new("core.paragraph", 1),
+                    protected_actions: BTreeSet::from([ProtectedAction::Tombstone]),
+                    protected_fields: BTreeSet::new(),
+                }],
+                text_policy_overrides: Vec::new(),
+            })],
+        )
+        .unwrap();
+    let h_g = guarded
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let g_quote = created_component_of(
+        &guarded
+            .execute(
+                h_g,
+                Command::CreateComponent {
+                    definition: quote_def,
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                },
+            )
+            .unwrap(),
+    );
+    guarded
+        .execute(
+            h_g,
+            Command::AttachComponent {
+                component_id: g_quote,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            },
+        )
+        .unwrap();
+    let g_para = created_component_of(
+        &guarded
+            .execute(
+                h_g,
+                Command::CreateComponent {
+                    definition: para_def,
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                },
+            )
+            .unwrap(),
+    );
+    guarded
+        .execute(
+            h_g,
+            Command::AttachComponent {
+                component_id: g_para,
+                target: PlacementTarget::ComponentSlot {
+                    parent: g_quote,
+                    slot: "content".into(),
+                },
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            },
+        )
+        .unwrap();
+    guarded.commit(h_g).unwrap();
+    guarded.set_authoring_privileges(AuthoringPrivileges::default());
+    let g_hash_before = guarded.state_hash().unwrap();
+    assert!(matches!(
+        guarded.tombstone_subtree(g_quote, false),
+        Err(CollabError::PermissionDenied { .. })
+    ));
+    assert_eq!(guarded.state_hash().unwrap(), g_hash_before);
+
+    // 5. SuccessorIdMap produced by seed_successor_from_snapshot round-trips canonically!
+    let snap = rt.current_snapshot();
+    let seeded = crate::seed_successor_from_snapshot(
+        &snap,
+        DocumentId::from_bytes([0x85; 16]),
+        ScopeId::from_bytes([0x86; 16]),
+        actor("00000000000000000000000000000009"),
+    )
+    .unwrap();
+    let encoded_map = encode_successor_id_map(&seeded.id_map).unwrap();
+    let decoded_map = decode_successor_id_map(&encoded_map).unwrap();
+    assert_eq!(decoded_map, seeded.id_map);
+    assert!(!decoded_map.components.is_empty());
+}
+
+#[test]
+fn wave3_item7_large_insert_text_utf8_split_and_chunked_commits() {
+    use collab_history::{decode_atomic_group_extension, ATOMIC_GROUP_EXTENSION_KIND};
+    use collab_types::{BlockRef, PlacementTarget};
+
+    // 1. InsertText > 256 KiB containing multi-byte UTF-8 characters straddling the 256 KiB boundary.
+    let mut rt = DocumentRuntime::new(
+        DocumentId::from_bytes([0x71; 16]),
+        ScopeId::from_bytes([0x72; 16]),
+        actor("00000000000000000000000000000001"),
+    );
+    let mut peer = DocumentRuntime::new(
+        DocumentId::from_bytes([0x71; 16]),
+        ScopeId::from_bytes([0x72; 16]),
+        actor("00000000000000000000000000000002"),
+    );
+    let root_create = rt
+        .transact(
+            TransactionMetadata {
+                undoable: false,
+                ..TransactionMetadata::default()
+            },
+            &[Command::CreateRootText],
+        )
+        .unwrap();
+    let text_id = match root_create.created.as_slice() {
+        [CreatedIdentity::RootText(tid)] => *tid,
+        other => panic!("unexpected: {other:?}"),
+    };
+    peer.apply_change(&root_create.outbound_change).unwrap();
+
+    // Construct ~600 KiB UTF-8 payload with 4-byte emoji + 2-byte accented chars across 256 KiB boundaries.
+    let unit = "aé🚀"; // 1 + 2 + 4 = 7 bytes, 3 scalars
+    let large_text: String = unit.repeat(90_000); // 630,000 bytes > 2 * 256 KiB
+    assert!(large_text.len() > 2 * collab_types::MAX_INSERT_RUN_BYTES_V1);
+
+    let big_commit = rt
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::InsertText {
+                text_id,
+                scalar_index: 0,
+                text: large_text.clone(),
+            }],
+        )
+        .unwrap();
+    let big_body = ChangeBody::decode_canonical(&big_commit.outbound_change).unwrap();
+    assert!(
+        big_body.operations().len() >= 3,
+        "630 KiB InsertText must split into >=3 chained TextInsertRun ops"
+    );
+    assert_eq!(rt.visible_text(text_id), large_text);
+
+    // Replicate to peer and verify byte-identical canonical state hash.
+    peer.apply_change(&big_commit.outbound_change).unwrap();
+    assert_eq!(peer.visible_text(text_id), large_text);
+    assert_eq!(peer.state_hash().unwrap(), rt.state_hash().unwrap());
+
+    // 1-step undo deletes all split runs atomically!
+    let undo_commit = rt
+        .undo()
+        .unwrap()
+        .expect("large InsertText must be undoable");
+    assert_eq!(rt.visible_text(text_id), "");
+    peer.apply_change(&undo_commit.outbound_change).unwrap();
+    assert_eq!(peer.visible_text(text_id), "");
+    assert_eq!(peer.state_hash().unwrap(), rt.state_hash().unwrap());
+
+    // 2. Multi-change atomic chunked commit exceeding 4,096 ops (> 2,048 ops/chunk ceiling).
+    let mut chunk_rt = DocumentRuntime::new(
+        DocumentId::from_bytes([0x73; 16]),
+        ScopeId::from_bytes([0x74; 16]),
+        actor("00000000000000000000000000000001"),
+    );
+    let mut chunk_peer = DocumentRuntime::new(
+        DocumentId::from_bytes([0x73; 16]),
+        ScopeId::from_bytes([0x74; 16]),
+        actor("00000000000000000000000000000002"),
+    );
+    let para_def = wave3_official_pinned("core.paragraph");
+
+    // Create + attach 2,200 paragraphs = 4,400 operations (> 4,096 single-change limit, 3 chunks of <=2,048 ops).
+    let count = 2_200usize;
+    let h_fail = chunk_rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let mut prev_cid: Option<ComponentId> = None;
+    for _ in 0..count {
+        let created = chunk_rt
+            .execute(
+                h_fail,
+                Command::CreateComponent {
+                    definition: para_def.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let cid = created_component_of(&created);
+        let before = prev_cid.map_or(BlockRef::Start, BlockRef::Component);
+        chunk_rt
+            .execute(
+                h_fail,
+                Command::AttachComponent {
+                    component_id: cid,
+                    target: PlacementTarget::ScopeRoot,
+                    before,
+                    after: BlockRef::End,
+                },
+            )
+            .unwrap();
+        prev_cid = Some(cid);
+    }
+
+    // 2a. Persist failure rolls back ALL chunks atomically (zero state/sequence/undo mutation).
+    let hash_before = chunk_rt.state_hash().unwrap();
+    let seq_before = chunk_rt.next_sequence;
+    let undo_before = chunk_rt.undo_depth();
+    let fail_res =
+        chunk_rt.commit_transaction_chunked_gated_deferred_hash(h_fail, false, |records| {
+            assert!(records.len() >= 3);
+            Err("simulated provider outage")
+        });
+    assert!(matches!(
+        fail_res,
+        Err(crate::StagedCommitError::Persist(_))
+    ));
+    assert_eq!(chunk_rt.state_hash().unwrap(), hash_before);
+    assert_eq!(chunk_rt.next_sequence, seq_before);
+    assert_eq!(chunk_rt.undo_depth(), undo_before);
+    assert!(chunk_rt
+        .children_view(&PlacementTarget::ScopeRoot)
+        .unwrap()
+        .is_empty());
+    chunk_rt.abort(h_fail).unwrap();
+
+    // 2b. Successful chunked commit produces >=3 chained valid ChangeRecords with atomic-group metadata.
+    let h_ok = chunk_rt
+        .begin_transaction(TransactionMetadata::default())
+        .unwrap();
+    let mut prev_cid_ok: Option<ComponentId> = None;
+    for _ in 0..count {
+        let created = chunk_rt
+            .execute(
+                h_ok,
+                Command::CreateComponent {
+                    definition: para_def.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let cid = created_component_of(&created);
+        let before = prev_cid_ok.map_or(BlockRef::Start, BlockRef::Component);
+        chunk_rt
+            .execute(
+                h_ok,
+                Command::AttachComponent {
+                    component_id: cid,
+                    target: PlacementTarget::ScopeRoot,
+                    before,
+                    after: BlockRef::End,
+                },
+            )
+            .unwrap();
+        prev_cid_ok = Some(cid);
+    }
+
+    let mut persisted_count = 0usize;
+    let committed = chunk_rt
+        .commit_transaction_chunked_gated_deferred_hash(h_ok, false, |records| {
+            persisted_count = records.len();
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    let n_chunks = committed.changes.len();
+    assert!(n_chunks >= 3, "4,400 ops must split into >=3 chunks");
+    assert_eq!(persisted_count, n_chunks);
+    assert_eq!(
+        chunk_rt
+            .children_view(&PlacementTarget::ScopeRoot)
+            .unwrap()
+            .len(),
+        count
+    );
+    assert_eq!(
+        chunk_rt.undo_depth(),
+        1,
+        "chunked commit must record ONE undo group"
+    );
+
+    let shared_tx_id = committed.changes[0].body().transaction_id();
+    for (idx, record) in committed.changes.iter().enumerate() {
+        let body = record.body();
+        assert!(body.operations().len() <= crate::CHUNK_MAX_OPS);
+        assert!(record.canonical_bytes().len() <= crate::CHUNK_MAX_BYTES);
+        assert_eq!(body.transaction_id(), shared_tx_id);
+        assert_eq!(body.actor_sequence(), seq_before + idx as u64);
+        if idx > 0 {
+            assert_eq!(body.dependencies(), &[committed.changes[idx - 1].id()]);
+        }
+        let ext = body
+            .metadata()
+            .extension
+            .as_ref()
+            .expect("multi-chunk commit must carry atomic-group extension");
+        let parsed = decode_atomic_group_extension(ext).unwrap().unwrap();
+        assert_eq!(parsed.group_id, committed.group_id);
+        assert_eq!(parsed.index, idx as u64);
+        assert_eq!(parsed.count, n_chunks as u64);
+        assert_eq!(
+            crate::ATOMIC_GROUP_EXTENSION_KIND,
+            ATOMIC_GROUP_EXTENSION_KIND
+        );
+
+        // Replicate each chunk into chunk_peer.
+        chunk_peer
+            .apply_change_deferred_hash(record.canonical_bytes())
+            .unwrap();
+    }
+    assert_eq!(
+        chunk_peer.state_hash().unwrap(),
+        chunk_rt.state_hash().unwrap()
+    );
+
+    // 1-step undo reverses the entire chunked transaction cleanly!
+    let undo_chunked = chunk_rt.undo_to_mark_deferred_hash(0).unwrap();
+    assert!(!undo_chunked.changes.is_empty());
+    assert!(chunk_rt
+        .children_view(&PlacementTarget::ScopeRoot)
+        .unwrap()
+        .is_empty());
+    assert_eq!(chunk_rt.undo_depth(), 0);
+    for rec in &undo_chunked.changes {
+        chunk_peer.apply_change_deferred_hash(rec).unwrap();
+    }
+    assert_eq!(
+        chunk_peer.state_hash().unwrap(),
+        chunk_rt.state_hash().unwrap()
+    );
+}
+
+#[test]
+fn wave3_m5a_document_read_filters_comments_to_included_texts() {
+    use collab_history::{decode_document_view, encode_read_query, ReadQuery};
+    use collab_types::{BlockRef, MetadataValue, PlacementTarget};
+
+    let mut rt = DocumentRuntime::new(
+        DocumentId::from_bytes([0x5a; 16]),
+        ScopeId::from_bytes([0x5b; 16]),
+        actor("0000000000000000000000000000005a"),
+    );
+    let para_ref = wave3_official_pinned("core.paragraph");
+
+    // Create root text + 3 paragraphs (attached, detached, tombstoned).
+    let root_text = seed_root(&mut rt, "root-text");
+    let make_para = |rt: &mut DocumentRuntime| -> (ComponentId, TextId) {
+        let h = rt
+            .begin_transaction(TransactionMetadata::default())
+            .unwrap();
+        let c = rt
+            .execute(
+                h,
+                Command::CreateComponent {
+                    definition: para_ref.clone(),
+                    initial_fields: BTreeMap::new(),
+                    references: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let (cid, tid) = match c.created.as_slice() {
+            [CreatedIdentity::Component(c), CreatedIdentity::Text(t)] => (*c, *t),
+            other => panic!("unexpected paragraph created: {other:?}"),
+        };
+        rt.execute(
+            h,
+            Command::AttachComponent {
+                component_id: cid,
+                target: PlacementTarget::ScopeRoot,
+                before: BlockRef::Start,
+                after: BlockRef::End,
+            },
+        )
+        .unwrap();
+        rt.commit(h).unwrap();
+        (cid, tid)
+    };
+
+    let (_attached_cid, attached_tid) = make_para(&mut rt);
+    let (detached_cid, detached_tid) = make_para(&mut rt);
+    let (tomb_cid, tomb_tid) = make_para(&mut rt);
+
+    let add_comment = |rt: &mut DocumentRuntime, tid: TextId, body: &str| -> CommentId {
+        if rt.visible_text(tid).is_empty() {
+            rt.transact(
+                TransactionMetadata::default(),
+                &[Command::InsertText {
+                    text_id: tid,
+                    scalar_index: 0,
+                    text: "hello".into(),
+                }],
+            )
+            .unwrap();
+        }
+        let c = rt
+            .transact(
+                TransactionMetadata::default(),
+                &[Command::CreateTextComment {
+                    text_id: tid,
+                    start_scalar: 0,
+                    end_scalar: 4,
+                    body: body.into(),
+                    created_by: MetadataValue::Text("alice".into()),
+                    quoted_context: None,
+                }],
+            )
+            .unwrap();
+        c.created
+            .iter()
+            .find_map(|id| match id {
+                CreatedIdentity::Comment(cid) => Some(*cid),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    let c_root = add_comment(&mut rt, root_text, "root comment");
+    let c_attached = add_comment(&mut rt, attached_tid, "attached comment");
+    let c_detached = add_comment(&mut rt, detached_tid, "detached comment");
+    let c_tomb = add_comment(&mut rt, tomb_tid, "tombstoned comment");
+
+    rt.transact(
+        TransactionMetadata::default(),
+        &[
+            Command::DetachComponent {
+                component_id: detached_cid,
+            },
+            Command::TombstoneComponent {
+                component_id: tomb_cid,
+            },
+        ],
+    )
+    .unwrap();
+
+    // 1. include_detached=false, include_texts=true -> only c_root and c_attached.
+    let q1 = encode_read_query(&ReadQuery::DocumentRead {
+        include_texts: true,
+        include_comments: true,
+        include_detached: false,
+        include_registry: false,
+    })
+    .unwrap();
+    let v1 = decode_document_view(&rt.read(&q1).unwrap()).unwrap();
+    let ids1: BTreeSet<CommentId> = v1.comments.iter().map(|c| c.comment_id).collect();
+    assert_eq!(
+        ids1,
+        BTreeSet::from([c_root, c_attached]),
+        "DocumentRead(include_detached=false) must exclude comments on detached and tombstoned components"
+    );
+
+    // 2. include_detached=false, include_texts=false, include_comments=true -> still filtered!
+    let q2 = encode_read_query(&ReadQuery::DocumentRead {
+        include_texts: false,
+        include_comments: true,
+        include_detached: false,
+        include_registry: false,
+    })
+    .unwrap();
+    let v2 = decode_document_view(&rt.read(&q2).unwrap()).unwrap();
+    assert!(v2.texts.is_empty());
+    let ids2: BTreeSet<CommentId> = v2.comments.iter().map(|c| c.comment_id).collect();
+    assert_eq!(ids2, BTreeSet::from([c_root, c_attached]));
+
+    // 3. include_detached=true -> includes c_detached, still excludes c_tomb.
+    let q3 = encode_read_query(&ReadQuery::DocumentRead {
+        include_texts: true,
+        include_comments: true,
+        include_detached: true,
+        include_registry: false,
+    })
+    .unwrap();
+    let v3 = decode_document_view(&rt.read(&q3).unwrap()).unwrap();
+    let ids3: BTreeSet<CommentId> = v3.comments.iter().map(|c| c.comment_id).collect();
+    assert_eq!(
+        ids3,
+        BTreeSet::from([c_root, c_attached, c_detached]),
+        "DocumentRead(include_detached=true) must still exclude comments on tombstoned components"
+    );
+    assert!(!ids3.contains(&c_tomb));
+}

@@ -59,8 +59,8 @@ Connector non-responsibilities:
 
 Official connectors support two deployment topologies over the shared `sync-protocol-frame` v4 contract:
 
-1. **Thin clients (zero WASM / zero `libcollab_ffi` linkage):** `ArcaNineClient` (Foundation + CryptoKit + Observation on `macOS 26.0 / iOS 26.0`, `swift-tools-version: 6.2`), `@arcanine/collab/client`, and `@arcanine/react/client` speak `sync-protocol-frame` v4 tags `14..=25` (`ClientOpen`, `ServerOpen`, `CommandRequest`, `CommandResponse`, `ReadRequest`, `ReadResponse`, `PatchPush`, `SealRequest`, `LineageRequest`, `ScopeLineage`, `PlanReapplyRequest`, `PlanReapplyResponse`) to `RelayRoom` / `collab-ws`, delegating `DocumentRuntime` state, room-assigned actor streams, per-session undo/redo stacks, and sealed-document successor continuation ([ADR-0026](../adrs/0026-sealed-documents-and-successors.md)) to the Rust backend.
-2. **Embedded-runtime connectors:** `ArcaNineSwiftUI` (`macOS 26.0 / iOS 26.0`, statically linked against the 3-slice `CArcaNineFFI.xcframework` built by `tools/build_apple_xcframework.py`, with Swift 6 off-main-thread `ArcaEngineExecutor`/`ArcaDocumentActor`, `@Observable` per-block projections, AppKit and UIKit/iOS editors rendering all 14 official marks, 4 inline atom kinds, and real comment threads, native `UndoManager` grouping, and `ArcaNineTestSupport`), `@arcanine/collab`, and `@arcanine/react` (over `collab-wasm` v1.2) host a local `DocumentRuntime` replica and synchronize with `RelayRoom` over `sync-protocol-frame` v4 tags `1..=13` and `21..=25` (including delta and snapshot-plus-tail catch-up tags `3, 4, 6, 7`, quiescent `state_hash` verification, rule `B-5` resynchronization, and sealed-scope lineage plus anchor-safe `successor-reapply-plan` continuation per [ADR-0026](../adrs/0026-sealed-documents-and-successors.md)).
+1. **Thin clients (zero WASM / zero `libcollab_ffi` linkage):** `ArcaNineClient` (Foundation + CryptoKit + Observation on `macOS 26.0 / iOS 26.0`, `swift-tools-version: 6.2`), `@arcanine/collab/client`, and `@arcanine/react/client` speak `sync-protocol-frame` v4 tags `14..=25`, `31..=35`, and `42..=44` (`ClientOpen` with optional `device-id` / `ServiceWriter` options, `ServerOpen`, `CommandRequest` including conditional tag `20` and `CreateUndoMark`/`UndoToMark`, `CommandResponse`, `UndoMarkResponse`, `ReadRequest` including tags `10..=13` and `BudgetReport`, `ReadResponse` / `ReadStreamStart` / `ReadStreamChunk`, `BulkCommandStart`/`Chunk`/`Commit`, `PatchPush`, `SealRequest`, `LineageRequest`, `ScopeLineage`, `PlanReapplyRequest`, `PlanReapplyResponse`, `SuccessorIdMapRequest`, `SuccessorIdMapResponse`) to `RelayRoom` / `collab-ws`, delegating `DocumentRuntime` state, room-assigned or device-slot-reused actor streams, per-session undo/redo stacks, and sealed-document successor continuation ([ADR-0026](../adrs/0026-sealed-documents-and-successors.md), [ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)) to the Rust backend.
+2. **Embedded-runtime connectors:** `ArcaNineSwiftUI` (`macOS 26.0 / iOS 26.0`, statically linked against the 3-slice `CArcaNineFFI.xcframework` built by `tools/build_apple_xcframework.py`, with Swift 6 off-main-thread `ArcaEngineExecutor`/`ArcaDocumentActor`, `@Observable` per-block projections, AppKit and UIKit/iOS editors rendering all 14 official marks, 4 inline atom kinds, and real comment threads, native `UndoManager` grouping, and `ArcaNineTestSupport`), `@arcanine/collab`, and `@arcanine/react` (over `collab-wasm` v1.2) host a local `DocumentRuntime` replica and synchronize with `RelayRoom` over `sync-protocol-frame` v4 tags `1..=13`, `21..=26`, `31..=32`, `36..=38`, and `43..=44` (including delta and snapshot-plus-tail catch-up tags `3, 4, 6, 7`, `ConditionalChangeBatch`, `ChangeGroup*`, quiescent `state_hash` verification, rule `B-5` resynchronization, device-level `ActorId` reuse under exclusive cross-tab/cross-process locks with catch-up-before-first-commit and fail-closed rotation per [ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md), and sealed-scope lineage, `SuccessorIdMap`, and anchor-safe `successor-reapply-plan` continuation per [ADR-0026](../adrs/0026-sealed-documents-and-successors.md)).
 
 ## ABI
 
@@ -123,7 +123,14 @@ return pointers whose lifetime depends on a movable internal Rust allocation.
   undo/redo stacks (`RM7a`); `arca_runtime_state_profiles` returns the executed
   state-profile set; `arca_runtime_registry_keys` returns the registry keys from
   which a connector pins the definitions of `CreateComponent`; and
-  `arca_runtime_read` answers canonical CBOR `read-query` requests.
+  `arca_runtime_read` answers canonical CBOR `read-query` requests (tags `1..=13`,
+  including `ScopePolicy`, `SubtreeRead`, `DocumentRead`, `ReadBatch`, and
+  `PlacementDiagnostics`), while `arca_runtime_transact_host_command` accepts
+  `host-command` tag `20` (`host-conditional-transaction`) without changing
+  `arcanine_ffi.h` (`native-abi` `1.2` keeps 58 symbols, 13 structs, and 28
+  status codes; additive C symbols for chunked commits, budget reports, undo
+  marks/depths, `last_error_message`, and `SuccessorIdMap` decode land in
+  `native-abi` `1.3` per [ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)).
 - **Versioning, honest capability discovery, and generated ABI artifacts**:
   `arca_abi_version`, `arca_abi_check_version` (accepting `1.0`, `1.1`, and `1.2`),
   and `arca_abi_capabilities` expose `ArcaAbiVersion` (`{ 1, 2 }`), the single
@@ -158,16 +165,24 @@ defines the normative execution contract for `runtime/crates/collab-wasm` and
   produces both `--target nodejs` (`connectors/typescript/generated/`) and
   `--target web` (`connectors/typescript/generated/web/` with `"type": "module"`)
   from the same locked `wasm32-unknown-unknown` artifact.
-- **Native ABI `1.2` parity and read queries `1..=8`**: `collab-wasm` and
-  `ArcaRuntime` expose `abiLayout` (`1.2`), `abiVersion`, `checkAbiVersion`
-  (accepting `1.0`, `1.1`, and `1.2`), `abiCapabilities` (`0x000000e5`), runtime
-  identity getters (`documentId`, `scopeId`, `actorId`), arbitrary canonical CBOR
-  `setMark`, atomic batched `applyChanges`, R0 projection methods
-  (`projectionCursor`, `projectionSnapshot`, `transactProjectedHostCommand`,
-  `applyChangesProjected`, and `validatePatchBatch`), session undo/redo methods
-  (`canUndo`, `canRedo`, `closeUndoGroup`, `undo`, `redo`), and closed canonical
-  CBOR decoders for read queries `1..=8` (including `resolveReference` and
-  `effectiveRegistry`).
+- **Native ABI `1.2` parity, read queries `1..=13`, and ADR-0029 ergonomics:**
+  `collab-wasm` and `ArcaRuntime` expose `abiLayout` (`1.2`), `abiVersion`,
+  `checkAbiVersion` (accepting `1.0`, `1.1`, and `1.2`), `abiCapabilities`
+  (`0x000000e5`), runtime identity getters (`documentId`, `scopeId`, `actorId`),
+  arbitrary canonical CBOR `setMark`, atomic batched `applyChanges`, R0
+  projection methods (`projectionCursor`, `projectionSnapshot`,
+  `transactProjectedHostCommand`, `applyChangesProjected`, and
+  `validatePatchBatch`), session undo/redo and monotonic undo-mark methods
+  (`canUndo`, `canRedo`, `closeUndoGroup`, `undo`, `redo`, `undoDepth`,
+  `redoDepth`, `undoMark`, `undoToMark`), conditional host transactions
+  (tag `20`), staged chunked commits (`commitTransactionChunked*`),
+  `tombstoneSubtree`, budget telemetry (`budgetUsage`, `budgetReport`,
+  `checkedBudgetReport`), canonical `SuccessorIdMap` encoding/decoding,
+  structured sanitized refusal messages (`PreconditionFailed` subcode `(12, 1)`
+  and `DocumentSealed` subcode `(12, 2)` matching C ABI `1.2`), and closed
+  canonical CBOR decoders for read queries `1..=13` (including `resolveReference`,
+  `effectiveRegistry`, `scopePolicy`, `subtreeRead`, `documentRead`, `readBatch`,
+  and `placementDiagnostics`).
 - **Explicit browser and Web Worker initialization**: `--target web` supports
   synchronous `initSync({ module })` and asynchronous `init({ module_or_path })`
   (including `Response` with `Content-Type: application/wasm` for

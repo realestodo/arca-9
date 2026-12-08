@@ -231,7 +231,7 @@ public struct ArcaBlockTheme: Sendable {
             defaultIcon = "note.text"
         }
 
-        let explicitBg = backgroundColorCss.flatMap { ArcaRichTextAttributes.parseSwiftUIColor($0) }
+        let explicitBg = backgroundColorCss.flatMap { ArcaRichTextAttributes.adaptiveSurfaceColor(css: $0) }
         return ArcaCalloutPalette(
             background: explicitBg ?? baseAccent.opacity(0.10),
             border: baseAccent.opacity(0.32),

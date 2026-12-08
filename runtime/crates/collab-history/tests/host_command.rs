@@ -13,8 +13,8 @@ use collab_history::{
 use collab_types::inline_catalog::InlineKind;
 use collab_types::{
     BlockRef, CanonicalValue, CollabError, Command, CommentId, CommentStatus, ComponentId,
-    ComponentReference, CreatedIdentity, MarkBoundaryMode, MarkValue, MetadataValue,
-    PinnedDefinitionKey, PlacementTarget, ScopeId, TextId,
+    ComponentReference, CreatedIdentity, DefinitionKey, MarkBoundaryMode, MarkValue, MetadataValue,
+    PinnedDefinitionKey, PlacementTarget, ScopeId, ScopePolicyV1, ScopeRootPolicy, TextId,
 };
 use std::collections::BTreeMap;
 
@@ -147,6 +147,17 @@ fn every_step_command() -> Vec<Command> {
             comment_id: CommentId::from_bytes([7; 16]),
             status: CommentStatus::Resolved,
         },
+        // Tag 19 (ADR-0027): genesis document scope policy.
+        Command::SetScopePolicy(ScopePolicyV1 {
+            scope_root: Some(ScopeRootPolicy {
+                allowed_definitions: vec![DefinitionKey::new("core.paragraph", 1)],
+                allowed_capabilities: vec![],
+                max: Some(64),
+                leading: None,
+            }),
+            protected_definitions: vec![],
+            text_policy_overrides: vec![],
+        }),
     ]
 }
 
@@ -261,11 +272,11 @@ fn a_transaction_round_trips_as_one_batch_tag_14() {
 #[test]
 fn the_step_tags_are_one_to_thirteen_and_fifteen_to_eighteen_in_command_order() {
     // Tag 14 is the transaction tag, so the root text command (RT1) took tag 15 and no existing
-    // tag moved, the inline command (ADR-0024 decision 1) took tag 16, and the comment reply and
-    // comment status commands (RM4.8) took tags 17 and 18.
+    // tag moved, the inline command (ADR-0024 decision 1) took tag 16, comment reply and comment
+    // status (RM4.8) took tags 17 and 18, and SetScopePolicy (ADR-0027) took tag 19.
     assert_eq!(
         HOST_COMMAND_STEP_TAGS,
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19]
     );
     assert!(!HOST_COMMAND_STEP_TAGS.contains(&HOST_COMMAND_TRANSACTION_TAG));
 }
@@ -329,7 +340,7 @@ fn the_decoder_refuses_non_canonical_and_trailing_bytes() {
 
 #[test]
 fn the_decoder_refuses_unknown_tags_and_wrong_arities() {
-    for tag in [0, 19, 255, 65_536] {
+    for tag in [0, 20, 255, 65_536] {
         let error = refused(array(vec![
             uint(tag),
             array(vec![id16(1), uint(0), CborValue::Text("x".into())]),
@@ -739,6 +750,28 @@ fn created_identities_kind_3_round_trips_and_kind_4_is_refused() {
 }
 
 #[test]
+fn wave_b_item1_created_identities_above_16384_round_trip_cleanly() {
+    // 8,250 paragraphs produce 16,500 created identities (> DecodeLimits::change 16,384 cap).
+    let mut created = Vec::with_capacity(16_500);
+    for i in 0u32..8_250 {
+        let mut comp_bytes = [0u8; 16];
+        comp_bytes[0] = 0x10;
+        comp_bytes[12..16].copy_from_slice(&i.to_be_bytes());
+        let mut text_bytes = [0u8; 16];
+        text_bytes[0] = 0x20;
+        text_bytes[12..16].copy_from_slice(&i.to_be_bytes());
+        created.push(CreatedIdentity::Component(ComponentId::from_bytes(
+            comp_bytes,
+        )));
+        created.push(CreatedIdentity::Text(TextId::from_bytes(text_bytes)));
+    }
+    let bytes = encode_created_identities(&created).unwrap();
+    let decoded = decode_created_identities(&bytes).unwrap();
+    assert_eq!(decoded.len(), 16_500);
+    assert_eq!(decoded, created);
+}
+
+#[test]
 fn insert_inline_round_trips_as_tag_16_with_the_position_fields_of_insert_text() {
     // ADR-0024 decision 1: `[16, [text-id, scalar-index, inline-kind, value]]`, the payload of
     // InsertText with the text replaced by the kind and the value.
@@ -995,4 +1028,279 @@ fn comment_reply_and_status_steps_refuse_malformed_payloads() {
         .unwrap()
     )
     .is_err());
+}
+
+#[test]
+fn conditional_transaction_tag_20_and_all_8_host_preconditions_round_trip_and_validate() {
+    use collab_history::{
+        decode_host_precondition, encode_host_conditional_transaction, encode_host_precondition,
+        HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG, MAX_HOST_PRECONDITIONS,
+    };
+    use collab_types::{
+        ChangeId, ComponentLifecycleKind, KernelStateHash, TransactionPrecondition,
+    };
+    use std::collections::BTreeSet;
+
+    assert_eq!(HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG, 20);
+    let preconditions = vec![
+        TransactionPrecondition::FrontierEquals(BTreeSet::from([
+            ChangeId::from_bytes([0x11; 32]),
+            ChangeId::from_bytes([0x22; 32]),
+        ])),
+        TransactionPrecondition::StateHashEquals(KernelStateHash::from_bytes([0x33; 32])),
+        TransactionPrecondition::TextEquals {
+            text_id: text(4),
+            expected: "hello".into(),
+        },
+        TransactionPrecondition::TextHashEquals {
+            text_id: text(5),
+            expected_sha256: [0x55; 32],
+        },
+        TransactionPrecondition::ComponentLifecycleKind {
+            component_id: component(6),
+            expected: ComponentLifecycleKind::Attached,
+        },
+        TransactionPrecondition::FieldValueEquals {
+            component_id: component(7),
+            field: "title".into(),
+            key: Some("en".into()),
+            expected: MarkValue::Set(CanonicalValue::Text("Doc".into())),
+        },
+        TransactionPrecondition::SlotChildrenEquals {
+            target: PlacementTarget::ScopeRoot,
+            expected_children: vec![component(8), component(9)],
+        },
+        TransactionPrecondition::SubtreeHashEquals {
+            component_id: component(10),
+            include_texts: true,
+            include_comments: false,
+            max_depth: Some(2),
+            expected_subtree_sha256: [0xaa; 32],
+        },
+    ];
+    for p in &preconditions {
+        let encoded = encode_host_precondition(p).unwrap();
+        let decoded = decode_host_precondition(&encoded).unwrap();
+        assert_eq!(&decoded, p);
+    }
+
+    let commands = vec![Command::InsertText {
+        text_id: text(1),
+        scalar_index: 0,
+        text: "ok".into(),
+    }];
+    let encoded_cmd = encode_host_conditional_transaction(&preconditions, &commands).unwrap();
+    let decoded = decode_host_command(&encoded_cmd).unwrap();
+    assert_eq!(
+        decoded,
+        HostCommand::ConditionalTransaction {
+            preconditions: preconditions.clone(),
+            commands: commands.clone(),
+        }
+    );
+    assert_eq!(decoded.step_commands(), commands.as_slice());
+    assert_eq!(decoded.preconditions(), preconditions.as_slice());
+    assert!(
+        decode_host_step(&encoded_cmd).is_err(),
+        "decode_host_step must reject tag 20 conditional transactions"
+    );
+
+    // Reject empty preconditions, >64 preconditions, empty commands, and nested tag 14/20.
+    let empty_pre = encode(&array(vec![
+        uint(20),
+        array(vec![
+            array(vec![]),
+            array(vec![decode_canonical(
+                &encode_host_step(&commands[0]).unwrap(),
+            )
+            .unwrap()]),
+        ]),
+    ]))
+    .unwrap();
+    assert!(decode_host_command(&empty_pre).is_err());
+
+    let too_many_pre =
+        vec![
+            TransactionPrecondition::StateHashEquals(KernelStateHash::from_bytes([1; 32]));
+            MAX_HOST_PRECONDITIONS + 1
+        ];
+    assert!(encode_host_conditional_transaction(&too_many_pre, &commands).is_err());
+
+    let empty_cmds = encode(&array(vec![
+        uint(20),
+        array(vec![
+            array(vec![decode_canonical(
+                &encode_host_precondition(&preconditions[1]).unwrap(),
+            )
+            .unwrap()]),
+            array(vec![]),
+        ]),
+    ]))
+    .unwrap();
+    assert!(decode_host_command(&empty_cmds).is_err());
+
+    let nested_tx = encode(&array(vec![
+        uint(20),
+        array(vec![
+            array(vec![decode_canonical(
+                &encode_host_precondition(&preconditions[1]).unwrap(),
+            )
+            .unwrap()]),
+            array(vec![decode_canonical(
+                &encode_host_transaction(&commands).unwrap(),
+            )
+            .unwrap()]),
+        ]),
+    ]))
+    .unwrap();
+    assert!(decode_host_command(&nested_tx).is_err());
+
+    let nested_cond = encode(&array(vec![
+        uint(20),
+        array(vec![
+            array(vec![decode_canonical(
+                &encode_host_precondition(&preconditions[1]).unwrap(),
+            )
+            .unwrap()]),
+            array(vec![decode_canonical(&encoded_cmd).unwrap()]),
+        ]),
+    ]))
+    .unwrap();
+    assert!(decode_host_command(&nested_cond).is_err());
+}
+
+#[test]
+fn wave3_read_queries_10_to_13_and_views_round_trip_and_reject_invalid() {
+    use collab_history::{
+        decode_budget_report_view, decode_document_view, decode_placement_diagnostics_view,
+        decode_read_batch_view, decode_read_query, decode_subtree_view, encode_budget_report_view,
+        encode_document_view, encode_placement_diagnostics_view, encode_read_batch_view,
+        encode_read_query, encode_subtree_view, BudgetDimensionView, BudgetReportView, BudgetTier,
+        DocumentView, PlacementDiagnosticView, PlacementDiagnosticsView, ReadBatchView, ReadQuery,
+        SubtreeView, MAX_READ_BATCH_QUERIES, READ_QUERY_TAGS,
+    };
+    use collab_types::{ActorId, OperationId, PlacementConflictReason};
+
+    assert_eq!(READ_QUERY_TAGS, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+
+    let queries = vec![
+        ReadQuery::SubtreeRead {
+            component_id: component(1),
+            include_texts: true,
+            include_comments: true,
+            max_depth: Some(3),
+        },
+        ReadQuery::SubtreeRead {
+            component_id: component(2),
+            include_texts: false,
+            include_comments: false,
+            max_depth: None,
+        },
+        ReadQuery::DocumentRead {
+            include_texts: true,
+            include_comments: false,
+            include_detached: true,
+            include_registry: true,
+        },
+        ReadQuery::PlacementDiagnostics,
+    ];
+    for q in &queries {
+        let bytes = encode_read_query(q).unwrap();
+        assert_eq!(&decode_read_query(&bytes).unwrap(), q);
+    }
+
+    let batch = ReadQuery::ReadBatch {
+        queries: queries.clone(),
+    };
+    let batch_bytes = encode_read_query(&batch).unwrap();
+    assert_eq!(decode_read_query(&batch_bytes).unwrap(), batch);
+
+    // Reject empty ReadBatch, >256 ReadBatch, and nested tag 12 ReadBatch.
+    assert!(encode_read_query(&ReadQuery::ReadBatch { queries: vec![] }).is_err());
+    let raw_empty_batch = encode(&array(vec![uint(12), array(vec![])])).unwrap();
+    assert!(decode_read_query(&raw_empty_batch).is_err());
+
+    let too_many = ReadQuery::ReadBatch {
+        queries: vec![ReadQuery::PlacementDiagnostics; MAX_READ_BATCH_QUERIES + 1],
+    };
+    assert!(encode_read_query(&too_many).is_err());
+
+    let nested = ReadQuery::ReadBatch {
+        queries: vec![ReadQuery::ReadBatch {
+            queries: vec![ReadQuery::PlacementDiagnostics],
+        }],
+    };
+    assert!(encode_read_query(&nested).is_err());
+    let raw_nested = encode(&array(vec![
+        uint(12),
+        array(vec![decode_canonical(&batch_bytes).unwrap()]),
+    ]))
+    .unwrap();
+    assert!(decode_read_query(&raw_nested).is_err());
+
+    // Views round-trip.
+    let subtree = SubtreeView {
+        root: component(1),
+        components: vec![],
+        texts: vec![],
+        comments: vec![],
+    };
+    assert_eq!(
+        decode_subtree_view(&encode_subtree_view(&subtree).unwrap()).unwrap(),
+        subtree
+    );
+
+    let doc_view = DocumentView {
+        root_children: vec![component(1)],
+        root_texts: vec![text(2)],
+        components: vec![],
+        texts: vec![],
+        comments: vec![],
+        registry: Some(vec![]),
+    };
+    assert_eq!(
+        decode_document_view(&encode_document_view(&doc_view).unwrap()).unwrap(),
+        doc_view
+    );
+
+    let batch_view = ReadBatchView(vec![vec![1, 2, 3], vec![4, 5]]);
+    assert_eq!(
+        decode_read_batch_view(&encode_read_batch_view(&batch_view).unwrap()).unwrap(),
+        batch_view
+    );
+
+    let diag_view = PlacementDiagnosticsView(vec![PlacementDiagnosticView {
+        operation_id: OperationId::new(ActorId::from_bytes([1; 16]), 2, 0).unwrap(),
+        component_id: component(9),
+        reason: PlacementConflictReason::DuplicateSiblingKey,
+        target: Some(PlacementTarget::ScopeRoot),
+    }]);
+    assert_eq!(
+        decode_placement_diagnostics_view(&encode_placement_diagnostics_view(&diag_view).unwrap())
+            .unwrap(),
+        diag_view
+    );
+
+    let budget = BudgetReportView {
+        version: 1,
+        highest_tier: BudgetTier::SoftWarning70,
+        dimensions: vec![BudgetDimensionView {
+            name: "snapshot_bytes".into(),
+            used: 700,
+            hard_limit: 1000,
+            reserve_limit: 900,
+            tier: BudgetTier::SoftWarning70,
+        }],
+    };
+    let budget_bytes = encode_budget_report_view(&budget).unwrap();
+    assert_eq!(decode_budget_report_view(&budget_bytes).unwrap(), budget);
+    // Reject empty dimensions and wrong version.
+    assert!(encode_budget_report_view(&BudgetReportView {
+        version: 1,
+        highest_tier: BudgetTier::Ok,
+        dimensions: vec![],
+    })
+    .is_err());
+    let wrong_ver = encode(&array(vec![uint(2), uint(0), array(vec![])])).unwrap();
+    assert!(decode_budget_report_view(&wrong_ver).is_err());
 }

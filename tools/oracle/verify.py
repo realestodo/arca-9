@@ -76,6 +76,38 @@ EXPECTED_NATIVE_ABI_V1_2_SYMBOLS = (
     "arca_runtime_undo",
     "arca_runtime_redo",
 )
+# ADR-0019 Amendment 1: native-abi 1.3 adds 25 additive entry points (83 symbols total).
+EXPECTED_NATIVE_ABI_V1_3_SYMBOLS = (
+    "arca_runtime_set_authoring_privileges",
+    "arca_runtime_has_structural_privilege",
+    "arca_runtime_last_error_message",
+    "arca_runtime_budget_report",
+    "arca_runtime_tombstone_subtree_deferred_hash",
+    "arca_runtime_undo_depth",
+    "arca_runtime_redo_depth",
+    "arca_runtime_undo_mark",
+    "arca_runtime_undo_to_mark_deferred_hash",
+    "arca_runtime_commit_transaction_deferred_hash",
+    "arca_runtime_transact_host_command_deferred_hash",
+    "arca_runtime_apply_changes_deferred_hash",
+    "arca_runtime_undo_deferred_hash",
+    "arca_runtime_redo_deferred_hash",
+    "arca_runtime_commit_transaction_chunked_deferred_hash",
+    "arca_runtime_transact_host_command_chunked_deferred_hash",
+    "arca_runtime_seed_successor_with_id_map",
+    "arca_deferred_commit_result_free",
+    "arca_deferred_apply_result_free",
+    "arca_chunked_commit_result_free",
+    "arca_undo_to_mark_result_free",
+    "arca_runtime_set_principal_id",
+    "arca_runtime_principal_id",
+    "arca_runtime_tombstone_subtree_chunked_deferred_hash",
+    "arca_runtime_exact_budget_report",
+    "arca_runtime_set_origin",
+    "arca_runtime_origin",
+    "arca_runtime_set_acting_for",
+    "arca_runtime_acting_for",
+)
 # The hash domains the oracle expects. A change to the set is a reviewed edit here and in
 # schemas/contract-versions.json; the retired component-registry domain is not in it.
 EXPECTED_HASH_DOMAINS = frozenset(
@@ -138,22 +170,23 @@ EXPECTED_ITEM_COUNTS: Dict[str, int] = {
     "block-kernel-v4-goldens.json#changes": 7,
     "block-kernel-v4-goldens.json#frames": 9,
     "block-kernel-v4-goldens.json#rejections": 22,
-    "catalog-parity-v1-goldens.json#families": 49,
+    "catalog-parity-v1-goldens.json#families": 51,
     "connector-digest-states-v1.json#states": 29,
     "connector-digests-v1.json#shape": 29,
     "connector-digests-v1.json#counts": 1,
     "connector-digests-v1.json#digests": 29,
     "contract-goldens.json#anchors": 1,
     "contract-goldens.json#frames": 25,
-    "contract-goldens.json#operations": 13,
+    "contract-goldens.json#operations": 14,
     "contract-rejections.json": 47,
-    "host-command-goldens.json#commands": 20,
+    "host-command-goldens.json#commands": 21,
     "host-command-goldens.json#transactions": 5,
+    "host-command-goldens.json#conditional_transactions": 4,
     "host-command-goldens.json#created_identities": 6,
     "host-command-goldens.json#registry_keys": 1,
     "host-command-goldens.json#rejections": 20,
     "host-command-goldens.json#scenarios": 1,
-    "host-command-goldens.json#scenario-reads": 37,
+    "host-command-goldens.json#scenario-reads": 38,
     "host-command-goldens.json#read-scenarios": 2,
     "replication-v1-cases.json": 5,
     "snapshot-rejections.json": 12,
@@ -163,7 +196,7 @@ EXPECTED_ITEM_COUNTS: Dict[str, int] = {
     "cbor-boundary-probes": 110,
     "cbor-encoder-probes": 36,
     "admission-rule-probes": 86,
-    "frame-and-change-rule-probes": 338,
+    "frame-and-change-rule-probes": 370,
     "text-projections": 33,
     "rtext-differential": 120,
     "rtext-differential#distinct-actor-family": 81,
@@ -179,6 +212,7 @@ EXPECTED_ITEM_COUNTS: Dict[str, int] = {
     "dataset-v3-cell-rule-probes": 35,
     "derived-view-reference-probes": 16,
     "flat-list-ordinal-probes": 3,
+    "wave1-policy-and-capability-probes": 19,
     "component-registry-official.json": 50,
     "fuzz-seeds/cbor-v1": 9,
 }
@@ -268,6 +302,7 @@ def run_probes(files: Dict[str, Any], seeds: Dict[str, bytes], ctx: f.Context) -
         ("dataset-cells", lambda: f.verify_dataset_cell_probes(files, ctx)),
         ("derived-views", lambda: f.verify_derived_view_probes(files, ctx)),
         ("flat-list-ordinals", lambda: f.verify_flat_list_ordinal_probes(ctx)),
+        ("wave1", lambda: f.verify_wave1_probes(ctx)),
         ("text-block-generic", lambda: f.verify_text_block_probes(files, ctx)),
         ("root-text", lambda: f.verify_root_text_probes(files, ctx)),
         ("placement-reducer", lambda: f.verify_placement_reducer_probes(files, ctx)),
@@ -359,15 +394,19 @@ def tag_table_failures(contract: Dict[str, Any]) -> List[str]:
     if sorted(g.FRAME_TAGS) != sorted(frame_tags):
         failures.append(f"FRAME_TAGS {sorted(g.FRAME_TAGS)} differ from contract frame_tags {frame_tags}")
     abi_versions = contract["artifacts"]["native-abi"]["versions"]
-    if list(abi_versions.keys()) != ["1.2"]:
-        failures.append(f"native-abi versions {list(abi_versions.keys())} must be ['1.2']")
-    abi_entry = abi_versions.get("1.2", {})
+    if list(abi_versions.keys()) != ["1.3"]:
+        failures.append(f"native-abi versions {list(abi_versions.keys())} must be ['1.3']")
+    abi_entry = abi_versions.get("1.3", {})
     if "projection-revisions-v1" not in abi_entry.get("capabilities", []):
-        failures.append("native-abi@1.2 must advertise projection-revisions-v1 capability")
+        failures.append("native-abi@1.3 must advertise projection-revisions-v1 capability")
     if "session-undo-redo" not in abi_entry.get("capabilities", []):
-        failures.append("native-abi@1.2 must advertise session-undo-redo capability")
+        failures.append("native-abi@1.3 must advertise session-undo-redo capability")
+    if "native-abi-v1-3" not in abi_entry.get("capabilities", []):
+        failures.append("native-abi@1.3 must advertise native-abi-v1-3 capability")
     host = abi_entry.get("host_command", {})
-    expected_host_tags = sorted(list(g.HOST_STEP_TAGS) + [g.HOST_TRANSACTION_TAG])
+    expected_host_tags = sorted(
+        list(g.HOST_STEP_TAGS) + [g.HOST_TRANSACTION_TAG, g.HOST_CONDITIONAL_TRANSACTION_TAG]
+    )
     if host.get("command_tags") != expected_host_tags:
         failures.append(f"host command tags {expected_host_tags} differ from contract host_command.command_tags {host.get('command_tags')}")
     if host.get("created_kinds") != list(g.CREATED_KINDS):
@@ -379,19 +418,19 @@ def tag_table_failures(contract: Dict[str, Any]) -> List[str]:
 
 
 def native_abi_failures(abi_manifest: Optional[Dict[str, Any]] = None) -> List[str]:
-    """Verify schemas/native-abi-v1.json stays aligned with native-abi 1.2 surface and honesty rules."""
+    """Verify schemas/native-abi-v1.json stays aligned with native-abi 1.3 surface and honesty rules."""
 
     failures: List[str] = []
     if abi_manifest is None:
         abi_manifest = json.loads(NATIVE_ABI_PATH.read_text(encoding="utf-8"))
-    if abi_manifest.get("version") != {"major": 1, "minor": 2}:
-        failures.append(f"native-abi-v1.json version {abi_manifest.get('version')} must be {{'major': 1, 'minor': 2}}")
+    if abi_manifest.get("version") != {"major": 1, "minor": 3}:
+        failures.append(f"native-abi-v1.json version {abi_manifest.get('version')} must be {{'major': 1, 'minor': 3}}")
     cap_flags = abi_manifest.get("capability_flags", [])
-    if len(cap_flags) != 5:
-        failures.append(f"native-abi-v1.json capability_flags count {len(cap_flags)} must be 5")
+    if len(cap_flags) != 6:
+        failures.append(f"native-abi-v1.json capability_flags count {len(cap_flags)} must be 6")
     mask_sum = sum(int(item.get("mask", 0)) for item in cap_flags)
-    if mask_sum != 0xE5:
-        failures.append(f"native-abi-v1.json capability mask sum {mask_sum:#x} must be 0xe5")
+    if mask_sum != 0x1E5:
+        failures.append(f"native-abi-v1.json capability mask sum {mask_sum:#x} must be 0x1e5")
     if any(item.get("c_macro") == "ARCA_CAP_DURABLE_AUTHORING_SESSIONS" for item in cap_flags):
         failures.append("native-abi-v1.json must not advertise unexposed ARCA_CAP_DURABLE_AUTHORING_SESSIONS")
     constants = abi_manifest.get("constants")
@@ -400,23 +439,49 @@ def native_abi_failures(abi_manifest: Optional[Dict[str, Any]] = None) -> List[s
     subcodes = abi_manifest.get("subcodes")
     if not isinstance(subcodes, dict) or not subcodes.get("groups"):
         failures.append("native-abi-v1.json must declare non-empty machine-readable subcodes")
+    else:
+        stale_group = next(
+            (grp for grp in subcodes["groups"] if grp.get("parent_code") == 12),
+            None,
+        )
+        stale_entries = (
+            {e.get("c_macro"): e.get("value") for e in stale_group.get("entries", [])}
+            if isinstance(stale_group, dict)
+            else {}
+        )
+        if stale_entries.get("ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED") != 3:
+            failures.append("native-abi-v1.json must declare ARCA_SUBCODE_STALE_UNDO_MARK_EVICTED = 3")
+        if stale_entries.get("ARCA_SUBCODE_STALE_UNDO_MARK_STALE") != 4:
+            failures.append("native-abi-v1.json must declare ARCA_SUBCODE_STALE_UNDO_MARK_STALE = 4")
     structs = abi_manifest.get("structs", [])
-    if len(structs) != 13:
-        failures.append(f"native-abi-v1.json struct count {len(structs)} must be 13")
+    if len(structs) != 17:
+        failures.append(f"native-abi-v1.json struct count {len(structs)} must be 17")
     by_struct = {entry.get("name"): entry for entry in structs}
-    if by_struct.get("ArcaByteSlice", {}).get("size") != 16 or by_struct.get("ArcaByteSlice", {}).get("align") != 8:
-        failures.append("native-abi-v1.json must declare ArcaByteSlice (size=16, align=8)")
-    if by_struct.get("ArcaProjectionCursor", {}).get("size") != 24 or by_struct.get("ArcaProjectionCursor", {}).get("align") != 8:
-        failures.append("native-abi-v1.json must declare ArcaProjectionCursor (size=24, align=8)")
+    for sname, expected_size, expected_align in (
+        ("ArcaByteSlice", 16, 8),
+        ("ArcaProjectionCursor", 24, 8),
+        ("ArcaDeferredCommitResult", 112, 8),
+        ("ArcaDeferredApplyResult", 48, 8),
+        ("ArcaChunkedCommitResult", 152, 8),
+        ("ArcaUndoToMarkResult", 136, 8),
+    ):
+        entry = by_struct.get(sname, {})
+        if entry.get("size") != expected_size or entry.get("align") != expected_align:
+            failures.append(
+                f"native-abi-v1.json must declare {sname} (size={expected_size}, align={expected_align})"
+            )
     symbols = [entry.get("name") for entry in abi_manifest.get("symbols", [])]
-    if len(symbols) != 58:
-        failures.append(f"native-abi-v1.json symbol count {len(symbols)} must be 58")
+    if len(symbols) != 87:
+        failures.append(f"native-abi-v1.json symbol count {len(symbols)} must be 87")
     missing_v1_1 = [sym for sym in EXPECTED_NATIVE_ABI_V1_1_SYMBOLS if sym not in symbols]
     if missing_v1_1:
         failures.append(f"native-abi-v1.json missing v1.1 symbols: {missing_v1_1}")
     missing_v1_2 = [sym for sym in EXPECTED_NATIVE_ABI_V1_2_SYMBOLS if sym not in symbols]
     if missing_v1_2:
         failures.append(f"native-abi-v1.json missing v1.2 symbols: {missing_v1_2}")
+    missing_v1_3 = [sym for sym in EXPECTED_NATIVE_ABI_V1_3_SYMBOLS if sym not in symbols]
+    if missing_v1_3:
+        failures.append(f"native-abi-v1.json missing v1.3 symbols: {missing_v1_3}")
     return failures
 
 
@@ -464,10 +529,16 @@ def cddl_failures(text: Optional[str] = None) -> List[str]:
         failures.append("schemas/wire-protocol.cddl must bound type-id to 1..128 bytes")
     if "registry-append = [131," not in text:
         failures.append("schemas/wire-protocol.cddl does not define registry-append as operation 131")
-    if not re.search(r"^host-command = host-step-command / host-transaction$", text, re.MULTILINE):
+    if not re.search(
+        r"^host-command = host-step-command / host-transaction / host-conditional-transaction$",
+        text,
+        re.MULTILINE,
+    ):
         failures.append("schemas/wire-protocol.cddl does not define the closed host-command rule")
     if "host-transaction = [14, [+ host-step-command]]" not in text:
         failures.append("schemas/wire-protocol.cddl does not define host-transaction as tag 14")
+    if "host-conditional-transaction = [20, [" not in text:
+        failures.append("schemas/wire-protocol.cddl does not define host-conditional-transaction as tag 20")
     if not re.search(r"^created-identities = \[\* created-identity\]$", text, re.MULTILINE):
         failures.append("schemas/wire-protocol.cddl does not define created-identities")
     if not re.search(r"^registry-keys = \[\* registry-key\]$", text, re.MULTILINE):
@@ -502,6 +573,50 @@ def cddl_failures(text: Optional[str] = None) -> List[str]:
         failures.append("schemas/wire-protocol.cddl does not define reference-resolution-view")
     if not re.search(r"^effective-registry-view = \[\* effective-registry-entry\]$", text, re.MULTILINE):
         failures.append("schemas/wire-protocol.cddl does not define effective-registry-view")
+    if not re.search(r"^capability-id = tstr \.size \(1\.\.128\)$", text, re.MULTILINE):
+        failures.append("schemas/wire-protocol.cddl must bound capability-id to 1..128 bytes")
+    if "scope-policy-set = [132, scope-policy-v1]" not in text:
+        failures.append("schemas/wire-protocol.cddl does not define scope-policy-set as operation 132")
+    if not re.search(r"^scope-policy-state = \[entries: \[\+ scope-policy-entry\]\]$", text, re.MULTILINE):
+        failures.append("schemas/wire-protocol.cddl does not define scope-policy-state")
+    if "? scope_policy: scope-policy-state" not in text:
+        failures.append("schemas/wire-protocol.cddl canonical-state does not declare optional scope_policy")
+    if not re.search(r"^placement-conflict-reason = 0 / 1 / 2 / 3 / 4 / 5$", text, re.MULTILINE):
+        failures.append("schemas/wire-protocol.cddl placement-conflict-reason must be 0..5")
+    if "host-set-scope-policy = [19, [scope-policy-v1]]" not in text:
+        failures.append("schemas/wire-protocol.cddl does not define host-set-scope-policy as tag 19")
+    if not re.search(r"^scope-policy-view = scope-policy-state / null$", text, re.MULTILINE):
+        failures.append("schemas/wire-protocol.cddl does not define scope-policy-view")
+    for token, label in (
+        ("conditional-change-batch-frame = frame-envelope<26,", "conditional-change-batch-frame (26)"),
+        ("feed-subscribe-frame = frame-envelope<27,", "feed-subscribe-frame (27)"),
+        ("feed-batch-frame = frame-envelope<28,", "feed-batch-frame (28)"),
+        ("feed-cursor-expired-frame = frame-envelope<29,", "feed-cursor-expired-frame (29)"),
+        ("feed-unsubscribe-frame = frame-envelope<30, null>", "feed-unsubscribe-frame (30)"),
+        ("read-stream-start-frame = frame-envelope<31,", "read-stream-start-frame (31)"),
+        ("bulk-command-start-frame = frame-envelope<33,", "bulk-command-start-frame (33)"),
+        ("change-group-start-frame = frame-envelope<36,", "change-group-start-frame (36)"),
+        ("client-hello-options = {", "client-hello-options"),
+        ("client-hello-payload =", "client-hello-payload"),
+        ("server-hello-payload =", "server-hello-payload"),
+        ("change-group-start-payload =", "change-group-start-payload"),
+        ("checkpoint-request-frame = frame-envelope<39, checkpoint-request-payload>", "checkpoint-request-frame (39)"),
+        ("checkpoint-response-frame = frame-envelope<40, checkpoint-response-payload>", "checkpoint-response-frame (40)"),
+        ("seal-from-checkpoint-request-frame = frame-envelope<41,", "seal-from-checkpoint-request-frame (41)"),
+        ("undo-mark-response-frame = frame-envelope<42,", "undo-mark-response-frame (42)"),
+        ("successor-id-map-request-frame = frame-envelope<43, null>", "successor-id-map-request-frame (43)"),
+        ("successor-id-map-response-frame = frame-envelope<44,", "successor-id-map-response-frame (44)"),
+        ("[3, checkpoint-id, query-bytes: bstr]", "read-request kind 3 (as-of-read)"),
+        ("checkpoint-id = id16", "checkpoint-id"),
+        ("feed-entry = [", "feed-entry"),
+        ("checkpoint-metadata = [", "checkpoint-metadata"),
+    ):
+        if token not in text:
+            failures.append(f"schemas/wire-protocol.cddl does not define {label}")
+    if not re.search(r"^budget-report-view = \[$", text, re.MULTILINE):
+        failures.append("schemas/wire-protocol.cddl does not define budget-report-view")
+    if not re.search(r"^successor-id-map = \[$", text, re.MULTILINE):
+        failures.append("schemas/wire-protocol.cddl does not define successor-id-map")
     return failures
 
 
@@ -527,13 +642,28 @@ def gate_self_check(contract: Dict[str, Any]) -> List[str]:
     no_131["artifacts"]["change-body"]["versions"]["2"]["operation_tags"].remove(131)
     if not tag_table_failures(no_131):
         failures.append("gate self-check: an operation tag table without 131 is not refused")
+    no_132 = copy.deepcopy(contract)
+    no_132["artifacts"]["change-body"]["versions"]["2"]["operation_tags"].remove(132)
+    if not tag_table_failures(no_132):
+        failures.append("gate self-check: an operation tag table without 132 is not refused")
     no_14 = copy.deepcopy(contract)
-    if "1.2" in no_14["artifacts"]["native-abi"]["versions"]:
-        no_14["artifacts"]["native-abi"]["versions"]["1.2"]["host_command"]["command_tags"].remove(14)
+    if "1.3" in no_14["artifacts"]["native-abi"]["versions"]:
+        no_14["artifacts"]["native-abi"]["versions"]["1.3"]["host_command"]["command_tags"].remove(14)
     if not tag_table_failures(no_14):
         failures.append("gate self-check: a host command tag table without 14 is not refused")
+    no_19 = copy.deepcopy(contract)
+    if "1.3" in no_19["artifacts"]["native-abi"]["versions"]:
+        no_19["artifacts"]["native-abi"]["versions"]["1.3"]["host_command"]["command_tags"].remove(19)
+    if not tag_table_failures(no_19):
+        failures.append("gate self-check: a host command tag table without 19 is not refused")
+    no_20 = copy.deepcopy(contract)
+    if "1.3" in no_20["artifacts"]["native-abi"]["versions"]:
+        no_20["artifacts"]["native-abi"]["versions"]["1.3"]["host_command"]["command_tags"].remove(20)
+    if not tag_table_failures(no_20):
+        failures.append("gate self-check: a host command tag table without 20 is not refused")
     open_host = CDDL_PATH.read_text(encoding="utf-8").replace(
-        "host-command = host-step-command / host-transaction", "host-command = any"
+        "host-command = host-step-command / host-transaction / host-conditional-transaction",
+        "host-command = any",
     )
     if not cddl_failures(text=open_host):
         failures.append("gate self-check: an open host-command rule is not refused")
@@ -567,7 +697,15 @@ def gate_self_check(contract: Dict[str, Any]) -> List[str]:
     ]
     if not native_abi_failures(abi_manifest=abi_missing_undo):
         failures.append("gate self-check: missing v1.2 session undo symbol is not refused")
-    for qtag in (7, 8):
+    abi_missing_v13 = copy.deepcopy(abi_base)
+    abi_missing_v13["symbols"] = [
+        entry
+        for entry in abi_missing_v13.get("symbols", [])
+        if entry.get("name") != "arca_runtime_seed_successor_with_id_map"
+    ]
+    if not native_abi_failures(abi_manifest=abi_missing_v13):
+        failures.append("gate self-check: missing v1.3 native ABI symbol is not refused")
+    for qtag in (7, 8, 9, 10, 11, 12, 13):
         no_qtag = copy.deepcopy(contract)
         qtags = no_qtag.get("capabilities", {}).get("generic-reads", {}).get("query_tags", [])
         if qtag in qtags:
@@ -581,6 +719,20 @@ def gate_self_check(contract: Dict[str, Any]) -> List[str]:
         ("chart-projection = [", "removed-chart-projection = ["),
         ("reference-resolution-view =", "removed-reference-resolution-view ="),
         ("effective-registry-view = [* effective-registry-entry]", "effective-registry-view = any"),
+        ("capability-id = tstr .size (1..128)", "capability-id = tstr"),
+        ("scope-policy-set = [132, scope-policy-v1]", "scope-policy-set = any"),
+        ("scope-policy-state = [entries: [+ scope-policy-entry]]", "scope-policy-state = any"),
+        ("? scope_policy: scope-policy-state", "? removed_scope_policy: scope-policy-state"),
+        ("placement-conflict-reason = 0 / 1 / 2 / 3 / 4 / 5", "placement-conflict-reason = 0 / 1 / 2 / 3 / 4"),
+        ("host-set-scope-policy = [19, [scope-policy-v1]]", "host-set-scope-policy = any"),
+        ("scope-policy-view = scope-policy-state / null", "scope-policy-view = any"),
+        ("host-conditional-transaction = [20, [", "host-conditional-transaction = any"),
+        ("feed-subscribe-frame = frame-envelope<27,", "feed-subscribe-frame = any"),
+        ("checkpoint-request-frame = frame-envelope<39, checkpoint-request-payload>", "checkpoint-request-frame = any"),
+        ("seal-from-checkpoint-request-frame = frame-envelope<41,", "seal-from-checkpoint-request-frame = any"),
+        ("[3, checkpoint-id, query-bytes: bstr]", "[99, checkpoint-id, query-bytes: bstr]"),
+        ("budget-report-view = [", "removed-budget-report-view = ["),
+        ("successor-id-map = [", "removed-successor-id-map = ["),
     ):
         corrupted_cddl = base_cddl.replace(rule_token, replacement, 1)
         if not cddl_failures(text=corrupted_cddl):
@@ -911,7 +1063,7 @@ def build_targets(files: Dict[str, Any], seeds: Dict[str, bytes], ctx: f.Context
                 pinned_by="expected_error",
                 relabel=(CP, ["families", index, "chart_projection_errors", cpe_idx, "expected_error"], "Structural"))
     hd = files[H]
-    for section in ("commands", "transactions", "created_identities", "registry_keys"):
+    for section in ("commands", "transactions", "conditional_transactions", "created_identities", "registry_keys"):
         for index, entry in enumerate(hd[section]):
             add(f"host {section} {entry['id']}", H, f"{H}#{section}", entry["id"], H, [section, index, "canonical_cbor_hex"], "header", pinned_by="none")
     for index, case in enumerate(hd["rejections"]):

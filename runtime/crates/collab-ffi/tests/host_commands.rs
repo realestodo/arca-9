@@ -1009,14 +1009,17 @@ fn the_registry_keys_accessor_returns_the_effective_registry() {
 #[test]
 fn the_generic_host_command_capability_is_advertised_with_its_symbols() {
     // S5: the bit is the bit 6 of the flags, ARCA_CAP_ALL names it, and the symbols that it
-    // promises are the exported ones. RM6b removes unexposed bit 1 (0xE5).
+    // promises are the exported ones. RM6b removes unexposed bit 1 (0xE5); ADR-0019 Amendment 1
+    // adds bit 8 (ARCA_CAP_NATIVE_ABI_V1_3 -> 0x1E5).
     let mut caps = ArcaAbiCapabilities::default();
     assert_eq!(unsafe { arca_abi_capabilities(&mut caps) }, ARCA_STATUS_OK);
     assert_eq!(ARCA_CAP_GENERIC_HOST_COMMANDS, 1 << 6);
-    assert_eq!(ARCA_CAP_ALL, 0xE5);
-    assert_eq!(caps.capability_flags, 0xE5);
+    assert_eq!(ARCA_CAP_NATIVE_ABI_V1_3, 1 << 8);
+    assert_eq!(ARCA_CAP_ALL, 0x1E5);
+    assert_eq!(caps.capability_flags, 0x1E5);
     assert_eq!(caps.capability_flags & (1 << 1), 0);
     assert_ne!(caps.capability_flags & ARCA_CAP_GENERIC_HOST_COMMANDS, 0);
+    assert_ne!(caps.capability_flags & ARCA_CAP_NATIVE_ABI_V1_3, 0);
     let header = include_str!("../include/arcanine_ffi.h");
     for symbol in [
         "arca_runtime_transact_host_command",
@@ -1455,6 +1458,6 @@ mod conformance {
 
     #[test]
     fn step2_c_abi_answers_the_recorded_reads_with_the_recorded_bytes() {
-        assert_eq!(replay_host_scenario_reads(&mut FfiSurface), 34);
+        assert_eq!(replay_host_scenario_reads(&mut FfiSurface), 35);
     }
 }

@@ -19,8 +19,16 @@ import {
   decodeEffectiveRegistryView,
   decodeReferenceResolutionView,
   decodeRootTexts,
+  decodeScopePolicyView,
   decodeTextView,
+  preconditionSubtreeHashEquals,
+  resolveDefinition,
 } from "@arca9/collab";
+import {
+  ArcaUndoCheckpointInvalidError,
+  createArcaEmbeddedBlockDataSource,
+  createArcaThinBlockDataSource,
+} from "./blocks";
 import {
   ArcaCollaborativeEditor,
   ArcaDocumentSession,
@@ -48,6 +56,7 @@ import {
   ArcaThinDocumentProvider,
   ArcaThinReactStore,
   ArcaWireFrameType,
+  ARCANINE_ROOM_TICKET_PERMISSIONS,
   ARCANINE_TICKET_SUBPROTOCOL_PREFIX,
   ARCANINE_WS_SUBPROTOCOL,
   Cbor,
@@ -80,6 +89,7 @@ import {
   type ArcaRelaySyncSnapshot,
   type ArcaRetryScheduler,
   type ArcaSelectionAnchorsHookResult,
+  type ArcaSnapshot,
   type ArcaThinReactStoreSnapshot,
   type ArcaWireFrame,
   type CborValue,
@@ -229,7 +239,7 @@ test("renders restored snapshot state and exposes subscription snapshots", async
     snapshot.snapshotBlobBytes,
     idHex(25),
   );
-  let latestHash = "";
+  let latestHash: string | null = "";
   let latestRevision = -1;
   const mounted = mount();
 
@@ -250,7 +260,11 @@ test("renders restored snapshot state and exposes subscription snapshots", async
     });
 
     assert.equal(mounted.container.textContent, "snapshot react");
-    assert.equal(latestHash, source.stateHashHex());
+    assert.equal(latestHash, null);
+    const snapBefore = restored.getSnapshot();
+    assert.equal(restored.stateHashHex(), source.stateHashHex());
+    assert.equal(Object.is(restored.getSnapshot(), snapBefore), true);
+    assert.equal(restored.getSnapshot().stateHashHex, null);
     assert.equal(latestRevision, 0);
   } finally {
     await act(async () => {
@@ -899,7 +913,8 @@ test("C3 the React store replays a host-defined block from the recorded host com
         const commit = author.transactHostCommand(true, fromHex(step.host_command_cbor_hex));
         assert.equal(toHex(commit.createdBytes), step.created_identities_cbor_hex, `${what} created`);
         assert.equal(toHex(commit.outboundChange), step.outbound_change_cbor_hex, `${what} change`);
-        assert.equal(commit.stateHashHex, step.kernel_state_hash, `${what} state`);
+        assert.equal(commit.stateHashHex, null, `${what} deferred commit hash`);
+        assert.equal(author.stateHashHex(), step.kernel_state_hash, `${what} state`);
         changes.push(commit.outboundChange);
       }
       assert.equal(toHex(author.snapshot().snapshotBlobBytes), scenario.snapshot_blob_hex);
@@ -2618,7 +2633,9 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
       const rt = ArcaRuntime.fromSnapshot(blobBytes, actorRestore);
       const store = ArcaReactStore.fromSession(new ArcaDocumentSession(rt));
       try {
-        assert.equal(store.getSnapshot().stateHashHex, c.kernel_state_hash, `react:${c.id} stateHash`);
+        assert.equal(store.getSnapshot().stateHashHex, null, `react:${c.id} deferred initial stateHash`);
+        assert.equal(store.stateHashHex(), c.kernel_state_hash, `react:${c.id} stateHash`);
+        assert.equal(store.getSnapshot().stateHashHex, null, `react:${c.id} deferred snapshot stays null`);
         assert.equal(
           rt.officialRegistrySha256Hex(),
           c.registry_hash,
@@ -2764,7 +2781,7 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
     }
   });
 
-  test("RM8c: catalog-parity-v1-goldens.json converges all 49 families across ArcaReactStore", () => {
+  test("RM8c: catalog-parity-v1-goldens.json converges all 51 families across ArcaReactStore", () => {
     interface CatalogParityChange {
       readonly id: string;
       readonly change_id: string;
@@ -2810,7 +2827,7 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
     );
     const goldens = JSON.parse(readFileSync(goldenPath, "utf8")) as CatalogParityGoldenFile;
     assert.equal(goldens.format_version, 1);
-    assert.equal(goldens.families.length, 49);
+    assert.equal(goldens.families.length, 51);
 
     const hexBytes = (hex: string): Uint8Array => Uint8Array.from(Buffer.from(hex, "hex"));
     const bytesHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
@@ -2875,6 +2892,14 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
         case 8:
           assert.ok(decodeEffectiveRegistryView(viewBytes).length >= 24, label);
           break;
+        case 9: {
+          const sp = decodeScopePolicyView(viewBytes);
+          assert.ok(
+            sp === null || (sp.entries.length >= 1 && sp.effective === sp.entries[0]!.policy),
+            label,
+          );
+          break;
+        }
         default:
           assert.fail(`${label} unexpected read query tag ${tag}`);
       }
@@ -2885,7 +2910,8 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
       family: CatalogParityFamily,
       ctx: string,
     ): void => {
-      assert.equal(store.getSnapshot().stateHashHex, family.kernel_state_hash, `${ctx} stateHashHex`);
+      assert.equal(store.stateHashHex(), family.kernel_state_hash, `${ctx} stateHashHex`);
+      assert.equal(store.getSnapshot().stateHashHex, null, `${ctx} deferred snapshot stays null`);
       const snap = store.snapshot();
       assert.equal(bytesHex(snap.canonicalStateBytes), family.canonical_state_hex, `${ctx} canonical_state_hex`);
       assert.equal(snap.kernelStateHashHex, family.kernel_state_hash, `${ctx} kernel_state_hash`);
@@ -2960,6 +2986,11 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
           assert.equal(lastPending, 0, `react:${family.id}:perm-${pIdx} pendingChanges`);
           assert.equal(
             store.getSnapshot().stateHashHex,
+            null,
+            `react:${family.id}:perm-${pIdx} deferred stateHashHex`,
+          );
+          assert.equal(
+            store.stateHashHex(),
             family.kernel_state_hash,
             `react:${family.id}:perm-${pIdx} stateHashHex`,
           );
@@ -2992,6 +3023,11 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
           assert.equal(applied.pendingChanges, 0, `react:${family.id}:${batchLabel} pending`);
           assert.equal(
             applied.stateHashHex,
+            null,
+            `react:${family.id}:${batchLabel} deferred hash`,
+          );
+          assert.equal(
+            store.stateHashHex(),
             family.kernel_state_hash,
             `react:${family.id}:${batchLabel} hash`,
           );
@@ -3013,7 +3049,7 @@ describe("RM6c Deliverable 3: WB2 React hook memoization across unrelated re-ren
       }
     }
 
-    assert.equal(totalPermutations, 618);
+    assert.equal(totalPermutations, 648);
   });
 });
 
@@ -3753,6 +3789,464 @@ describe("E1: ArcaReactStore.executeHostCommand & ArcaThinReactStore reconnect/r
         mounted.root.unmount();
       });
       mounted.container.remove();
+    }
+  });
+});
+
+describe("Wave 1 React Store & Thin Store: Scope Policy (Item 1) & Structural Ticket Authz", () => {
+  test("ArcaReactStore exposes readScopePolicy, setScopePolicy, setAuthoringPrivileges, and hasStructuralPrivilege", () => {
+    assert.ok(ARCANINE_ROOM_TICKET_PERMISSIONS.includes("structural"));
+    const store = ArcaReactStore.create({
+      documentIdHex: "a1".repeat(16),
+      scopeIdHex: "a2".repeat(16),
+      actorIdHex: "a3".repeat(16),
+    });
+    try {
+      assert.equal(store.hasStructuralPrivilege(), false);
+      assert.equal(store.readScopePolicy(), null);
+      const policy = {
+        scopeRoot: {
+          allowedDefinitions: [{ typeId: "core.paragraph", schemaVersion: 1 }],
+          max: 10,
+        },
+        textPolicyOverrides: [
+          {
+            definition: { typeId: "core.paragraph", schemaVersion: 1 },
+            field: "text",
+            allowedMarks: ["core.bold"],
+            allowedInlines: [] as const,
+          },
+        ],
+      };
+      assert.throws(
+        () => store.setScopePolicy(policy),
+        (err: unknown) =>
+          isArcaError(err) &&
+          err.code === "PermissionDenied" &&
+          err.status === 4 &&
+          err.subcode === 0,
+      );
+      store.setAuthoringPrivileges(true);
+      assert.equal(store.hasStructuralPrivilege(), true);
+      store.setScopePolicy(policy);
+      const state = store.readScopePolicy();
+      assert.ok(state !== null);
+      assert.equal(state.entries.length, 1);
+      assert.equal(state.effective.scopeRoot?.max, 10);
+      assert.deepEqual(state.effective.textPolicyOverrides[0]?.allowedMarks, ["core.bold"]);
+      assert.deepEqual(state.effective.textPolicyOverrides[0]?.allowedInlines, []);
+      store.setAuthoringPrivileges(false);
+      assert.equal(store.hasStructuralPrivilege(), false);
+    } finally {
+      store.free();
+    }
+  });
+
+  test("ArcaThinReactStore exposes readScopePolicy and setScopePolicy over live authenticated arca9-relay", async () => {
+    const docHex = "b1".repeat(16);
+    const scopeHex = "b2".repeat(16);
+    const secret = "react-wave1-thin-relay-hs256-secret-key-at-least-32-bytes!!";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const relay = await startLiveRelayServer(
+      docHex,
+      scopeHex,
+      [
+        "--require-auth",
+        "--auth-hs256-secret-env",
+        "ARCANINE_REACT_WAVE1_SECRET",
+        "--auth-clock-skew-secs",
+        "0",
+      ],
+      { ARCANINE_REACT_WAVE1_SECRET: secret },
+    );
+
+    const structuralJwt = mintReactTestRoomTicketHs256(secret, {
+      sub: "react-admin",
+      doc: docHex,
+      scope: scopeHex,
+      perms: ["read", "write", "structural"],
+      exp: nowSec + 300,
+    });
+    const writerJwt = mintReactTestRoomTicketHs256(secret, {
+      sub: "react-writer",
+      doc: docHex,
+      scope: scopeHex,
+      perms: ["read", "write"],
+      exp: nowSec + 300,
+    });
+
+    const adminStore = ArcaThinReactStore.create({
+      documentIdHex: docHex,
+      scopeIdHex: scopeHex,
+      ticket: structuralJwt,
+    });
+    const writerStore = ArcaThinReactStore.create({
+      documentIdHex: docHex,
+      scopeIdHex: scopeHex,
+      ticket: writerJwt,
+    });
+
+    try {
+      await adminStore.connect(relay.url);
+      await writerStore.connect(relay.url);
+      assert.equal(await writerStore.readScopePolicy(), null);
+
+      const policy = {
+        scopeRoot: {
+          allowedDefinitions: [{ typeId: "core.paragraph", schemaVersion: 1 }],
+          allowedCapabilities: ["core.flow-block"],
+          max: 24,
+        },
+        textPolicyOverrides: [
+          {
+            definition: { typeId: "core.paragraph", schemaVersion: 1 },
+            field: "text",
+            allowedMarks: ["core.bold", "core.italic"],
+          },
+        ],
+      };
+
+      await assert.rejects(
+        () => writerStore.setScopePolicy(policy),
+        (err: unknown) => isArcaError(err) && err.code === "Forbidden",
+      );
+
+      await adminStore.setScopePolicy(policy);
+      const readBack = await writerStore.readScopePolicy();
+      assert.ok(readBack !== null);
+      assert.equal(readBack.entries.length, 1);
+      assert.equal(readBack.effective.scopeRoot?.max, 24);
+      assert.deepEqual(readBack.effective.scopeRoot?.allowedCapabilities, ["core.flow-block"]);
+      assert.deepEqual(readBack.effective.textPolicyOverrides[0]?.allowedMarks, [
+        "core.bold",
+        "core.italic",
+      ]);
+      assert.equal(readBack.effective.textPolicyOverrides[0]?.allowedInlines, null);
+    } finally {
+      adminStore.dispose();
+      writerStore.dispose();
+      await relay.close();
+    }
+  });
+});
+
+describe("Wave 0 Item 11: ArcaReactStore deferred hashMode and revision-keyed hooks", () => {
+  test("ArcaReactStore defaults to deferred hashMode, computes exact stateHashHex on demand, and supports hashMode: eager", async () => {
+    const ids = runtimeIds(0x91, 0x92, 0x93);
+    const deferredStore = ArcaReactStore.create(ids);
+    const eagerStore = ArcaReactStore.create(ids, undefined, {
+      hashMode: "eager",
+    });
+
+    const underlyingRuntime = (
+      deferredStore.session as unknown as { runtime: ArcaRuntime }
+    ).runtime;
+    const origStateHashHex = underlyingRuntime.stateHashHex.bind(underlyingRuntime);
+    let wasmHashCalls = 0;
+    underlyingRuntime.stateHashHex = () => {
+      wasmHashCalls += 1;
+      return origStateHashHex();
+    };
+
+    const mounted = mount();
+    let observedSnap = null as ArcaSnapshot | null;
+    let visibleTextCalls = 0;
+    const origVisibleText = deferredStore.visibleText.bind(deferredStore);
+    deferredStore.visibleText = (textIdHex: string) => {
+      visibleTextCalls += 1;
+      return origVisibleText(textIdHex);
+    };
+
+    const rootCommit = deferredStore.createRootText();
+    const eagerRoot = eagerStore.createRootText();
+    const textIdHex = rootCommit.created[0]!.idHex;
+    assert.equal(rootCommit.stateHashHex, null);
+    assert.equal(typeof eagerRoot.stateHashHex, "string");
+    assert.equal(eagerRoot.stateHashHex!.length, 64);
+
+    function Probe(): React.ReactElement {
+      observedSnap = useArcaSnapshot();
+      const text = useArcaText(textIdHex);
+      return <span data-testid="deferred-text">{text}</span>;
+    }
+
+    try {
+      await act(async () => {
+        mounted.root.render(
+          <ArcaRuntimeProvider store={deferredStore}>
+            <Probe />
+          </ArcaRuntimeProvider>,
+        );
+      });
+
+      assert.equal(observedSnap!.stateHashHex, null);
+      assert.equal(wasmHashCalls, 0);
+
+      await act(async () => {
+        deferredStore.insertText(textIdHex, 0, "Hello deferred React");
+        eagerStore.insertText(textIdHex, 0, "Hello deferred React");
+      });
+
+      assert.equal(mounted.container.textContent, "Hello deferred React");
+      assert.equal(observedSnap!.stateHashHex, null);
+      assert.equal(
+        wasmHashCalls,
+        0,
+        "React edits and re-renders in deferred mode must make 0 runtime.stateHashHex() calls",
+      );
+
+      const callsBeforeHash = visibleTextCalls;
+      const snapBeforeHash = deferredStore.getSnapshot();
+      const computed = deferredStore.stateHashHex();
+      assert.equal(wasmHashCalls, 1);
+      assert.equal(computed, eagerStore.stateHashHex());
+      assert.equal(
+        Object.is(deferredStore.getSnapshot(), snapBeforeHash),
+        true,
+        "stateHashHex() must preserve useSyncExternalStore snapshot object identity",
+      );
+      assert.equal(deferredStore.getSnapshot().stateHashHex, null);
+      assert.equal(deferredStore.stateHashHex(), computed);
+      assert.equal(wasmHashCalls, 1);
+
+      // Re-rendering at the same revision does not re-read visibleText after explicit stateHashHex()
+      await act(async () => {
+        mounted.root.render(
+          <ArcaRuntimeProvider store={deferredStore}>
+            <Probe />
+          </ArcaRuntimeProvider>,
+        );
+      });
+      assert.equal(visibleTextCalls, callsBeforeHash);
+    } finally {
+      await act(async () => {
+        mounted.root.unmount();
+      });
+      deferredStore.free();
+      eagerStore.free();
+    }
+  });
+});
+
+describe("Wave 3 (ADR-0029 Group 2A): React stores and mid-session G6 undo checkpoints", () => {
+  test("ArcaReactStore exposes Wave 3 reads, budgets, tombstoneSubtree, undoMark/undoToMark, and seedSuccessor successorIdMap", () => {
+    const store = ArcaReactStore.create(runtimeIds(0xd1, 0xd2, 0xd3));
+    const startRef = { kind: "start" } as const;
+    const endRef = { kind: "end" } as const;
+    try {
+      const keys = store.registryKeys();
+      const calloutDef = resolveDefinition(keys, "core.callout", 1);
+      const paraDef = resolveDefinition(keys, "core.paragraph", 1);
+
+      const sec = store.transactHostCommand(
+        true,
+        encodeHostStep({
+          kind: "createComponent",
+          definition: calloutDef,
+          initialFields: [],
+          references: [],
+        }),
+      );
+      const secId = sec.created.find((c) => c.kind === "component")!.idHex;
+      store.transactHostCommand(
+        true,
+        encodeHostStep(attachToScopeRootStep(secId, startRef, endRef)),
+      );
+
+      const para = store.transactHostCommand(
+        true,
+        encodeHostStep({
+          kind: "createComponent",
+          definition: paraDef,
+          initialFields: [],
+          references: [],
+        }),
+      );
+      const paraId = para.created.find((c) => c.kind === "component")!.idHex;
+      const paraTextId = para.created.find((c) => c.kind === "text")!.idHex;
+      store.transactHostCommand(
+        true,
+        encodeHostStep({
+          kind: "attachComponent",
+          componentIdHex: paraId,
+          target: { kind: "slot", parentIdHex: secId, slot: "content" },
+          before: startRef,
+          after: endRef,
+        }),
+      );
+      store.insertText(paraTextId, 0, "Before mark");
+      store.closeUndoGroup();
+
+      const mark = store.undoMark();
+      assert.equal(store.undoDepth() > 0, true);
+      store.insertText(paraTextId, "Before mark".length, " + after");
+      store.closeUndoGroup();
+      assert.equal(store.visibleText(paraTextId), "Before mark + after");
+
+      const unwound = store.undoToMark(mark);
+      assert.equal(unwound.changeIdsHex.length, 1);
+      assert.equal(store.visibleText(paraTextId), "Before mark");
+
+      const subHash = store.readSubtreeWithHash(secId, { includeTexts: true });
+      assert.equal(subHash.view.components.length, 2);
+      assert.equal(
+        subHash.view.texts.find((t) => t.textIdHex === paraTextId)?.visible,
+        "Before mark",
+      );
+      store.transactConditionalHostCommand(
+        true,
+        [preconditionSubtreeHashEquals(secId, subHash.subtreeHashHex)],
+        [
+          {
+            kind: "insertText",
+            textIdHex: paraTextId,
+            scalarIndex: "Before mark".length,
+            text: "!",
+          },
+        ],
+      );
+      assert.equal(store.visibleText(paraTextId), "Before mark!");
+
+      const docView = store.readDocument({ includeTexts: true });
+      assert.deepEqual(docView.rootChildrenIdHex, [secId]);
+      assert.equal(store.readBatch([{ kind: "text", textIdHex: paraTextId }]).length, 1);
+      assert.equal(store.budgetUsage().liveComponents, 2);
+      assert.equal(store.readBudgetReport().dimensions.length, 5);
+
+      const seeded = store.seedSuccessor(
+        "e1".repeat(16),
+        "e2".repeat(16),
+        "e3".repeat(16),
+      );
+      try {
+        assert.ok(seeded.successorIdMap.components.get(secId));
+        assert.ok(seeded.successorIdMap.components.get(paraId));
+        assert.ok(seeded.successorIdMap.texts.get(paraTextId));
+      } finally {
+        seeded.store.free();
+      }
+
+      store.tombstoneSubtree(secId);
+      assert.equal(store.budgetUsage().tombstonedComponents, 2);
+
+      const exactRep = store.exactBudgetReport();
+      const checkedExactRep = store.checkedBudgetReport({ exact: true });
+      assert.equal(exactRep.exact, true);
+      assert.equal(checkedExactRep.exact, true);
+
+      const pChunked = store.createParagraph(0);
+      const pChunkedId = pChunked.created.find((c) => c.kind === "component")!.idHex;
+      const chunkedTomb = store.tombstoneSubtreeChunked(pChunkedId, true);
+      assert.equal(chunkedTomb.outboundChanges.length, 1);
+      assert.equal(store.budgetUsage().tombstonedComponents, 3);
+    } finally {
+      store.free();
+    }
+  });
+
+  test("Item 10 G6 upgrade: ArcaEmbeddedBlockDataSource.createUndoCheckpoint works mid-session and surfaces UndoMarkStale", async () => {
+    const store = ArcaReactStore.create(runtimeIds(0xd4, 0xd5, 0xd6));
+    const ds = createArcaEmbeddedBlockDataSource(store);
+    try {
+      // Pre-checkpoint edit so canUndo() === true (mid-session!).
+      const p1 = await ds.createBlock({ kind: "paragraph", text: "Pre-checkpoint" });
+      await ds.closeUndoGroup();
+      assert.equal(ds.canUndo(), true);
+
+      // Mid-session checkpoint MUST succeed now (Item 10 G6)!
+      const checkpoint = ds.createUndoCheckpoint();
+
+      const p2 = await ds.createBlock({ kind: "paragraph", text: "Post-1" });
+      await ds.closeUndoGroup();
+      await ds.replaceTextUtf16Range(p2.textId!, 0, 6, "Post-edited");
+      await ds.closeUndoGroup();
+      assert.deepEqual(ds.getRootChildren(), [p1.blockId, p2.blockId]);
+
+      const steps = await ds.undoToCheckpoint(checkpoint);
+      assert.equal(steps >= 2, true);
+      // Pre-checkpoint paragraph MUST survive while post-checkpoint block is undone!
+      assert.deepEqual(ds.getRootChildren(), [p1.blockId]);
+      assert.equal(ds.getText(p1.textId!)?.visibleText, "Pre-checkpoint");
+
+      // Undo past checkpoint and branch -> UndoMarkStale surfaces cleanly!
+      await ds.undo();
+      await ds.createBlock({ kind: "paragraph", text: "Branched" });
+      await assert.rejects(
+        () => ds.undoToCheckpoint(checkpoint),
+        (err: unknown) =>
+          err instanceof ArcaUndoCheckpointInvalidError &&
+          err.reason === "stale" &&
+          err.arcaCode === "UndoMarkStale",
+      );
+    } finally {
+      ds.dispose();
+      store.free();
+    }
+  });
+
+  test("Item 10 G6 upgrade + Wave 3 ArcaThinReactStore over live arca9-relay: mid-session checkpoint, UndoMarkStale, bulk reads, budget, and sealed SuccessorIdMap", async () => {
+    const docId = "d7".repeat(16);
+    const scopeId = "d8".repeat(16);
+    const relay = await startLiveRelayServer(docId, scopeId, [
+      "--seal-policy",
+      "anytime",
+    ]);
+    const thinStore = ArcaThinReactStore.create({
+      documentIdHex: docId,
+      scopeIdHex: scopeId,
+    });
+    const ds = createArcaThinBlockDataSource(thinStore);
+    try {
+      await thinStore.connect(relay.url);
+      await ds.hydrate();
+
+      // Pre-checkpoint edit so thin session has canUndo === true (mid-session!).
+      const p1 = await ds.createBlock({ kind: "paragraph", text: "Thin pre-checkpoint" });
+      await ds.closeUndoGroup();
+      assert.equal(ds.canUndo(), true);
+
+      // Mid-session checkpoint on ArcaThinBlockDataSource!
+      const checkpoint = ds.createUndoCheckpoint();
+
+      const p2 = await ds.createBlock({ kind: "paragraph", text: "Thin post-1" });
+      await ds.closeUndoGroup();
+      assert.deepEqual(ds.getRootChildren(), [p1.blockId, p2.blockId]);
+
+      const undoneCount = await ds.undoToCheckpoint(checkpoint);
+      assert.equal(undoneCount >= 1, true);
+      assert.deepEqual(ds.getRootChildren(), [p1.blockId]);
+      assert.equal(ds.getText(p1.textId!)?.visibleText, "Thin pre-checkpoint");
+
+      // Undo past checkpoint and branch -> UndoMarkStale surfaces cleanly on thin source!
+      await ds.undo();
+      const pBranch = await ds.createBlock({ kind: "paragraph", text: "Thin branched" });
+      await assert.rejects(
+        () => ds.undoToCheckpoint(checkpoint),
+        (err: unknown) =>
+          err instanceof ArcaUndoCheckpointInvalidError &&
+          err.reason === "stale" &&
+          err.arcaCode === "UndoMarkStale",
+      );
+
+      // Wave 3 store helpers on ArcaThinReactStore: readSubtree, readDocument, readBudgetReport, readSuccessorIdMap.
+      const sub = await thinStore.readSubtree(pBranch.blockId, { includeTexts: true });
+      assert.equal(
+        sub.texts.find((t) => t.textIdHex === pBranch.textId!)?.visible,
+        "Thin branched",
+      );
+      const docView = await thinStore.readDocument({ includeTexts: true });
+      assert.deepEqual(docView.rootChildrenIdHex, [pBranch.blockId]);
+      const budget = await thinStore.readBudgetReport();
+      assert.equal(budget.dimensions.length, 5);
+
+      await thinStore.sealDocument("d9".repeat(16), "da".repeat(16));
+      const succMap = await thinStore.readSuccessorIdMap();
+      assert.ok(succMap.successorIdMap.components.get(pBranch.blockId));
+      assert.ok(succMap.successorIdMap.texts.get(pBranch.textId!));
+    } finally {
+      ds.dispose();
+      thinStore.dispose();
+      await relay.close();
     }
   });
 });

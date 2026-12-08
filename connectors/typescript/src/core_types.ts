@@ -387,3 +387,43 @@ export function sha256DomainSeparatedBytes(
   outView.setUint32(28, h7, false);
   return out;
 }
+
+const core_EMPTY_BYTES = new Uint8Array(0);
+
+/**
+ * Pure TypeScript FIPS 180-4 SHA-256 digest (zero `node:*` imports).
+ */
+export function sha256Bytes(payloadBytes: Uint8Array): Uint8Array {
+  return sha256DomainSeparatedBytes(core_EMPTY_BYTES, payloadBytes);
+}
+
+/**
+ * Pure TypeScript FIPS 180-4 SHA-256 digest as 64 lowercase hexadecimal characters.
+ */
+export function sha256Hex(payloadBytes: Uint8Array): string {
+  return bytesToLowerHex(sha256Bytes(payloadBytes));
+}
+
+/**
+ * Generates a cryptographically strong (when `globalThis.crypto.getRandomValues` is available)
+ * non-zero 16-byte lowercase hexadecimal identifier (zero `node:*` imports).
+ */
+export function randomNonZeroId16Hex(): string {
+  const bytes = new Uint8Array(16);
+  const cryptoObj = (
+    globalThis as unknown as {
+      crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array };
+    }
+  ).crypto;
+  if (typeof cryptoObj?.getRandomValues === "function") {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  if (bytes.every((b) => b === 0)) {
+    bytes[15] = 1;
+  }
+  return bytesToLowerHex(bytes);
+}

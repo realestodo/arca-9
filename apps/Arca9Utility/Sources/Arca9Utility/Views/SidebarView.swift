@@ -17,7 +17,6 @@ struct SidebarView: View {
                 }
             }
         }
-        .navigationTitle("Arca-9 Utility")
         .listStyle(.sidebar)
     }
 }
@@ -90,9 +89,10 @@ private struct StepRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(step.name)
                     .lineLimit(1)
-                Text("durable \(step.durableCount)  fanout \(step.fanoutCount)")
-                    .font(.caption)
+                Text("durable \(step.durableCount) · fanout \(step.fanoutCount)")
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
         .padding(.vertical, 2)

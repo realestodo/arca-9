@@ -10,10 +10,12 @@ import React, {
 
 import { Cbor } from "@arca9/collab/client";
 
+import { reportArcaCommandError } from "./command_refusal";
+
 import { getFootnoteOrdinal, parseArcaBlockStyle } from "./derivations";
 import type { ArcaBlockRenderContext, ArcaBlockRendererRegistry } from "./registry";
 import { ArcaBlockTextEditor } from "./rich_text";
-import { arcaStyled, resolveThemeHeadingSize } from "./theme";
+import { arcaStyled, resolveThemeHeadingSize, sanitizeCssColor } from "./theme";
 import {
   readBlockIntField,
   readBlockOwnedTextId,
@@ -72,7 +74,7 @@ export function ArcaListItemFrame({
     void dataSource
       .setBlockField(blockId, "checked", null, Cbor.bool(nextChecked))
       .catch((error) => {
-        context.actions.onError?.(error);
+        reportArcaCommandError(context.actions, error);
       });
   }, [blockId, context.actions, dataSource, isEditable, ordinalEntry]);
 
@@ -210,6 +212,8 @@ function ArcaParagraphBlock({
         unstyled: context.unstyled,
         placeholder: context.canEditInline ? "Type text…" : undefined,
         ariaLabel: "Paragraph",
+        linkSchemes: context.linkSchemes,
+        shortcuts: context.shortcuts,
         focusedTextId: context.focusedTextId,
         onFocusText: context.setFocusedTextId,
         onBlurText: context.onBlurText,
@@ -259,6 +263,8 @@ function ArcaHeadingBlock({
         unstyled: context.unstyled,
         placeholder: context.canEditInline ? `Heading ${level}` : undefined,
         ariaLabel: `Heading level ${level}`,
+        linkSchemes: context.linkSchemes,
+        shortcuts: context.shortcuts,
         focusedTextId: context.focusedTextId,
         onFocusText: context.setFocusedTextId,
         onBlurText: context.onBlurText,
@@ -405,6 +411,7 @@ function ArcaCodeBlock({
             monospace: true,
             placeholder: context.canEditInline ? "// Code…" : undefined,
             ariaLabel: `Code block (${language})`,
+            shortcuts: context.shortcuts,
             focusedTextId: context.focusedTextId,
             onFocusText: context.setFocusedTextId,
             onBlurText: context.onBlurText,
@@ -478,6 +485,7 @@ function ArcaEquationBlock({
         monospace: true,
         placeholder: context.canEditInline ? "E = mc^2" : undefined,
         ariaLabel: "Block equation",
+        shortcuts: context.shortcuts,
         focusedTextId: context.focusedTextId,
         onFocusText: context.setFocusedTextId,
         onBlurText: context.onBlurText,
@@ -525,6 +533,7 @@ function ArcaTocBlock({
     getTocEntries,
     getTocEntries,
   );
+  const safeColor = sanitizeCssColor(readBlockStringField(context.block, "color"));
 
   return createElement(
     "nav",
@@ -533,11 +542,13 @@ function ArcaTocBlock({
       "data-arca-block-id": context.blockId,
       "data-arca-block-type": context.block.typeId,
       "data-arca-toc": "true",
+      "data-arca-toc-color": safeColor ?? undefined,
       style: arcaStyled(unstyled, {
         padding: "12px",
         borderRadius: "var(--arca-radius, 8px)",
         border: "1px solid var(--arca-border, rgba(128, 128, 128, 0.24))",
         background: "var(--arca-surface, rgba(128, 128, 128, 0.06))",
+        color: safeColor ?? undefined,
       }),
     },
     createElement(

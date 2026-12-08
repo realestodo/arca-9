@@ -2,7 +2,7 @@
 
 Status: Accepted for the single current contract (ADR-0021)
 Depends on: SPEC-000, SPEC-001
-Related ADRs: ADR-0004, ADR-0007, ADR-0009, ADR-0021
+Related ADRs: ADR-0004, ADR-0007, ADR-0009, ADR-0021, ADR-0026, ADR-0027, ADR-0029
 
 ## 1. Scope
 
@@ -60,6 +60,32 @@ A human, service or AI agent is identified separately by `principal_id` in metad
 Persistent local authoring follows SPEC-016. Counter reservation and the exact
 canonical outbound change are one durable journal transaction; a counter found
 behind accepted actor history fails closed and requires a new actor.
+
+### 3.1 Device-level actor reuse and room-managed service writers (ADR-0029)
+
+To prevent unbounded per-session actor proliferation (which inflates `actor_max`
+and `snapshot-blob@4` `actor_clock` values), runtimes and relays support two
+fail-closed reuse mechanisms that never weaken `ActorFork` prevention:
+
+- **Embedded device-local reuse:** An embedded connector MAY persist one
+  device-local `ActorId` per `(document_id, scope_id)` and reuse it across
+  sessions ONLY when (1) the session holds an exclusive cross-tab/cross-process
+  device lock (such as browser Web Locks API with `ifAvailable: true` or native
+  `flock`), (2) no dirty/ambiguous-send marker exists from an unacknowledged
+  disconnect or timeout, and (3) initial relay catch-up (`sync_next_sequence`)
+  has completed before the session's first local commit. Whenever any of those
+  three conditions does not hold (lock contention, offline edit before catch-up,
+  ambiguous send, or cleared/unavailable storage), the connector MUST allocate a
+  fresh `ActorId`.
+- **Relay thin-client slot reuse and `ServiceWriter`:** Under exclusive room
+  serialization (`room.write_owned()`) and fenced single-room ownership leases
+  ([ADR-0031](../adrs/0031-relay-and-provider-production-operations.md)), a
+  relay MAY map a thin client's `(ticket.sub, device_id)` to the lowest unused
+  concurrent slot `k = 0, 1, ...` (releasing slot `k` on disconnect) or execute
+  stateless non-undoable writes under a single room-managed `ServiceWriter`
+  `ActorId` (see SPEC-007 and SPEC-008). Principal attribution MUST continue to
+  rely on verified credentials (`principal_id` / Room Ticket `sub`), never on
+  `ActorId`.
 
 ## 4. Change body
 
@@ -168,8 +194,9 @@ The closed operation-tag set is registered in `schemas/contract-versions.json`:
 decision 1), `36` (`RootTextCreate`, ADR-0022 decision 2.3), `80` to `82` (comment
 creation, reply, and status write, ADR-0024 decision 5),
 `128` (`ComponentPlacement`, ADR-0018), `129` (`ComponentCreate`, ADR-0022
-decision 2), `130` (`ComponentSetField`, ADR-0022 decision 3) and `131`
-(`AppendRegistryDefinitions`, ADR-0022 decision 6). Tag `83` is unassigned, and
+decision 2), `130` (`ComponentSetField`, ADR-0022 decision 3), `131`
+(`AppendRegistryDefinitions`, ADR-0022 decision 6), and `132` (`ScopePolicySet`,
+ADR-0027). Tag `83` is unassigned, and
 tags `84` to `86` (suggestions, ADR-0024 decision 6) are deferred beyond the
 first release and rejected as unknown operation tags.
 
@@ -214,6 +241,11 @@ or map recursively composed from the same canonical values. This is a closed
 accepted language, not an open-ended operation or protocol extension point.
 
 Metadata MAY affect authorization, history display and undo grouping. It MUST NOT be used to resolve replicated conflicts unless a later specification explicitly elevates a field into the semantic operation payload.
+
+Two standardized `ChangeMetadata.extension` (`key 255`) envelopes are defined:
+
+- `arcanine.successor-seed.v1` ([ADR-0026](../adrs/0026-sealed-documents-and-successors.md)): genesis predecessor lineage attestation on sequence `1` of a clean-genesis successor scope.
+- `arcanine.atomic-group.v1` ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)): advisory multi-change chunking marker `{ "kind": "arcanine.atomic-group.v1", "group_id": bstr .size 16, "index": uint, "count": uint }` attached to chunks of a large transaction committed via `commit_transaction_chunked` (`count >= 2`). It is purely advisory: CRDT admission and convergence are identical whether chunks arrive together or individually, while embedded clients MAY buffer incomplete groups (`0..count-1`) before rendering patches.
 
 `timestamp_hint_ms` is informational and untrusted.
 
@@ -303,6 +335,8 @@ A receiver MUST NOT emit renderer patches for a partial change.
 
 `transaction_id` is useful for history, retries and future multi-scope grouping. It is not the change identity.
 
+When a single logical authoring transaction exceeds single-change soft ceilings (`2,048` operations or `512 KiB` canonical bytes), a runtime MAY commit it via `commit_transaction_chunked` ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md)) as a chained sequence of valid `change-body@2` records sharing one `transaction_id`, consecutive `actor_sequence` numbers, linear direct-dependency chaining (`chunk[i]` depends on `chunk[i - 1]`), and advisory `arcanine.atomic-group.v1` metadata, staged all-or-nothing without raising the hard `1 MiB` / `4,096`-operation `change-body@2` limits.
+
 ## 13. Conflict ordering utility
 
 Primitives that declare `CausalThenOperationId` use this total rule:
@@ -364,6 +398,7 @@ allocates or recursively materializes values. The profiles are:
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Change | 1 MiB | 64 | 131072 | 16384 | 16384 | input limit | input limit |
 | Protocol frame | negotiated local maximum, 1 MiB default | 64 | 131072 | 16384 | 16384 | input limit | input limit |
+| VersionSummary frame (ADR-0029) | negotiated local maximum, 1 MiB default | 16 | 1048576 | 262144 | 16384 | input limit | input limit |
 | Canonical state | 64 MiB | 64 | 1048576 | 262144 | 65536 | byte string: input limit; text string: 16 MiB | input limit |
 | Snapshot wrapper | 64 MiB | 64 | 1048576 | 262144 | 65536 | byte string: input limit; text string: 16 MiB | input limit |
 | Text anchor | 4 KiB | 8 | 32 | 8 | 8 | 4 KiB | 4 KiB |

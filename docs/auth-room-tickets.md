@@ -11,7 +11,7 @@ uses existing `sync-protocol-frame` v4 `Nack` frames (`Forbidden`,
 `TokenExpired`) for post-upgrade denials, so the CBOR wire grammar
 (`SPEC-007`) remains unchanged.
 
-> **Wire-stable tokens in `0.1.0-alpha.3`:** To preserve frozen canonical wire
+> **Wire-stable tokens in `0.1.0-alpha.5`:** To preserve frozen canonical wire
 > compatibility, the WebSocket subprotocol (`arcanine.v4`), browser ticket
 > subprotocol prefix (`arcanine.ticket.`), optional JWT header `typ`
 > (`"arcanine+jwt"`), and relay database environment variable fallback
@@ -42,10 +42,18 @@ Room Ticket:
     │ 3. Verifies signature, exp/nbf, iss/aud, algorithm-pinned key/kid
     │ 4. Echoes ONLY Sec-WebSocket-Protocol: arcanine.v4 (never echoes ticket)
     │ 5. Authorizes ClientHello/ClientOpen (doc, scope, read) BEFORE room recovery
-    │ 6. Enforces read / write / comment / seal / presence per frame
+    │ 6. Enforces read / write / comment / seal / presence / structural per frame
     ▼
   Storage Provider (PostgreSQL / Filesystem / Memory)
 ```
+
+> **PRODUCTION SECURITY WARNING:** Always start `arca9-relay` with
+> `--require-auth` and a configured key source (`--auth-keyring-file`,
+> `--auth-ed25519-pubkey-env`, or `--auth-hs256-secret-env`). Without a key
+> source, authentication is disabled, **every connected peer receives
+> `structural` permissions** (including `RegistryAppend`, `ScopePolicySet`, and
+> protected-field mutations), and the relay prints a startup `WARNING` to
+> `stderr`.
 
 > **TLS termination:** `arca9-relay` listens on plain WebSocket (`ws://`).
 > Always terminate TLS (`wss://`) at a reverse proxy, load balancer, or ingress
@@ -85,13 +93,17 @@ be at most `8192` bytes, and contain no `=`, whitespace, or ASCII control bytes.
 | `sub` | Yes | Non-empty string, `<= 256` bytes. |
 | `doc` | Yes | 32-char **lowercase** hex (16-byte `DocumentId`). |
 | `scope` | Yes | 32-char **lowercase** hex (16-byte `ScopeId`). |
-| `perms` | Yes | Non-empty subset of `["read", "write", "comment", "seal", "presence"]`. |
+| `perms` | Yes | Non-empty subset of `["read", "write", "comment", "seal", "presence", "structural"]`. |
 | `exp` | Yes | Unix timestamp in seconds (`now > exp + clock_skew_secs` -> `TokenExpired`; default skew `30s`). |
 | `nbf` | No | Unix timestamp in seconds (`now + clock_skew_secs < nbf` -> rejected). |
 | `iat` | No | Non-negative integer Unix timestamp in seconds. |
 | `iss` | No | Required and exact-matched when `--auth-issuer` (or keyring `issuer`) is set. |
 | `aud` | No | String or non-empty array of strings; required and matched when `--auth-audience` (or keyring `audience`) is set. |
 | `jti` | No | Non-empty string, `<= 128` bytes. |
+| `feed_scope` | No | Multi-document feed authorization (`"*"` or non-empty array of up to 256 lowercase 32-hex document IDs). Tickets with `feed_scope` are valid ONLY for `MultiFeedSubscribe` (frame 45) and are refused on `ClientHello`/`ClientOpen`. |
+| `origin` | No | Optional non-empty ASCII attribution origin (`<= 64` bytes, e.g. `"service-writer"`). When set, submitted changes must match this origin (and `ArcaRelaySyncSession` stamps it automatically). |
+| `acting_for` | No | Optional non-empty UTF-8 principal identifier (`<= 256` bytes) identifying the user an agent or service acts on behalf of; validated on embedded and thin writes and surfaced in feed entries. |
+| `allowed_origins` | No | Optional non-empty array of up to 16 allowed `origin` strings when `origin` is not pinned to a single value. |
 
 ### Permission behavior summary
 
@@ -106,13 +118,21 @@ be at most `8192` bytes, and contain no `=`, whitespace, or ASCII control bytes.
   `SetCommentStatus`. All other commands, undo/redo, and `ChangeBatch` fail with
   `Forbidden`.
 - `seal`: privileged administrative document-rotation permission for
-  `SealRequest` (`ADR-0026` scope sealing). Never grant `seal` to untrusted
-  end-user tickets; in authenticated mode, `SealRequest` is strictly bound to
+  `SealRequest` (`ADR-0026` scope sealing), `SealFromCheckpointRequest`, and
+  checkpoint mutations (`CheckpointRequest` Create `[0]` and Delete `[2]`;
+  `CheckpointRequest` List `[1]` and `ReadRequest::AsOf` require `read`). Never
+  grant `seal` to untrusted end-user tickets; in authenticated mode,
+  `SealRequest` and `SealFromCheckpointRequest` are strictly bound to
   same-document successor rotation (`successor_document_id == ticket.document_id`)
-  and rejects cross-document targets with `Forbidden` before probing active
+  and reject cross-document targets with `Forbidden` before probing active
   slots or seeding successor state.
 - `presence`: permits `PresenceUpdate` broadcast (unauthorized or expired
   presence updates are silently dropped).
+- `structural`: elevated document-structure permission required for operation
+  `131` (`RegistryAppend` / `AppendRegistryDefinitions`), operation `132`
+  (`ScopePolicySet`), and any action or field protected by
+  `scope_policy.protected_definitions` (including `protected_fields` on both
+  `CreateComponent` `initial_fields` and `SetField`). Never implied by `write`.
 
 ### Keyring JSON schema (`--auth-keyring-file`) and `kid` rotation
 
@@ -238,6 +258,8 @@ arca9-relay \
 | `--auth-issuer <ISS>` | none | Single-value. Expected `iss` claim (overrides keyring `issuer`). |
 | `--auth-audience <AUD>` | none | Single-value. Expected `aud` claim (overrides keyring `audience`). |
 | `--auth-clock-skew-secs <SECS>` | `30` | Single-value. Non-negative integer skew allowance `<= 3600` (overrides keyring `clock_skew_secs`). |
+| `--allow-unattributed-embedded` | off | **Dev-only (NEVER for production).** Permits ticketed embedded `ChangeBatch`/`ConditionalChangeBatch`/`ChangeGroupCommit` missing `ChangeMetadata.principal_id` (emits a startup warning when enabled with auth). Spoofed `principal_id != ticket.sub` is ALWAYS refused (`reason=principal_mismatch;`). |
+| `--allow-conflicting-definitions` | off | Opt-out allowing operation `131` (`RegistryAppend`) definitions that collide with an existing `(type_id, schema_version)` key (`DefinitionKeyConflict` is refused fail-closed by default). |
 
 When neither `--require-auth` nor any key source is passed, `arca9-relay`
 starts in unauthenticated development mode (intended only for loopback or
@@ -392,6 +414,56 @@ On the wire, `ArcaRelaySyncSession` passes
 to `WebSocket`. If a short-lived ticket expires mid-session and `arca9-relay`
 responds with `Nack("TokenExpired")`, `ArcaRelaySyncSession` requeues in-flight
 batches, invokes `fetchRoomTicket()`, reconnects, and flushes the queued writes.
+
+#### Automatic reconnection (opt-in)
+
+A dropped socket leaves the session `disconnected` or `failed` until the host
+calls `connect()` again. Pass `autoReconnect: true` to let the session do it,
+keeping the local replica, its undo stack, and every unacknowledged change
+(resubmitted idempotently by `ChangeId`):
+
+```ts
+const syncSession = new ArcaRelaySyncSession({
+  sessionIdHex,
+  document: documentSession,
+  ticket: fetchRoomTicket,
+  autoReconnect: true,
+  reconnectPolicy: {
+    initialDelayMs: 250, // default
+    maxDelayMs: 10_000, // default; also caps the jittered delay
+    factor: 2, // default
+    jitterRatio: 0.2, // default; each delay is multiplied by 1 +/- 0.2
+    maxAttempts: Infinity, // default; 0 disables
+  },
+});
+await syncSession.connect("wss://relay.example.com");
+```
+
+- Reconnection starts only after the connect run reached `connected` once; a
+  first `connect()` that fails still rejects and is not retried.
+- While reconnecting the status is `connecting` and `getSnapshot()` reports
+  `isReconnecting: true` and the 1-based `reconnectAttempt`. `reconnectCount`
+  counts every return to `connected` after a loss, a `refreshAndReconnect()`, or
+  a `TokenExpired` ticket refresh. Local commits keep working: they queue and
+  flush after catch-up.
+- `ticket` as a function is called for every attempt. If it throws or rejects,
+  the session retries with the same backoff, unless the error is an `ArcaError`
+  with a terminal code (for example `Unauthorized` or `Forbidden`); throw such an
+  error when the user is no longer authenticated. In browsers an HTTP `401` on
+  upgrade is indistinguishable from an unreachable relay (a WebSocket reports
+  only an error), so a provider that keeps returning refused tickets would
+  otherwise retry for ever; set `reconnectPolicy.maxAttempts` or throw a terminal
+  `ArcaError` from the provider to stop.
+- The session never retries after `disconnect()` or `dispose()`, a `diverged`
+  status, `Forbidden`, `Unauthorized`, `DocumentSealed`, an unsupported state
+  profile or registry, or `TokenExpired` with a static ticket or an exhausted
+  `maxTokenRefreshAttempts`. A relay `Close` frame and a `SlowConsumer` Nack
+  reconnect (SPEC-007).
+- `await syncSession.refreshAndReconnect()` rotates the ticket before it
+  expires (`refreshAndReconnect({ ticket })` replaces the provider). It rejects
+  with `InvalidState` before `connect()`.
+- `retryScheduler` also schedules the reconnect timers, and `random` replaces
+  `Math.random` for the jitter (both for tests).
 
 ### TypeScript — WASM-free thin client (`ArcaThinClient`)
 
@@ -549,6 +621,17 @@ _ = try await thinStore.connect(url: URL(string: "wss://relay.example.com")!)
   rejects reads and mutations with `TokenExpired` and proactively evicts active
   sessions (`Nack("TokenExpired")` + `Close`), stopping live fan-out for revoked
   users while active editors refresh seamlessly via their async ticket provider.
+- **Verified principal attribution (fail-closed by default):** Every
+  authenticated thin mutation (`Execute`, `BulkCommandCommit`,
+  `ExecuteReapplyPlan`, `Undo`, `Redo`, `UndoToMark`) is automatically stamped
+  by the relay with `ChangeMetadata.principal_id = ticket.sub`. Authenticated
+  embedded writes (`ChangeBatch`, `ConditionalChangeBatch`, `ChangeGroupCommit`)
+  must stamp `principal_id` locally (`setPrincipalId`, auto-populated from
+  ticket `sub` by `ArcaRelaySyncSession`): the relay ALWAYS refuses mismatched
+  `principal_id != ticket.sub` (`Nack("Forbidden", "reason=principal_mismatch;")`)
+  and fails closed on missing `principal_id` (`Nack("Forbidden", "reason=principal_required;")`)
+  unless dev-only `--allow-unattributed-embedded` is passed (NEVER use in
+  production).
 - **Handling `Unauthorized`, `Forbidden`, and `TokenExpired`:**
   - `Unauthorized` (HTTP `401` on upgrade): missing, expired, malformed,
     wrong-issuer/audience, or invalid-signature ticket. Official SDKs abort

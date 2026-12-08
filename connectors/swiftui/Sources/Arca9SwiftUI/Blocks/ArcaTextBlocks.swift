@@ -88,7 +88,9 @@ internal struct ArcaStyledListContainer<Content: View>: View {
             + CGFloat(max(0, style.textIndent)) * 12
         let listEntry = supportsListGutter ? context.listOrdinal : nil
 
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        // Align by `.top` instead of `.firstTextBaseline` so AppKit/UIKit representables
+        // (`ArcaNativeTextEditor`) never shift downward onto a second visual line (`D5`).
+        HStack(alignment: .top, spacing: 8) {
             if let entry = listEntry {
                 listGutter(for: entry)
             }
@@ -100,6 +102,7 @@ internal struct ArcaStyledListContainer<Content: View>: View {
 
     @ViewBuilder
     private func listGutter(for entry: ArcaListOrdinalEntry) -> some View {
+        let firstLineHeight = max(20, ceil(context.theme.bodyFontSize * 1.42))
         switch entry.kind {
         case .task:
             let isChecked = entry.checked ?? false
@@ -118,11 +121,11 @@ internal struct ArcaStyledListContainer<Content: View>: View {
                     icon
                 }
                 .buttonStyle(.plain)
-                .frame(width: context.theme.listGutterWidth, alignment: .trailing)
+                .frame(width: context.theme.listGutterWidth, height: firstLineHeight, alignment: .trailing)
                 .accessibilityLabel(isChecked ? "Completed task" : "Incomplete task")
             } else {
                 icon
-                    .frame(width: context.theme.listGutterWidth, alignment: .trailing)
+                    .frame(width: context.theme.listGutterWidth, height: firstLineHeight, alignment: .trailing)
                     .accessibilityLabel(isChecked ? "Completed task (read-only)" : "Incomplete task (read-only)")
             }
 
@@ -132,7 +135,7 @@ internal struct ArcaStyledListContainer<Content: View>: View {
                     ? context.theme.bodyFont.monospacedDigit()
                     : context.theme.bodyFont)
                 .foregroundStyle(.secondary)
-                .frame(minWidth: context.theme.listGutterWidth, alignment: .trailing)
+                .frame(minWidth: context.theme.listGutterWidth, minHeight: firstLineHeight, alignment: .trailing)
         }
     }
 }
@@ -161,7 +164,7 @@ internal struct ArcaParagraphBlockView: View {
                 context: context,
                 font: font,
                 placeholder: context.canEditInline ? "Type text…" : nil,
-                minHeight: 24,
+                minHeight: 20,
                 textAlignment: style.textAlign?.swiftUITextAlignment ?? .leading,
                 lineSpacing: style.resolvedLineSpacing(forFontSize: font.pointSize)
             )
@@ -253,19 +256,17 @@ internal struct ArcaCodeBlockView: View {
                 Divider()
                     .opacity(0.6)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    ArcaEditableOrStaticTextView(
-                        textId: codeTextId,
-                        context: context,
-                        font: codeFont,
-                        placeholder: context.canEditInline ? "// Code…" : nil,
-                        minHeight: 36,
-                        textAlignment: .leading,
-                        lineSpacing: 3
-                    )
-                    .padding(12)
-                    .frame(minWidth: 260, alignment: .leading)
-                }
+                ArcaEditableOrStaticTextView(
+                    textId: codeTextId,
+                    context: context,
+                    font: codeFont,
+                    placeholder: context.canEditInline ? "// Code…" : nil,
+                    minHeight: 32,
+                    textAlignment: .leading,
+                    lineSpacing: 3
+                )
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -352,17 +353,25 @@ internal struct ArcaHorizontalRuleBlockView: View {
 internal struct ArcaTocBlockView: View {
     let context: ArcaBlockRenderContext
 
+    /// Resolves the optional `color` CSS field on `core.toc@1` (`ADR-0023` Amd. 2, Item 17)
+    /// into an adaptive foreground `Color`, returning `nil` when absent or invalid.
+    internal static func resolvedAccentColor(for block: ArcaBlockNodeSnapshot) -> Color? {
+        guard let rawColor = block.stringField("color") else { return nil }
+        return ArcaRichTextAttributes.adaptiveForegroundColor(css: rawColor)
+    }
+
     var body: some View {
         let entries = context.derivedStore.tocEntries
+        let tocColor = Self.resolvedAccentColor(for: context.block)
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "list.bullet.indent")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tocColor ?? Color.secondary)
                 Text("Table of Contents")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(tocColor ?? Color.secondary)
                     .textCase(.uppercase)
             }
 
@@ -387,7 +396,7 @@ internal struct ArcaTocBlockView: View {
                                         size: max(12, context.theme.bodyFontSize - CGFloat(min(entry.level - 1, 3)) * 0.5),
                                         weight: entry.level == 1 ? .semibold : .regular
                                     ))
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(tocColor ?? Color.primary)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                 Spacer(minLength: 0)

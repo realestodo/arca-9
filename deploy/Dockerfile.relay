@@ -4,7 +4,7 @@
 #
 # Build from the repository root:
 #   # Portable Linux ARM64 (default: runtime-dispatched LSE atomics + ARMv8 SHA-256)
-#   docker build --platform linux/arm64 -f deploy/Dockerfile.relay -t arca9-relay:0.1.0-alpha.3 .
+#   docker build --platform linux/arm64 -f deploy/Dockerfile.relay -t arca9-relay:0.1.0-alpha.8 .
 #
 #   # Controlled ARM64 server fleets (inline LSE, CRC, RCPC, and target scheduling):
 #   #   AWS Graviton2 / Ampere Altra: --build-arg RUSTFLAGS="-C target-cpu=neoverse-n1"
@@ -65,6 +65,9 @@ USER arca9
 WORKDIR /var/lib/arca9
 
 EXPOSE 8080
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/arca9-relay", "healthcheck", "--url", "http://127.0.0.1:8080/readyz"]
 
 ENTRYPOINT ["/usr/local/bin/arca9-relay"]
 # Fail-closed multi-room default: supply a verification key source (for example

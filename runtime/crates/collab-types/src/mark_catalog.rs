@@ -35,6 +35,133 @@ const LINK_KEY: &str = "core.link";
 const LINK_URL_MAX_BYTES: usize = 2048;
 const LINK_TARGET_MAX_BYTES: usize = 64;
 
+/// The 14 active formatting mark keys of the closed catalog (ADR-0024 decision 3; ADR-0027).
+/// Suggestion families are excluded because they are deferred and never admitted as allowed marks.
+pub const ACTIVE_MARK_KEYS: [&str; 14] = [
+    "core.bold",
+    "core.italic",
+    "core.underline",
+    "core.strikethrough",
+    "core.code",
+    "core.subscript",
+    "core.superscript",
+    "core.highlight",
+    "core.kbd",
+    "core.color",
+    "core.background-color",
+    "core.font-size",
+    "core.font-family",
+    "core.link",
+];
+
+/// Zero-allocation bitmask over the 14 active formatting mark keys ([`ACTIVE_MARK_KEYS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MarkMask(u16);
+
+impl MarkMask {
+    /// Empty mask permitting no formatting marks.
+    pub const NONE: Self = Self(0);
+    /// Full mask permitting all 14 active formatting mark keys.
+    pub const ALL: Self = Self((1u16 << 14) - 1);
+
+    /// Returns the raw bit representation (only the low 14 bits are ever set).
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Constructs a mask from raw bits, returning `None` if any bit above bit 13 is set.
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        if (bits & !Self::ALL.0) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    /// Whether no formatting marks are permitted.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether all 14 active formatting marks are permitted.
+    pub const fn is_all(self) -> bool {
+        self.0 == Self::ALL.0
+    }
+
+    /// Number of permitted formatting mark keys.
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Bitwise intersection of two mark masks.
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Bitwise union of two mark masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every mark permitted by `self` is also permitted by `other`.
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (self.0 & !other.0) == 0
+    }
+
+    /// Returns the bit for an active formatting mark key, or `None` for unknown or suggestion keys.
+    pub fn bit_for_mark_key(key: &str) -> Option<u16> {
+        match key {
+            "core.bold" => Some(1 << 0),
+            "core.italic" => Some(1 << 1),
+            "core.underline" => Some(1 << 2),
+            "core.strikethrough" => Some(1 << 3),
+            "core.code" => Some(1 << 4),
+            "core.subscript" => Some(1 << 5),
+            "core.superscript" => Some(1 << 6),
+            "core.highlight" => Some(1 << 7),
+            "core.kbd" => Some(1 << 8),
+            "core.color" => Some(1 << 9),
+            "core.background-color" => Some(1 << 10),
+            "core.font-size" => Some(1 << 11),
+            "core.font-family" => Some(1 << 12),
+            "core.link" => Some(1 << 13),
+            _ => None,
+        }
+    }
+
+    /// Builds a mask from active formatting mark keys, rejecting unknown keys, suggestion keys,
+    /// and duplicate keys with `CollabError::InvalidRange`.
+    pub fn from_mark_keys<I, S>(keys: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut bits = 0u16;
+        for key in keys {
+            let bit = Self::bit_for_mark_key(key.as_ref()).ok_or_else(invalid_mark)?;
+            if (bits & bit) != 0 {
+                return Err(invalid_mark());
+            }
+            bits |= bit;
+        }
+        Ok(Self(bits))
+    }
+
+    /// Whether `key` is an active formatting mark key permitted by this mask.
+    pub fn contains_mark_key(self, key: &str) -> bool {
+        Self::bit_for_mark_key(key).is_some_and(|bit| (self.0 & bit) != 0)
+    }
+
+    /// Returns the permitted mark keys in canonical catalog order (`ACTIVE_MARK_KEYS`).
+    pub fn mark_keys(self) -> Vec<&'static str> {
+        ACTIVE_MARK_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.contains_mark_key(key))
+            .collect()
+    }
+}
+
 /// The class of a catalog key, which fixes the schema of its Set value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkKeyClass {
@@ -577,6 +704,82 @@ mod tests {
         for sample in samples {
             let expected = encode(&to_cbor(&sample)).unwrap().len();
             assert_eq!(value_encoded_size(&sample), expected, "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn mark_mask_covers_active_catalog_and_rejects_unknown_suggestion_and_duplicates() {
+        assert_eq!(MarkMask::NONE.bits(), 0);
+        assert!(MarkMask::NONE.is_empty());
+        assert!(!MarkMask::NONE.is_all());
+        assert_eq!(MarkMask::NONE.len(), 0);
+
+        assert_eq!(MarkMask::ALL.bits(), (1u16 << 14) - 1);
+        assert!(!MarkMask::ALL.is_empty());
+        assert!(MarkMask::ALL.is_all());
+        assert_eq!(MarkMask::ALL.len(), ACTIVE_MARK_KEYS.len());
+        assert_eq!(
+            MarkMask::from_bits(MarkMask::ALL.bits()),
+            Some(MarkMask::ALL)
+        );
+        assert_eq!(MarkMask::from_bits(1u16 << 14), None);
+        assert_eq!(MarkMask::from_bits(u16::MAX), None);
+
+        let empty = MarkMask::from_mark_keys::<_, &str>([]).unwrap();
+        assert_eq!(empty, MarkMask::NONE);
+        assert!(empty.mark_keys().is_empty());
+
+        let all = MarkMask::from_mark_keys(ACTIVE_MARK_KEYS).unwrap();
+        assert_eq!(all, MarkMask::ALL);
+        assert_eq!(all.mark_keys(), ACTIVE_MARK_KEYS.to_vec());
+        for key in ACTIVE_MARK_KEYS {
+            assert!(all.contains_mark_key(key), "{key}");
+            assert!(!MarkMask::NONE.contains_mark_key(key), "{key}");
+        }
+
+        let subset = MarkMask::from_mark_keys(["core.link", "core.bold", "core.italic"]).unwrap();
+        assert_eq!(subset.len(), 3);
+        assert!(subset.contains_mark_key("core.bold"));
+        assert!(subset.contains_mark_key("core.italic"));
+        assert!(subset.contains_mark_key("core.link"));
+        assert!(!subset.contains_mark_key("core.code"));
+        assert_eq!(
+            subset.mark_keys(),
+            vec!["core.bold", "core.italic", "core.link"]
+        );
+        assert!(subset.is_subset_of(MarkMask::ALL));
+        assert!(!MarkMask::ALL.is_subset_of(subset));
+
+        let other = MarkMask::from_mark_keys(["core.italic", "core.code"]).unwrap();
+        assert_eq!(
+            subset.intersection(other),
+            MarkMask::from_mark_keys(["core.italic"]).unwrap()
+        );
+        assert_eq!(
+            subset.union(other).mark_keys(),
+            vec!["core.bold", "core.italic", "core.code", "core.link"]
+        );
+
+        let sugg = suggestion_key(HEX32);
+        let sugg_fmt = suggestion_format_key(HEX32);
+        assert!(!MarkMask::ALL.contains_mark_key(&sugg));
+        assert!(!MarkMask::ALL.contains_mark_key(&sugg_fmt));
+        assert!(!MarkMask::ALL.contains_mark_key("core.unknown"));
+
+        for invalid in [
+            vec!["core.unknown"],
+            vec![""],
+            vec!["core.Bold"],
+            vec![sugg.as_str()],
+            vec![sugg_fmt.as_str()],
+            vec!["core.bold", "core.bold"],
+            vec!["core.bold", "core.italic", "core.bold"],
+        ] {
+            assert_eq!(
+                MarkMask::from_mark_keys(invalid.clone()),
+                Err(CollabError::InvalidRange),
+                "expected InvalidRange for {invalid:?}"
+            );
         }
     }
 }

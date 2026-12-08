@@ -2,7 +2,7 @@
 
 Status: Accepted for RText v1
 Depends on: SPEC-002, SPEC-004
-Related ADRs: ADR-0005, ADR-0008, ADR-0009
+Related ADRs: ADR-0005, ADR-0008, ADR-0009, ADR-0024, ADR-0027
 
 ## 1. Scope and design choice
 
@@ -200,8 +200,11 @@ operation creates exactly one atom. The rules are those of ADR-0024 decision 1:
   `InsertInline` of a new atom at the same gap in the same transaction. Re-applying an operation 35
   under an operation ID that already names an atom is a no-op when the kind and the value are equal,
   and structurally invalid when they differ or when the ID already names an ordinary run.
-- I4. Inline atoms are invalid in a text whose owning field is `plain` (ADR-0022 decision 4): the
-  change is refused as structurally invalid, and a snapshot that holds one is refused.
+- I4. Inline atoms are invalid in a text whose owning field is `plain` (ADR-0022 decision 4), or in
+  a `rich` owned text whose manifest `allowed_inlines` excludes the atom's `kind` (ADR-0027 Tier 1):
+  the change is refused as structurally invalid, and a snapshot that holds one is refused. Per-document
+  `scope_policy.text_policy_overrides` MAY further narrow `allowed_inlines` at local authoring and
+  relay durability boundaries (ADR-0027 Tier 2) without rejecting replicated offline merges.
 - I5. Each kind has a closed value schema, a map of text keys. `core.mention`: `ref` (1 to 512
   bytes) and an optional `label` (0 to 512 bytes). `core.date`: `value` (1 to 64 bytes).
   `core.inline-equation`: `tex` (0 to 16,384 bytes). `core.footnote-reference`: `identifier` (1 to
@@ -480,6 +483,10 @@ For every visible scalar `s` and mark key `k`, let `S(s, k)` be the spans with k
 For every pair of spans this agrees with `CausalThenOperationId` of SPEC-002 section 13, but it is a choice over the whole set and never a fold, so it does not depend on the delivery order. In particular a `Clear` authored by a replica that had already received a `Set` wins even when its `OperationId` is smaller, and a `Clear` concurrent with a `Set` loses to it only when its `OperationId` is smaller. Happens-before is the relation of the accepted change graph, including the exact dependencies of compacted actor-clock entries in a snapshot (SPEC-002, "Exact compacted causality"). A span whose `OperationId` already exists with identical content is a no-op, and with different content it is structurally invalid.
 
 The mark keys and the value schema of each key are the closed catalog of ADR-0024 decision 3 (section 18).
+Owned texts may further restrict admitted formatting marks via manifest `allowed_marks` (ADR-0027 Tier 1;
+forbidden on `plain`, which uniformly rejects all marks across command lowering, change materialization, and
+snapshot admission while suggestions remain deferred) and per-document `scope_policy.text_policy_overrides`
+at local authoring and relay boundaries (ADR-0027 Tier 2).
 
 A later specification MAY add multi-valued marks, but a v1 component schema MUST NOT declare them as stable.
 

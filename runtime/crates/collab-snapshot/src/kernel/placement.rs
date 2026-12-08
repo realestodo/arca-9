@@ -30,18 +30,20 @@
 //! descendant, the diagnostics the entry emitted, and the Tombstone cascade record that a later
 //! Restore reads (ADR-0022 decision 8.3). The state and the journals are derived, never canonical.
 
-use super::{ComponentDefinition, ComponentDefinitionKey, PlacementLogEntry};
+use super::slot_children::{SlotChildren, SlotChildrenIter};
+use super::{ComponentDefinition, ComponentDefinitionKey, ComponentFieldKind, PlacementLogEntry};
 use collab_types::{
-    BlockRef, ComponentId, ComponentKernelError as Error, ComponentLifecycleState, OperationId,
-    PlacementAction, PlacementConflictReason as Reason, PlacementDiagnostic, PlacementTarget,
-    Result,
+    BlockRef, CanonicalValue, ComponentId, ComponentKernelError as Error, ComponentLifecycleState,
+    OperationId, PlacementAction, PlacementConflictReason as Reason, PlacementDiagnostic,
+    PlacementTarget, Result, ScopePolicyV1, ScopeRootLeading, ScopeRootLeadingEntry,
+    ScopeRootPolicy,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
 /// What the reducer reads of a component: the operation 129 that created it and its pinned
-/// definition (slots, slot families, and `root_placeable`).
+/// definition (slots, slot families, capabilities, unique sibling fields, and `root_placeable`).
 pub(crate) struct PlacedComponent<'a> {
     pub(crate) created_by: OperationId,
     pub(crate) definition: &'a ComponentDefinition,
@@ -51,6 +53,18 @@ pub(crate) struct PlacedComponent<'a> {
 pub(crate) trait PlacementEnv {
     /// The component, or `None` when the document holds no such component.
     fn component(&self, id: ComponentId) -> Result<Option<PlacedComponent<'_>>>;
+
+    /// The deterministic effective scope policy (`entries[0]`), if any (ADR-0027).
+    fn scope_policy(&self) -> Option<&ScopePolicyV1> {
+        None
+    }
+
+    /// Returns the creation-time immutable `profile_state` value of `field` on `id`, or `None`
+    /// if `id` is absent, the field is unset, or the field is not `immutable: true` (ADR-0027
+    /// Layer 1 replay-determinism guarantee).
+    fn immutable_field_value(&self, _id: ComponentId, _field: &str) -> Option<&CanonicalValue> {
+        None
+    }
 }
 
 /// Whether the operation 128 `a` happens before `b`.
@@ -88,10 +102,18 @@ pub struct PlacementDelta {
     pub before: BTreeMap<ComponentId, ComponentLifecycleState>,
     /// The lifecycle of each touched component after the stretch.
     pub after: BTreeMap<ComponentId, ComponentLifecycleState>,
-    /// The children of each touched slot before the stretch.
+    /// The children of each touched slot before the stretch (populated only for slots that
+    /// require a full `moved_in_sequence` reorder diff; empty on the O(k log n) fast path).
     pub slots_before: BTreeMap<PlacementTarget, Vec<ComponentId>>,
-    /// The children of each touched slot after the stretch.
+    /// The children of each touched slot after the stretch (populated only for slots that
+    /// require a full `moved_in_sequence` reorder diff; empty on the O(k log n) fast path).
     pub slots_after: BTreeMap<PlacementTarget, Vec<ComponentId>>,
+    /// For every touched slot, `max(before_len, after_len)`, feeding `PlacementTouch::of`
+    /// without cloning sibling lists.
+    pub slot_max_lens: BTreeMap<PlacementTarget, usize>,
+    /// Components already proven reordered within their slot on the O(k log n) fast path
+    /// (single intra-slot mover whose index changed).
+    pub reordered: BTreeSet<ComponentId>,
 }
 
 /// One slot of a cascade and its children in the order they had.
@@ -116,6 +138,8 @@ struct TombstoneRecord {
     cascade: Vec<Cascaded>,
     groups: Vec<Group>,
 }
+
+type UniqueSiblingKey = (PlacementTarget, ComponentDefinitionKey, String, Vec<u8>);
 
 /// The inverse of one mutation.
 #[derive(Debug, Clone)]
@@ -151,15 +175,66 @@ enum Undo {
         component: ComponentId,
         prior: Option<usize>,
     },
+    UniqueKeysAdded {
+        component: ComponentId,
+    },
+    UniqueKeysRestored {
+        component: ComponentId,
+        keys: Vec<UniqueSiblingKey>,
+    },
     Diagnostic,
 }
 
 type Journal = Vec<Undo>;
 
+#[derive(Debug, Clone)]
+enum SlotEdit {
+    Insert {
+        index: usize,
+        component: ComponentId,
+    },
+    Remove {
+        index: usize,
+        component: ComponentId,
+    },
+    Take {
+        children: Vec<ComponentId>,
+    },
+    Restore,
+}
+
+#[derive(Debug, Clone)]
+struct SlotTrack {
+    before_len: usize,
+    edits: Vec<SlotEdit>,
+    has_insert: bool,
+    has_remove: bool,
+    has_bulk_edit: bool,
+    needs_full_reorder_diff: bool,
+    needs_before_lookup: bool,
+    /// Populated upfront only by `rereduce` when collapsing pre-stretch slot contents.
+    before_snapshot: Option<Vec<ComponentId>>,
+}
+
+#[derive(Debug, Clone)]
+enum TrackedBefore {
+    Tombstoned,
+    Detached,
+    Attached {
+        target: PlacementTarget,
+        index: Option<usize>,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 struct Tracker {
-    slots: BTreeMap<PlacementTarget, Vec<ComponentId>>,
-    components: BTreeMap<ComponentId, (Option<PlacementTarget>, bool)>,
+    slots: BTreeMap<PlacementTarget, SlotTrack>,
+    components: BTreeMap<ComponentId, TrackedBefore>,
+    /// Slots holding an attached component whose op was skipped during this stretch. If such a
+    /// slot is also mutated in the same stretch, we fall back to `moved_in_sequence` so tie
+    /// breaking against `placed` hints stays 100% identical to full state diffing.
+    skipped_in_slots: BTreeSet<PlacementTarget>,
+    had_pop_suffix: bool,
 }
 
 /// The live reduction state after the entries applied so far.
@@ -168,7 +243,7 @@ struct State {
     /// The slot that each attached component is in.
     attached: BTreeMap<ComponentId, PlacementTarget>,
     /// The children of every slot that has any, in order. An empty list is never stored.
-    children: BTreeMap<PlacementTarget, Vec<ComponentId>>,
+    children: BTreeMap<PlacementTarget, SlotChildren>,
     tombstoned: BTreeSet<ComponentId>,
     /// Components that an accepted Tombstone ever reached (the precondition of a Restore).
     ever_tombstoned: BTreeSet<ComponentId>,
@@ -178,6 +253,12 @@ struct State {
     tombstones: BTreeMap<ComponentId, Arc<TombstoneRecord>>,
     /// The position of the latest entry of each component, accepted or skipped.
     last_entry: BTreeMap<ComponentId, usize>,
+    /// Derived O(log n) index for ADR-0027 `unique_among_siblings: true` immutable fields.
+    /// Remains empty when no attached component declares `unique_among_siblings: true`.
+    unique_keys: BTreeMap<UniqueSiblingKey, BTreeSet<ComponentId>>,
+    /// Reverse index from attached component to its registered unique sibling keys, allowing
+    /// O(log n) removal and undo without needing `PlacementEnv`.
+    unique_entries: BTreeMap<ComponentId, Vec<UniqueSiblingKey>>,
     diagnostics: Vec<PlacementDiagnostic>,
     tracker: Option<Tracker>,
 }
@@ -240,6 +321,7 @@ impl Default for PlacementReducer {
 }
 
 fn skip(state: &mut State, journal: &mut Journal, entry: &PlacementLogEntry, reason: Reason) {
+    state.note_skipped_component(entry.component_id);
     state.push_diagnostic(
         journal,
         PlacementDiagnostic {
@@ -250,27 +332,211 @@ fn skip(state: &mut State, journal: &mut Journal, entry: &PlacementLogEntry, rea
     );
 }
 
+fn invert_index_through_edits(mut idx: usize, edits: &[SlotEdit]) -> usize {
+    for edit in edits.iter().rev() {
+        match edit {
+            SlotEdit::Insert { index, .. } => {
+                debug_assert_ne!(
+                    *index, idx,
+                    "untouched pre-existing component cannot sit at inserted index"
+                );
+                if *index < idx {
+                    idx -= 1;
+                }
+            }
+            SlotEdit::Remove { index, .. } => {
+                if *index <= idx {
+                    idx += 1;
+                }
+            }
+            SlotEdit::Take { .. } | SlotEdit::Restore => {
+                unreachable!("bulk edits are handled via slots_before lookup");
+            }
+        }
+    }
+    idx
+}
+
+fn reconstruct_before_vec(after: &[ComponentId], edits: &[SlotEdit]) -> Vec<ComponentId> {
+    let mut vec = after.to_vec();
+    for edit in edits.iter().rev() {
+        match edit {
+            SlotEdit::Insert { index, component } => {
+                let removed = vec.remove(*index);
+                debug_assert_eq!(removed, *component);
+            }
+            SlotEdit::Remove { index, component } => {
+                vec.insert(*index, *component);
+            }
+            SlotEdit::Take { children } => {
+                vec.clone_from(children);
+            }
+            SlotEdit::Restore => {
+                vec.clear();
+            }
+        }
+    }
+    vec
+}
+
 impl State {
     // ---- tracking ---------------------------------------------------------------------------
 
     fn touch_slot(&mut self, target: &PlacementTarget) {
         if let Some(tracker) = &mut self.tracker {
             if !tracker.slots.contains_key(target) {
-                let list = self.children.get(target).cloned().unwrap_or_default();
-                tracker.slots.insert(target.clone(), list);
+                let before_len = self.children.get(target).map_or(0, SlotChildren::len);
+                tracker.slots.insert(
+                    target.clone(),
+                    SlotTrack {
+                        before_len,
+                        edits: Vec::new(),
+                        has_insert: false,
+                        has_remove: false,
+                        has_bulk_edit: false,
+                        needs_full_reorder_diff: false,
+                        needs_before_lookup: false,
+                        before_snapshot: None,
+                    },
+                );
             }
         }
     }
 
-    fn touch_component(&mut self, component: ComponentId) {
+    fn record_slot_edit(&mut self, target: &PlacementTarget, edit: SlotEdit) {
         if let Some(tracker) = &mut self.tracker {
-            tracker.components.entry(component).or_insert_with(|| {
-                (
-                    self.attached.get(&component).cloned(),
-                    self.tombstoned.contains(&component),
-                )
-            });
+            if let Some(track) = tracker.slots.get_mut(target) {
+                match &edit {
+                    SlotEdit::Insert { .. } => track.has_insert = true,
+                    SlotEdit::Remove { .. } => track.has_remove = true,
+                    SlotEdit::Take { .. } | SlotEdit::Restore => {
+                        track.has_bulk_edit = true;
+                        track.needs_full_reorder_diff = true;
+                    }
+                }
+                if track.before_snapshot.is_none() {
+                    track.edits.push(edit);
+                }
+            }
         }
+    }
+
+    fn touch_slot_for_rereduce(&mut self, target: &PlacementTarget) {
+        self.touch_slot(target);
+        if let Some(tracker) = &mut self.tracker {
+            if let Some(track) = tracker.slots.get_mut(target) {
+                if track.before_snapshot.is_none() {
+                    let current = self
+                        .children
+                        .get(target)
+                        .map(SlotChildren::to_vec)
+                        .unwrap_or_default();
+                    let before = if track.edits.is_empty() {
+                        current
+                    } else {
+                        reconstruct_before_vec(&current, &track.edits)
+                    };
+                    track.before_snapshot = Some(before);
+                    track.edits.clear();
+                }
+                track.needs_full_reorder_diff = true;
+            }
+        }
+    }
+
+    fn note_skipped_component(&mut self, component: ComponentId) {
+        let Some(tracker) = &mut self.tracker else {
+            return;
+        };
+        if let Some(target) = self.attached.get(&component) {
+            tracker.skipped_in_slots.insert(target.clone());
+        }
+    }
+
+    fn touch_component(&mut self, component: ComponentId) {
+        let Some(tracker) = &mut self.tracker else {
+            return;
+        };
+        if tracker.components.contains_key(&component) {
+            return;
+        }
+        let before = if self.tombstoned.contains(&component) {
+            TrackedBefore::Tombstoned
+        } else if let Some(target) = self.attached.get(&component) {
+            let index = match tracker.slots.get_mut(target) {
+                None => self
+                    .children
+                    .get(target)
+                    .and_then(|list| list.index_of(&component)),
+                Some(track) if track.has_bulk_edit || track.before_snapshot.is_some() => {
+                    track.needs_full_reorder_diff = true;
+                    track.needs_before_lookup = true;
+                    None
+                }
+                Some(track) => self
+                    .children
+                    .get(target)
+                    .and_then(|list| list.index_of(&component))
+                    .map(|cur| invert_index_through_edits(cur, &track.edits)),
+            };
+            TrackedBefore::Attached {
+                target: target.clone(),
+                index,
+            }
+        } else {
+            TrackedBefore::Detached
+        };
+        tracker.components.insert(component, before);
+    }
+
+    // ---- unique-among-siblings derived index (ADR-0027 Item 1b) ------------------------------
+
+    fn has_duplicate_sibling_key(&self, component: ComponentId, keys: &[UniqueSiblingKey]) -> bool {
+        if keys.is_empty() || self.unique_keys.is_empty() {
+            return false;
+        }
+        keys.iter().any(|key| {
+            self.unique_keys
+                .get(key)
+                .is_some_and(|holders| holders.iter().any(|&id| id != component))
+        })
+    }
+
+    fn register_unique_keys(
+        &mut self,
+        journal: &mut Journal,
+        component: ComponentId,
+        keys: Vec<UniqueSiblingKey>,
+    ) {
+        if keys.is_empty() {
+            return;
+        }
+        for key in &keys {
+            self.unique_keys
+                .entry(key.clone())
+                .or_default()
+                .insert(component);
+        }
+        self.unique_entries.insert(component, keys);
+        journal.push(Undo::UniqueKeysAdded { component });
+    }
+
+    fn remove_unique_keys(&mut self, journal: &mut Journal, component: ComponentId) {
+        if self.unique_entries.is_empty() {
+            return;
+        }
+        let Some(keys) = self.unique_entries.remove(&component) else {
+            return;
+        };
+        for key in &keys {
+            if let Some(holders) = self.unique_keys.get_mut(key) {
+                holders.remove(&component);
+                if holders.is_empty() {
+                    self.unique_keys.remove(key);
+                }
+            }
+        }
+        journal.push(Undo::UniqueKeysRestored { component, keys });
     }
 
     // ---- primitives; each journals its own inverse -------------------------------------------
@@ -303,18 +569,18 @@ impl State {
         self.touch_component(component);
         self.touch_slot(&target);
         self.attached.remove(&component);
+        self.remove_unique_keys(journal, component);
         let list = self
             .children
             .get_mut(&target)
             .expect("an attached component is in the children of its slot");
         let index = list
-            .iter()
-            .position(|id| *id == component)
+            .remove_id(&component)
             .expect("an attached component is in the children of its slot");
-        list.remove(index);
         if list.is_empty() {
             self.children.remove(&target);
         }
+        self.record_slot_edit(&target, SlotEdit::Remove { index, component });
         journal.push(Undo::Removed {
             component,
             target,
@@ -336,6 +602,7 @@ impl State {
             .or_default()
             .insert(index, component);
         self.attached.insert(component, target.clone());
+        self.record_slot_edit(target, SlotEdit::Insert { index, component });
         journal.push(Undo::Inserted {
             component,
             target: target.clone(),
@@ -345,15 +612,24 @@ impl State {
 
     /// Takes every child of `target`, which become Detached.
     fn take_children(&mut self, journal: &mut Journal, target: &PlacementTarget) {
-        let Some(children) = self.children.get(target).cloned() else {
+        let Some(children) = self.children.get(target).map(SlotChildren::to_vec) else {
             return;
         };
         self.touch_slot(target);
         for child in &children {
             self.touch_component(*child);
             self.attached.remove(child);
+            self.remove_unique_keys(journal, *child);
         }
         self.children.remove(target);
+        if self.tracker.is_some() {
+            self.record_slot_edit(
+                target,
+                SlotEdit::Take {
+                    children: children.clone(),
+                },
+            );
+        }
         journal.push(Undo::Took {
             target: target.clone(),
             children,
@@ -374,7 +650,8 @@ impl State {
                         .entry(target.clone())
                         .or_default()
                         .insert(index, component);
-                    self.attached.insert(component, target);
+                    self.attached.insert(component, target.clone());
+                    self.record_slot_edit(&target, SlotEdit::Insert { index, component });
                 }
                 Undo::Inserted {
                     component,
@@ -388,11 +665,12 @@ impl State {
                         .children
                         .get_mut(&target)
                         .expect("an inserted child is in its slot");
-                    debug_assert_eq!(list[index], component);
-                    list.remove(index);
+                    let removed = list.remove_at(index);
+                    debug_assert_eq!(removed, component);
                     if list.is_empty() {
                         self.children.remove(&target);
                     }
+                    self.record_slot_edit(&target, SlotEdit::Remove { index, component });
                 }
                 Undo::Took { target, children } => {
                     self.touch_slot(&target);
@@ -400,7 +678,9 @@ impl State {
                         self.touch_component(*child);
                         self.attached.insert(*child, target.clone());
                     }
-                    self.children.insert(target, children);
+                    self.children
+                        .insert(target.clone(), SlotChildren::from_vec(children));
+                    self.record_slot_edit(&target, SlotEdit::Restore);
                 }
                 Undo::Tombstoned { component, was } => {
                     self.touch_component(component);
@@ -432,6 +712,27 @@ impl State {
                         self.last_entry.remove(&component);
                     }
                 },
+                Undo::UniqueKeysAdded { component } => {
+                    if let Some(keys) = self.unique_entries.remove(&component) {
+                        for key in &keys {
+                            if let Some(holders) = self.unique_keys.get_mut(key) {
+                                holders.remove(&component);
+                                if holders.is_empty() {
+                                    self.unique_keys.remove(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                Undo::UniqueKeysRestored { component, keys } => {
+                    for key in &keys {
+                        self.unique_keys
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(component);
+                    }
+                    self.unique_entries.insert(component, keys);
+                }
                 Undo::Diagnostic => {
                     self.diagnostics.pop();
                 }
@@ -450,7 +751,7 @@ impl State {
                 let index = self
                     .children
                     .get(target)
-                    .and_then(|list| list.iter().position(|id| *id == component))
+                    .and_then(|list| list.index_of(&component))
                     .expect("an attached component is in the children of its slot");
                 ComponentLifecycleState::Attached {
                     target: target.clone(),
@@ -494,7 +795,7 @@ impl State {
                 Work::Enter(parent) => {
                     let mut items = Vec::new();
                     for slot in self.slots_of(parent) {
-                        let children = self.children[&slot].clone();
+                        let children = self.children[&slot].to_vec();
                         let group = groups.len();
                         for child in &children {
                             items.push(Work::Emit(*child, group));
@@ -528,7 +829,7 @@ fn leaving_violates_minimum(
         if let Some(owner) = env.component(*parent)? {
             if let Some(spec) = owner.definition.slot(slot) {
                 if spec.min > 0 {
-                    let length = state.children.get(previous).map_or(0, Vec::len) as u64;
+                    let length = state.children.get(previous).map_or(0, SlotChildren::len) as u64;
                     if length <= spec.min {
                         return Ok(true);
                     }
@@ -543,6 +844,7 @@ fn leaving_violates_minimum(
 /// and the key component named by the digits.
 struct SlotRules<'a> {
     allowed: &'a [ComponentDefinitionKey],
+    allowed_capabilities: &'a BTreeSet<String>,
     max: Option<u64>,
     /// The family key and the rule that names where it must be attached (rule F2).
     family: Option<(ComponentId, &'a super::SlotFamilyRule)>,
@@ -552,6 +854,7 @@ fn slot_rules<'a>(definition: &'a ComponentDefinition, slot: &str) -> Option<Slo
     if let Some(spec) = definition.slot(slot) {
         return Some(SlotRules {
             allowed: &spec.allowed_definitions,
+            allowed_capabilities: &spec.allowed_capabilities,
             max: spec.max,
             family: None,
         });
@@ -560,9 +863,113 @@ fn slot_rules<'a>(definition: &'a ComponentDefinition, slot: &str) -> Option<Slo
         .family_of(slot)
         .map(|(spec, rule, key)| SlotRules {
             allowed: &spec.allowed_definitions,
+            allowed_capabilities: &spec.allowed_capabilities,
             max: spec.max,
             family: Some((key, rule)),
         })
+}
+
+/// ADR-0028: slot admission permits explicit definition keys OR capability intersection.
+fn slot_allows(rules: &SlotRules<'_>, definition: &ComponentDefinition) -> bool {
+    rules.allowed.contains(definition.key())
+        || rules
+            .allowed_capabilities
+            .iter()
+            .any(|cap| definition.capabilities().contains(cap))
+}
+
+fn canonical_cbor_bytes(value: &CanonicalValue) -> Result<Vec<u8>> {
+    let cbor = collab_history::canonical_value_to_cbor(value)?;
+    collab_codec::encode(&cbor).map_err(collab_types::CollabError::from)
+}
+
+/// ADR-0027 Item 1b: extracts the canonical CBOR keys for every `profile_state` field declared
+/// `unique_among_siblings: true` on `definition`. Allocates nothing for definitions without
+/// unique-among-siblings fields.
+fn component_unique_sibling_keys(
+    env: &dyn PlacementEnv,
+    target: &PlacementTarget,
+    component: ComponentId,
+    definition: &ComponentDefinition,
+) -> Result<Vec<UniqueSiblingKey>> {
+    let mut keys = Vec::new();
+    for (name, spec) in definition.fields() {
+        if !matches!(
+            spec.kind,
+            ComponentFieldKind::ProfileState {
+                unique_among_siblings: true,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let Some(value) = env.immutable_field_value(component, name) else {
+            continue;
+        };
+        let bytes = canonical_cbor_bytes(value)?;
+        keys.push((
+            target.clone(),
+            definition.key().clone(),
+            name.clone(),
+            bytes,
+        ));
+    }
+    Ok(keys)
+}
+
+fn matches_scope_root_body(scope_root: &ScopeRootPolicy, definition: &ComponentDefinition) -> bool {
+    scope_root.allowed_definitions.contains(definition.key())
+        || scope_root
+            .allowed_capabilities
+            .iter()
+            .any(|cap| definition.capabilities().contains(cap))
+}
+
+/// ADR-0027 Addition B Layer 1: checks `entry.definition` and every `immutable: true` field in
+/// `entry.field_equals` against the component's creation-time immutable value. Mutable
+/// `field_equals` and `empty_texts` are enforced at Layer 2 (local authoring and relay) so
+/// snapshot replay stays 100% deterministic.
+fn matches_leading_entry_immutable(
+    env: &dyn PlacementEnv,
+    component: ComponentId,
+    definition: &ComponentDefinition,
+    entry: &ScopeRootLeadingEntry,
+) -> Result<bool> {
+    if &entry.definition != definition.key() {
+        return Ok(false);
+    }
+    for (field_name, expected) in &entry.field_equals {
+        let is_immutable = matches!(
+            definition.fields().get(field_name).map(|spec| &spec.kind),
+            Some(ComponentFieldKind::ProfileState {
+                immutable: true,
+                ..
+            })
+        );
+        if is_immutable {
+            let Some(actual) = env.immutable_field_value(component, field_name) else {
+                return Ok(false);
+            };
+            if canonical_cbor_bytes(actual)? != canonical_cbor_bytes(expected)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn matches_leading_immutable(
+    env: &dyn PlacementEnv,
+    component: ComponentId,
+    definition: &ComponentDefinition,
+    leading: &ScopeRootLeading,
+) -> Result<bool> {
+    for entry in &leading.entries {
+        if matches_leading_entry_immutable(env, component, definition, entry)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Rule F2 (ADR-0023): the key component exists, has the key definition, has its 129 in the causal
@@ -596,19 +1003,28 @@ fn family_key_is_live(
         }))
 }
 
-/// Applies one entry at `position` to the state, journaling every mutation. Returns the reason when
-/// the entry was skipped. The rules are those of ADR-0022 8.2 and 8.3 and ADR-0023 F1 to F4, in
-/// the order recorded in the brief (RM4.6 P2 failure list, R3).
-fn step(
-    state: &mut State,
-    journal: &mut Journal,
-    position: usize,
+/// Read-only validation result of a placement entry against `&State`. Shared by `step` and
+/// `would_skip` so local dry-runs execute the exact reducer rules without cloning or mutating
+/// `State` (even when an external `Snapshot` shares `Arc<PlacementReducer>`).
+enum CheckedStep {
+    Skip(Reason),
+    Detach {
+        tombstone: bool,
+    },
+    Place {
+        is_restore: bool,
+        index: usize,
+        unique_keys: Vec<UniqueSiblingKey>,
+    },
+}
+
+fn check_step(
+    state: &State,
     entry: &PlacementLogEntry,
     env: &dyn PlacementEnv,
     precedes: &mut Precedes<'_>,
-) -> Result<Option<Reason>> {
+) -> Result<CheckedStep> {
     let component = entry.component_id;
-    state.set_last_entry(journal, component, position);
     let Some(placed) = env.component(component)? else {
         return Err(Error::InvalidPlacement.into());
     };
@@ -617,34 +1033,12 @@ fn step(
         PlacementAction::Tombstone | PlacementAction::Detach => {
             let tombstone = matches!(entry.action, PlacementAction::Tombstone);
             if state.tombstoned.contains(&component) {
-                skip(state, journal, entry, Reason::InvalidLifecycleTransition);
-                return Ok(Some(Reason::InvalidLifecycleTransition));
+                return Ok(CheckedStep::Skip(Reason::InvalidLifecycleTransition));
             }
             if leaving_violates_minimum(state, env, component, None)? {
-                skip(state, journal, entry, Reason::SlotConstraintViolation);
-                return Ok(Some(Reason::SlotConstraintViolation));
+                return Ok(CheckedStep::Skip(Reason::SlotConstraintViolation));
             }
-            state.detach(journal, component);
-            let (cascade, groups) = state.cascade_of(component);
-            for group in &groups {
-                state.take_children(journal, &group.slot);
-            }
-            if tombstone {
-                state.set_tombstoned(journal, component, true);
-                if state.ever_tombstoned.insert(component) {
-                    journal.push(Undo::EverTombstoned(component));
-                }
-                let prior = state.tombstones.insert(
-                    component,
-                    Arc::new(TombstoneRecord {
-                        position,
-                        cascade,
-                        groups,
-                    }),
-                );
-                journal.push(Undo::TombstoneRecord { component, prior });
-            }
-            Ok(None)
+            Ok(CheckedStep::Detach { tombstone })
         }
         PlacementAction::Attach {
             target,
@@ -669,26 +1063,53 @@ fn step(
                 state.tombstoned.contains(&component)
             };
             if invalid_lifecycle {
-                skip(state, journal, entry, Reason::InvalidLifecycleTransition);
-                return Ok(Some(Reason::InvalidLifecycleTransition));
+                return Ok(CheckedStep::Skip(Reason::InvalidLifecycleTransition));
             }
 
             // The target: a slot of a parent, or the scope root.
+            let mut scope_root_flags: Option<(bool, bool)> = None;
             let refusal = match target {
                 PlacementTarget::ScopeRoot => {
-                    (!placed.definition.root_placeable()).then_some(Reason::SlotConstraintViolation)
+                    if !placed.definition.root_placeable() {
+                        Some(Reason::SlotConstraintViolation)
+                    } else if let Some(scope_root) = env
+                        .scope_policy()
+                        .and_then(|policy| policy.scope_root.as_ref())
+                    {
+                        let already_there = state.attached.get(&component) == Some(target);
+                        let length = state.children.get(target).map_or(0, SlotChildren::len) as u64;
+                        if scope_root
+                            .max
+                            .is_some_and(|maximum| !already_there && length >= maximum)
+                        {
+                            Some(Reason::SlotConstraintViolation)
+                        } else {
+                            let in_body = matches_scope_root_body(scope_root, placed.definition);
+                            let in_leading = match &scope_root.leading {
+                                Some(leading) => matches_leading_immutable(
+                                    env,
+                                    component,
+                                    placed.definition,
+                                    leading,
+                                )?,
+                                None => false,
+                            };
+                            scope_root_flags = Some((in_leading, in_body));
+                            (!in_body && !in_leading).then_some(Reason::SlotConstraintViolation)
+                        }
+                    } else {
+                        None
+                    }
                 }
                 PlacementTarget::ComponentSlot { parent, slot } => {
                     check_slot_target(state, env, precedes, entry, &placed, *parent, slot, target)?
                 }
             };
             if let Some(reason) = refusal {
-                skip(state, journal, entry, reason);
-                return Ok(Some(reason));
+                return Ok(CheckedStep::Skip(reason));
             }
             if leaving_violates_minimum(state, env, component, Some(target))? {
-                skip(state, journal, entry, Reason::SlotConstraintViolation);
-                return Ok(Some(Reason::SlotConstraintViolation));
+                return Ok(CheckedStep::Skip(Reason::SlotConstraintViolation));
             }
 
             // Rows 2 to 5 of the table of ADR-0022 decision 8.2.
@@ -704,42 +1125,188 @@ fn step(
                 .filter_map(names)
                 .any(|anchor| !state.ever_placed.contains(&(target.clone(), anchor)));
             if inverted_edges || same_component || names_itself || never_placed {
-                skip(state, journal, entry, Reason::InvalidAnchorOrder);
-                return Ok(Some(Reason::InvalidAnchorOrder));
+                return Ok(CheckedStep::Skip(Reason::InvalidAnchorOrder));
             }
 
-            // Rows 6 to 9: the position among the siblings that are not the component itself.
-            let siblings: Vec<ComponentId> = state
-                .children
-                .get(target)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|id| *id != component)
-                .collect();
-            let find = |id: ComponentId| siblings.iter().position(|sibling| *sibling == id);
+            // Rows 6 to 9: resolve position among siblings (excluding `component`) without cloning
+            // the sibling list. `Start`/`End` anchors are O(1); `Component(id)` is O(log n).
+            let slot = state.children.get(target);
+            let self_idx = if state.attached.get(&component) == Some(target) {
+                slot.and_then(|list| list.index_of(&component))
+            } else {
+                None
+            };
+            let slot_len = slot.map_or(0, SlotChildren::len);
+            let sib_len = slot_len - usize::from(self_idx.is_some());
+            let find = |id: ComponentId| -> Option<usize> {
+                if id == component || state.attached.get(&id) != Some(target) {
+                    return None;
+                }
+                let raw = slot?.index_of(&id)?;
+                Some(if self_idx.is_some_and(|s| s < raw) {
+                    raw - 1
+                } else {
+                    raw
+                })
+            };
             let left = match before {
                 BlockRef::Start => Some(0usize),
-                BlockRef::Component(id) => find(*id).map(|index| index + 1),
+                BlockRef::Component(id) => find(*id).map(|idx| idx + 1),
                 BlockRef::End => None,
             };
             let right = match after {
-                BlockRef::End => Some(siblings.len() + 1),
-                BlockRef::Component(id) => find(*id).map(|index| index + 1),
+                BlockRef::End => Some(sib_len + 1),
+                BlockRef::Component(id) => find(*id).map(|idx| idx + 1),
                 BlockRef::Start => None,
             };
             let index = match (left, right) {
                 (Some(left), Some(right)) if left < right => right - 1,
                 (Some(left), _) => left,
                 (None, Some(right)) => right - 1,
-                (None, None) => siblings.len(),
+                (None, None) => sib_len,
             };
 
+            // ADR-0027 Addition B Layer 1: enforce scope_root.leading prefix and max bounds by
+            // iterating only the leading prefix (early-stopped once the predicate is decided).
+            if matches!(target, PlacementTarget::ScopeRoot) {
+                if let Some(scope_root) = env
+                    .scope_policy()
+                    .and_then(|policy| policy.scope_root.as_ref())
+                {
+                    if let Some(leading) = &scope_root.leading {
+                        let (in_leading, in_body) = match scope_root_flags {
+                            Some(flags) => flags,
+                            None => (
+                                matches_leading_immutable(
+                                    env,
+                                    component,
+                                    placed.definition,
+                                    leading,
+                                )?,
+                                matches_scope_root_body(scope_root, placed.definition),
+                            ),
+                        };
+                        let leading_max = usize::try_from(leading.max).unwrap_or(usize::MAX);
+                        let stop_at = match (in_leading, in_body) {
+                            (true, false) => leading_max,
+                            (false, true) => index.saturating_add(1),
+                            (true, true) => index.saturating_add(1).max(leading_max),
+                            (false, false) => 0,
+                        };
+                        let mut k = 0usize;
+                        if stop_at > 0 {
+                            if let Some(slot_children) = slot {
+                                for sibling_id in slot_children.iter().filter(|&id| id != component)
+                                {
+                                    let Some(sibling) = env.component(sibling_id)? else {
+                                        break;
+                                    };
+                                    if matches_leading_immutable(
+                                        env,
+                                        sibling_id,
+                                        sibling.definition,
+                                        leading,
+                                    )? {
+                                        k += 1;
+                                        if k >= stop_at {
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let valid = match (in_leading, in_body) {
+                            (true, false) => index <= k && (k as u64) < leading.max,
+                            (false, true) => index >= k,
+                            (true, true) => index >= k || (k as u64) < leading.max,
+                            (false, false) => false,
+                        };
+                        if !valid {
+                            return Ok(CheckedStep::Skip(Reason::SlotConstraintViolation));
+                        }
+                    }
+                }
+            }
+
+            // ADR-0027 Item 1b: reject sibling collision on unique_among_siblings immutable fields
+            // in O(log n) using the derived `unique_keys` index.
+            let unique_keys =
+                component_unique_sibling_keys(env, target, component, placed.definition)?;
+            if state.has_duplicate_sibling_key(component, &unique_keys) {
+                return Ok(CheckedStep::Skip(Reason::DuplicateSiblingKey));
+            }
+
+            Ok(CheckedStep::Place {
+                is_restore,
+                index,
+                unique_keys,
+            })
+        }
+    }
+}
+
+/// Applies one entry at `position` to the state, journaling every mutation. Returns the reason when
+/// the entry was skipped. The rules are those of ADR-0022 8.2 and 8.3 and ADR-0023 F1 to F4, in
+/// the order recorded in the brief (RM4.6 P2 failure list, R3).
+fn step(
+    state: &mut State,
+    journal: &mut Journal,
+    position: usize,
+    entry: &PlacementLogEntry,
+    env: &dyn PlacementEnv,
+    precedes: &mut Precedes<'_>,
+) -> Result<Option<Reason>> {
+    let component = entry.component_id;
+    state.set_last_entry(journal, component, position);
+    match check_step(state, entry, env, precedes)? {
+        CheckedStep::Skip(reason) => {
+            skip(state, journal, entry, reason);
+            Ok(Some(reason))
+        }
+        CheckedStep::Detach { tombstone } => {
+            state.detach(journal, component);
+            let (cascade, groups) = state.cascade_of(component);
+            for group in &groups {
+                state.take_children(journal, &group.slot);
+            }
+            if tombstone {
+                state.set_tombstoned(journal, component, true);
+                if state.ever_tombstoned.insert(component) {
+                    journal.push(Undo::EverTombstoned(component));
+                }
+                let prior = state.tombstones.insert(
+                    component,
+                    Arc::new(TombstoneRecord {
+                        position,
+                        cascade,
+                        groups,
+                    }),
+                );
+                journal.push(Undo::TombstoneRecord { component, prior });
+            }
+            Ok(None)
+        }
+        CheckedStep::Place {
+            is_restore,
+            index,
+            unique_keys,
+        } => {
+            let target = match &entry.action {
+                PlacementAction::Attach { target, .. }
+                | PlacementAction::Move { target, .. }
+                | PlacementAction::Restore { target, .. } => target,
+                PlacementAction::Detach | PlacementAction::Tombstone => {
+                    unreachable!("CheckedStep::Place only arises from Attach/Move/Restore")
+                }
+            };
             state.detach(journal, component);
             if is_restore {
                 state.set_tombstoned(journal, component, false);
             }
             state.insert_child(journal, component, target, index);
+            state.register_unique_keys(journal, component, unique_keys);
             if state.ever_placed.insert((target.clone(), component)) {
                 journal.push(Undo::EverPlaced(target.clone(), component));
             }
@@ -777,7 +1344,7 @@ fn check_slot_target(
     let Some(rules) = slot_rules(owner.definition, slot) else {
         return Ok(Some(Reason::SlotConstraintViolation));
     };
-    if !rules.allowed.contains(placed.definition.key()) {
+    if !slot_allows(&rules, placed.definition) {
         return Ok(Some(Reason::SlotConstraintViolation));
     }
     // The ancestors of the parent: the component among them is a cycle, and the chain must reach
@@ -808,7 +1375,7 @@ fn check_slot_target(
     }
     if let Some(maximum) = rules.max {
         let already_there = state.attached.get(&component) == Some(target);
-        let length = state.children.get(target).map_or(0, Vec::len) as u64;
+        let length = state.children.get(target).map_or(0, SlotChildren::len) as u64;
         if !already_there && length >= maximum {
             return Ok(Some(Reason::SlotConstraintViolation));
         }
@@ -872,11 +1439,17 @@ fn restore_cascade(
             diagnose(state, journal, Reason::SlotConstraintViolation);
             continue;
         };
-        let length = state.children.get(&group.slot).map_or(0, Vec::len) as u64;
-        if !rules.allowed.contains(child.definition.key())
+        let length = state.children.get(&group.slot).map_or(0, SlotChildren::len) as u64;
+        if !slot_allows(&rules, child.definition)
             || rules.max.is_some_and(|maximum| length >= maximum)
         {
             diagnose(state, journal, Reason::SlotConstraintViolation);
+            continue;
+        }
+        let unique_keys =
+            component_unique_sibling_keys(env, &group.slot, descendant, child.definition)?;
+        if state.has_duplicate_sibling_key(descendant, &unique_keys) {
+            diagnose(state, journal, Reason::DuplicateSiblingKey);
             continue;
         }
         // After the nearest preceding sibling of the recorded order that is attached in the slot
@@ -892,12 +1465,12 @@ fn restore_cascade(
             .find(|sibling| state.attached.get(sibling) == Some(&group.slot))
             .map_or(0, |sibling| {
                 state.children[&group.slot]
-                    .iter()
-                    .position(|id| id == sibling)
+                    .index_of(sibling)
                     .expect("an attached sibling is in its slot")
                     + 1
             });
         state.insert_child(journal, descendant, &group.slot, index);
+        state.register_unique_keys(journal, descendant, unique_keys);
     }
     Ok(())
 }
@@ -968,6 +1541,11 @@ impl PlacementReducer {
 
     /// Pops the last `count` entries of the order, undoing each, and returns them oldest first.
     fn pop_suffix(&mut self, count: usize) -> Vec<Arc<PlacementLogEntry>> {
+        if count > 0 {
+            if let Some(tracker) = &mut self.state.tracker {
+                tracker.had_pop_suffix = true;
+            }
+        }
         let mut suffix = Vec::with_capacity(count);
         for _ in 0..count {
             let ordered = self.order.pop().expect("the suffix is part of the order");
@@ -1176,7 +1754,60 @@ impl PlacementReducer {
         Ok(reducer)
     }
 
+    /// Re-runs the reduction over the existing canonical Kahn-min `order` under a changed
+    /// effective scope policy (ADR-0027 SP3). Preserves any active `PlacementDelta` tracker so
+    /// patches reflect every lifecycle and slot change induced by the new effective policy.
+    pub(crate) fn rereduce(
+        &mut self,
+        env: &dyn PlacementEnv,
+        precedes: &mut Precedes<'_>,
+    ) -> Result<()> {
+        if !self.reduced || self.order.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<Arc<PlacementLogEntry>> = self
+            .order
+            .iter()
+            .map(|ordered| Arc::clone(&ordered.entry))
+            .collect();
+        let saved_order = std::mem::take(&mut self.order);
+        let mut saved_state = std::mem::take(&mut self.state);
+        // Capture pre-rereduce state in the active delta tracker before resetting `self.state`.
+        if saved_state.tracker.is_some() {
+            let attached_ids: Vec<ComponentId> = saved_state.attached.keys().copied().collect();
+            let tombstoned_ids: Vec<ComponentId> = saved_state.tombstoned.iter().copied().collect();
+            let mut slot_targets: BTreeSet<PlacementTarget> =
+                saved_state.children.keys().cloned().collect();
+            if let Some(tracker) = &saved_state.tracker {
+                slot_targets.extend(tracker.slots.keys().cloned());
+            }
+            for comp in attached_ids {
+                saved_state.touch_component(comp);
+            }
+            for comp in tombstoned_ids {
+                saved_state.touch_component(comp);
+            }
+            for target in &slot_targets {
+                saved_state.touch_slot_for_rereduce(target);
+            }
+        }
+        self.state.tracker = saved_state.tracker.clone();
+        self.reduced = true;
+        for entry in entries {
+            if let Err(error) = self.push_step(entry, env, precedes) {
+                self.order = saved_order;
+                self.state = saved_state;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     // ---- reads ------------------------------------------------------------------------------
+
+    pub(crate) fn diagnostics(&self) -> &[PlacementDiagnostic] {
+        &self.state.diagnostics
+    }
 
     pub(crate) fn lifecycle(&self, component: ComponentId) -> ComponentLifecycleState {
         self.state.lifecycle(component)
@@ -1189,7 +1820,54 @@ impl PlacementReducer {
     }
 
     pub(crate) fn children(&self, target: &PlacementTarget) -> &[ComponentId] {
-        self.state.children.get(target).map_or(&[], Vec::as_slice)
+        self.state
+            .children
+            .get(target)
+            .map_or(&[], SlotChildren::as_slice)
+    }
+
+    pub(crate) fn children_len(&self, target: &PlacementTarget) -> usize {
+        self.state.children.get(target).map_or(0, SlotChildren::len)
+    }
+
+    pub(crate) fn child_index(
+        &self,
+        target: &PlacementTarget,
+        component: ComponentId,
+    ) -> Option<usize> {
+        self.state
+            .children
+            .get(target)
+            .and_then(|list| list.index_of(&component))
+    }
+
+    pub(crate) fn child_at(&self, target: &PlacementTarget, index: usize) -> Option<ComponentId> {
+        self.state
+            .children
+            .get(target)
+            .and_then(|list| list.get(index))
+    }
+
+    pub(crate) fn attached_in(&self, component: ComponentId, target: &PlacementTarget) -> bool {
+        self.state
+            .children
+            .get(target)
+            .is_some_and(|list| list.contains(&component))
+    }
+
+    pub(crate) fn children_iter(&self, target: &PlacementTarget) -> SlotChildrenIter<'_> {
+        self.state
+            .children
+            .get(target)
+            .map_or_else(SlotChildrenIter::empty, SlotChildren::iter)
+    }
+
+    pub(crate) fn children_vec(&self, target: &PlacementTarget) -> Vec<ComponentId> {
+        self.state
+            .children
+            .get(target)
+            .map(SlotChildren::to_vec)
+            .unwrap_or_default()
     }
 
     /// The slots of `parent` that have an entry in the reduction, in slot-name order: static slots
@@ -1218,7 +1896,7 @@ impl PlacementReducer {
         for (target, children) in &self.state.children {
             for (index, id) in children.iter().enumerate() {
                 lifecycles.insert(
-                    *id,
+                    id,
                     ComponentLifecycleState::Attached {
                         target: target.clone(),
                         index: index as u32,
@@ -1228,68 +1906,36 @@ impl PlacementReducer {
         }
         PlacementOutcome {
             lifecycles,
-            slot_children: self.state.children.clone(),
+            slot_children: self
+                .state
+                .children
+                .iter()
+                .map(|(target, children)| (target.clone(), children.to_vec()))
+                .collect(),
             diagnostics: self.state.diagnostics.clone(),
         }
     }
 
     /// Why an entry of `action` for `component` would be skipped if it followed every entry held,
-    /// or `None` when it would apply. The entry is applied to the live state through a scratch
-    /// journal and undone, so local validation and the reducer share their rules (BK14) and no state
-    /// is copied (RM4.6 P3).
+    /// or `None` when it would apply. Runs the exact read-only validation of `step` (`check_step`)
+    /// without mutating or cloning `State`, even when shared with an external `Snapshot` handle.
     pub(crate) fn would_skip(
-        &mut self,
-        component: ComponentId,
-        action: &PlacementAction,
-        env: &dyn PlacementEnv,
-        precedes: &mut Precedes<'_>,
-    ) -> Result<Option<Reason>> {
-        let tracker = self.state.tracker.take();
-        let actor = collab_types::ActorId::from_bytes([0xff; 16]);
-        let entry = PlacementLogEntry {
-            operation_id: OperationId::new(actor, u64::MAX, 0)?,
-            component_id: component,
-            action: action.clone(),
-        };
-        let mut journal = Vec::new();
-        let outcome = step(
-            &mut self.state,
-            &mut journal,
-            self.order.len(),
-            &entry,
-            env,
-            precedes,
-        );
-        self.state.undo(&mut journal);
-        self.state.tracker = tracker;
-        outcome
-    }
-
-    /// The reading of `would_skip` for a reducer that another owner holds (a snapshot handle): the
-    /// state is cloned and the entry applied to the clone, so the shared reducer is not written.
-    pub(crate) fn would_skip_shared(
         &self,
         component: ComponentId,
         action: &PlacementAction,
         env: &dyn PlacementEnv,
         precedes: &mut Precedes<'_>,
     ) -> Result<Option<Reason>> {
-        let mut scratch = self.state.clone();
-        scratch.tracker = None;
         let actor = collab_types::ActorId::from_bytes([0xff; 16]);
         let entry = PlacementLogEntry {
             operation_id: OperationId::new(actor, u64::MAX, 0)?,
             component_id: component,
             action: action.clone(),
         };
-        step(
-            &mut scratch,
-            &mut Vec::new(),
-            self.order.len(),
-            &entry,
-            env,
-            precedes,
-        )
+        match check_step(&self.state, &entry, env, precedes)? {
+            CheckedStep::Skip(reason) => Ok(Some(reason)),
+            CheckedStep::Detach { .. } | CheckedStep::Place { .. } => Ok(None),
+        }
     }
 
     // ---- patch deltas -----------------------------------------------------------------------
@@ -1299,48 +1945,108 @@ impl PlacementReducer {
         self.state.tracker = Some(Tracker::default());
     }
 
+    /// Whether a placement delta tracker is currently active.
+    pub(crate) fn has_active_delta(&self) -> bool {
+        self.state.tracker.is_some()
+    }
+
+    /// Discards any active placement delta tracker without computing a delta.
+    pub(crate) fn abort_delta(&mut self) {
+        self.state.tracker = None;
+    }
+
     /// Stops recording and returns what was touched, with its state before and after.
     pub(crate) fn take_delta(&mut self) -> PlacementDelta {
         let Some(tracker) = self.state.tracker.take() else {
             return PlacementDelta::default();
         };
-        let slot_index = |slots: &BTreeMap<PlacementTarget, Vec<ComponentId>>,
-                          target: &PlacementTarget,
-                          component: ComponentId| {
-            slots
-                .get(target)
-                .and_then(|list| list.iter().position(|id| *id == component))
-        };
         let mut delta = PlacementDelta::default();
-        for (component, (target, tombstoned)) in &tracker.components {
-            let before = if *tombstoned {
-                ComponentLifecycleState::Tombstoned
-            } else {
-                match target {
-                    Some(target) => ComponentLifecycleState::Attached {
-                        target: target.clone(),
-                        index: slot_index(&tracker.slots, target, *component)
-                            .expect("a touched attached component's slot was touched first")
-                            as u32,
-                    },
-                    None => ComponentLifecycleState::Detached,
+
+        // Classify touched slots first so any component needing fallback before-index lookup finds
+        // its exact pre-stretch list in `delta.slots_before`.
+        for (target, track) in tracker.slots {
+            let after_slot = self.state.children.get(&target);
+            let after_len = after_slot.map_or(0, SlotChildren::len);
+            delta
+                .slot_max_lens
+                .insert(target.clone(), track.before_len.max(after_len));
+
+            let force_slow = tracker.had_pop_suffix
+                || track.needs_full_reorder_diff
+                || tracker.skipped_in_slots.contains(&target);
+
+            if !force_slow {
+                if !track.has_insert || !track.has_remove {
+                    continue;
+                }
+                if let [SlotEdit::Remove {
+                    index: old_idx,
+                    component: removed_id,
+                }, SlotEdit::Insert {
+                    index: new_idx,
+                    component: inserted_id,
+                }] = track.edits.as_slice()
+                {
+                    if removed_id == inserted_id {
+                        if old_idx != new_idx {
+                            delta.reordered.insert(*removed_id);
+                        }
+                        continue;
+                    }
+                }
+                let removed_set: BTreeSet<ComponentId> = track
+                    .edits
+                    .iter()
+                    .filter_map(|edit| match edit {
+                        SlotEdit::Remove { component, .. } => Some(*component),
+                        _ => None,
+                    })
+                    .collect();
+                let disjoint = !track.edits.iter().any(|edit| {
+                    matches!(
+                        edit,
+                        SlotEdit::Insert { component, .. } if removed_set.contains(component)
+                    )
+                });
+                if disjoint {
+                    continue;
+                }
+            } else if !track.needs_before_lookup && (track.before_len == 0 || after_len == 0) {
+                continue;
+            }
+
+            let after_vec = after_slot.map(SlotChildren::to_vec).unwrap_or_default();
+            let before_vec = match track.before_snapshot {
+                Some(snapshot) => snapshot,
+                None => reconstruct_before_vec(&after_vec, &track.edits),
+            };
+            debug_assert_eq!(before_vec.len(), track.before_len);
+            delta.slots_before.insert(target.clone(), before_vec);
+            delta.slots_after.insert(target, after_vec);
+        }
+
+        for (component, tracked) in tracker.components {
+            let before = match tracked {
+                TrackedBefore::Tombstoned => ComponentLifecycleState::Tombstoned,
+                TrackedBefore::Detached => ComponentLifecycleState::Detached,
+                TrackedBefore::Attached { target, index } => {
+                    let before_index = index.unwrap_or_else(|| {
+                        delta
+                            .slots_before
+                            .get(&target)
+                            .and_then(|list| list.iter().position(|id| *id == component))
+                            .expect("a touched attached component's slot was recorded")
+                    });
+                    ComponentLifecycleState::Attached {
+                        target,
+                        index: before_index as u32,
+                    }
                 }
             };
-            delta.before.insert(*component, before);
+            delta.before.insert(component, before);
             delta
                 .after
-                .insert(*component, self.state.lifecycle(*component));
-        }
-        for (target, before) in tracker.slots {
-            delta.slots_after.insert(
-                target.clone(),
-                self.state
-                    .children
-                    .get(&target)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            delta.slots_before.insert(target, before);
+                .insert(component, self.state.lifecycle(component));
         }
         delta
     }

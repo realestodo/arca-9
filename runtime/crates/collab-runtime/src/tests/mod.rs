@@ -21,6 +21,7 @@ mod p5_staging;
 mod reference;
 mod remote;
 mod rtext_order;
+mod scope_policy;
 mod snapshot;
 mod successor;
 mod text;

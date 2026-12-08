@@ -20,35 +20,54 @@ use collab_types::{
     ActorId, AnchorAssociation, ArtifactKind, AtomInterval, CanonicalValue, ChangeId,
     ChangeMetadata, ChangeSetHash, CollabError, CommentAppendMessage, CommentCreate, CommentId,
     CommentMessage, CommentSetStatus, CommentStatus, ComponentCreate, ComponentId,
-    ComponentPlacementOp, ComponentReference, ComponentSetField, DocumentId, LimitKind,
-    MarkBoundaryMode, MarkValue, MetadataValue, Operation, OperationId, PinnedDefinitionKey,
-    PlacementAction, PlacementTarget, RegistryAppend, Result, RuntimeConfig, ScopeId, TextAnchor,
-    TextDeleteAtoms, TextId, TextInsertInline, TextInsertRun, TextMarkSpan, TextRange,
-    TransactionId, CHANGE_FORMAT_VERSION,
+    ComponentPlacementOp, ComponentReference, ComponentSetField, DefinitionKey, DocumentId,
+    LimitKind, MarkBoundaryMode, MarkMask, MarkValue, MetadataValue, Operation, OperationId,
+    PinnedDefinitionKey, PlacementAction, PlacementTarget, ProtectedAction,
+    ProtectedDefinitionRule, RegistryAppend, Result, RuntimeConfig, ScopeId, ScopePolicyEntry,
+    ScopePolicyState, ScopePolicyV1, ScopeRootLeading, ScopeRootLeadingEntry, ScopeRootPolicy,
+    TextAnchor, TextDeleteAtoms, TextId, TextInsertInline, TextInsertRun, TextMarkSpan,
+    TextPolicyOverride, TextRange, TransactionId, CHANGE_FORMAT_VERSION,
 };
 use sha2::{Digest, Sha256};
 
 mod host_command;
 pub use host_command::{
-    decode_created_identities, decode_host_command, decode_host_step, encode_created_identities,
-    encode_host_command, encode_host_step, encode_host_transaction, HostCommand,
-    HOST_COMMAND_STEP_TAGS, HOST_COMMAND_TRANSACTION_TAG,
+    decode_bulk_host_command, decode_bulk_host_step, decode_created_identities,
+    decode_host_command, decode_host_command_with_limits, decode_host_precondition,
+    decode_host_step, encode_created_identities, encode_host_command,
+    encode_host_conditional_transaction, encode_host_precondition, encode_host_step,
+    encode_host_transaction, host_precondition_from_cbor, host_precondition_to_cbor, HostCommand,
+    HOST_COMMAND_CONDITIONAL_TRANSACTION_TAG, HOST_COMMAND_STEP_TAGS, HOST_COMMAND_TRANSACTION_TAG,
+    MAX_BULK_HOST_COMMAND_BYTES, MAX_BULK_HOST_COMMAND_OPS, MAX_HOST_PRECONDITIONS,
 };
 mod read_surface;
+pub use collab_types::{SeedTextRunSpan, SuccessorIdMap};
 pub use read_surface::{
-    decode_effective_registry_view, decode_read_query, decode_reference_resolution_view,
+    decode_budget_report_view, decode_comment_view, decode_component_view, decode_document_view,
+    decode_effective_registry_view, decode_placement_diagnostics_view, decode_read_batch_view,
+    decode_read_query, decode_reference_resolution_view, decode_scope_policy_view,
+    decode_subtree_view, decode_successor_id_map, decode_text_view, encode_budget_report_view,
     encode_comment_ids, encode_comment_view, encode_component_children, encode_component_view,
-    encode_effective_registry_view, encode_read_query, encode_reference_resolution_view,
-    encode_root_texts, encode_text_view, CommentView, ComponentView, FieldView, InlineView,
-    MarkRangeView, ReadQuery, ReferenceResolutionView, TextView, READ_QUERY_TAGS,
+    encode_document_view, encode_effective_registry_view, encode_placement_diagnostics_view,
+    encode_read_batch_view, encode_read_query, encode_reference_resolution_view, encode_root_texts,
+    encode_scope_policy_view, encode_subtree_view, encode_successor_id_map, encode_text_view,
+    sha256_bytes, BudgetDimensionView, BudgetReportView, BudgetTier, CommentView, ComponentView,
+    DocumentView, EffectiveRegistryEntry, FieldView, InlineView, MarkRangeView,
+    PlacementDiagnosticView, PlacementDiagnosticsView, ReadBatchView, ReadQuery,
+    ReferenceResolutionView, SubtreeView, TextView, BUDGET_REPORT_VIEW_VERSION,
+    MAX_READ_BATCH_QUERIES, READ_QUERY_TAGS, SUCCESSOR_ID_MAP_VERSION,
 };
 mod reapply_plan;
 pub use reapply_plan::{
-    decode_lineage_extension, decode_predecessor_link, decode_seal_link,
-    decode_successor_reapply_plan, derive_successor_seed_actor, encode_lineage_extension,
-    encode_predecessor_link, encode_seal_link, encode_successor_reapply_plan, ReapplyBlockRef,
-    ReapplyFieldKey, ReapplyIdRef, ReapplyPlacementTarget, ReapplyReference, ReapplySkipReason,
-    ReapplySkippedItem, ReapplyStep, ReapplyTextPos, ReapplyTextSpan, SuccessorReapplyPlan,
+    decode_atomic_group_extension, decode_checkpoint_restore_extension, decode_lineage_extension,
+    decode_predecessor_link, decode_seal_link, decode_successor_reapply_plan,
+    derive_successor_seed_actor, encode_atomic_group_extension,
+    encode_checkpoint_restore_extension, encode_lineage_extension,
+    encode_lineage_extension_with_checkpoint_restore, encode_predecessor_link, encode_seal_link,
+    encode_successor_reapply_plan, AtomicGroupExtension, CheckpointRestoreExtension,
+    ReapplyBlockRef, ReapplyFieldKey, ReapplyIdRef, ReapplyPlacementTarget, ReapplyReference,
+    ReapplySkipReason, ReapplySkippedItem, ReapplyStep, ReapplyTextPos, ReapplyTextSpan,
+    SuccessorReapplyPlan, ATOMIC_GROUP_EXTENSION_KIND, CHECKPOINT_RESTORE_EXTENSION_KIND,
     SUCCESSOR_REAPPLY_PLAN_VERSION,
 };
 
@@ -1970,6 +1989,7 @@ fn validate_record_limits(record: &ChangeRecord, config: &RuntimeConfig) -> Resu
                     max_delete_intervals,
                 ));
             }
+            Operation::ScopePolicySet(_) => {}
             _ => {}
         }
     }
@@ -2012,6 +2032,7 @@ fn validate_operations(operations: &[Operation]) -> Result<()> {
             Operation::ComponentCreate(create) => validate_component_create(create)?,
             Operation::ComponentSetField(set) => validate_component_set_field(set)?,
             Operation::RegistryAppend(append) => validate_registry_append(append)?,
+            Operation::ScopePolicySet(policy) => validate_scope_policy_v1(policy)?,
         }
     }
     Ok(())
@@ -2034,6 +2055,635 @@ fn validate_component_create(create: &ComponentCreate) -> Result<()> {
 
 fn validate_component_set_field(set: &ComponentSetField) -> Result<()> {
     validate_field_name(&set.field)
+}
+
+/// Validates that `policy` satisfies ADR-0027 SP1 and is already in canonical wire order.
+fn validate_scope_policy_v1(policy: &ScopePolicyV1) -> Result<()> {
+    policy.validate()?;
+    if !policy.is_canonical_order() {
+        return Err(CollabError::Structural(
+            "scope-policy-v1 lists must be in strictly ascending canonical order".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn definition_key_to_cbor(key: &DefinitionKey) -> Result<CborValue> {
+    canonical_map(vec![
+        (
+            CborValue::Text("type_id".into()),
+            CborValue::Text(key.type_id.clone()),
+        ),
+        (
+            CborValue::Text("schema_version".into()),
+            CborValue::Int(i128::from(key.schema_version)),
+        ),
+    ])
+    .map_err(codec_error)
+}
+
+fn definition_key_from_cbor(value: CborValue) -> Result<DefinitionKey> {
+    let entries = text_keyed_map_from_cbor(value, "component-definition-key")?;
+    let mut type_id = None;
+    let mut schema_version = None;
+    for (key, val) in entries {
+        match key.as_str() {
+            "type_id" => {
+                type_id = Some(expect_text(val, "type-id").map_err(codec_error)?);
+            }
+            "schema_version" => {
+                let raw = expect_u64(val, "component-schema-version").map_err(codec_error)?;
+                let ver = u32::try_from(raw).map_err(|_| {
+                    CollabError::Structural(
+                        "component-schema-version must be 1 to 4294967295".into(),
+                    )
+                })?;
+                if ver == 0 {
+                    return Err(CollabError::Structural(
+                        "component-schema-version must be 1 to 4294967295".into(),
+                    ));
+                }
+                schema_version = Some(ver);
+            }
+            _ => {
+                return Err(CollabError::Structural(
+                    "component-definition-key contains unknown key".into(),
+                ));
+            }
+        }
+    }
+    let Some(type_id) = type_id else {
+        return Err(CollabError::Structural(
+            "component-definition-key missing type_id".into(),
+        ));
+    };
+    let Some(schema_version) = schema_version else {
+        return Err(CollabError::Structural(
+            "component-definition-key missing schema_version".into(),
+        ));
+    };
+    Ok(DefinitionKey {
+        type_id,
+        schema_version,
+    })
+}
+
+/// Encodes a validated, canonically ordered [`ScopePolicyV1`] as deterministic CBOR (`scope-policy-v1`, ADR-0027 SP1).
+pub fn scope_policy_v1_to_cbor(policy: &ScopePolicyV1) -> Result<CborValue> {
+    validate_scope_policy_v1(policy)?;
+    let mut map_entries = Vec::new();
+    if let Some(root) = &policy.scope_root {
+        let mut root_entries = vec![(
+            CborValue::Text("allowed_definitions".into()),
+            CborValue::Array(
+                root.allowed_definitions
+                    .iter()
+                    .map(definition_key_to_cbor)
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+        )];
+        if !root.allowed_capabilities.is_empty() {
+            root_entries.push((
+                CborValue::Text("allowed_capabilities".into()),
+                CborValue::Array(
+                    root.allowed_capabilities
+                        .iter()
+                        .cloned()
+                        .map(CborValue::Text)
+                        .collect(),
+                ),
+            ));
+        }
+        if let Some(max) = root.max {
+            root_entries.push((
+                CborValue::Text("max".into()),
+                CborValue::Int(i128::from(max)),
+            ));
+        }
+        if let Some(leading) = &root.leading {
+            let mut leading_entries = Vec::with_capacity(leading.entries.len());
+            for entry in &leading.entries {
+                let mut e_map = vec![(
+                    CborValue::Text("definition".into()),
+                    definition_key_to_cbor(&entry.definition)?,
+                )];
+                if !entry.field_equals.is_empty() {
+                    let fe = entry
+                        .field_equals
+                        .iter()
+                        .map(|(k, v)| Ok((CborValue::Text(k.clone()), canonical_value_to_cbor(v)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    e_map.push((
+                        CborValue::Text("field_equals".into()),
+                        canonical_map(fe).map_err(codec_error)?,
+                    ));
+                }
+                if !entry.empty_texts.is_empty() {
+                    e_map.push((
+                        CborValue::Text("empty_texts".into()),
+                        CborValue::Array(
+                            entry
+                                .empty_texts
+                                .iter()
+                                .cloned()
+                                .map(CborValue::Text)
+                                .collect(),
+                        ),
+                    ));
+                }
+                leading_entries.push(canonical_map(e_map).map_err(codec_error)?);
+            }
+            let leading_map = canonical_map(vec![
+                (
+                    CborValue::Text("entries".into()),
+                    CborValue::Array(leading_entries),
+                ),
+                (
+                    CborValue::Text("max".into()),
+                    CborValue::Int(i128::from(leading.max)),
+                ),
+            ])
+            .map_err(codec_error)?;
+            root_entries.push((CborValue::Text("leading".into()), leading_map));
+        }
+        map_entries.push((
+            CborValue::Text("scope_root".into()),
+            canonical_map(root_entries).map_err(codec_error)?,
+        ));
+    }
+    if !policy.protected_definitions.is_empty() {
+        let mut rules = Vec::with_capacity(policy.protected_definitions.len());
+        for rule in &policy.protected_definitions {
+            // ADR-0027 SP1: protected_actions sorted strictly ascending by canonical wire string.
+            let mut action_strs: Vec<&str> = rule
+                .protected_actions
+                .iter()
+                .map(|action| action.as_str())
+                .collect();
+            action_strs.sort_unstable();
+            let mut r_map = vec![
+                (
+                    CborValue::Text("definition".into()),
+                    definition_key_to_cbor(&rule.definition)?,
+                ),
+                (
+                    CborValue::Text("protected_actions".into()),
+                    CborValue::Array(
+                        action_strs
+                            .into_iter()
+                            .map(|s| CborValue::Text(s.to_owned()))
+                            .collect(),
+                    ),
+                ),
+            ];
+            if !rule.protected_fields.is_empty() {
+                r_map.push((
+                    CborValue::Text("protected_fields".into()),
+                    CborValue::Array(
+                        rule.protected_fields
+                            .iter()
+                            .cloned()
+                            .map(CborValue::Text)
+                            .collect(),
+                    ),
+                ));
+            }
+            rules.push(canonical_map(r_map).map_err(codec_error)?);
+        }
+        map_entries.push((
+            CborValue::Text("protected_definitions".into()),
+            CborValue::Array(rules),
+        ));
+    }
+    if !policy.text_policy_overrides.is_empty() {
+        let mut overrides = Vec::with_capacity(policy.text_policy_overrides.len());
+        for ov in &policy.text_policy_overrides {
+            let mut o_map = vec![
+                (
+                    CborValue::Text("definition".into()),
+                    definition_key_to_cbor(&ov.definition)?,
+                ),
+                (
+                    CborValue::Text("field".into()),
+                    CborValue::Text(ov.field.clone()),
+                ),
+            ];
+            if let Some(marks) = &ov.allowed_marks {
+                o_map.push((
+                    CborValue::Text("allowed_marks".into()),
+                    CborValue::Array(marks.iter().cloned().map(CborValue::Text).collect()),
+                ));
+            }
+            if let Some(inlines) = &ov.allowed_inlines {
+                o_map.push((
+                    CborValue::Text("allowed_inlines".into()),
+                    CborValue::Array(inlines.iter().cloned().map(CborValue::Text).collect()),
+                ));
+            }
+            overrides.push(canonical_map(o_map).map_err(codec_error)?);
+        }
+        map_entries.push((
+            CborValue::Text("text_policy_overrides".into()),
+            CborValue::Array(overrides),
+        ));
+    }
+    canonical_map(map_entries).map_err(codec_error)
+}
+
+fn decode_sorted_unique_strings(
+    value: CborValue,
+    what: &'static str,
+    require_non_empty: bool,
+) -> Result<Vec<String>> {
+    let CborValue::Array(items) = value else {
+        return Err(CollabError::Structural(format!("{what} must be an array")));
+    };
+    if require_non_empty && items.is_empty() {
+        return Err(CollabError::Structural(format!("{what} must be non-empty")));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = expect_text(item, what).map_err(codec_error)?;
+        if out
+            .last()
+            .is_some_and(|prev: &String| prev.as_str() >= s.as_str())
+        {
+            return Err(CollabError::Structural(format!(
+                "{what} must be strictly ascending and unique"
+            )));
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// Strictly decodes a canonical `scope-policy-v1` CBOR value (ADR-0027 SP1).
+/// Rejects unknown keys, empty top-level maps, empty omitted-when-empty optional fields,
+/// unsorted or duplicate lists, and any invalid identifier or catalog key.
+pub fn scope_policy_v1_from_cbor(value: CborValue) -> Result<ScopePolicyV1> {
+    let entries = text_keyed_map_from_cbor(value, "scope-policy-v1")?;
+    if entries.is_empty() {
+        return Err(CollabError::Structural(
+            "scope-policy-v1 must not be empty".into(),
+        ));
+    }
+    let mut scope_root = None;
+    let mut protected_definitions = Vec::new();
+    let mut text_policy_overrides = Vec::new();
+    for (key, val) in entries {
+        match key.as_str() {
+            "scope_root" => {
+                let root_map = text_keyed_map_from_cbor(val, "scope-root-policy")?;
+                let mut allowed_definitions: Option<Vec<DefinitionKey>> = None;
+                let mut allowed_capabilities = Vec::new();
+                let mut max = None;
+                let mut leading = None;
+                for (rk, rv) in root_map {
+                    match rk.as_str() {
+                        "allowed_definitions" => {
+                            let CborValue::Array(items) = rv else {
+                                return Err(CollabError::Structural(
+                                    "scope_root.allowed_definitions must be an array".into(),
+                                ));
+                            };
+                            let mut defs = Vec::with_capacity(items.len());
+                            for item in items {
+                                let dk = definition_key_from_cbor(item)?;
+                                if defs.last().is_some_and(|prev| prev >= &dk) {
+                                    return Err(CollabError::Structural(
+                                        "scope_root.allowed_definitions must be strictly ascending and unique".into(),
+                                    ));
+                                }
+                                defs.push(dk);
+                            }
+                            allowed_definitions = Some(defs);
+                        }
+                        "allowed_capabilities" => {
+                            allowed_capabilities = decode_sorted_unique_strings(
+                                rv,
+                                "scope_root.allowed_capabilities",
+                                true,
+                            )?;
+                        }
+                        "max" => {
+                            max = Some(expect_u64(rv, "scope_root.max").map_err(codec_error)?);
+                        }
+                        "leading" => {
+                            let lmap = text_keyed_map_from_cbor(rv, "scope-root-leading")?;
+                            let mut l_entries = None;
+                            let mut l_max = None;
+                            for (lk, lv) in lmap {
+                                match lk.as_str() {
+                                    "entries" => {
+                                        let items =
+                                            expect_array_min(lv, 1, "scope_root.leading.entries")
+                                                .map_err(codec_error)?;
+                                        let mut parsed = Vec::with_capacity(items.len());
+                                        for item in items {
+                                            let emap = text_keyed_map_from_cbor(
+                                                item,
+                                                "scope-root-leading-entry",
+                                            )?;
+                                            let mut definition = None;
+                                            let mut field_equals = BTreeMap::new();
+                                            let mut empty_texts = BTreeSet::new();
+                                            for (ek, ev) in emap {
+                                                match ek.as_str() {
+                                                    "definition" => {
+                                                        definition =
+                                                            Some(definition_key_from_cbor(ev)?);
+                                                    }
+                                                    "field_equals" => {
+                                                        let fe_map = text_keyed_map_from_cbor(
+                                                            ev,
+                                                            "scope_root.leading.field_equals",
+                                                        )?;
+                                                        if fe_map.is_empty() {
+                                                            return Err(CollabError::Structural(
+                                                                "scope_root.leading.field_equals must be omitted when empty".into(),
+                                                            ));
+                                                        }
+                                                        for (fk, fv) in fe_map {
+                                                            field_equals.insert(
+                                                                fk,
+                                                                canonical_value_from_cbor(fv)?,
+                                                            );
+                                                        }
+                                                    }
+                                                    "empty_texts" => {
+                                                        let names = decode_sorted_unique_strings(
+                                                            ev,
+                                                            "scope_root.leading.empty_texts",
+                                                            true,
+                                                        )?;
+                                                        empty_texts = names.into_iter().collect();
+                                                    }
+                                                    _ => {
+                                                        return Err(CollabError::Structural(
+                                                            "scope-root-leading-entry contains unknown key".into(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            let Some(definition) = definition else {
+                                                return Err(CollabError::Structural(
+                                                    "scope-root-leading-entry missing definition"
+                                                        .into(),
+                                                ));
+                                            };
+                                            parsed.push(ScopeRootLeadingEntry {
+                                                definition,
+                                                field_equals,
+                                                empty_texts,
+                                            });
+                                        }
+                                        l_entries = Some(parsed);
+                                    }
+                                    "max" => {
+                                        l_max = Some(
+                                            expect_u64(lv, "scope_root.leading.max")
+                                                .map_err(codec_error)?,
+                                        );
+                                    }
+                                    _ => {
+                                        return Err(CollabError::Structural(
+                                            "scope-root-leading contains unknown key".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            let Some(entries) = l_entries else {
+                                return Err(CollabError::Structural(
+                                    "scope-root-leading missing entries".into(),
+                                ));
+                            };
+                            let Some(max) = l_max else {
+                                return Err(CollabError::Structural(
+                                    "scope-root-leading missing max".into(),
+                                ));
+                            };
+                            leading = Some(ScopeRootLeading { entries, max });
+                        }
+                        _ => {
+                            return Err(CollabError::Structural(
+                                "scope-root-policy contains unknown key".into(),
+                            ));
+                        }
+                    }
+                }
+                let Some(allowed_definitions) = allowed_definitions else {
+                    return Err(CollabError::Structural(
+                        "scope-root-policy missing allowed_definitions".into(),
+                    ));
+                };
+                scope_root = Some(ScopeRootPolicy {
+                    allowed_definitions,
+                    allowed_capabilities,
+                    max,
+                    leading,
+                });
+            }
+            "protected_definitions" => {
+                let items =
+                    expect_array_min(val, 1, "protected_definitions").map_err(codec_error)?;
+                for item in items {
+                    let rmap = text_keyed_map_from_cbor(item, "protected-definition-rule")?;
+                    let mut definition = None;
+                    let mut protected_actions: Option<BTreeSet<ProtectedAction>> = None;
+                    let mut protected_fields = BTreeSet::new();
+                    for (rk, rv) in rmap {
+                        match rk.as_str() {
+                            "definition" => {
+                                definition = Some(definition_key_from_cbor(rv)?);
+                            }
+                            "protected_actions" => {
+                                let raw_actions =
+                                    decode_sorted_unique_strings(rv, "protected_actions", false)?;
+                                let mut parsed = BTreeSet::new();
+                                for action_str in raw_actions {
+                                    let action = ProtectedAction::from_str(&action_str)
+                                        .ok_or_else(|| {
+                                            CollabError::Structural(format!(
+                                                "unknown protected action: {action_str}"
+                                            ))
+                                        })?;
+                                    parsed.insert(action);
+                                }
+                                protected_actions = Some(parsed);
+                            }
+                            "protected_fields" => {
+                                let fields =
+                                    decode_sorted_unique_strings(rv, "protected_fields", true)?;
+                                protected_fields = fields.into_iter().collect();
+                            }
+                            _ => {
+                                return Err(CollabError::Structural(
+                                    "protected-definition-rule contains unknown key".into(),
+                                ));
+                            }
+                        }
+                    }
+                    let Some(definition) = definition else {
+                        return Err(CollabError::Structural(
+                            "protected-definition-rule missing definition".into(),
+                        ));
+                    };
+                    let Some(protected_actions) = protected_actions else {
+                        return Err(CollabError::Structural(
+                            "protected-definition-rule missing protected_actions".into(),
+                        ));
+                    };
+                    if protected_definitions
+                        .last()
+                        .is_some_and(|prev: &ProtectedDefinitionRule| prev.definition >= definition)
+                    {
+                        return Err(CollabError::Structural(
+                            "protected_definitions must be strictly ascending and unique by definition".into(),
+                        ));
+                    }
+                    protected_definitions.push(ProtectedDefinitionRule {
+                        definition,
+                        protected_actions,
+                        protected_fields,
+                    });
+                }
+            }
+            "text_policy_overrides" => {
+                let items =
+                    expect_array_min(val, 1, "text_policy_overrides").map_err(codec_error)?;
+                for item in items {
+                    let omap = text_keyed_map_from_cbor(item, "text-policy-override")?;
+                    let mut definition = None;
+                    let mut field = None;
+                    let mut allowed_marks = None;
+                    let mut allowed_inlines = None;
+                    for (ok, ov) in omap {
+                        match ok.as_str() {
+                            "definition" => {
+                                definition = Some(definition_key_from_cbor(ov)?);
+                            }
+                            "field" => {
+                                field = Some(expect_text(ov, "field").map_err(codec_error)?);
+                            }
+                            "allowed_marks" => {
+                                let marks =
+                                    decode_sorted_unique_strings(ov, "allowed_marks", false)?;
+                                for key in &marks {
+                                    if MarkMask::bit_for_mark_key(key).is_none() {
+                                        return Err(CollabError::Structural(
+                                            "invalid mark key in text_policy_overrides".into(),
+                                        ));
+                                    }
+                                }
+                                allowed_marks = Some(marks.into_iter().collect());
+                            }
+                            "allowed_inlines" => {
+                                let inlines =
+                                    decode_sorted_unique_strings(ov, "allowed_inlines", false)?;
+                                for kind in &inlines {
+                                    if InlineKind::from_id(kind).is_none() {
+                                        return Err(CollabError::Structural(
+                                            "invalid inline kind in text_policy_overrides".into(),
+                                        ));
+                                    }
+                                }
+                                allowed_inlines = Some(inlines.into_iter().collect());
+                            }
+                            _ => {
+                                return Err(CollabError::Structural(
+                                    "text-policy-override contains unknown key".into(),
+                                ));
+                            }
+                        }
+                    }
+                    let Some(definition) = definition else {
+                        return Err(CollabError::Structural(
+                            "text-policy-override missing definition".into(),
+                        ));
+                    };
+                    let Some(field) = field else {
+                        return Err(CollabError::Structural(
+                            "text-policy-override missing field".into(),
+                        ));
+                    };
+                    if text_policy_overrides
+                        .last()
+                        .is_some_and(|prev: &TextPolicyOverride| {
+                            (&prev.definition, &prev.field) >= (&definition, &field)
+                        })
+                    {
+                        return Err(CollabError::Structural(
+                            "text_policy_overrides must be strictly ascending and unique".into(),
+                        ));
+                    }
+                    text_policy_overrides.push(TextPolicyOverride {
+                        definition,
+                        field,
+                        allowed_marks,
+                        allowed_inlines,
+                    });
+                }
+            }
+            _ => {
+                return Err(CollabError::Structural(
+                    "scope-policy-v1 contains unknown key".into(),
+                ));
+            }
+        }
+    }
+    let policy = ScopePolicyV1 {
+        scope_root,
+        protected_definitions,
+        text_policy_overrides,
+    };
+    validate_scope_policy_v1(&policy)?;
+    Ok(policy)
+}
+
+/// Encodes a non-empty [`ScopePolicyState`] as canonical CBOR (`scope-policy-state = [entries: [+ [operation-id, scope-policy-v1]]]`).
+pub fn scope_policy_state_to_cbor(state: &ScopePolicyState) -> Result<CborValue> {
+    if state.entries.is_empty() {
+        return Err(CollabError::Structural(
+            "scope-policy-state must be omitted when empty".into(),
+        ));
+    }
+    if state
+        .entries
+        .windows(2)
+        .any(|pair| pair[0].operation_id >= pair[1].operation_id)
+    {
+        return Err(CollabError::Structural(
+            "scope-policy-state entries must be strictly ascending by OperationId".into(),
+        ));
+    }
+    let mut encoded = Vec::with_capacity(state.entries.len());
+    for entry in &state.entries {
+        encoded.push(CborValue::Array(vec![
+            operation_id_to_cbor(&entry.operation_id),
+            scope_policy_v1_to_cbor(&entry.policy)?,
+        ]));
+    }
+    Ok(CborValue::Array(vec![CborValue::Array(encoded)]))
+}
+
+/// Strictly decodes a canonical `scope-policy-state` CBOR value (`[entries: [+ [operation-id, scope-policy-v1]]]`).
+pub fn scope_policy_state_from_cbor(value: CborValue) -> Result<ScopePolicyState> {
+    let mut outer = expect_array(value, 1, "scope-policy-state").map_err(codec_error)?;
+    let raw_entries =
+        expect_array_min(pop(&mut outer), 1, "scope-policy-entries").map_err(codec_error)?;
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in raw_entries {
+        let mut pair = expect_array(raw, 2, "scope-policy-entry")
+            .map_err(codec_error)?
+            .into_iter();
+        let operation_id = operation_id_from_cbor(take(&mut pair))?;
+        let policy = scope_policy_v1_from_cbor(take(&mut pair))?;
+        entries.push(ScopePolicyEntry {
+            operation_id,
+            policy,
+        });
+    }
+    ScopePolicyState::from_sorted_entries(entries)
 }
 
 /// The structural part of operation 131: `[+ component-definition-v1]`, each a map. The
@@ -2379,6 +3029,9 @@ fn operation_to_cbor(operation: &Operation) -> Result<CborValue> {
                     .collect::<Result<Vec<_>>>()?,
             )]),
         ]),
+        Operation::ScopePolicySet(policy) => {
+            CborValue::Array(vec![CborValue::Int(132), scope_policy_v1_to_cbor(policy)?])
+        }
     })
 }
 
@@ -2555,6 +3208,9 @@ fn operation_from_cbor(value: CborValue) -> Result<Operation> {
                 .collect::<Result<Vec<_>>>()?;
             Ok(Operation::RegistryAppend(RegistryAppend { definitions }))
         }
+        132 => Ok(Operation::ScopePolicySet(scope_policy_v1_from_cbor(
+            payload,
+        )?)),
         _ => Err(CollabError::Structural("unknown operation opcode".into())),
     }
 }
@@ -5373,5 +6029,90 @@ mod component_operation_tests {
     fn operations_129_and_130_are_in_the_change_body_tag_set() {
         assert!(collab_types::CHANGE_BODY_OPERATION_TAGS.contains(&129));
         assert!(collab_types::CHANGE_BODY_OPERATION_TAGS.contains(&130));
+    }
+
+    #[test]
+    fn wave3_m5b_decode_successor_id_map_enforces_ascending_non_overlapping_positive_spans() {
+        let tid = TextId::from_bytes([0x11; 16]);
+        let actor = ActorId::from_bytes([0x22; 16]);
+        let op0 = OperationId::new(actor, 1, 0).unwrap();
+        let op1 = OperationId::new(actor, 1, 1).unwrap();
+
+        let make_map = |spans: Vec<SeedTextRunSpan>| {
+            let mut seed_text_runs = BTreeMap::new();
+            seed_text_runs.insert(tid, spans);
+            SuccessorIdMap {
+                components: BTreeMap::new(),
+                texts: BTreeMap::new(),
+                comments: BTreeMap::new(),
+                seed_text_runs,
+            }
+        };
+
+        // Valid contiguous ascending spans succeed.
+        let valid = make_map(vec![
+            SeedTextRunSpan {
+                start_scalar: 0,
+                scalar_len: 5,
+                operation_id: op0,
+            },
+            SeedTextRunSpan {
+                start_scalar: 5,
+                scalar_len: 3,
+                operation_id: op1,
+            },
+        ]);
+        let valid_bytes = encode_successor_id_map(&valid).unwrap();
+        assert_eq!(decode_successor_id_map(&valid_bytes).unwrap(), valid);
+
+        // Zero scalar_len must be rejected.
+        let zero_len = make_map(vec![SeedTextRunSpan {
+            start_scalar: 0,
+            scalar_len: 0,
+            operation_id: op0,
+        }]);
+        let zero_bytes = encode_successor_id_map(&zero_len).unwrap();
+        assert!(matches!(
+            decode_successor_id_map(&zero_bytes),
+            Err(CollabError::Structural(_))
+        ));
+
+        // Overlapping spans (start_scalar < prev_end) must be rejected.
+        let overlapping = make_map(vec![
+            SeedTextRunSpan {
+                start_scalar: 0,
+                scalar_len: 5,
+                operation_id: op0,
+            },
+            SeedTextRunSpan {
+                start_scalar: 4,
+                scalar_len: 3,
+                operation_id: op1,
+            },
+        ]);
+        let overlap_bytes = encode_successor_id_map(&overlapping).unwrap();
+        assert!(matches!(
+            decode_successor_id_map(&overlap_bytes),
+            Err(CollabError::Structural(_))
+        ));
+
+        // Out-of-order spans must be rejected.
+        let unordered = make_map(vec![
+            SeedTextRunSpan {
+                start_scalar: 5,
+                scalar_len: 2,
+                operation_id: op0,
+            },
+            SeedTextRunSpan {
+                start_scalar: 0,
+                scalar_len: 3,
+                operation_id: op1,
+            },
+        ]);
+        let unordered_bytes = encode_successor_id_map(&unordered).unwrap();
+        assert!(matches!(
+            decode_successor_id_map(&unordered_bytes),
+            Err(CollabError::Structural(_))
+        ));
     }
 }

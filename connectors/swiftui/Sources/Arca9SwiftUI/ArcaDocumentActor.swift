@@ -138,6 +138,30 @@ public struct ArcaEngineApplyBundle: Sendable {
     public let delta: ArcaEngineDelta
 }
 
+/// Combined outcome + delta for a single deferred-hash local commit turn (`native-abi` `1.3`).
+public struct ArcaEngineDeferredCommitBundle: Sendable {
+    public let outcome: ArcaDeferredCommitOutcome
+    public let delta: ArcaEngineDelta
+}
+
+/// Combined outcome + delta for a single deferred-hash remote apply turn (`native-abi` `1.3`).
+public struct ArcaEngineDeferredApplyBundle: Sendable {
+    public let outcome: ArcaDeferredApplyOutcome
+    public let delta: ArcaEngineDelta
+}
+
+/// Combined outcome + delta for a chunked transaction commit (`native-abi` `1.3`).
+public struct ArcaEngineChunkedCommitBundle: Sendable {
+    public let outcome: ArcaChunkedCommitOutcome
+    public let delta: ArcaEngineDelta
+}
+
+/// Combined outcome + delta for `undoToMark` (`native-abi` `1.3`).
+public struct ArcaEngineUndoToMarkBundle: Sendable {
+    public let outcome: ArcaNativeUndoToMarkOutcome
+    public let delta: ArcaEngineDelta
+}
+
 /// Combined outcomes + per-step deltas for `applyReapplyPlan` in one off-main-thread turn.
 public struct ArcaEngineReapplyBundle: Sendable {
     public let outcomes: [ArcaCommitOutcome]
@@ -173,8 +197,76 @@ public struct ArcaEngineSnapshotReplaceBundle: Sendable {
 /// All Native C ABI v1 calls (`arca_runtime_*`) execute strictly on `ArcaEngineExecutor`
 /// and never on `Thread.isMainThread`.
 public actor ArcaDocumentActor {
+    private final class TransactionDrainHub: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nextId: UInt64 = 1
+        private var observers: [UInt64: @Sendable () -> Void] = [:]
+
+        func add(_ observer: @escaping @Sendable () -> Void) -> UInt64 {
+            lock.withLock {
+                let id = nextId
+                nextId &+= 1
+                observers[id] = observer
+                return id
+            }
+        }
+
+        func remove(_ id: UInt64) {
+            _ = lock.withLock {
+                observers.removeValue(forKey: id)
+            }
+        }
+
+        func notify() {
+            let snapshot: [@Sendable () -> Void] = lock.withLock {
+                Array(observers.values)
+            }
+            for observer in snapshot {
+                observer()
+            }
+        }
+    }
+
     private let executor: ArcaEngineExecutor
     private var _runtime: ArcaRuntimeHandle?
+    private var _hashMode: ArcaHashMode = .eager
+    private var liveOpenTxHandles: Set<UInt64> = []
+    private let transactionDrainHub = TransactionDrainHub()
+
+    /// Number of currently open interactive transactions started via `beginTransaction(undoable:)`.
+    public var openTransactionCount: Int {
+        liveOpenTxHandles.count
+    }
+
+    /// Registers a callback invoked whenever `openTransactionCount` transitions from `> 0` to `0`
+    /// (on either transaction commit or abort). Safe to call synchronously from any isolation domain.
+    @discardableResult
+    public nonisolated func addTransactionDrainObserver(_ observer: @escaping @Sendable () -> Void) -> UInt64 {
+        transactionDrainHub.add(observer)
+    }
+
+    /// Unregisters a previously registered transaction-drain observer.
+    public nonisolated func removeTransactionDrainObserver(_ id: UInt64) {
+        transactionDrainHub.remove(id)
+    }
+
+    private func markOpenTransactionClosed(_ txHandle: UInt64) {
+        let wasNonEmpty = !liveOpenTxHandles.isEmpty
+        liveOpenTxHandles.remove(txHandle)
+        if wasNonEmpty && liveOpenTxHandles.isEmpty {
+            transactionDrainHub.notify()
+        }
+    }
+
+    private func markOpenTransactionClosedIfInvalidated(_ txHandle: UInt64, error: Error) {
+        guard let arcaError = error as? ArcaError else { return }
+        switch arcaError.code {
+        case "UnknownTransaction", "StaleTransaction", "PreconditionFailed", "RuntimeDisposed":
+            markOpenTransactionClosed(txHandle)
+        default:
+            break
+        }
+    }
 
     /// Total number of actor turns executed on this `ArcaDocumentActor`.
     public private(set) var engineTurnCount: UInt64 = 0
@@ -261,6 +353,7 @@ public actor ArcaDocumentActor {
 
     public func close() throws {
         recordTurn()
+        liveOpenTxHandles.removeAll()
         guard let runtime = _runtime else { return }
         try runtime.close()
     }
@@ -277,7 +370,9 @@ public actor ArcaDocumentActor {
 
     public func beginTransaction(undoable: Bool = true) throws -> UInt64 {
         recordTurn()
-        return try requireRuntime().beginTransaction(undoable: undoable)
+        let handle = try requireRuntime().beginTransaction(undoable: undoable)
+        liveOpenTxHandles.insert(handle)
+        return handle
     }
 
     @discardableResult
@@ -319,12 +414,25 @@ public actor ArcaDocumentActor {
     @discardableResult
     public func commitTransaction(txHandle: UInt64) throws -> ArcaCommitOutcome {
         recordTurn()
-        return try requireRuntime().commitTransaction(txHandle: txHandle)
+        do {
+            let outcome = try requireRuntime().commitTransaction(txHandle: txHandle)
+            markOpenTransactionClosed(txHandle)
+            return outcome
+        } catch {
+            markOpenTransactionClosedIfInvalidated(txHandle, error: error)
+            throw error
+        }
     }
 
     public func abortTransaction(txHandle: UInt64) throws {
         recordTurn()
-        try requireRuntime().abortTransaction(txHandle: txHandle)
+        do {
+            try requireRuntime().abortTransaction(txHandle: txHandle)
+            markOpenTransactionClosed(txHandle)
+        } catch {
+            markOpenTransactionClosedIfInvalidated(txHandle, error: error)
+            throw error
+        }
     }
 
     /// Runs a multi-step host-command closure inside ONE atomic runtime transaction, automatically
@@ -644,6 +752,472 @@ public actor ArcaDocumentActor {
     public func effectiveRegistry() throws -> [ArcaEffectiveRegistryEntryView] {
         recordTurn()
         return try requireRuntime().effectiveRegistry()
+    }
+
+    public func readScopePolicy() throws -> ArcaScopePolicyState? {
+        recordTurn()
+        return try requireRuntime().readScopePolicy()
+    }
+
+    public func readSubtree(
+        _ componentId: ArcaId,
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        maxDepth: UInt32? = nil
+    ) throws -> ArcaSubtreeView {
+        recordTurn()
+        return try requireRuntime().readSubtree(
+            componentId,
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            maxDepth: maxDepth
+        )
+    }
+
+    public func readDocument(
+        includeTexts: Bool = true,
+        includeComments: Bool = true,
+        includeDetached: Bool = false,
+        includeRegistry: Bool = false
+    ) throws -> Arca9Client.ArcaDocumentView {
+        recordTurn()
+        return try requireRuntime().readDocument(
+            includeTexts: includeTexts,
+            includeComments: includeComments,
+            includeDetached: includeDetached,
+            includeRegistry: includeRegistry
+        )
+    }
+
+    public func readBatch(_ queries: [ArcaReadQuery]) throws -> ArcaReadBatchView {
+        recordTurn()
+        return try requireRuntime().readBatch(queries)
+    }
+
+    public func readPlacementDiagnostics() throws -> [ArcaPlacementDiagnosticView] {
+        recordTurn()
+        return try requireRuntime().readPlacementDiagnostics()
+    }
+
+    // MARK: - Native C ABI v1.3 Surface & Actor Rotation
+
+    public func setHashMode(_ mode: ArcaHashMode) {
+        recordTurn()
+        _hashMode = mode
+    }
+
+    public func getHashMode() -> ArcaHashMode {
+        recordTurn()
+        return _hashMode
+    }
+
+    public func stateHashHex() throws -> String {
+        recordTurn()
+        return try requireRuntime().stateHash().hex
+    }
+
+    public func setAuthoringPrivileges(structural: Bool) throws {
+        recordTurn()
+        try requireRuntime().setAuthoringPrivileges(structural: structural)
+    }
+
+    public func hasStructuralPrivilege() throws -> Bool {
+        recordTurn()
+        return try requireRuntime().hasStructuralPrivilege()
+    }
+
+    public func setPrincipalId(_ principalId: String?) throws {
+        recordTurn()
+        try requireRuntime().setPrincipalId(principalId)
+    }
+
+    public func principalId() throws -> String? {
+        recordTurn()
+        return try requireRuntime().principalId()
+    }
+
+    public func setOrigin(_ origin: String?) throws {
+        recordTurn()
+        try requireRuntime().setOrigin(origin)
+    }
+
+    public func origin() throws -> String? {
+        recordTurn()
+        return try requireRuntime().origin()
+    }
+
+    public func setActingFor(_ actingFor: String?) throws {
+        recordTurn()
+        try requireRuntime().setActingFor(actingFor)
+    }
+
+    public func actingFor() throws -> String? {
+        recordTurn()
+        return try requireRuntime().actingFor()
+    }
+
+    /// Atomically checks the current runtime `principalId` and updates it to `newPrincipalId` in a
+    /// single actor turn if and only if it is currently `nil` or matches `expectedPreviousAuto`.
+    /// Eliminates any TOCTOU window against a concurrent host `setPrincipalId(...)` override.
+    @discardableResult
+    public func applyAutoPrincipalIdIfUnsetOrMatching(
+        expectedPreviousAuto: String?,
+        newPrincipalId: String
+    ) throws -> Bool {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let current = try runtime.principalId()
+        if current == nil || (expectedPreviousAuto != nil && current == expectedPreviousAuto) {
+            if current != newPrincipalId {
+                try runtime.setPrincipalId(newPrincipalId)
+            }
+            return true
+        }
+        return false
+    }
+
+    public func lastErrorMessage() throws -> String {
+        recordTurn()
+        return try requireRuntime().lastErrorMessage()
+    }
+
+    public func budgetReportData() throws -> Data {
+        recordTurn()
+        return try requireRuntime().budgetReportData()
+    }
+
+    public func budgetReport() throws -> ArcaBudgetReportView {
+        recordTurn()
+        return try requireRuntime().budgetReport()
+    }
+
+    public func exactBudgetReportData() throws -> Data {
+        recordTurn()
+        return try requireRuntime().exactBudgetReportData()
+    }
+
+    public func exactBudgetReport() throws -> ArcaBudgetReportView {
+        recordTurn()
+        return try requireRuntime().exactBudgetReport()
+    }
+
+    public func undoDepth() throws -> UInt64 {
+        recordTurn()
+        return try requireRuntime().undoDepth()
+    }
+
+    public func redoDepth() throws -> UInt64 {
+        recordTurn()
+        return try requireRuntime().redoDepth()
+    }
+
+    public func undoMark() throws -> UInt64 {
+        recordTurn()
+        return try requireRuntime().undoMark()
+    }
+
+    @discardableResult
+    public func tombstoneSubtreeDeferredHash(
+        componentId: ArcaId,
+        undoable: Bool = true
+    ) throws -> ArcaDeferredCommitOutcome {
+        recordTurn()
+        return try requireRuntime().tombstoneSubtreeDeferredHash(componentId: componentId, undoable: undoable)
+    }
+
+    @discardableResult
+    public func tombstoneSubtreeChunkedDeferredHash(
+        componentId: ArcaId,
+        undoable: Bool = true
+    ) throws -> ArcaChunkedCommitOutcome {
+        recordTurn()
+        return try requireRuntime().tombstoneSubtreeChunkedDeferredHash(componentId: componentId, undoable: undoable)
+    }
+
+    @discardableResult
+    public func undoToMarkDeferredHash(markId: UInt64) throws -> ArcaNativeUndoToMarkOutcome {
+        recordTurn()
+        return try requireRuntime().undoToMarkDeferredHash(markId: markId)
+    }
+
+    @discardableResult
+    public func commitTransactionDeferredHash(txHandle: UInt64) throws -> ArcaDeferredCommitOutcome {
+        recordTurn()
+        do {
+            let outcome = try requireRuntime().commitTransactionDeferredHash(txHandle: txHandle)
+            markOpenTransactionClosed(txHandle)
+            return outcome
+        } catch {
+            markOpenTransactionClosedIfInvalidated(txHandle, error: error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func transactHostCommandDeferredHash(
+        undoable: Bool = true,
+        command: Data
+    ) throws -> ArcaDeferredCommitOutcome {
+        recordTurn()
+        return try requireRuntime().transactHostCommandDeferredHash(undoable: undoable, command: command)
+    }
+
+    @discardableResult
+    public func applyChangesDeferredHash(_ changes: [Data]) throws -> ArcaDeferredApplyOutcome {
+        recordTurn()
+        return try requireRuntime().applyChangesDeferredHash(changes)
+    }
+
+    @discardableResult
+    public func undoDeferredHash() throws -> ArcaDeferredCommitOutcome? {
+        recordTurn()
+        return try requireRuntime().undoDeferredHash()
+    }
+
+    @discardableResult
+    public func redoDeferredHash() throws -> ArcaDeferredCommitOutcome? {
+        recordTurn()
+        return try requireRuntime().redoDeferredHash()
+    }
+
+    @discardableResult
+    public func commitTransactionChunkedDeferredHash(txHandle: UInt64) throws -> ArcaChunkedCommitOutcome {
+        recordTurn()
+        do {
+            let outcome = try requireRuntime().commitTransactionChunkedDeferredHash(txHandle: txHandle)
+            markOpenTransactionClosed(txHandle)
+            return outcome
+        } catch {
+            markOpenTransactionClosedIfInvalidated(txHandle, error: error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func transactHostCommandChunkedDeferredHash(
+        undoable: Bool = true,
+        command: Data
+    ) throws -> ArcaChunkedCommitOutcome {
+        recordTurn()
+        return try requireRuntime().transactHostCommandChunkedDeferredHash(undoable: undoable, command: command)
+    }
+
+    public func seedSuccessorWithIdMap(
+        successorDocumentId: ArcaId,
+        successorScopeId: ArcaId,
+        seedActorId: ArcaId
+    ) throws -> ArcaSeedSuccessorOutcome {
+        recordTurn()
+        return try requireRuntime().seedSuccessorWithIdMap(
+            successorDocumentId: successorDocumentId,
+            successorScopeId: successorScopeId,
+            seedActorId: seedActorId
+        )
+    }
+
+    /// Atomically rotates the active local runtime onto `newActorId` via canonical snapshot
+    /// restoration while preserving document state, structural authoring privileges, and
+    /// active `principalId` (`ADR-0029` Addition C / Wave B).
+    @discardableResult
+    public func rotateActorId(_ newActorId: ArcaId) throws -> ArcaId {
+        recordTurn()
+        guard !newActorId.isZero else {
+            throw ArcaError.invalidIdentifier("InvalidArgument: rotated ActorId must be non-zero")
+        }
+        let runtime = try requireRuntime()
+        if runtime.actorId == newActorId {
+            return newActorId
+        }
+        if !liveOpenTxHandles.isEmpty {
+            throw ArcaError.preconditionFailed("Cannot rotate ActorId while a transaction is open")
+        }
+        let hadStructural = (try? runtime.hasStructuralPrivilege()) ?? false
+        let previousPrincipalId = (try? runtime.principalId()) ?? nil
+        let previousOrigin = (try? runtime.origin()) ?? nil
+        let previousActingFor = (try? runtime.actingFor()) ?? nil
+        let snap = try runtime.snapshot()
+        let replacement = try ArcaRuntimeHandle(
+            snapshotBytes: snap.snapshotBlobBytes,
+            actorId: newActorId
+        )
+        do {
+            if hadStructural {
+                try replacement.setAuthoringPrivileges(structural: true)
+            }
+            if let previousPrincipalId {
+                try replacement.setPrincipalId(previousPrincipalId)
+            }
+            if let previousOrigin {
+                try replacement.setOrigin(previousOrigin)
+            }
+            if let previousActingFor {
+                try replacement.setActingFor(previousActingFor)
+            }
+        } catch {
+            try? replacement.close()
+            throw error
+        }
+        self._runtime = replacement
+        try? runtime.close()
+        return newActorId
+    }
+
+    /// Single-hop deferred-hash host command commit returning both outcome and incremental projection delta.
+    public func commitTransactHostCommandDeferredHash(
+        undoable: Bool = true,
+        command: Data,
+        lastKnownStateHash: ArcaStateHash,
+        context: ArcaEngineSyncContext
+    ) throws -> ArcaEngineDeferredCommitBundle {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let outcome = try runtime.transactHostCommandDeferredHash(undoable: undoable, command: command)
+        let resolvedHash: ArcaStateHash = (_hashMode == .eager) ? try runtime.stateHash() : lastKnownStateHash
+        let delta = try Self.buildDelta(
+            in: runtime,
+            patches: outcome.patches,
+            patchDecodeFailure: outcome.patchDecodeFailure,
+            newStateHash: resolvedHash,
+            created: outcome.created,
+            desiredSelectionAfterCommit: nil,
+            context: context
+        )
+        return ArcaEngineDeferredCommitBundle(outcome: outcome, delta: delta)
+    }
+
+    /// Single-hop deferred-hash remote batch apply returning both outcome and incremental projection delta.
+    public func commitApplyRemoteChangesDeferredHash(
+        _ changes: [Data],
+        lastKnownStateHash: ArcaStateHash,
+        context: ArcaEngineSyncContext
+    ) throws -> ArcaEngineDeferredApplyBundle {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let outcome = try runtime.applyChangesDeferredHash(changes)
+        let resolvedHash: ArcaStateHash = (_hashMode == .eager) ? try runtime.stateHash() : lastKnownStateHash
+        let delta = try Self.buildDelta(
+            in: runtime,
+            patches: outcome.patches,
+            patchDecodeFailure: outcome.patchDecodeFailure,
+            newStateHash: resolvedHash,
+            created: [],
+            desiredSelectionAfterCommit: nil,
+            context: context
+        )
+        return ArcaEngineDeferredApplyBundle(outcome: outcome, delta: delta)
+    }
+
+    /// Single-hop subtree tombstone with optional eager/deferred hash resolution.
+    public func commitTombstoneSubtree(
+        componentId: ArcaId,
+        undoable: Bool = true,
+        lastKnownStateHash: ArcaStateHash,
+        context: ArcaEngineSyncContext
+    ) throws -> ArcaEngineDeferredCommitBundle {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let outcome = try runtime.tombstoneSubtreeDeferredHash(componentId: componentId, undoable: undoable)
+        let resolvedHash: ArcaStateHash = (_hashMode == .eager) ? try runtime.stateHash() : lastKnownStateHash
+        let delta = try Self.buildDelta(
+            in: runtime,
+            patches: outcome.patches,
+            patchDecodeFailure: outcome.patchDecodeFailure,
+            newStateHash: resolvedHash,
+            created: outcome.created,
+            desiredSelectionAfterCommit: nil,
+            context: context
+        )
+        return ArcaEngineDeferredCommitBundle(outcome: outcome, delta: delta)
+    }
+
+    /// Chunked bottom-up subtree tombstone across chained `arcanine.atomic-group.v1` changes
+    /// (`> 4,096` live components / `> 512 KiB`, Wave C Item 10).
+    public func commitTombstoneSubtreeChunked(
+        componentId: ArcaId,
+        undoable: Bool = true,
+        lastKnownStateHash: ArcaStateHash,
+        context: ArcaEngineSyncContext
+    ) throws -> ArcaEngineChunkedCommitBundle {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let outcome = try runtime.tombstoneSubtreeChunkedDeferredHash(componentId: componentId, undoable: undoable)
+        let resolvedHash: ArcaStateHash
+        if let h = outcome.stateHash {
+            resolvedHash = h
+        } else if _hashMode == .eager {
+            resolvedHash = try runtime.stateHash()
+        } else {
+            resolvedHash = lastKnownStateHash
+        }
+        let delta = try Self.buildDelta(
+            in: runtime,
+            patches: outcome.patches,
+            patchDecodeFailure: outcome.patchDecodeFailure,
+            newStateHash: resolvedHash,
+            created: outcome.created,
+            desiredSelectionAfterCommit: nil,
+            context: context
+        )
+        return ArcaEngineChunkedCommitBundle(outcome: outcome, delta: delta)
+    }
+
+    /// Single-hop rollback to `markId` with optional eager/deferred hash resolution.
+    public func commitUndoToMark(
+        markId: UInt64,
+        lastKnownStateHash: ArcaStateHash,
+        context: ArcaEngineSyncContext
+    ) throws -> ArcaEngineUndoToMarkBundle {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let outcome = try runtime.undoToMarkDeferredHash(markId: markId)
+        let resolvedHash: ArcaStateHash
+        if let h = outcome.stateHash {
+            resolvedHash = h
+        } else if _hashMode == .eager {
+            resolvedHash = try runtime.stateHash()
+        } else {
+            resolvedHash = lastKnownStateHash
+        }
+        let delta = try Self.buildDelta(
+            in: runtime,
+            patches: outcome.patches,
+            patchDecodeFailure: outcome.patchDecodeFailure,
+            newStateHash: resolvedHash,
+            created: [],
+            desiredSelectionAfterCommit: nil,
+            context: context
+        )
+        return ArcaEngineUndoToMarkBundle(outcome: outcome, delta: delta)
+    }
+
+    /// Single-hop chunked host command commit (>4,096 ops or >1 MiB) returning incremental delta.
+    public func commitTransactHostCommandChunked(
+        undoable: Bool = true,
+        command: Data,
+        lastKnownStateHash: ArcaStateHash,
+        context: ArcaEngineSyncContext
+    ) throws -> ArcaEngineChunkedCommitBundle {
+        recordTurn()
+        let runtime = try requireRuntime()
+        let outcome = try runtime.transactHostCommandChunkedDeferredHash(undoable: undoable, command: command)
+        let resolvedHash: ArcaStateHash
+        if let h = outcome.stateHash {
+            resolvedHash = h
+        } else if _hashMode == .eager {
+            resolvedHash = try runtime.stateHash()
+        } else {
+            resolvedHash = lastKnownStateHash
+        }
+        let delta = try Self.buildDelta(
+            in: runtime,
+            patches: outcome.patches,
+            patchDecodeFailure: outcome.patchDecodeFailure,
+            newStateHash: resolvedHash,
+            created: outcome.created,
+            desiredSelectionAfterCommit: nil,
+            context: context
+        )
+        return ArcaEngineChunkedCommitBundle(outcome: outcome, delta: delta)
     }
 
     public func readDocumentId() throws -> ArcaId {
@@ -1501,6 +2075,10 @@ public actor ArcaDocumentActor {
     ) throws -> ArcaEngineSnapshotReplaceBundle {
         recordTurn()
         let currentRuntime = try requireRuntime()
+        let hadStructural = (try? currentRuntime.hasStructuralPrivilege()) ?? false
+        let previousPrincipalId = (try? currentRuntime.principalId()) ?? nil
+        let previousOrigin = (try? currentRuntime.origin()) ?? nil
+        let previousActingFor = (try? currentRuntime.actingFor()) ?? nil
         let nextHandle = try ArcaRuntimeHandle(snapshotBytes: snapshotBytes, actorId: actorId)
 
         let snapshotStateHash: ArcaStateHash
@@ -1522,6 +2100,18 @@ public actor ArcaDocumentActor {
         let nextAnchorPair: ArcaSelectionAnchorPair?
 
         do {
+            if hadStructural {
+                try nextHandle.setAuthoringPrivileges(structural: true)
+            }
+            if let previousPrincipalId {
+                try nextHandle.setPrincipalId(previousPrincipalId)
+            }
+            if let previousOrigin {
+                try nextHandle.setOrigin(previousOrigin)
+            }
+            if let previousActingFor {
+                try nextHandle.setActingFor(previousActingFor)
+            }
             if expectedDocumentId != .zero && nextHandle.documentId != expectedDocumentId {
                 throw ArcaError.invalidIdentifier(
                     "DocumentScopeMismatch: Snapshot document_id \(nextHandle.documentId) does not match documentId \(expectedDocumentId)"
@@ -1693,7 +2283,12 @@ public actor ArcaDocumentActor {
 
         let oldHandle = currentRuntime
         self._runtime = nextHandle
+        let hadOpenTx = !liveOpenTxHandles.isEmpty
+        liveOpenTxHandles.removeAll()
         do { try oldHandle.close() } catch {}
+        if hadOpenTx {
+            transactionDrainHub.notify()
+        }
 
         return ArcaEngineSnapshotReplaceBundle(
             snapshotStateHash: snapshotStateHash,

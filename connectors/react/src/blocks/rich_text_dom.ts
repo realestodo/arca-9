@@ -1,6 +1,6 @@
 import { Cbor, type CborValue } from "@arca9/collab/client";
 
-import { validateRemoteMediaUrl } from "./derivations";
+import { validateArcaLinkUrl } from "./derivations";
 import type { ArcaBlockCreateSpec, ArcaPendingMarkOp } from "./editor_commands";
 import type { ArcaListKind } from "./types";
 
@@ -29,6 +29,16 @@ export interface ArcaInlineTriggerMatch {
   readonly query: string;
   readonly triggerStartUtf16: number;
   readonly triggerEndUtf16: number;
+}
+
+/** Options of `detectInlineTrigger`. */
+export interface ArcaInlineTriggerOptions {
+  /**
+   * Characters, besides the start of the text and whitespace, that may directly precede the
+   * trigger character. Every UTF-16 code unit of the string counts as one boundary character
+   * (supplementary-plane characters are not supported). Default: none.
+   */
+  readonly boundaryChars?: string;
 }
 
 export interface ArcaMarkdownShortcutMatch {
@@ -420,7 +430,9 @@ export function detectInlineTrigger(
   text: string,
   caretUtf16: number,
   triggerChar: "/" | "@",
+  options?: ArcaInlineTriggerOptions,
 ): ArcaInlineTriggerMatch | null {
+  const boundaryChars = options?.boundaryChars ?? "";
   const clampedCaret = Math.max(0, Math.min(text.length, caretUtf16));
   if (clampedCaret === 0) {
     return null;
@@ -429,7 +441,11 @@ export function detectInlineTrigger(
   while (idx >= 0) {
     const ch = text[idx]!;
     if (ch === triggerChar) {
-      if (idx === 0 || /\s/.test(text[idx - 1]!)) {
+      if (
+        idx === 0 ||
+        /\s/.test(text[idx - 1]!) ||
+        (boundaryChars.length > 0 && boundaryChars.includes(text[idx - 1]!))
+      ) {
         const query = text.slice(idx + 1, clampedCaret);
         if (!/[\s\uFFFC]/.test(query)) {
           return Object.freeze({
@@ -509,6 +525,205 @@ export function detectMarkdownBlockShortcut(
   return null;
 }
 
+/** Options of `parseRichHtmlPaste`. */
+export interface ArcaPasteHtmlOptions {
+  /** URL schemes accepted for pasted `<a href>` links. Defaults to `DEFAULT_ARCA_LINK_SCHEMES`. */
+  readonly linkSchemes?: readonly string[];
+}
+
+/**
+ * What an inline `style` attribute says about one text mark: `true` when it asserts the mark, `false`
+ * when it explicitly negates it, `null` when it says nothing.
+ */
+export interface ArcaPasteStyleIntent {
+  readonly bold: boolean | null;
+  readonly italic: boolean | null;
+  readonly underline: boolean | null;
+  readonly strikethrough: boolean | null;
+}
+
+/** Inline wrapper tags that are traversed as containers when they hold block elements (Google Docs wraps its paragraphs in a `<b>`). */
+const PASTE_INLINE_WRAPPER_TAGS: ReadonlySet<string> = new Set([
+  "A",
+  "B",
+  "CODE",
+  "DEL",
+  "EM",
+  "FONT",
+  "I",
+  "INS",
+  "KBD",
+  "MARK",
+  "S",
+  "SMALL",
+  "SPAN",
+  "STRIKE",
+  "STRONG",
+  "SUB",
+  "SUP",
+  "U",
+]);
+
+const PASTE_BLOCK_DESCENDANT_SELECTOR =
+  "p, div, ul, ol, li, blockquote, pre, h1, h2, h3, h4, h5, h6";
+
+function containsBlockDescendant(element: Element): boolean {
+  return element.querySelector(PASTE_BLOCK_DESCENDANT_SELECTOR) !== null;
+}
+
+function parseInlineStyleDeclarations(
+  style: string | null | undefined,
+): ReadonlyMap<string, string> {
+  const declarations = new Map<string, string>();
+  if (style === null || style === undefined || style.length === 0) {
+    return declarations;
+  }
+  for (const declaration of style.split(";")) {
+    const colon = declaration.indexOf(":");
+    if (colon <= 0) {
+      continue;
+    }
+    const property = declaration.slice(0, colon).trim().toLowerCase();
+    const value = declaration
+      .slice(colon + 1)
+      .replace(/!\s*important\s*$/i, "")
+      .trim()
+      .toLowerCase();
+    if (property.length > 0 && value.length > 0) {
+      declarations.set(property, value);
+    }
+  }
+  return declarations;
+}
+
+function weightIntent(value: string | undefined): boolean | null {
+  if (value === undefined) {
+    return null;
+  }
+  if (value === "bold" || value === "bolder") {
+    return true;
+  }
+  if (value === "normal" || value === "lighter") {
+    return false;
+  }
+  if (!/^\d+(?:\.\d+)?$/.test(value)) {
+    return null;
+  }
+  return Number(value) >= 600;
+}
+
+function fontStyleIntent(value: string | undefined): boolean | null {
+  if (value === undefined) {
+    return null;
+  }
+  if (value === "italic" || value.startsWith("oblique")) {
+    return true;
+  }
+  return value === "normal" ? false : null;
+}
+
+function decorationIntent(
+  value: string | undefined,
+  token: "underline" | "line-through",
+): boolean | null {
+  if (value === undefined) {
+    return null;
+  }
+  const tokens = value.split(/[\s,]+/);
+  if (tokens.includes(token)) {
+    return true;
+  }
+  return tokens.some(
+    (entry) =>
+      entry === "none" ||
+      entry === "underline" ||
+      entry === "line-through" ||
+      entry === "overline",
+  )
+    ? false
+    : null;
+}
+
+/**
+ * Reads the bold, italic, underline and strikethrough intent of an inline `style` attribute:
+ * `font-weight` (`bold`, `bolder` or a number of 600 or more is bold; `normal`, `lighter` or a number
+ * below 600 negates), `font-style` (`italic` or `oblique...` asserts, `normal` negates) and
+ * `text-decoration-line` (preferred) or `text-decoration` (tokens `underline`, `line-through`; a
+ * declaration without the token negates it). Anything else is `null` (silent).
+ */
+export function readPasteStyleIntent(
+  style: string | null | undefined,
+): ArcaPasteStyleIntent {
+  const declarations = parseInlineStyleDeclarations(style);
+  const decoration =
+    declarations.get("text-decoration-line") ?? declarations.get("text-decoration");
+  return {
+    bold: weightIntent(declarations.get("font-weight")),
+    italic: fontStyleIntent(declarations.get("font-style")),
+    underline: decorationIntent(decoration, "underline"),
+    strikethrough: decorationIntent(decoration, "line-through"),
+  };
+}
+
+/**
+ * The marks one element contributes. `b`/`strong`, `i`/`em`, `u` and `s`/`del`/`strike` keep their mark
+ * unless their own inline style explicitly negates it (`font-weight: normal` or below 600,
+ * `font-style: normal`, a `text-decoration` without the token). A `span` contributes a mark only when its
+ * inline style asserts it. No other element gets a mark from its style.
+ */
+function pasteMarksForElement(
+  node: Element,
+  tag: string,
+  options: ArcaPasteHtmlOptions | undefined,
+): ActivePasteMark[] {
+  const marks: ActivePasteMark[] = [];
+  const intent = readPasteStyleIntent(node.getAttribute("style"));
+  const isSpan = tag === "SPAN";
+  const addBold =
+    tag === "B" || tag === "STRONG" ? intent.bold !== false : isSpan && intent.bold === true;
+  const addItalic =
+    tag === "I" || tag === "EM" ? intent.italic !== false : isSpan && intent.italic === true;
+  const addUnderline =
+    tag === "U" ? intent.underline !== false : isSpan && intent.underline === true;
+  const addStrikethrough =
+    tag === "S" || tag === "DEL" || tag === "STRIKE"
+      ? intent.strikethrough !== false
+      : isSpan && intent.strikethrough === true;
+  if (addBold) {
+    marks.push({ key: "core.bold", value: Cbor.bool(true) });
+  }
+  if (addItalic) {
+    marks.push({ key: "core.italic", value: Cbor.bool(true) });
+  }
+  if (addUnderline) {
+    marks.push({ key: "core.underline", value: Cbor.bool(true) });
+  }
+  if (addStrikethrough) {
+    marks.push({ key: "core.strikethrough", value: Cbor.bool(true) });
+  }
+  if (tag === "CODE") {
+    marks.push({ key: "core.code", value: Cbor.bool(true) });
+  } else if (tag === "KBD") {
+    marks.push({ key: "core.kbd", value: Cbor.bool(true) });
+  } else if (tag === "SUP") {
+    marks.push({ key: "core.superscript", value: Cbor.bool(true) });
+  } else if (tag === "SUB") {
+    marks.push({ key: "core.subscript", value: Cbor.bool(true) });
+  } else if (tag === "MARK") {
+    marks.push({ key: "core.highlight", value: Cbor.bool(true) });
+  } else if (tag === "A") {
+    const href = node.getAttribute("href");
+    const safeUrl = href ? validateArcaLinkUrl(href, options?.linkSchemes) : null;
+    if (safeUrl) {
+      marks.push({
+        key: "core.link",
+        value: Cbor.map([[Cbor.text("url"), Cbor.text(safeUrl)]]),
+      });
+    }
+  }
+  return marks;
+}
+
 interface ActivePasteMark {
   readonly key: string;
   readonly value: CborValue;
@@ -518,7 +733,10 @@ interface ActivePasteMark {
  * Safely parses pasted HTML (`text/html`) using an inert `DOMParser` document into
  * canonical text + marks + block structures (rejecting unsafe `javascript:`/`data:` links).
  */
-export function parseRichHtmlPaste(html: string): readonly ArcaParsedPasteBlock[] {
+export function parseRichHtmlPaste(
+  html: string,
+  options?: ArcaPasteHtmlOptions,
+): readonly ArcaParsedPasteBlock[] {
   if (typeof DOMParser === "undefined" || html.trim().length === 0) {
     return [];
   }
@@ -570,35 +788,10 @@ export function parseRichHtmlPaste(html: string): readonly ArcaParsedPasteBlock[
       return;
     }
 
-    const nextMarks: ActivePasteMark[] = [...activeMarks];
-    if (tag === "B" || tag === "STRONG") {
-      nextMarks.push({ key: "core.bold", value: Cbor.bool(true) });
-    } else if (tag === "I" || tag === "EM") {
-      nextMarks.push({ key: "core.italic", value: Cbor.bool(true) });
-    } else if (tag === "U") {
-      nextMarks.push({ key: "core.underline", value: Cbor.bool(true) });
-    } else if (tag === "S" || tag === "DEL" || tag === "STRIKE") {
-      nextMarks.push({ key: "core.strikethrough", value: Cbor.bool(true) });
-    } else if (tag === "CODE") {
-      nextMarks.push({ key: "core.code", value: Cbor.bool(true) });
-    } else if (tag === "KBD") {
-      nextMarks.push({ key: "core.kbd", value: Cbor.bool(true) });
-    } else if (tag === "SUP") {
-      nextMarks.push({ key: "core.superscript", value: Cbor.bool(true) });
-    } else if (tag === "SUB") {
-      nextMarks.push({ key: "core.subscript", value: Cbor.bool(true) });
-    } else if (tag === "MARK") {
-      nextMarks.push({ key: "core.highlight", value: Cbor.bool(true) });
-    } else if (tag === "A") {
-      const href = node.getAttribute("href");
-      const safeUrl = href ? validateRemoteMediaUrl(href) : null;
-      if (safeUrl) {
-        nextMarks.push({
-          key: "core.link",
-          value: Cbor.map([[Cbor.text("url"), Cbor.text(safeUrl)]]),
-        });
-      }
-    }
+    const nextMarks: ActivePasteMark[] = [
+      ...activeMarks,
+      ...pasteMarksForElement(node, tag, options),
+    ];
 
     for (let i = 0; i < node.childNodes.length; i += 1) {
       collectInline(node.childNodes[i]!, nextMarks, buf);
@@ -626,10 +819,11 @@ export function parseRichHtmlPaste(html: string): readonly ArcaParsedPasteBlock[
   const visitBlockChildren = (
     parent: Element,
     listKind: ArcaListKind | null,
+    inherited: readonly ActivePasteMark[],
   ): void => {
     let inlineBuf = { text: "", scalarLen: 0, marks: [] as ArcaPendingMarkOp[] };
     const flushInline = () => {
-      if (inlineBuf.text.length > 0) {
+      if (inlineBuf.text.trim().length > 0) {
         pushInlineBuf(
           listKind === "bulleted"
             ? "bulleted-list"
@@ -638,14 +832,14 @@ export function parseRichHtmlPaste(html: string): readonly ArcaParsedPasteBlock[
               : "paragraph",
           inlineBuf,
         );
-        inlineBuf = { text: "", scalarLen: 0, marks: [] };
       }
+      inlineBuf = { text: "", scalarLen: 0, marks: [] };
     };
 
     for (let i = 0; i < parent.childNodes.length; i += 1) {
       const child = parent.childNodes[i]!;
       if (!isElementNode(child)) {
-        collectInline(child, [], inlineBuf);
+        collectInline(child, inherited, inlineBuf);
         continue;
       }
       const tag = child.tagName.toUpperCase();
@@ -656,30 +850,33 @@ export function parseRichHtmlPaste(html: string): readonly ArcaParsedPasteBlock[
         flushInline();
         const level = Number(tag[1]) as 1 | 2 | 3 | 4 | 5 | 6;
         const buf = { text: "", scalarLen: 0, marks: [] as ArcaPendingMarkOp[] };
-        collectInline(child, [], buf);
+        collectInline(child, inherited, buf);
         pushInlineBuf("heading", buf, level);
       } else if (tag === "P" || tag === "DIV") {
         flushInline();
-        const hasNestedBlocks = Array.from(child.children).some((el) =>
-          /^(P|DIV|UL|OL|LI|BLOCKQUOTE|PRE|H[1-6])$/i.test(el.tagName),
+        const hasNestedBlocks = Array.from(child.children).some(
+          (el) =>
+            /^(P|DIV|UL|OL|LI|BLOCKQUOTE|PRE|H[1-6])$/i.test(el.tagName) ||
+            (PASTE_INLINE_WRAPPER_TAGS.has(el.tagName.toUpperCase()) &&
+              containsBlockDescendant(el)),
         );
         if (hasNestedBlocks) {
-          visitBlockChildren(child, listKind);
+          visitBlockChildren(child, listKind, inherited);
         } else {
           const buf = { text: "", scalarLen: 0, marks: [] as ArcaPendingMarkOp[] };
-          collectInline(child, [], buf);
+          collectInline(child, inherited, buf);
           pushInlineBuf("paragraph", buf);
         }
       } else if (tag === "UL") {
         flushInline();
-        visitBlockChildren(child, "bulleted");
+        visitBlockChildren(child, "bulleted", inherited);
       } else if (tag === "OL") {
         flushInline();
-        visitBlockChildren(child, "numbered");
+        visitBlockChildren(child, "numbered", inherited);
       } else if (tag === "LI") {
         flushInline();
         const buf = { text: "", scalarLen: 0, marks: [] as ArcaPendingMarkOp[] };
-        collectInline(child, [], buf);
+        collectInline(child, inherited, buf);
         pushInlineBuf(
           listKind === "numbered" ? "numbered-list" : "bulleted-list",
           buf,
@@ -687,7 +884,7 @@ export function parseRichHtmlPaste(html: string): readonly ArcaParsedPasteBlock[
       } else if (tag === "BLOCKQUOTE") {
         flushInline();
         const buf = { text: "", scalarLen: 0, marks: [] as ArcaPendingMarkOp[] };
-        collectInline(child, [], buf);
+        collectInline(child, inherited, buf);
         pushInlineBuf("blockquote", buf);
       } else if (tag === "PRE") {
         flushInline();
@@ -699,13 +896,36 @@ export function parseRichHtmlPaste(html: string): readonly ArcaParsedPasteBlock[
             marks: Object.freeze([]),
           }),
         );
+      } else if (PASTE_INLINE_WRAPPER_TAGS.has(tag) && containsBlockDescendant(child)) {
+        flushInline();
+        visitBlockChildren(child, listKind, [
+          ...inherited,
+          ...pasteMarksForElement(child, tag, options),
+        ]);
       } else {
-        collectInline(child, [], inlineBuf);
+        collectInline(child, inherited, inlineBuf);
       }
     }
     flushInline();
   };
 
-  visitBlockChildren(body, null);
+  visitBlockChildren(body, null, []);
   return Object.freeze(blocks);
+}
+
+/**
+ * `true` when `node` is, or sits inside, an element carrying `data-arca-trigger-surface`.
+ * Hosts put that attribute on their slash and mention menus so that moving focus into the menu
+ * does not dismiss the open trigger.
+ */
+export function isNodeInsideTriggerSurface(node: Node | null): boolean {
+  if (node === null) {
+    return false;
+  }
+  const element = isElementNode(node) ? node : node.parentElement;
+  return (
+    element !== null &&
+    typeof element.closest === "function" &&
+    element.closest("[data-arca-trigger-surface]") !== null
+  );
 }

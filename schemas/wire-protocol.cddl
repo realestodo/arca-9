@@ -26,6 +26,7 @@ change-id = id32
 text-id = id16
 component-id = id16
 comment-id = id16
+checkpoint-id = id16
 kernel-state-hash = id32
 
 u32 = 0..4294967295
@@ -112,6 +113,7 @@ operation =
   / component-create
   / component-set-field
   / registry-append
+  / scope-policy-set
 
 merge-barrier = [0, null]
 
@@ -266,6 +268,29 @@ frame =
   / scope-lineage-frame
   / plan-reapply-request-frame
   / plan-reapply-response-frame
+  / conditional-change-batch-frame
+  / feed-subscribe-frame
+  / feed-batch-frame
+  / feed-cursor-expired-frame
+  / feed-unsubscribe-frame
+  / read-stream-start-frame
+  / read-stream-chunk-frame
+  / bulk-command-start-frame
+  / bulk-command-chunk-frame
+  / bulk-command-commit-frame
+  / change-group-start-frame
+  / change-group-chunk-frame
+  / change-group-commit-frame
+  / checkpoint-request-frame
+  / checkpoint-response-frame
+  / seal-from-checkpoint-request-frame
+  / undo-mark-response-frame
+  / successor-id-map-request-frame
+  / successor-id-map-response-frame
+  / multi-feed-subscribe-frame
+  / multi-feed-batch-frame
+  / multi-feed-cursor-expired-frame
+  / multi-feed-unsubscribe-frame
 
 frame-envelope<frame-tag, payload-type> = {
   protocol_version: protocol-version,
@@ -286,25 +311,59 @@ artifact-kind = 1 / 2 / 3 / 4
 ; official definition set O (rule R-a); there is no epoch.
 official-registry-sha256 = id32
 state-profile-id-set = [+ state-profile-id]     ; sorted, unique
-client-hello-frame = frame-envelope<1, [
-  max-frame-bytes: uint,
-  presence: bool,
-  change-body-versions: version-set,
-  canonical-state-epochs: version-set,
-  snapshot-blob-versions: version-set,
-  official-registry-sha256: official-registry-sha256,
-  state-profiles: state-profile-id-set
-]>
-server-hello-frame = frame-envelope<2, [
-  max-frame-bytes: uint,
-  presence: bool,
-  change-body-version: uint16,
-  canonical-state-epoch: uint16,
-  snapshot-blob-version: uint16,
-  kernel-state-hash,
-  official-registry-sha256: official-registry-sha256,
-  state-profiles: state-profile-id-set
-]>
+; Optional device identifier shared by ClientHello (tag 1) and ClientOpen (tag 14).
+client-device-id = tstr .size (1..128)
+; Backward-compatible optional 8th options map on ClientHello (tag 1) for relay-managed
+; exclusive embedded device actor slots (0 => device-id, 1..128 UTF-8 bytes).
+client-hello-options = {
+  ? 0 => client-device-id
+}
+client-hello-payload =
+    [
+      max-frame-bytes: uint,
+      presence: bool,
+      change-body-versions: version-set,
+      canonical-state-epochs: version-set,
+      snapshot-blob-versions: version-set,
+      official-registry-sha256: official-registry-sha256,
+      state-profiles: state-profile-id-set
+    ]
+  / [
+      max-frame-bytes: uint,
+      presence: bool,
+      change-body-versions: version-set,
+      canonical-state-epochs: version-set,
+      snapshot-blob-versions: version-set,
+      official-registry-sha256: official-registry-sha256,
+      state-profiles: state-profile-id-set,
+      options: client-hello-options
+    ]
+client-hello-frame = frame-envelope<1, client-hello-payload>
+; Backward-compatible optional 9th element on ServerHello (tag 2) returning the relay-assigned
+; exclusive embedded actor slot when ClientHello supplied options[0] (device-id).
+server-hello-payload =
+    [
+      max-frame-bytes: uint,
+      presence: bool,
+      change-body-version: uint16,
+      canonical-state-epoch: uint16,
+      snapshot-blob-version: uint16,
+      kernel-state-hash,
+      official-registry-sha256: official-registry-sha256,
+      state-profiles: state-profile-id-set
+    ]
+  / [
+      max-frame-bytes: uint,
+      presence: bool,
+      change-body-version: uint16,
+      canonical-state-epoch: uint16,
+      snapshot-blob-version: uint16,
+      kernel-state-hash,
+      official-registry-sha256: official-registry-sha256,
+      state-profiles: state-profile-id-set,
+      assigned-actor-id: actor-id
+    ]
+server-hello-frame = frame-envelope<2, server-hello-payload>
 ; UnsupportedArtifactVersion requires an artifact and non-empty version lists.
 ; UnsupportedStateProfile requires a non-empty required-state-profiles list and a null
 ; required-official-registry. ComponentRegistryMismatch requires a non-null
@@ -332,7 +391,12 @@ catch-up-batch-frame = frame-envelope<4, [
   done: bool,
   kernel-state-hash
 ]>
-change-batch-frame = frame-envelope<5, [* bstr]>
+; ADR-0031 (Item 8): optional client_operation_id (1..=128 UTF-8 bytes) for idempotent embedded submission.
+client-operation-id = tstr .size (1..128)
+change-batch-payload =
+    [* bstr]
+  / { 0 => [* bstr], ? 1 => client-operation-id }
+change-batch-frame = frame-envelope<5, change-batch-payload>
 snapshot-start-frame = frame-envelope<6, [
   generation: uint,
   snapshot-blob-hash: id32,
@@ -349,10 +413,19 @@ presence-update-frame = frame-envelope<10, [sequence: uint, body: bstr]>
 ping-frame = frame-envelope<11, null>
 pong-frame = frame-envelope<12, null>
 close-frame = frame-envelope<13, null>
-client-open-frame = frame-envelope<14, [
-  max-frame-bytes: uint,
-  presence: bool
-]>
+; ADR-0029 (Q(a) + Addition C): optional 3rd options map preserves compatibility
+; with existing 2-element ClientOpen frames.
+; 0 => device-id (1..128 UTF-8 bytes) for per-(ticket.sub, device-id) lowest-unused-slot reuse.
+; 1 => actor-mode: 0 = SessionActor (default), 1 = ServiceWriter (room-managed reusable stateless writer).
+client-open-actor-mode = 0 / 1
+client-open-options = {
+  ? 0 => client-device-id,
+  ? 1 => client-open-actor-mode
+}
+client-open-payload =
+    [max-frame-bytes: uint, presence: bool]
+  / [max-frame-bytes: uint, presence: bool, options: client-open-options]
+client-open-frame = frame-envelope<14, client-open-payload>
 server-open-frame = frame-envelope<15, [
   max-frame-bytes: uint,
   presence: bool,
@@ -366,6 +439,8 @@ command-request-payload =
   / [2]
   / [3]
   / [4, plan-bytes: bstr, undoable: bool, undo-group: (tstr / null)]
+  / [5]
+  / [6, mark-id: uint]
 command-response-frame = frame-envelope<17, [
   change-id: (change-id / null),
   kernel-state-hash,
@@ -378,25 +453,42 @@ read-request-frame = frame-envelope<18, read-request-payload>
 read-request-payload =
     [0, query-bytes: bstr]
   / [1]
-read-response-frame = frame-envelope<19, [
-  kernel-state-hash,
-  view-bytes: bstr
-]>
+  / [2]
+  / [3, checkpoint-id, query-bytes: bstr]
+; ADR-0031 (Items 5 & 6): optional 3 trailing cursor/log_id fields on live ReadResponse & ReadStreamStart.
+log-id = id16
+read-response-payload =
+    [kernel-state-hash, view-bytes: bstr]
+  / [
+      kernel-state-hash,
+      view-bytes: bstr,
+      ingest-cursor: (uint / null),
+      log-id: (log-id / null),
+      global-feed-cursor: (uint / null)
+    ]
+read-response-frame = frame-envelope<19, read-response-payload>
 patch-push-frame = frame-envelope<20, [
   change-ids: [+ change-id],
   kernel-state-hash,
   patches: bstr
 ]>
-seal-request-frame = frame-envelope<21, [
-  successor-document-id: document-id,
-  successor-scope-id: scope-id
-]>
+; ADR-0031 (Item 13): optional 3rd options map for atomic CAS seal preconditions.
+seal-request-options = {
+  ? 0 => kernel-state-hash,
+  ? 1 => uint
+}
+seal-request-payload =
+    [successor-document-id: document-id, successor-scope-id: scope-id]
+  / [successor-document-id: document-id, successor-scope-id: scope-id, options: seal-request-options]
+seal-request-frame = frame-envelope<21, seal-request-payload>
 lineage-request-frame = frame-envelope<22, null>
 ; predecessor-heads and sealed-heads are strictly ascending and unique by change-id bytes.
-scope-lineage-frame = frame-envelope<23, [
-  predecessor: (predecessor-link / null),
-  seal: (seal-link / null)
-]>
+; ADR-0029 (Addition A): optional 3rd element carries canonical successor-id-map CBOR bytes
+; while preserving compatibility with existing 2-element ScopeLineage goldens.
+scope-lineage-payload =
+    [predecessor: (predecessor-link / null), seal: (seal-link / null)]
+  / [predecessor: (predecessor-link / null), seal: (seal-link / null), successor-id-map: (bstr / null)]
+scope-lineage-frame = frame-envelope<23, scope-lineage-payload>
 plan-reapply-request-frame = frame-envelope<24, plan-reapply-request-payload>
 plan-reapply-request-payload =
     [0, changes: [* bstr]]
@@ -404,6 +496,195 @@ plan-reapply-request-payload =
 plan-reapply-response-frame = frame-envelope<25, [
   plan-bytes: bstr
 ]>
+; ADR-0029 (Item 4) + ADR-0031 (Item 8): embedded relay-checked conditional change batch; preconditions never enter change-body@2.
+conditional-change-batch-payload =
+    [changes: [+ bstr], preconditions: [+ host-precondition]]
+  / [changes: [+ bstr], preconditions: [+ host-precondition], client-operation-id: client-operation-id]
+conditional-change-batch-frame = frame-envelope<26, conditional-change-batch-payload>
+; ADR-0030 (Item 5) + ADR-0031 (Items 6 & 9): per-scope protocol cursor change feed (tags 27..30).
+; 0 = Changes (includes canonical change-body@2 CBOR bytes), 1 = MetadataOnly (canonical-bytes is null).
+feed-mode = 0 / 1
+change-attribution = [
+  principal-id: (tstr / null),
+  origin: (tstr / null),
+  acting-for: (tstr / null)
+]
+feed-entry = [
+  ingest-cursor: uint,
+  change-id,
+  actor-id,
+  actor-sequence,
+  transaction-id,
+  canonical-bytes: (bstr / null),
+  ? attribution: change-attribution
+]
+feed-subscribe-payload =
+    [after-cursor: (uint / null), mode: feed-mode, max-batch-changes: 1..1024]
+  / [after-cursor: (uint / null), mode: feed-mode, max-batch-changes: 1..1024, expected-log-id: (log-id / null)]
+feed-subscribe-frame = frame-envelope<27, feed-subscribe-payload>
+feed-batch-payload =
+    [entries: [* feed-entry], next-cursor: uint, caught-up: bool, kernel-state-hash]
+  / [entries: [* feed-entry], next-cursor: uint, caught-up: bool, kernel-state-hash, log-id: (log-id / null)]
+feed-batch-frame = frame-envelope<28, feed-batch-payload>
+feed-cursor-expired-payload =
+    [pruned-through-cursor: uint, latest-cursor: uint, kernel-state-hash]
+  / [pruned-through-cursor: uint, latest-cursor: uint, kernel-state-hash, log-id: (log-id / null)]
+feed-cursor-expired-frame = frame-envelope<29, feed-cursor-expired-payload>
+feed-unsubscribe-frame = frame-envelope<30, null>
+; ADR-0029 (Item 6) + ADR-0031 (Items 5 & 6): snapshot-anchored chunked ReadResponse stream when view-bytes exceed effective_peer_max.
+read-stream-start-payload =
+    [kernel-state-hash, total-bytes: uint .gt 0, view-sha256: id32]
+  / [
+      kernel-state-hash,
+      total-bytes: uint .gt 0,
+      view-sha256: id32,
+      ingest-cursor: (uint / null),
+      log-id: (log-id / null),
+      global-feed-cursor: (uint / null)
+    ]
+read-stream-start-frame = frame-envelope<31, read-stream-start-payload>
+read-stream-chunk-frame = frame-envelope<32, [
+  offset: uint,
+  data: bstr .size (1..16777216),
+  done: bool
+]>
+; ADR-0029 (Item 7): streamed bulk host-command upload (thin) and atomic multi-change group upload (embedded).
+bulk-command-start-frame = frame-envelope<33, [
+  upload-id: uint,
+  total-bytes: uint .gt 0,
+  sha256: id32,
+  undoable: bool,
+  undo-group: (tstr / null)
+]>
+bulk-command-chunk-frame = frame-envelope<34, [
+  upload-id: uint,
+  offset: uint,
+  data: bstr .size (1..16777216),
+  done: bool
+]>
+bulk-command-commit-frame = frame-envelope<35, [
+  upload-id: uint
+]>
+; Backward-compatible optional 4th element attaches 1..=64 atomic host preconditions
+; evaluated under the room write lock at ChangeGroupCommit before persisting any change;
+; optional 5th element carries client_operation_id (ADR-0031 Item 8).
+change-group-start-payload =
+    [group-id: id16, total-changes: uint .gt 0, total-bytes: uint .gt 0]
+  / [group-id: id16, total-changes: uint .gt 0, total-bytes: uint .gt 0, preconditions: [+ host-precondition]]
+  / [group-id: id16, total-changes: uint .gt 0, total-bytes: uint .gt 0, preconditions: ([+ host-precondition] / null), client-operation-id: client-operation-id]
+change-group-start-frame = frame-envelope<36, change-group-start-payload>
+change-group-chunk-frame = frame-envelope<37, [
+  group-id: id16,
+  index: uint,
+  changes: [+ bstr],
+  done: bool
+]>
+change-group-commit-frame = frame-envelope<38, [
+  group-id: id16
+]>
+; ADR-0030 (Item 9): named pinned checkpoints, as-of reads (ReadRequest [3]), and checkpoint-seeded restore (tags 39..41).
+checkpoint-metadata = [
+  checkpoint-id,
+  snapshot-generation: uint,
+  kernel-state-hash,
+  ingest-cursor: uint,
+  label: tstr,
+  created-by: (tstr / null),
+  created-at-unix-secs: uint
+]
+; 0 = CreateCheckpoint, 1 = ListCheckpoints, 2 = DeleteCheckpoint
+checkpoint-request-payload =
+    [0, label: tstr]
+  / [1]
+  / [2, checkpoint-id]
+checkpoint-request-frame = frame-envelope<39, checkpoint-request-payload>
+checkpoint-response-payload =
+    [0, checkpoint-metadata]
+  / [1, [* checkpoint-metadata]]
+  / [2, checkpoint-id, deleted: bool]
+checkpoint-response-frame = frame-envelope<40, checkpoint-response-payload>
+seal-from-checkpoint-options = {
+  ? 0 => kernel-state-hash,
+  ? 1 => uint,
+  ? 2 => scope-id
+}
+seal-from-checkpoint-request-payload =
+    [checkpoint-id, successor-document-id: document-id, successor-scope-id: scope-id]
+  / [checkpoint-id, successor-document-id: document-id, successor-scope-id: scope-id, options: seal-from-checkpoint-options]
+seal-from-checkpoint-request-frame = frame-envelope<41, seal-from-checkpoint-request-payload>
+; ADR-0029 (Item 10): paired response for CommandRequest [5] (CreateUndoMark) and [6, mark-id] (UndoToMark).
+undo-mark-response-frame = frame-envelope<42, [
+  mark-id: uint,
+  undo-depth: uint,
+  redo-depth: uint,
+  change-ids: [* change-id],
+  kernel-state-hash,
+  patches: bstr,
+  can-undo: bool,
+  can-redo: bool
+]>
+; ADR-0029 (Addition A): queryable old-to-new identity mapping for a sealed scope.
+successor-id-map-request-frame = frame-envelope<43, null>
+successor-id-map-response-frame = frame-envelope<44, [
+  sealed-state-hash: kernel-state-hash,
+  successor-document-id: document-id,
+  successor-scope-id: scope-id,
+  map-bytes: bstr
+]>
+; ADR-0031 (Item 4): multi-document / tenant-wide ordered projector feed (tags 45..48).
+; PurgeMode wire tag: 0 = Tombstone, 1 = HardDelete.
+purge-mode-wire = 0 / 1
+multi-feed-event =
+    [
+      0,
+      global-cursor: uint,
+      document-id,
+      scope-id,
+      ingest-cursor: uint,
+      change-id,
+      actor-id,
+      actor-sequence,
+      transaction-id,
+      canonical-bytes: (bstr / null),
+      attribution: change-attribution
+    ]
+  / [
+      1,
+      global-cursor: uint,
+      document-id,
+      scope-id,
+      sealed-ingest-cursor: uint,
+      successor-document-id: document-id,
+      successor-scope-id: scope-id,
+      sealed-state-hash: (kernel-state-hash / null),
+      is-checkpoint-restore: bool
+    ]
+  / [
+      2,
+      global-cursor: uint,
+      document-id,
+      scope-id,
+      mode: purge-mode-wire
+    ]
+multi-feed-subscribe-frame = frame-envelope<45, [
+  after-cursor: (uint / null),
+  mode: feed-mode,
+  max-batch-events: 1..1024,
+  expected-log-id: (log-id / null),
+  document-filter: ([* document-id] / null)
+]>
+multi-feed-batch-frame = frame-envelope<46, [
+  events: [* multi-feed-event],
+  next-cursor: uint,
+  caught-up: bool,
+  log-id: log-id
+]>
+multi-feed-cursor-expired-frame = frame-envelope<47, [
+  pruned-through-cursor: uint,
+  latest-cursor: uint,
+  log-id: log-id
+]>
+multi-feed-unsubscribe-frame = frame-envelope<48, null>
 
 ; ADR-0022 decision 9 (patch-list version 1). Patches are projection-local and never durable. Every
 ; patch is [kind, payload], including the kinds 0 to 3. The kind 4 (InlineChanged, ADR-0024
@@ -485,6 +766,8 @@ snapshot-comment = [
 component-schema-version = 1..4294967295
 field-name = tstr .size (1..64)
 type-id = tstr .size (1..128)
+; ADR-0028: capability identifiers use the type-id identifier grammar (1..128 ASCII bytes).
+capability-id = tstr .size (1..128)
 definition-hash = id32
 component-definition-key = { type_id: type-id, schema_version: component-schema-version }
 ; ADR-0022 decision 6: a state-profile-id is an identifier of the type-id grammar. The set of
@@ -510,16 +793,22 @@ value-schema =
 text-format = "decimal" / "positive_decimal" / "signed_decimal" / "decimal_percent" / "ascii" / "ascii_token"
 record-field = { schema: value-schema, optional: bool }
 key-schema = { type: "text", max_bytes: uint .le 512 }
-; ADR-0022 decision 4: an owned RText carries its text_policy. `rich` allows formatting marks and
-; inline atoms; `plain` rejects them (the policy of the owning definition is checked for operations
-; 34 and 35, rule O4). The official paragraph and heading definitions are `rich` (RM4.5 R2b).
+; ADR-0022 decision 4, amended by ADR-0027: an owned RText carries its text_policy. `rich` allows
+; formatting marks and inline atoms, optionally narrowed by allowed_marks (subset of the 14 active
+; formatting mark keys) and allowed_inlines (subset of the 4 inline kinds); `plain` rejects all
+; marks and inline atoms and forbids allowed_marks and allowed_inlines (enforced at admission).
 component-owned-field = {
   kind: "owned_resource", state_class: "replicated", required: bool,
-  primitive: "RText", text_policy: "rich" / "plain"
+  primitive: "RText", text_policy: "rich" / "plain",
+  ? allowed_marks: [* mark-catalog-key],
+  ? allowed_inlines: [* inline-kind-id]
 }
+; ADR-0027: unique_among_siblings is valid only when required is true and immutable is true
+; (enforced at manifest and operation 131 admission).
 component-profile-field = {
   kind: "profile_state", state_class: "replicated", required: bool,
-  immutable: bool, value_schema: value-schema
+  immutable: bool, value_schema: value-schema,
+  ? unique_among_siblings: bool
 }
 component-profile-map-field = {
   kind: "profile_map", state_class: "replicated", required: false,
@@ -545,8 +834,13 @@ component-field =
 ; members of a family are the placement-target slots "cell:<32 lowercase hexadecimal digits>", where
 ; the digits are the ComponentId of the key component (rule F2); the slot of a placement target
 ; stays an unconstrained non-empty tstr here.
+; ADR-0028: allowed_definitions may be empty when allowed_capabilities is present and non-empty;
+; at least one of allowed_definitions or allowed_capabilities MUST be non-empty (enforced at
+; manifest and operation 131 admission, each capped at 64 entries).
 component-slot = {
-  allowed_definitions: [+ component-definition-key], min: uint, max: uint / null,
+  allowed_definitions: [* component-definition-key],
+  ? allowed_capabilities: [+ capability-id],
+  min: uint, max: uint / null,
   ? slot_family: slot-family-rule
 }
 slot-family-rule = {
@@ -565,7 +859,7 @@ component-definition-v1 = {
   slots: { * field-name => component-slot },
   commands: [* component-command],
   anchors: [* anchor-family],
-  capabilities: [* tstr],
+  capabilities: [* capability-id],
   ? root_placeable: bool,
   migration_policy: "explicit_only"
 }
@@ -585,6 +879,62 @@ registry-diagnostic-reason = 0          ; 0 = DefinitionKeyConflict
 ; ADR-0022 decision 6, operation 131. The manifest rules (R-f steps 1 to 8) and the
 ; causal rules (R-h, R-p) are enforced at admission, not by this grammar.
 registry-append = [131, [definitions: [+ component-definition-v1]]]
+
+; ADR-0027, operation 132: document-level scope policy. Pure causal-past admission: admitted only
+; when well-formed (non-empty, sorted unique lists, bounded sizes) and neither a prior operation
+; 132 nor any ScopeRoot placement (operation 128 targeting [0]) exists in its causal past.
+; Concurrent offline genesis 132 operations are both retained in scope-policy-state sorted
+; ascending by operation-id; entries[0] is the effective policy.
+scope-policy-set = [132, scope-policy-v1]
+
+scope-policy-v1 = {
+  ? scope_root: scope-root-policy,
+  ? protected_definitions: [+ protected-definition-rule],
+  ? text_policy_overrides: [+ text-policy-override]
+}
+
+scope-root-policy = {
+  allowed_definitions: [* component-definition-key],
+  ? allowed_capabilities: [+ capability-id],
+  ? max: uint,
+  ? leading: scope-root-leading
+}
+
+scope-root-leading = {
+  entries: [+ scope-root-leading-entry],
+  max: uint .gt 0
+}
+
+scope-root-leading-entry = {
+  definition: component-definition-key,
+  ? field_equals: { * field-name => canonical-value },
+  ? empty_texts: [+ field-name]
+}
+
+protected-action =
+    "create"
+  / "attach"
+  / "move"
+  / "detach"
+  / "tombstone"
+  / "restore"
+  / "set_field"
+
+protected-definition-rule = {
+  definition: component-definition-key,
+  protected_actions: [* protected-action],
+  ? protected_fields: [+ field-name]
+}
+
+text-policy-override = {
+  definition: component-definition-key,
+  field: field-name,
+  ? allowed_marks: [* mark-catalog-key],
+  ? allowed_inlines: [* inline-kind-id]
+}
+
+scope-policy-entry = [operation-id, scope-policy-v1]
+scope-policy-state = [entries: [+ scope-policy-entry]]
 component-resource-identity = [0, text-id]
 ; ADR-0022 decision 2.3 (RT1): a root-owned resource records the OperationId of the operation 36
 ; that created it. text-id is the RootTextId derived from created-by, the entries are sorted by
@@ -610,6 +960,10 @@ packed-placement-log = [
 ]
 component-lifecycle-state = [0, placement-target, index: u32] / [1] / [2]
 component-placement-state-entry = [component-id, component-lifecycle-state]
+; Placement conflict reasons stored in packed-placement-diagnostics (ADR-0018, ADR-0022, ADR-0027):
+; 0 = CycleDetected, 1 = TargetUnavailable, 2 = SlotConstraintViolation,
+; 3 = InvalidAnchorOrder, 4 = InvalidLifecycleTransition, 5 = DuplicateSiblingKey
+placement-conflict-reason = 0 / 1 / 2 / 3 / 4 / 5
 packed-placement-diagnostics = [
   actors: [* actor-id],
   count: u32,
@@ -635,7 +989,8 @@ canonical-state = {
   component_registry: component-registry-state,
   components: [* component-envelope-v1],
   root_owned_resources: [* root-owned-resource],
-  component_placement: component-placement-state
+  component_placement: component-placement-state,
+  ? scope_policy: scope-policy-state
 }
 
 ; SnapshotBlobHash is SHA-256("collab-runtime/snapshot-blob/v4" || 0x00 ||
@@ -647,17 +1002,16 @@ snapshot = {
   actor_clock: [* actor-clock-stream]
 }
 
-; Host command (native-abi 1.0, RM4.5 R4; ADR-0022 decision 5, remediation brief decision D1). The
-; closed grammar of the generic write commands that the C ABI and the WASM binding accept as
-; canonical CBOR. A host command names existing identities only: a creating command reports the
-; identities it creates in created-identities, and a later command of the same transaction names
-; them from that result (ADR-0022 rule I4). Indices are Unicode scalar offsets. Tags 1 to 13 and
-; 15 to 18 are the step commands, in the command order of ADR-0022 decision 5 (tag 15,
-; CreateRootText, follows it: ADR-0022 decision 2.3; tag 16, InsertInline, follows that:
-; ADR-0024 decision 1; tags 17 and 18, AppendComment and SetCommentStatus, follow: ADR-0024
-; decision 5); tag 14 is an atomic batch of step commands, applied as one change, which
-; never nests and is not a step.
-host-command = host-step-command / host-transaction
+; Host command (native-abi 1.0, RM4.5 R4; ADR-0022 decision 5, remediation brief decision D1;
+; amended by ADR-0027 and ADR-0029). The closed grammar of the generic write commands that the C
+; ABI, WASM binding, and thin CommandRequest accept as canonical CBOR. A host command names
+; existing identities only: a creating command reports the identities it creates in
+; created-identities, and a later command of the same transaction names them from that result
+; (ADR-0022 rule I4). Indices are Unicode scalar offsets. Tags 1 to 13 and 15 to 19 are the step
+; commands; tag 14 is an atomic batch of step commands; tag 20 is a conditional atomic transaction
+; (ADR-0029 Item 4) whose preconditions are evaluated strictly at commit/acceptance time and never
+; enter change-body@2. Neither tag 14 nor tag 20 nests or is a step.
+host-command = host-step-command / host-transaction / host-conditional-transaction
 host-step-command =
     host-insert-text
   / host-delete-text
@@ -676,7 +1030,24 @@ host-step-command =
   / host-insert-inline
   / host-append-comment
   / host-set-comment-status
+  / host-set-scope-policy
 host-transaction = [14, [+ host-step-command]]
+; ADR-0029 (Item 4): conditional atomic transaction (1..=64 preconditions enforced by admission).
+host-conditional-transaction = [20, [
+  preconditions: [+ host-precondition],
+  commands: [+ host-step-command]
+]]
+; 0 = Attached, 1 = Detached, 2 = Tombstoned
+component-lifecycle-expected = 0 / 1 / 2
+host-precondition =
+    [0, [* change-id]]                                                                           ; FrontierEquals
+  / [1, kernel-state-hash]                                                                       ; StateHashEquals
+  / [2, text-id, expected: tstr]                                                                 ; TextEquals
+  / [3, text-id, expected-sha256: id32]                                                          ; TextHashEquals
+  / [4, component-id, expected: component-lifecycle-expected]                                    ; ComponentLifecycle
+  / [5, component-id, field: field-name, key: (tstr / null), expected: mark-value]               ; FieldValueEquals
+  / [6, placement-target, expected: [* component-id]]                                            ; SlotChildrenEquals
+  / [7, component-id, include-texts: bool, include-comments: bool, max-depth: (uint / null), expected-subtree-sha256: id32] ; SubtreeHashEquals
 host-insert-text = [1, [text-id, scalar-index: uint, text: tstr]]
 host-delete-text = [2, [text-id, start-scalar: uint, end-scalar: uint]]
 host-set-mark = [3, [
@@ -719,6 +1090,9 @@ host-insert-inline = [16, [
 ; reply body is refused.
 host-append-comment = [17, [comment-id, body: tstr, author: metadata-value]]
 host-set-comment-status = [18, [comment-id, comment-status]]
+; ADR-0027 (operation 132): sets the document scope policy at genesis. Requires structural
+; authoring privilege locally and the SPEC-013 "structural" ticket permission on the relay.
+host-set-scope-policy = [19, [scope-policy-v1]]
 
 ; The identities that a commit or step created, in creation order (ADR-0022 decision 2.1): a
 ; created component, then each owned text of it in field-name order, a created comment thread, or a
@@ -737,18 +1111,27 @@ created-kind = 0 / 1 / 2 / 3
 registry-keys = [* registry-key]
 registry-key = [definition-hash, type-id, schema-version: uint]
 
-; Read surface (roadmap step 2, RM6). A host reads a document through one entry that takes a
-; read-query and returns the view that the query names, both as canonical CBOR. Every view is a
-; pure function of the canonical state. Text indices count Unicode scalar values, as in the host
-; commands.
-read-query = [1, component-id]              ; answered by component-view
-           / [2, placement-target]          ; answered by component-children
-           / [3, text-id]                   ; answered by text-view
-           / [4]                            ; answered by comment-ids
-           / [5, comment-id]                ; answered by comment-view
-           / [6]                            ; answered by root-texts
-           / [7, component-id, field-name]  ; answered by reference-resolution-view
-           / [8]                            ; answered by effective-registry-view
+; Read surface (roadmap step 2, RM6; amended by ADR-0027 and ADR-0029). A host reads a document
+; through one entry that takes a read-query and returns the view that the query names, both as
+; canonical CBOR. Every view is a pure function of the canonical state. Text indices count Unicode
+; scalar values, as in the host commands.
+read-query = read-query-single
+           / read-batch-query
+read-query-single =
+             [1, component-id]                                                                      ; answered by component-view
+           / [2, placement-target]                                                                  ; answered by component-children
+           / [3, text-id]                                                                           ; answered by text-view
+           / [4]                                                                                    ; answered by comment-ids
+           / [5, comment-id]                                                                        ; answered by comment-view
+           / [6]                                                                                    ; answered by root-texts
+           / [7, component-id, field-name]                                                          ; answered by reference-resolution-view
+           / [8]                                                                                    ; answered by effective-registry-view
+           / [9]                                                                                    ; answered by scope-policy-view
+           / [10, component-id, include-texts: bool, include-comments: bool, max-depth: (uint / null)] ; answered by subtree-view
+           / [11, include-texts: bool, include-comments: bool, include-detached: bool, include-registry: bool] ; answered by document-view
+           / [13]                                                                                   ; answered by placement-diagnostics-view
+; ADR-0029 (Item 6): non-nesting batch of 1..=256 single read queries evaluated against one consistent state snapshot.
+read-batch-query = [12, queries: [+ read-query-single]]
 component-view = [
   component-id,
   definition: pinned-definition-key,
@@ -787,8 +1170,62 @@ reference-resolution-state = 0 / 1 / 2 / 3 / 4
 reference-resolution-view = null / [state: reference-resolution-state, target: component-reference]
 effective-registry-entry = [definition-hash, component-definition-v1]
 effective-registry-view = [* effective-registry-entry]
+scope-policy-view = scope-policy-state / null
+; ADR-0029 (Item 6): deterministic bulk read views (components, texts, and comments sorted ascending by ID bytes).
+subtree-view = [
+  root: component-id,
+  components: [* component-view],
+  texts: [* text-view],
+  comments: [* comment-view]
+]
+document-view = [
+  root-children: [* component-id],
+  root-texts: [* text-id],
+  components: [* component-view],
+  texts: [* text-view],
+  comments: [* comment-view],
+  registry: (effective-registry-view / null)
+]
+read-batch-view = [* bstr]
+; ADR-0029 (Item 10): canonical placement conflict diagnostics read view.
+placement-diagnostic-view = [
+  operation-id,
+  component-id,
+  reason: placement-conflict-reason,
+  target: (placement-target / null)
+]
+placement-diagnostics-view = [* placement-diagnostic-view]
+; ADR-0029 (Item 8): runtime/room budget telemetry view (ReadRequest [2], WASM, and native-abi 1.3).
+; 0 = Ok, 1 = SoftWarning70, 2 = Critical90, 3 = HardLimit
+budget-tier = 0 / 1 / 2 / 3
+budget-dimension-view = [
+  name: tstr,
+  used: uint,
+  hard-limit: uint,
+  reserve-limit: uint,
+  tier: budget-tier
+]
+budget-report-view = [
+  version: 1,
+  highest-tier: budget-tier,
+  dimensions: [+ budget-dimension-view]
+]
 
-; Sealed documents, lineage links, and successor re-application plan v1 (ADR-0026, RM10).
+; Sealed documents, lineage links, successor identity map, and successor re-application plan v1 (ADR-0026, RM10; ADR-0029 Addition A).
+seed-text-run-span = [
+  start-scalar: uint,
+  scalar-len: uint,
+  operation-id
+]
+; Canonical old-to-new identity mapping produced by clean-genesis successor seeding.
+; All ID-pair lists are sorted ascending by predecessor ID bytes; spans are sorted by start-scalar.
+successor-id-map = [
+  version: 1,
+  components: [* [component-id, component-id]],
+  texts: [* [text-id, text-id]],
+  comments: [* [comment-id, comment-id]],
+  seed-text-runs: [* [text-id, [* seed-text-run-span]]]
+]
 predecessor-link = [
   predecessor-document-id: document-id,
   predecessor-scope-id: scope-id,

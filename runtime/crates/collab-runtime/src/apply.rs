@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::affected::{affected_keys_from_records, AffectedBefore};
-use crate::budget::{change_size, pre_apply_dictionary_shifts, Growth, PlacementTouch};
+use crate::budget::{change_size, pre_apply_dictionary_shifts, Growth};
 use crate::causal::GraphCausalContext;
 use crate::materialize::next_reservation_sequence;
 use crate::overlay::{MaterializedRefs, MaterializedState};
@@ -741,7 +741,7 @@ impl DocumentRuntime {
         }
         let delta = tracking.then(|| self.component_kernel.take_placement_delta());
         if let Some(delta) = &delta {
-            growth.placement(PlacementTouch::of(delta));
+            growth.placement_delta(delta);
         }
         // Rule B-1: no budget refuses a replicated change; the running bound grows by what it adds.
         self.budget_upper.grow(growth.upper());

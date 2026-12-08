@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use collab_types::{DocumentId, ScopeId};
+use collab_types::{AuthoringPrivileges, DocumentId, ScopeId};
 use ring::hmac;
 use ring::signature::{self, Ed25519KeyPair, UnparsedPublicKey};
 use serde_json::{Map, Value};
@@ -112,6 +112,7 @@ pub struct TicketPermissions {
     pub comment: bool,
     pub seal: bool,
     pub presence: bool,
+    pub structural: bool,
 }
 
 impl TicketPermissions {
@@ -128,6 +129,7 @@ impl TicketPermissions {
                 "comment" => out.comment = true,
                 "seal" => out.seal = true,
                 "presence" => out.presence = true,
+                "structural" => out.structural = true,
                 _ => return Err(AuthError::InvalidClaim("perms")),
             }
             count += 1;
@@ -155,12 +157,46 @@ impl TicketPermissions {
         if self.presence {
             out.push("presence");
         }
+        if self.structural {
+            out.push("structural");
+        }
         out
     }
 
     pub fn allows_presence(self) -> bool {
         self.presence || self.write
     }
+
+    /// Whether this ticket grants structural authoring privileges (`SPEC-013` / `ADR-0027`).
+    ///
+    /// Unlike `presence`, `write` never implies `structural`: only an explicit `"structural"`
+    /// permission grants structural privilege.
+    pub fn allows_structural(self) -> bool {
+        self.structural
+    }
+
+    /// Converts these ticket permissions into runtime [`AuthoringPrivileges`].
+    pub fn authoring_privileges(self) -> AuthoringPrivileges {
+        AuthoringPrivileges {
+            structural: self.allows_structural(),
+        }
+    }
+}
+
+/// Maximum UTF-8 byte length of a Room Ticket `origin` claim (`ADR-0031` EG2).
+pub const MAX_ORIGIN_BYTES: usize = 128;
+/// Maximum number of entries in a Room Ticket `allowed_origins` claim (`ADR-0031` EG2).
+pub const MAX_ALLOWED_ORIGINS: usize = 32;
+/// Maximum number of explicit document IDs in a Room Ticket `feed_scope` array (`ADR-0031` G1).
+pub const MAX_FEED_SCOPE_DOCS: usize = 10_000;
+
+/// Multi-document feed authorization scope on a Room Ticket (`ADR-0031` G1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedScope {
+    /// Authorized to stream events across all documents hosted by this relay (`"*"`).
+    All,
+    /// Authorized to stream events only for these specific document IDs (1..=10,000).
+    Documents(Vec<DocumentId>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +211,14 @@ pub struct RoomTicketClaims {
     pub issuer: Option<String>,
     pub audience: Option<String>,
     pub token_id: Option<String>,
+    /// Optional human/end-user principal this service writer acts on behalf of (`ADR-0031` EG2).
+    pub acting_for: Option<String>,
+    /// Optional exact required `ChangeMetadata.origin` (`ADR-0031` EG2).
+    pub origin: Option<String>,
+    /// Optional allowlist of `ChangeMetadata.origin` values (`ADR-0031` EG2).
+    pub allowed_origins: Option<Vec<String>>,
+    /// Optional multi-document feed scope (`"*"` or explicit doc list) (`ADR-0031` G1).
+    pub feed_scope: Option<FeedScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,11 +229,26 @@ pub struct AuthenticatedTicket {
     pub permissions: TicketPermissions,
     pub expires_at: u64,
     pub token_id: Option<String>,
+    pub acting_for: Option<String>,
+    pub origin: Option<String>,
+    pub allowed_origins: Option<Vec<String>>,
+    pub feed_scope: Option<FeedScope>,
 }
 
 impl AuthenticatedTicket {
     pub fn is_expired_at(&self, now_unix_secs: u64, clock_skew_secs: u64) -> bool {
         now_unix_secs > self.expires_at.saturating_add(clock_skew_secs)
+    }
+
+    /// Returns `true` when this ticket binds a non-zero `(document_id, scope_id)` room target.
+    pub fn is_room_bound(&self) -> bool {
+        self.document_id != DocumentId::from_bytes([0; 16])
+            && self.scope_id != ScopeId::from_bytes([0; 16])
+    }
+
+    /// Returns `true` when this ticket authorizes `MultiFeedSubscribe` (`ADR-0031` G1).
+    pub fn allows_multi_feed(&self) -> bool {
+        self.permissions.read && self.feed_scope.is_some()
     }
 }
 
@@ -755,21 +814,48 @@ fn parse_and_validate_claims(
         .ok_or(AuthError::InvalidClaim("sub"))?
         .to_owned();
 
-    let doc_hex = claims
-        .get("doc")
-        .and_then(Value::as_str)
-        .ok_or(AuthError::InvalidClaim("doc"))?;
-    let document_id = parse_lowercase_hex_16(doc_hex)
-        .map(DocumentId::from_bytes)
-        .ok_or(AuthError::InvalidClaim("doc"))?;
+    let feed_scope = match claims.get("feed_scope") {
+        None => None,
+        Some(Value::String(s)) if s == "*" => Some(FeedScope::All),
+        Some(Value::Array(arr)) if !arr.is_empty() && arr.len() <= MAX_FEED_SCOPE_DOCS => {
+            let mut docs = Vec::with_capacity(arr.len());
+            for item in arr {
+                let hex = item.as_str().ok_or(AuthError::InvalidClaim("feed_scope"))?;
+                let doc = parse_lowercase_hex_16(hex)
+                    .map(DocumentId::from_bytes)
+                    .ok_or(AuthError::InvalidClaim("feed_scope"))?;
+                docs.push(doc);
+            }
+            Some(FeedScope::Documents(docs))
+        }
+        _ => return Err(AuthError::InvalidClaim("feed_scope")),
+    };
 
-    let scope_hex = claims
-        .get("scope")
-        .and_then(Value::as_str)
-        .ok_or(AuthError::InvalidClaim("scope"))?;
-    let scope_id = parse_lowercase_hex_16(scope_hex)
-        .map(ScopeId::from_bytes)
-        .ok_or(AuthError::InvalidClaim("scope"))?;
+    let has_doc = claims.contains_key("doc");
+    let has_scope = claims.contains_key("scope");
+    let (document_id, scope_id) = if !has_doc && !has_scope && feed_scope.is_some() {
+        (
+            DocumentId::from_bytes([0; 16]),
+            ScopeId::from_bytes([0; 16]),
+        )
+    } else {
+        let doc_hex = claims
+            .get("doc")
+            .and_then(Value::as_str)
+            .ok_or(AuthError::InvalidClaim("doc"))?;
+        let document_id = parse_lowercase_hex_16(doc_hex)
+            .map(DocumentId::from_bytes)
+            .ok_or(AuthError::InvalidClaim("doc"))?;
+
+        let scope_hex = claims
+            .get("scope")
+            .and_then(Value::as_str)
+            .ok_or(AuthError::InvalidClaim("scope"))?;
+        let scope_id = parse_lowercase_hex_16(scope_hex)
+            .map(ScopeId::from_bytes)
+            .ok_or(AuthError::InvalidClaim("scope"))?;
+        (document_id, scope_id)
+    };
 
     let perms_arr = claims
         .get("perms")
@@ -781,6 +867,17 @@ fn parse_and_validate_claims(
         perm_strs.push(s);
     }
     let permissions = TicketPermissions::from_strings(perm_strs)?;
+    if feed_scope.is_some()
+        && document_id == DocumentId::from_bytes([0; 16])
+        && (permissions.write
+            || permissions.comment
+            || permissions.seal
+            || permissions.presence
+            || permissions.structural
+            || !permissions.read)
+    {
+        return Err(AuthError::InvalidClaim("perms"));
+    }
 
     let expires_at = claims
         .get("exp")
@@ -856,6 +953,50 @@ fn parse_and_validate_claims(
         _ => return Err(AuthError::InvalidClaim("jti")),
     };
 
+    let acting_for = match claims.get("acting_for") {
+        None => None,
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.len() <= MAX_SUBJECT_BYTES
+                && !s.bytes().any(|b| b.is_ascii_control()) =>
+        {
+            Some(s.clone())
+        }
+        _ => return Err(AuthError::InvalidClaim("acting_for")),
+    };
+
+    let origin = match claims.get("origin") {
+        None => None,
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.len() <= MAX_ORIGIN_BYTES
+                && !s.bytes().any(|b| b.is_ascii_control()) =>
+        {
+            Some(s.clone())
+        }
+        _ => return Err(AuthError::InvalidClaim("origin")),
+    };
+
+    let allowed_origins = match claims.get("allowed_origins") {
+        None => None,
+        Some(Value::Array(arr)) if !arr.is_empty() && arr.len() <= MAX_ALLOWED_ORIGINS => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= MAX_ORIGIN_BYTES
+                            && !s.bytes().any(|b| b.is_ascii_control())
+                    })
+                    .ok_or(AuthError::InvalidClaim("allowed_origins"))?;
+                out.push(s.to_owned());
+            }
+            Some(out)
+        }
+        _ => return Err(AuthError::InvalidClaim("allowed_origins")),
+    };
+
     Ok(AuthenticatedTicket {
         subject,
         document_id,
@@ -863,6 +1004,10 @@ fn parse_and_validate_claims(
         permissions,
         expires_at,
         token_id,
+        acting_for,
+        origin,
+        allowed_origins,
+        feed_scope,
     })
 }
 
@@ -937,6 +1082,56 @@ fn encode_signing_input(
     }
     if let Some(ref jti) = claims.token_id {
         payload.insert("jti".into(), Value::String(jti.clone()));
+    }
+    if let Some(ref acting_for) = claims.acting_for {
+        if acting_for.is_empty()
+            || acting_for.len() > MAX_SUBJECT_BYTES
+            || acting_for.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(AuthError::InvalidClaim("acting_for"));
+        }
+        payload.insert("acting_for".into(), Value::String(acting_for.clone()));
+    }
+    if let Some(ref origin) = claims.origin {
+        if origin.is_empty()
+            || origin.len() > MAX_ORIGIN_BYTES
+            || origin.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(AuthError::InvalidClaim("origin"));
+        }
+        payload.insert("origin".into(), Value::String(origin.clone()));
+    }
+    if let Some(ref allowed) = claims.allowed_origins {
+        if allowed.is_empty() || allowed.len() > MAX_ALLOWED_ORIGINS {
+            return Err(AuthError::InvalidClaim("allowed_origins"));
+        }
+        let mut vals = Vec::with_capacity(allowed.len());
+        for item in allowed {
+            if item.is_empty()
+                || item.len() > MAX_ORIGIN_BYTES
+                || item.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(AuthError::InvalidClaim("allowed_origins"));
+            }
+            vals.push(Value::String(item.clone()));
+        }
+        payload.insert("allowed_origins".into(), Value::Array(vals));
+    }
+    if let Some(ref feed_scope) = claims.feed_scope {
+        match feed_scope {
+            FeedScope::All => {
+                payload.insert("feed_scope".into(), Value::String("*".into()));
+            }
+            FeedScope::Documents(docs) => {
+                if docs.is_empty() || docs.len() > MAX_FEED_SCOPE_DOCS {
+                    return Err(AuthError::InvalidClaim("feed_scope"));
+                }
+                payload.insert(
+                    "feed_scope".into(),
+                    Value::Array(docs.iter().map(|d| Value::String(d.to_hex())).collect()),
+                );
+            }
+        }
     }
 
     let header_json = serde_json::to_vec(&Value::Object(header))
@@ -1101,6 +1296,7 @@ mod tests {
                 comment: false,
                 seal: false,
                 presence: true,
+                structural: false,
             },
             expires_at: exp,
             not_before: Some(1_700_000_000),
@@ -1108,6 +1304,10 @@ mod tests {
             issuer: Some("https://auth.example.com".into()),
             audience: Some("arcanine-relay".into()),
             token_id: Some("tok-001".into()),
+            acting_for: None,
+            origin: None,
+            allowed_origins: None,
+            feed_scope: None,
         }
     }
 
@@ -1156,6 +1356,8 @@ mod tests {
         assert!(hs_auth.permissions.write);
         assert!(hs_auth.permissions.presence);
         assert!(!hs_auth.permissions.seal);
+        assert!(!hs_auth.permissions.structural);
+        assert!(!hs_auth.permissions.allows_structural());
         assert_eq!(hs_auth.token_id.as_deref(), Some("tok-001"));
 
         let ed_auth = verifier.verify_at(&ed_tok, now).unwrap();
@@ -1821,5 +2023,126 @@ mod tests {
             );
             assert!(verifier.verify_at(&tok, now).is_ok());
         }
+    }
+
+    #[test]
+    fn structural_permission_parses_serializes_and_is_not_implied_by_write() {
+        let now = 1_700_000_100;
+        let secret = sample_secret();
+        let (ed_pkcs8, ed_pub) = generate_ed25519_keypair();
+        let verifier = RoomTicketVerifier::new(vec![
+            VerificationKey::hs256(Some("hs-s".into()), secret.clone()).unwrap(),
+            VerificationKey::ed25519(Some("ed-s".into()), ed_pub).unwrap(),
+        ])
+        .unwrap()
+        .with_issuer("https://auth.example.com")
+        .with_audience("arcanine-relay");
+
+        // ["read", "write"] never implies structural.
+        let rw = TicketPermissions::from_strings(["read", "write"]).unwrap();
+        assert!(rw.read);
+        assert!(rw.write);
+        assert!(!rw.structural);
+        assert!(!rw.allows_structural());
+        assert!(!rw.authoring_privileges().structural);
+        assert_eq!(rw.to_strings(), vec!["read", "write"]);
+
+        // None of the other non-structural permissions imply structural.
+        let all_non_structural =
+            TicketPermissions::from_strings(["read", "write", "comment", "seal", "presence"])
+                .unwrap();
+        assert!(!all_non_structural.structural);
+        assert!(!all_non_structural.allows_structural());
+
+        // Explicit ["read", "write", "structural"] grants structural and round-trips.
+        let rws = TicketPermissions::from_strings(["read", "write", "structural"]).unwrap();
+        assert!(rws.read);
+        assert!(rws.write);
+        assert!(rws.structural);
+        assert!(rws.allows_structural());
+        assert!(rws.authoring_privileges().structural);
+        assert_eq!(rws.to_strings(), vec!["read", "write", "structural"]);
+
+        // Standalone ["structural"] grants structural without implying read/write/presence.
+        let only_structural = TicketPermissions::from_strings(["structural"]).unwrap();
+        assert!(only_structural.allows_structural());
+        assert!(!only_structural.read);
+        assert!(!only_structural.write);
+        assert!(!only_structural.allows_presence());
+        assert_eq!(only_structural.to_strings(), vec!["structural"]);
+
+        // Unknown / case-mismatched perms still fail closed.
+        for bad in ["STRUCTURAL", "structural_write", "admin", ""] {
+            assert_eq!(
+                TicketPermissions::from_strings(["read", bad]),
+                Err(AuthError::InvalidClaim("perms")),
+                "expected InvalidClaim(perms) for {bad:?}"
+            );
+        }
+
+        // End-to-end HS256 & Ed25519 JWT signing + verification with structural=true vs false.
+        let mut claims = sample_claims(now + 60);
+        claims.permissions = rws;
+        let hs_tok = sign_room_ticket_hs256(&claims, &secret, Some("hs-s")).unwrap();
+        let ed_tok = sign_room_ticket_ed25519(&claims, &ed_pkcs8, Some("ed-s")).unwrap();
+        let hs_auth = verifier.verify_at(&hs_tok, now).unwrap();
+        let ed_auth = verifier.verify_at(&ed_tok, now).unwrap();
+        assert!(hs_auth.permissions.structural);
+        assert!(hs_auth.permissions.allows_structural());
+        assert_eq!(ed_auth, hs_auth);
+
+        // Raw JWT payloads with ["read", "write"] vs ["read", "write", "structural"] vs unknown.
+        let raw_rw = raw_jwt_hs256(
+            r#"{"alg":"HS256","kid":"hs-s"}"#,
+            &serde_json::json!({
+                "sub": "user-1",
+                "doc": sample_doc().to_hex(),
+                "scope": sample_scope().to_hex(),
+                "perms": ["read", "write"],
+                "exp": now + 60,
+                "iss": "https://auth.example.com",
+                "aud": "arcanine-relay",
+            })
+            .to_string(),
+            &secret,
+        );
+        let auth_rw = verifier.verify_at(&raw_rw, now).unwrap();
+        assert!(!auth_rw.permissions.allows_structural());
+
+        let raw_rws = raw_jwt_hs256(
+            r#"{"alg":"HS256","kid":"hs-s"}"#,
+            &serde_json::json!({
+                "sub": "seeder-1",
+                "doc": sample_doc().to_hex(),
+                "scope": sample_scope().to_hex(),
+                "perms": ["read", "write", "structural"],
+                "exp": now + 60,
+                "iss": "https://auth.example.com",
+                "aud": "arcanine-relay",
+            })
+            .to_string(),
+            &secret,
+        );
+        let auth_rws = verifier.verify_at(&raw_rws, now).unwrap();
+        assert!(auth_rws.permissions.allows_structural());
+
+        let raw_unknown = raw_jwt_hs256(
+            r#"{"alg":"HS256","kid":"hs-s"}"#,
+            &serde_json::json!({
+                "sub": "user-1",
+                "doc": sample_doc().to_hex(),
+                "scope": sample_scope().to_hex(),
+                "perms": ["read", "write", "structural", "superuser"],
+                "exp": now + 60,
+                "iss": "https://auth.example.com",
+                "aud": "arcanine-relay",
+            })
+            .to_string(),
+            &secret,
+        );
+        assert_eq!(
+            verifier.verify_at(&raw_unknown, now),
+            Err(AuthError::InvalidClaim("perms"))
+        );
     }
 }
