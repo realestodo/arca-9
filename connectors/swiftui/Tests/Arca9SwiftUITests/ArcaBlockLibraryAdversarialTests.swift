@@ -1168,10 +1168,7 @@ final class ArcaBlockLibraryAdversarialTests: XCTestCase {
             host.frame = NSRect(x: 0, y: 0, width: 400, height: 100)
             host.layoutSubtreeIfNeeded()
             #elseif canImport(UIKit)
-            let controller = UIHostingController(rootView: view)
-            controller.view.frame = CGRect(x: 0, y: 0, width: 400, height: 100)
-            controller.view.setNeedsLayout()
-            controller.view.layoutIfNeeded()
+            _ = Self.hostAndLayout(view, width: 400, height: 100)
             #endif
 
             let inf = recorder.infinitySize
