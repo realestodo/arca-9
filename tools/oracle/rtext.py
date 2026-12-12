@@ -652,6 +652,21 @@ class RText:
 
     # ---- anchors (SPEC-005 section 11) ----
 
+    def capture_gap(self, index: int) -> Tuple[Any, Any]:
+        """Take the complete-order successor of the preceding visible scalar, including tombstones."""
+        left = START
+        for position, start, end in self._order():
+            for offset in range(start, end):
+                atom = self._atom_id(position, offset)
+                if index == 0:
+                    return left, atom
+                if self._is_visible(position, offset):
+                    left = atom
+                    index -= 1
+        if index:
+            raise OracleError("invalid range", "index exceeds the visible scalar count")
+        return left, END
+
     def resolve_anchor(self, left: Any, right: Any, association: int) -> int:
         """The visible scalar index of a gap anchor."""
 

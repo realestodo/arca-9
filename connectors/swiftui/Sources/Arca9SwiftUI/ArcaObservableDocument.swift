@@ -481,6 +481,21 @@ public final class ArcaObservableDocument {
         selectionUtf16Range(for: primaryTextId)
     }
 
+    /// Reuse selection anchors captured in the same engine turn as the editor input.
+    func shareSelection(for textId: ArcaId, with session: ArcaPresenceSession) {
+        guard !imeState(for: textId).isComposing else { return }
+        if let pair = selectionAnchorPairsByTextId[textId],
+           let selection = try? ArcaPresenceSelection(
+               textId: textId, startAnchor: pair.startAnchor, endAnchor: pair.endAnchor
+           ) {
+            session.setSelection(selection)
+        } else {
+            session.setSelection(
+                textId: textId, scalarRange: selectionScalarRange(for: textId), visibleText: visibleText(for: textId)
+            )
+        }
+    }
+
     public func selectionScalarRange(for textId: ArcaId) -> ArcaScalarRange {
         if textId == primaryTextId {
             return selectionScalarRange

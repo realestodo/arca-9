@@ -394,7 +394,9 @@ public final class ArcaRelaySyncSession {
     @ObservationIgnored
     private nonisolated(unsafe) var retryTask: Task<Void, Never>?
     @ObservationIgnored
-    private var peerPresenceSequences: [ArcaId: UInt64] = [:]
+    private var presenceListeners: [UUID: AsyncStream<ArcaPresenceEvent>.Continuation] = [:]
+    @ObservationIgnored
+    private var peerPresenceSequences = ArcaPresenceWatermarks()
     @ObservationIgnored
     private var pendingQuiescentCheck: Bool = false
     @ObservationIgnored
@@ -2569,10 +2571,38 @@ public final class ArcaRelaySyncSession {
     }
 
     private func applyPresenceUpdate(from peerSessionId: ArcaId, sequence: UInt64, body: Data) {
-        let previous = peerPresenceSequences[peerSessionId] ?? 0
-        guard sequence > previous else { return }
-        peerPresenceSequences[peerSessionId] = sequence
+        guard peerPresenceSequences.accept(
+            peerSessionId, sequence: sequence, body: body, previousBody: peerPresence[peerSessionId]
+        ) else { return }
         peerPresence[peerSessionId] = body
+        for listener in presenceListeners.values {
+            listener.yield(presenceEvent(peerId: peerSessionId, body: body))
+        }
+    }
+
+    private func presenceEvent(peerId: ArcaId? = nil, body: Data? = nil) -> ArcaPresenceEvent {
+        let local: ArcaId? = if case .connected = state { sessionId } else { nil }
+        return ArcaPresenceEvent(sessionId: local, revision: document.patchSequence, peerId: peerId, body: body)
+    }
+
+    func presenceEvents() -> AsyncStream<ArcaPresenceEvent> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<ArcaPresenceEvent>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        presenceListeners[id] = continuation
+        let stateToken = addStateObserver { [weak self] _ in
+            if let self { continuation.yield(self.presenceEvent()) }
+        }
+        let patchToken = document.addPatchObserver { [weak self] _ in
+            if let self { continuation.yield(self.presenceEvent()) }
+        }
+        continuation.onTermination = { [weak self, weak document] _ in
+            Task { @MainActor in
+                self?.presenceListeners[id] = nil
+                self?.removeStateObserver(stateToken)
+                document?.removePatchObserver(patchToken)
+            }
+        }
+        return stream
     }
 
     public func disconnect() {
@@ -3626,6 +3656,10 @@ public final class ArcaRelaySyncSession {
                 break
             }
         }
+    }
+
+    public func sendPresence(_ update: ArcaPresenceUpdate) async throws {
+        try await sendPresence(update.encode())
     }
 
     public func sendPresence(_ body: Data) async throws {

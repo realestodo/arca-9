@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Arca-9 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 during pre-release (`0.1.0-alpha.*`).
 
+## [0.1.0-alpha.9] - 2026-12-12
+
+### Added
+
+- Opt-in collaborative presence for embedded and thin TypeScript and Swift
+  clients. React and SwiftUI show remote selections, named carets, participant
+  activity and follow controls. The web utility and both native studios
+  let you try these features with two replicas.
+- Read queries 14 and 15 capture and resolve text anchors, including batched
+  reads. Unresolved origins return null independently. The relay still routes
+  opaque, ephemeral presence on frame 10.
+- A shared presence fixture and live Node/Swift integration test cover
+  cross-language selections, Unicode edits and departure.
+
+### Changed
+
+- The macOS utility aligns its workspace tabs and action groups, keeps editor
+  commands accessible in narrow panes and removes extra space above the first
+  replica when its command menu is closed.
+
+### Upgrade
+
+Upgrade the relay before enabling thin presence. Rebuild the native and WASM
+libraries for the new generic read queries. The durable formats, protocol
+frame version and ABI layout are unchanged.
+
 ## [0.1.0-alpha.8] - 2026-12-08
 
 ### Security

@@ -130,15 +130,15 @@ and Swift connectors build the same generic commands from the registry keys.
 The same file holds `scenarios`: one scenario, `host-defined-block`, in which a host appends its own definition `example.kanban-card@1` (operation 131), creates a card (129), places it at the root (128), writes its title and its `status` register, creates an official paragraph, places it in the `notes` slot of the card, and sets two block styles of it (a `positive_decimal` value and an enum value). Each step records the host command bytes, the created identities, the outbound change, and the state hash of a real commit of the reference; the scenario records the final snapshot, the texts, and the registry keys. Every surface replays the host command bytes and compares all of them by value, then a replica in delivery order, a replica in reverse order, and a runtime restored from the snapshot must hold the same state. The oracle checks the bytes with its own grammar, admits the final snapshot, recomputes the registry keys and the hash of the definition inside the 131, derives the created identities from the creating operations, and rebuilds the texts from the snapshot. The state hashes of the intermediate commits and the correspondence between a host command and its change are pinned by the six replays, not by the oracle. The scenario also records `reads`: read queries (`read-query`, wire-protocol.cddl) with the view bytes that the reference returned at the final state. Every surface must return the same bytes for each query, and the oracle computes each view from the recorded snapshot alone (tools/oracle/reads.py): the fields from the envelope and its definition, the lifecycle and the children from the placement states, the text from its own RText model, and the comment from the canonical thread. A second list, `read_scenarios`, holds scenarios that record commands and reads only. `read-coverage` covers what the first scenario does not reach: a root text with an inline atom, a dataset with a map field, a table view with a reference, a tombstoned and a detached component, and a resolved comment with a reply. `read-concurrency` is built from two actors: a step is a host command of the author or, with the key `remote_change_cbor_hex`, a change of the remote actor (`remote_actor_id_hex`) that the author applies. Its reads hold registers and a comment status with concurrent candidates, a thread whose display order differs from the order of its operation identities, three children of one slot, a deleted inline atom, a cleared map key, a comment on an empty range, a text that starts with U+FEFF, an integer below -2^63, and a value nested 40 arrays deep.
 
 `catalog-parity-v1-goldens.json` (RM8a; ADR-0023 section 7 and ADR-0024 decisions 1 to 5) pins
-forty-nine multi-actor concurrent conformance families covering the entire predefined block
+fifty-one multi-actor concurrent conformance families covering the entire predefined block
 catalog at Plate.js parity: all twenty-four official component definitions, all four inline atom
 kinds (`core.mention`, `core.date`, `core.inline-equation`, `core.footnote-reference`), all fourteen
 official text marks (`core.bold` through `core.link`), all four block styles (`text_align`,
-`line_height`, `indent`, `text_indent`), and three cross-cutting scenarios (concurrent comments
+`line_height`, `indent`, `text_indent`), and five cross-cutting scenarios (capabilities and media, scope policy and uniqueness, concurrent comments
 with status antichains, custom `131` manifests under `core.generic.v1`, and
 `cross-flat-list-ordinals-v1` covering `ADR-0023` Decision 3 `L1`–`L3` flat-list numbering,
 `list_restart`, `list_levels`, and non-task `checked` rules). Each family records an explicit 3- or 4-change history across 2 or
-3 actors (`31` families with `N=3` and `18` with `N=4`, totaling `618` `N!` delivery permutations
+3 actors (`32` families with `N=3` and `19` with `N=4`, totaling `648` `N!` delivery permutations
 with causal dependency edges and concurrent branches), its expected canonical state bytes,
 `kernel_state_hash`, `snapshot_blob_hex`, `snapshot_blob_hash`, canonical `reads` exercising all
 eight `ReadQuery` tags `1..=8`, plus `table_projections` (`TableProjection v1`), `chart_projections`
@@ -545,7 +545,7 @@ What the golden items verify:
   snapshot is the wrapper's `InvalidSnapshot` with the invariant `actor_clock`, with or
   without a placement log (planner ruling 6 of RM4.6 P2; the interim
   `InvalidComponentPlacement` class of the placed base is gone).
-- `catalog-parity-v1-goldens.json` (RM8a, Rule G2, 49 families / 618 permutations): verified by
+- `catalog-parity-v1-goldens.json` (RM8a, Rule G2, 51 families / 648 permutations): verified by
   `tools/oracle/catalog_replay.py`, an independent pure-Python standard-library `ChangeBody`
   reducer that builds state strictly from `(document_id, scope_id, [change_bytes...])` — never
   reading `snapshot_blob_hex` or `canonical_state_hex` to construct state. For every family and
@@ -974,7 +974,7 @@ Verified against the code, not against intent:
 | `authoring-profile-v1-goldens.json` | `collab-conformance`; `tools/oracle` |
 | `host-command-goldens.json` | `collab-conformance` (`host_surface`); `collab-ffi` (`c_consumer.rs` + `host_surface`); `collab-wasm` (`host_surface`); `collab-relay`; `connectors/typescript`; `connectors/react`; `connectors/swiftui` (`ArcaNineClientTests` and `ArcaNineSwiftUITests`); `tools/oracle` |
 | `block-kernel-v4-goldens.json` | `collab-conformance`; `collab-ffi` (direct include); `collab-wasm` (direct include); `collab-authoring` (test); `connectors/typescript` (Node, browser ESM bundle, Web Worker, wire frames); `connectors/react` (`ArcaReactStore`, wire frames); `connectors/swiftui` (`ArcaRuntimeHandle`, `ArcaWireFrame`); `tools/run_conformance_vectors.py`; `tools/oracle` |
-| `catalog-parity-v1-goldens.json` | `collab-conformance` (all 49 families / 618 permutations); `collab-ffi` (all 49 families / 618 permutations + C11/C++17 ASan+UBSan consumer); `collab-wasm` (all 49 families / 618 permutations); `connectors/typescript` (Node and browser ESM bundle run all 49 families / 618 `N!` permutations; Web Worker verifies out-of-order pending delivery, batched `applyChanges`, full `fromSnapshot` + `snapshot` byte/hash round-trip, reads `1..=8`, and table/chart projections across all 49 families); `connectors/react` (`ArcaReactStore`); `connectors/swiftui` (dylib-free `ArcaNineClient` codec/read-view verification + embedded `ArcaRuntimeHandle` 49-family / 618-permutation convergence); `tools/run_conformance_vectors.py`; `tools/oracle` (`tools/oracle/catalog_replay.py`) |
+| `catalog-parity-v1-goldens.json` | `collab-conformance` (all 51 families / 648 permutations); `collab-ffi` (all 51 families / 648 permutations + C11/C++17 ASan+UBSan consumer); `collab-wasm` (all 51 families / 648 permutations); `connectors/typescript` (Node and browser ESM bundle run all 51 families / 648 `N!` permutations; Web Worker verifies out-of-order pending delivery, batched `applyChanges`, full `fromSnapshot` + `snapshot` byte/hash round-trip, reads `1..=8`, and table/chart projections across all 51 families); `connectors/react` (`ArcaReactStore`); `connectors/swiftui` (dylib-free `Arca9Client` codec/read-view verification + embedded `ArcaRuntimeHandle` 51-family / 648-permutation convergence); `tools/run_conformance_vectors.py`; `tools/oracle` (`tools/oracle/catalog_replay.py`) |
 | `connector-digests-v1.json` | the surfaces listed in the connector digest pin section; `tools/run_conformance_vectors.py`; `tools/oracle` (shape, and every digest recomputed from its recorded state) |
 | `connector-digest-states-v1.json` | `tools/oracle` only (written by the regenerator; no test or connector reads it) |
 | `rtext-differential-v1.json` | `tools/oracle` only (written by the regenerator; no test or connector reads it) |
@@ -984,7 +984,7 @@ Verified against the code, not against intent:
 `binary-v1-*` families), all 54 items of `block-kernel-v4-goldens.json` (16
 canonical snapshot cases with `text_projections` and effective-registry reads,
 22 invalid v4 snapshot rejections, 7 v2 changes, and 9 v4 sync frames), AND all
-49 multi-actor families (618 `N!` delivery permutations) of
+51 multi-actor families (648 `N!` delivery permutations) of
 `catalog-parity-v1-goldens.json` through all 6 surfaces — Rust
 (`collab-conformance`), the C ABI (`collab-ffi`), WASM (`collab-wasm`),
 TypeScript (`connectors/typescript`: Node, browser ESM bundle, and Web Worker),
@@ -1000,3 +1000,13 @@ and `authoring-profile-v1-goldens.json` remain verified by `collab-conformance`
 and `tools/oracle` (and `contract-rejections.json` across `collab-conformance`,
 `collab-ffi`, `collab-wasm`, `connectors/typescript`, `connectors/swiftui`, and
 `tools/oracle`).
+
+## Collaborative presence
+
+[`presence-v1.json`](presence-v1.json) pins capture and resolution on the
+empty text with ID `04` repeated 16 times. Its active human caret, idle agent
+and explicit leave share the [SPEC-007](../../../specs/007-sync-protocol.md#presence)
+profile. Negative bodies cover a bidi override, a leave carrying a caret, a
+short color, mismatched text IDs, an invalid anchor and trailing data.
+The Rust conformance tests, independent oracle, TypeScript and Swift use these
+same bytes. No participant data enters the canonical document digests.

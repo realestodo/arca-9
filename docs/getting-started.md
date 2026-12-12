@@ -1,7 +1,7 @@
-# Getting Started with Arca-9 (`v0.1.0-alpha.8`)
+# Getting Started with Arca-9 (`v0.1.0-alpha.9`)
 
 **Arca-9** is a deterministic, provider-agnostic, native-first collaborative
-backoffice engine (`v0.1.0-alpha.8`, MIT License) paired with lightweight native
+backoffice engine (`v0.1.0-alpha.9`, MIT License) paired with lightweight native
 and web clients so humans and AI agents collaborate over the same canonical
 document graph.
 
@@ -13,6 +13,8 @@ This guide walks through all four pillars of the release:
 4. [TypeScript & React Integrator (`@arca9/collab` & `@arca9/react`)](#4-typescript--react-integrator-arca9collab--arca9react)
 5. [Declarable Extensions (`131` Custom Blocks) & AI Agents](#5-declarable-extensions-131-custom-blocks--ai-agents)
 6. [Verification Commands](#6-verification-commands)
+
+For named cursors and remote selections, see [Collaborative presence](#collaborative-presence).
 
 ---
 
@@ -40,7 +42,94 @@ Arca-9 separates collaborative document semantics from storage and identity:
   records only. Authentication uses provider-agnostic **`SPEC-013` v1 JWT Room
   Tickets** (`EdDSA` Ed25519 or `HS256`) minted by your own backend.
 
-### Wire-stable tokens in `0.1.0-alpha.5`
+### Collaborative presence
+
+Use one presence controller per room connection. Enable `presence` on the
+session and grant the ticket `presence` to broadcast. Thin clients also need
+`read` and a relay supporting [anchor queries 14 and 15](../specs/007-sync-protocol.md#anchor-read-queries).
+Upgrade the relay first. A participant can share a selection without permission
+to edit. Treat names, colors and human or agent labels as self-reported.
+
+#### React
+
+For a connected `ArcaThinReactStore`, pass the store's own client to the
+controller. The example owns one controller for the lifetime of the connection.
+
+```tsx
+import { useEffect, useState } from "react";
+import { ArcaPresenceController } from "@arca9/collab/client";
+import type { ArcaThinReactStore } from "@arca9/react/client";
+import { ArcaDocumentView, ArcaParticipantList } from "@arca9/react/blocks";
+
+export function SharedEditor({ store }: { store: ArcaThinReactStore }) {
+  const [presence, setPresence] = useState<ArcaPresenceController>();
+  const [following, follow] = useState<string | null>(null);
+  useEffect(() => {
+    const session = new ArcaPresenceController(store.client, {
+      kind: "human", name: "Zoë", color: "#3B82F6",
+    });
+    setPresence(session);
+    return () => session.dispose();
+  }, [store]);
+  return <>
+    {presence && <ArcaParticipantList presence={presence}
+      followSessionIdHex={following} onFollowChange={follow} />}
+    <ArcaDocumentView thinStore={store} isEditable presence={presence}
+      followSessionIdHex={following} presenceOptions={{ labelTimeoutMs: 3500 }} />
+  </>;
+}
+```
+
+For embedded React, pass the document's `ArcaRelaySyncSession` to the
+controller and the matching `store` to the view. For a custom editor, publish
+the exact visible text and a scalar range via `presence.setSelection({ textIdHex,
+startScalar, endScalar }, visibleText)`. Clear it with `setSelection(null)`.
+The React block editor does this automatically. A cross-block selection
+publishes its moving endpoint. Observe `useArcaPresence(presence).peers` for a
+custom list. The view respects reduced motion. Use `animate: false` to disable
+motion for everyone or `renderLabel` to supply your own label.
+
+#### SwiftUI
+
+Create the identity and session once on the main actor alongside the matching
+sync session. Retain these objects across view updates.
+
+```swift
+import Arca9Client
+import Arca9SwiftUI
+import SwiftUI
+
+@MainActor
+func sharedEditor(document: ArcaObservableDocument, relay: ArcaRelaySyncSession) throws -> some View {
+    let identity = try ArcaPresenceIdentity(name: "Zoë", color: "#3B82F6")
+    let presence = ArcaPresenceSession(relay: relay, identity: identity)
+    return VStack {
+        ArcaParticipantList(session: presence)
+        ArcaDocumentView(document: document)
+    }
+    .arcaPresence(presence)
+}
+```
+
+For the thin reader, use `ArcaPresenceSession(client: thinStore.client, identity:
+identity)` and `ArcaDocumentView(thinStore: thinStore)`. The modifier manages
+the session across appearance and backgrounding. If multiple views share the
+session, use `manageLifecycle: false` and call `start()` and `await stop()`
+once from the owner. A custom editor can call
+`setSelection(textId:scalarRange:visibleText:)` and `setSelection(nil)`.
+Use the participant list's `onFollow` callback to reveal a block in a lazy
+parent scroll view. Use `.agent` or `"agent"` for an automated participant.
+
+#### Try the web utility
+
+After building the React package, run `node apps/Arca9WebUtility/server.mjs`
+and open [the local studio](http://127.0.0.1:4173/). Select text in one
+pane, edit before it in the other and use **Follow**. The panes exchange
+changes and ephemeral updates in process. To exercise the relay with four
+live clients, run `node apps/Arca9WebUtility/presence.playwright.mjs` with
+Chromium, Playwright and the debug relay installed.
+
+### Wire-stable tokens in `0.1.0-alpha.9`
 
 To preserve bit-for-bit canonical wire and golden-vector compatibility across
 alpha releases, a small set of internal protocol, header, benchmark, and
@@ -325,13 +414,13 @@ built-in `HEALTHCHECK` running `/usr/local/bin/arca9-relay healthcheck --url htt
 # Portable Linux ARM64 (default: `-C target-feature=+outline-atomics` + runtime ARMv8 SHA-256)
 docker build --platform linux/arm64 \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.8 .
+  -t arca9-relay:0.1.0-alpha.9 .
 
 # Controlled cloud fleet example (AWS Graviton3):
 docker build --platform linux/arm64 \
   --build-arg RUSTFLAGS="-C target-cpu=neoverse-v1" \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.8-graviton3 .
+  -t arca9-relay:0.1.0-alpha.9-graviton3 .
 
 # Run with PostgreSQL, dedicated schema, ops listener, and mounted keyring:
 docker run --rm -p 8080:8080 -p 127.0.0.1:9090:9090 \
@@ -339,7 +428,7 @@ docker run --rm -p 8080:8080 -p 127.0.0.1:9090:9090 \
   -e ARCA9_OPS_TOKEN="$ARCA9_OPS_TOKEN" \
   -e ARCA9_ADMIN_TOKEN="$ARCA9_ADMIN_TOKEN" \
   -v /etc/arca9/room-ticket-keyring.json:/etc/arca9/keyring.json:ro \
-  arca9-relay:0.1.0-alpha.8 \
+  arca9-relay:0.1.0-alpha.9 \
   --bind 0.0.0.0:8080 \
   --ops-bind 0.0.0.0:9090 \
   --ops-bearer-token-env ARCA9_OPS_TOKEN \
@@ -514,6 +603,11 @@ _ = try await thinStore.connect(url: relayURL)
 connected `ArcaThinDocumentStore` directly when you link `Arca9SwiftUI`.
 
 ### Launch `Arca-9 Utility` (macOS 26 app)
+
+Block Library and Collaborative Studio connect two real replicas to a local
+relay. Select text as Alice and watch the selection track edits on Bob's
+side. Use the participants button in either pane to follow a peer. In
+Block Library, turn on **Replica B Editable** to type as Bob.
 
 ```bash
 # Build XCFramework, arca9-relay, arca9-replay, compile Liquid Glass AppIcon.icon,

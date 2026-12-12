@@ -10,13 +10,14 @@ struct CollaborativeEditorView: View {
 
             VSplitView {
                 Group {
-                    if let replicaA = store.replicaA, let replicaB = store.replicaB {
+                    if let replicaA = store.replicaA, let replicaB = store.replicaB, let presence = store.presence {
                         HStack(alignment: .top, spacing: 12) {
                             ReplicaEditorPaneView(
                                 title: "Replica A — Alice (Actor 0x01)",
                                 authorName: "alice",
                                 accentColor: .blue,
                                 document: replicaA,
+                                presence: presence.alice,
                                 ackCount: store.ackCountA,
                                 onAddComment: {
                                     store.addSampleComment(on: replicaA, author: "alice")
@@ -28,6 +29,7 @@ struct CollaborativeEditorView: View {
                                 authorName: "bob",
                                 accentColor: .purple,
                                 document: replicaB,
+                                presence: presence.bob,
                                 ackCount: store.ackCountB,
                                 onAddComment: {
                                     store.addSampleComment(on: replicaB, author: "bob")
@@ -91,7 +93,6 @@ private struct RelayConvergenceHeaderView: View {
                         )
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
 
                     Button {
                         Task {
@@ -101,7 +102,6 @@ private struct RelayConvergenceHeaderView: View {
                         Label("Concurrent Edit + Anchor Remap", systemImage: "bolt.horizontal.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 }
                 .fixedSize()
             }
@@ -136,6 +136,7 @@ private struct ReplicaEditorPaneView: View {
     let authorName: String
     let accentColor: Color
     var document: ArcaObservableDocument
+    let presence: ArcaPresenceSession
     let ackCount: Int
     let onAddComment: () -> Void
 
@@ -151,84 +152,13 @@ private struct ReplicaEditorPaneView: View {
                 Text("Durable Acks: \(ackCount)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                StudioParticipantsButton(session: presence)
             }
 
-            // Interactive editor toolbar
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Button("← Grapheme") {
-                        document.enqueueUIEdit(label: "moveCaretBackward") { doc in
-                            try await doc.moveCaretBackwardByGrapheme()
-                        }
-                    }
-                    .controlSize(.small)
-
-                    Button("Grapheme →") {
-                        document.enqueueUIEdit(label: "moveCaretForward") { doc in
-                            try await doc.moveCaretForwardByGrapheme()
-                        }
-                    }
-                    .controlSize(.small)
-
-                    Divider().frame(height: 14)
-
-                    Button(document.typingMarks["core.bold"] != nil ? "Bold ✓" : "Bold") {
-                        document.enqueueUIEdit(label: "toggleBold") { doc in
-                            _ = try await doc.toggleMarkAtSelection(key: "core.bold", value: .bool(true))
-                        }
-                    }
-                    .tint(document.typingMarks["core.bold"] != nil ? .accentColor : nil)
-                    .controlSize(.small)
-
-                    Button(document.typingMarks["core.italic"] != nil ? "Italic ✓" : "Italic") {
-                        document.enqueueUIEdit(label: "toggleItalic") { doc in
-                            _ = try await doc.toggleMarkAtSelection(key: "core.italic", value: .bool(true))
-                        }
-                    }
-                    .tint(document.typingMarks["core.italic"] != nil ? .accentColor : nil)
-                    .controlSize(.small)
-
-                    Button("👨‍👩‍👧‍👦 Emoji") {
-                        document.enqueueUIEdit(label: "insertEmoji") { doc in
-                            _ = try await doc.insertTextAtSelection("👨‍👩‍👧‍👦")
-                        }
-                    }
-                    .controlSize(.small)
-
-                    Button("IME Compose") {
-                        document.enqueueUIEdit(label: "imeCompose") { doc in
-                            try await doc.beginOrUpdateIMEComposition(
-                                markedText: "nihao",
-                                selectedRangeWithinMarkedUtf16: ArcaUtf16Range(start: 5, len: 0)
-                            )
-                        }
-                    }
-                    .controlSize(.small)
-
-                    Button("IME Commit") {
-                        document.enqueueUIEdit(label: "imeCommit") { doc in
-                            _ = try await doc.commitIMEComposition(committedText: "你好")
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(!document.imeState.isComposing)
-
-                    Button("+ Comment") {
-                        onAddComment()
-                    }
-                    .controlSize(.small)
-
-                    Button("Undo") {
-                        document.enqueueUIEdit(label: "undo") { doc in
-                            _ = try await doc.undo()
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(!document.canUndo)
-                }
-            }
+            ReplicaEditorToolbar(document: document, onAddComment: onAddComment)
 
             ArcaNativeTextEditor(document: document)
+                .arcaPresence(presence)
                 .frame(minHeight: 220, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(
@@ -283,6 +213,95 @@ private struct ReplicaEditorPaneView: View {
         .padding(12)
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+struct ReplicaEditorToolbar: View {
+    let document: ArcaObservableDocument
+    let onAddComment: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            editControls.labelStyle(.titleOnly)
+            editControls.labelStyle(.iconOnly)
+            editControls.labelStyle(.iconOnly).controlSize(.small)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    private var editControls: some View {
+        HStack(spacing: 6) {
+            Button("← Grapheme", systemImage: "arrow.left") {
+                document.enqueueUIEdit(label: "moveCaretBackward") { doc in
+                    try await doc.moveCaretBackwardByGrapheme()
+                }
+            }
+            .help("Move back one grapheme")
+
+            Button("Grapheme →", systemImage: "arrow.right") {
+                document.enqueueUIEdit(label: "moveCaretForward") { doc in
+                    try await doc.moveCaretForwardByGrapheme()
+                }
+            }
+            .help("Move forward one grapheme")
+
+            Divider().frame(height: 18)
+
+            Button(document.typingMarks["core.bold"] != nil ? "Bold ✓" : "Bold", systemImage: "bold") {
+                document.enqueueUIEdit(label: "toggleBold") { doc in
+                    _ = try await doc.toggleMarkAtSelection(key: "core.bold", value: .bool(true))
+                }
+            }
+            .help("Bold")
+            .tint(document.typingMarks["core.bold"] != nil ? .accentColor : nil)
+
+            Button(document.typingMarks["core.italic"] != nil ? "Italic ✓" : "Italic", systemImage: "italic") {
+                document.enqueueUIEdit(label: "toggleItalic") { doc in
+                    _ = try await doc.toggleMarkAtSelection(key: "core.italic", value: .bool(true))
+                }
+            }
+            .help("Italic")
+            .tint(document.typingMarks["core.italic"] != nil ? .accentColor : nil)
+
+            Divider().frame(height: 18)
+
+            Button("👨‍👩‍👧‍👦 Emoji", systemImage: "face.smiling") {
+                document.enqueueUIEdit(label: "insertEmoji") { doc in
+                    _ = try await doc.insertTextAtSelection("👨‍👩‍👧‍👦")
+                }
+            }
+            .help("Insert family emoji")
+
+            Button("IME Compose") {
+                document.enqueueUIEdit(label: "imeCompose") { doc in
+                    try await doc.beginOrUpdateIMEComposition(
+                        markedText: "nihao",
+                        selectedRangeWithinMarkedUtf16: ArcaUtf16Range(start: 5, len: 0)
+                    )
+                }
+            }
+
+            Button("IME Commit") {
+                document.enqueueUIEdit(label: "imeCommit") { doc in
+                    _ = try await doc.commitIMEComposition(committedText: "你好")
+                }
+            }
+            .disabled(!document.imeState.isComposing)
+
+            Button("+ Comment", systemImage: "text.bubble") {
+                onAddComment()
+            }
+            .help("Add comment")
+
+            Button("Undo", systemImage: "arrow.uturn.backward") {
+                document.enqueueUIEdit(label: "undo") { doc in
+                    _ = try await doc.undo()
+                }
+            }
+            .help("Undo")
+            .disabled(!document.canUndo)
+        }
+        .fixedSize()
     }
 }
 

@@ -35,6 +35,8 @@ public enum ArcaReadQuery: Equatable, Sendable {
     case batch([ArcaReadQuery])
     /// Reads deterministic placement conflict diagnostics (`[13]`, ADR-0029 Item 10).
     case placementDiagnostics
+    case anchorAt(textId: ArcaId, scalarIndex: UInt64, association: ArcaAnchorAssociation)
+    case resolveAnchor(ArcaTextAnchor)
 }
 
 /// One `[operation-id, scope-policy-v1]` entry in `scope-policy-state` (ADR-0027).
@@ -493,6 +495,38 @@ public enum ArcaReadCodec {
             return .array([.uint(12), .array(encoded)])
         case .placementDiagnostics:
             return .array([.uint(13)])
+        case .anchorAt(let textId, let index, let association):
+            guard index <= UInt32.max else {
+                throw ArcaError.invalidCbor("Anchor scalar index exceeds u32")
+            }
+            return .array([.uint(14), .bytes(textId.data), .uint(index), .uint(UInt64(association.rawValue))])
+        case .resolveAnchor(let anchor):
+            _ = try anchor.validated()
+            return .array([.uint(15), .bytes(anchor.cborBytes)])
+        }
+    }
+
+    public static func decodeTextAnchor(
+        _ data: Data,
+        textId: ArcaId,
+        association: ArcaAnchorAssociation
+    ) throws -> ArcaTextAnchor {
+        guard case .bytes(let bytes) = try ArcaCborCodec.decodeRoot(data) else {
+            throw ArcaError.invalidCbor("Expected text anchor bytes")
+        }
+        let anchor = ArcaTextAnchor(cborBytes: bytes)
+        let decoded = try anchor.validated()
+        guard decoded.textId == textId, decoded.association == association else {
+            throw ArcaError.invalidCbor("Anchor does not match the requested text or association")
+        }
+        return anchor
+    }
+
+    public static func decodeResolvedAnchor(_ data: Data) throws -> UInt64? {
+        switch try ArcaCborCodec.decodeRoot(data) {
+        case .null: return nil
+        case .uint(let index) where index <= UInt32.max: return index
+        default: throw ArcaError.invalidCbor("Expected resolved scalar index or null")
         }
     }
 

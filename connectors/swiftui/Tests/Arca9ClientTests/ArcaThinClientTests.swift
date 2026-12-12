@@ -2779,14 +2779,14 @@ final class ArcaThinClientTests: XCTestCase {
             )
         }, "decode step 6 non-map initial_fields")
 
-        // Verify all 8 Swift source files in Sources/Arca9Client contain ZERO `try?`.
+        // Verify all 10 Swift source files in Sources/Arca9Client contain ZERO `try?`.
         let clientSourcesDir = Self.repoRootURL()
             .appendingPathComponent("connectors/swiftui/Sources/Arca9Client")
         let sourceFiles = try FileManager.default.contentsOfDirectory(
             at: clientSourcesDir,
             includingPropertiesForKeys: nil
         ).filter { $0.pathExtension == "swift" }
-        XCTAssertEqual(sourceFiles.count, 8, "Expected 8 Swift files in Sources/Arca9Client")
+        XCTAssertEqual(sourceFiles.count, 10, "Expected 10 Swift files in Sources/Arca9Client")
         for fileURL in sourceFiles {
             let contents = try String(contentsOf: fileURL, encoding: .utf8)
             XCTAssertFalse(
@@ -3781,6 +3781,12 @@ final class ArcaThinClientTests: XCTestCase {
                 case .batch:
                     seenQueryTags.insert(12)
                     _ = try ArcaReadCodec.decodeReadBatchView(viewBytes)
+                case .anchorAt(let textId, _, let association):
+                    seenQueryTags.insert(14)
+                    _ = try ArcaReadCodec.decodeTextAnchor(viewBytes, textId: textId, association: association)
+                case .resolveAnchor:
+                    seenQueryTags.insert(15)
+                    _ = try ArcaReadCodec.decodeResolvedAnchor(viewBytes)
                 case .placementDiagnostics:
                     seenQueryTags.insert(13)
                     _ = try ArcaReadCodec.decodePlacementDiagnosticsView(viewBytes)
@@ -6069,4 +6075,171 @@ final class ArcaThinClientTests: XCTestCase {
         await store.disconnect()
     }
     #endif
+}
+
+extension ArcaThinClientTests {
+    func testPresenceSharedFixtures() throws {
+        let vector = try Self.loadJSONObject("tests/conformance/vectors/presence-v1.json")
+        func bytes(_ key: String) throws -> Data { try Self.hexData(XCTUnwrap(vector[key] as? String)) }
+        let id = try ArcaId(data: bytes("text_id_hex"))
+        let anchor = try ArcaTextAnchor(cborBytes: bytes("anchor_hex"))
+        XCTAssertEqual(
+            try ArcaReadCodec.encodeQuery(.anchorAt(textId: id, scalarIndex: 0, association: .afterConcurrent)),
+            try bytes("capture_query_hex")
+        )
+        XCTAssertEqual(
+            try ArcaReadCodec.decodeTextAnchor(bytes("capture_view_hex"), textId: id, association: .afterConcurrent),
+            anchor
+        )
+        XCTAssertEqual(try ArcaReadCodec.encodeQuery(.resolveAnchor(anchor)), try bytes("resolve_query_hex"))
+        XCTAssertEqual(try ArcaReadCodec.decodeResolvedAnchor(bytes("resolve_view_hex")), 0)
+        XCTAssertNil(try ArcaReadCodec.decodeResolvedAnchor(Data([0xf6])))
+        let human = try ArcaPresenceIdentity(name: "Zoë", color: "#3B82F6")
+        let agent = try ArcaPresenceIdentity(kind: .agent, name: "Atlas", color: "#0e7490")
+        let selection = try ArcaPresenceSelection(textId: id, startAnchor: anchor, endAnchor: anchor)
+        for (key, update) in [
+            ("active_hex", try ArcaPresenceUpdate(identity: human, selection: selection)),
+            ("idle_hex", try ArcaPresenceUpdate(identity: agent, status: .idle)),
+            ("leave_hex", try ArcaPresenceUpdate(identity: human, status: .leave))
+        ] {
+            XCTAssertEqual(update.encode(), try bytes(key))
+            XCTAssertEqual(try ArcaPresenceUpdate.decode(bytes(key)), update)
+        }
+        for invalid in try XCTUnwrap(vector["invalid_hex"] as? [String]) {
+            XCTAssertThrowsError(try ArcaPresenceUpdate.decode(Self.hexData(invalid)))
+        }
+        XCTAssertThrowsError(try ArcaPresenceUpdate.decode(Data(repeating: 0, count: 769)))
+        XCTAssertThrowsError(try ArcaReadCodec.encodeQuery(.anchorAt(
+            textId: id, scalarIndex: .max, association: .afterConcurrent
+        )))
+        XCTAssertThrowsError(try ArcaReadCodec.decodeResolvedAnchor(Data([0x18, 0x00])))
+        XCTAssertThrowsError(try ArcaPresenceIdentity(name: String(repeating: "🚀", count: 17), color: "#AABBCC"))
+        XCTAssertThrowsError(try ArcaPresenceIdentity(name: "A\u{061c}B", color: "#AABBCC"))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testPresenceInterop() async throws {
+        guard let value = ProcessInfo.processInfo.environment["ARCA9_PRESENCE_INTEROP_URL"],
+              let url = URL(string: value) else {
+            throw XCTSkip("Run with the cross-language presence driver")
+        }
+        let client = ArcaThinClient(documentId: .zero, scopeId: .zero)
+        _ = try await client.connect(url: url)
+        let session = ArcaPresenceSession(
+            client: client, identity: try ArcaPresenceIdentity(kind: .agent, name: "Swift", color: "#0e7490")
+        )
+        session.start()
+        try await waitUntil(description: "Node selection", timeout: 20) {
+            session.participants.contains { $0.identity.name == "Node" && $0.range != nil }
+        }
+        let node = try XCTUnwrap(session.participants.first { $0.identity.name == "Node" })
+        XCTAssertEqual(node.identity, try ArcaPresenceIdentity(name: "Node", color: "#3B82F6"))
+        let range = try XCTUnwrap(node.range)
+        XCTAssertLessThan(range.start, range.end)
+        session.setSelection(try XCTUnwrap(node.update.selection))
+        try await waitUntil(description: "Node leave", timeout: 20) {
+            !session.participants.contains { $0.id == node.id }
+        }
+        let snapshot = await client.snapshot()
+        let leave = try ArcaPresenceUpdate.decode(XCTUnwrap(snapshot.peerPresence[node.id]))
+        XCTAssertEqual(leave.status, .leave)
+        await session.stop()
+        await client.disconnect()
+    }
+
+    @MainActor
+    func testPresenceLiveThinSelectionAndRemapping() async throws {
+        let relay = try LiveRelayProcess.start(documentId: .zero, scopeId: .zero)
+        defer { relay.stop() }
+        let first = ArcaThinClient(documentId: .zero, scopeId: .zero)
+        let second = ArcaThinClient(documentId: .zero, scopeId: .zero)
+        _ = try await first.connect(url: relay.url)
+        let created = try await first.executeStep(.createRootText, undoable: true)
+        let id = try XCTUnwrap(created.created.first?.id)
+        let text = "a🚀b"
+        _ = try await first.executeStep(.insertText(textId: id, scalarIndex: 0, text: text), undoable: true)
+        _ = try await second.connect(url: relay.url)
+        let a = ArcaPresenceSession(client: first, identity: try ArcaPresenceIdentity(name: "A", color: "#00aa66"))
+        let b = ArcaPresenceSession(client: second, identity: try ArcaPresenceIdentity(name: "B", color: "#0066aa"))
+        let range = ArcaScalarRange(start: 1, end: 2)
+        let stale = try await first.capturePresenceSelection(textId: id, scalarRange: range, visibleText: "aXb")
+        XCTAssertNil(stale)
+        let anchor = try await first.anchorAt(textId: id, scalarIndex: 2, association: .beforeConcurrent)
+        let resolved = try await second.resolveAnchor(anchor)
+        XCTAssertEqual(resolved, 2)
+        b.start()
+        try await waitUntil(description: "second listener") { b.sessionId != nil }
+        a.start()
+        a.setSelection(textId: id, scalarRange: range, visibleText: text)
+        try await waitUntil(description: "remote range") { b.participants.first?.range == range }
+        b.follow(a.sessionId)
+        _ = try await second.executeStep(.insertText(textId: id, scalarIndex: 0, text: "🎈"), undoable: true)
+        try await waitUntil(description: "anchor remapping") {
+            b.followedParticipant?.range == ArcaScalarRange(start: 2, end: 3)
+        }
+        await a.stop()
+        try await waitUntil(description: "explicit leave") { b.following == nil && b.participants.isEmpty }
+        await b.stop()
+        await first.disconnect()
+        await second.disconnect()
+    }
+    #endif
+}
+
+extension ArcaThinClientTests {
+    func testPresenceOrdinaryAndStreamedReadsCannotOverwriteNewerHash() async throws {
+        let peer = ArcaId(repeating: 17)
+        let current = ArcaStateHash.randomNonZero()
+        let stale = ArcaStateHash.randomNonZero()
+        let result = ArcaCborCodec.encodeValue(.uint(42))
+        let digest = try ArcaStateHash(bytes: Array(SHA256.hash(data: result)))
+        let server = try await LocalMultiConnectionWebSocketServer.start { _, connection in
+            do {
+                _ = try await Self.acceptServerOpen(
+                    on: connection, documentId: .zero, scopeId: .zero, sessionId: peer, stateHash: current
+                )
+                for streamed in [false, true] {
+                    let request = try ArcaWireFrame.decode(await connection.receiveBinary())
+                    let id = try XCTUnwrap(request.requestId)
+                    if streamed {
+                        let header = ArcaWireFrame(
+                            frameType: .readStreamStart, sessionId: peer, documentId: .zero, scopeId: .zero,
+                            requestId: id, payload: .readStreamStart(
+                                stateHash: stale, totalBytes: UInt64(result.count), viewSha256: digest
+                            )
+                        )
+                        let chunk = ArcaWireFrame(
+                            frameType: .readStreamChunk, sessionId: peer, documentId: .zero, scopeId: .zero,
+                            requestId: id, payload: .readStreamChunk(offset: 0, data: result, done: true)
+                        )
+                        try await connection.sendBinary(header.encode())
+                        try await connection.sendBinary(chunk.encode())
+                    } else {
+                        let response = Self.makeReadResponseFrame(
+                            sessionId: peer, documentId: .zero, scopeId: .zero, requestId: id,
+                            stateHash: stale, viewBytes: result
+                        )
+                        try await connection.sendBinary(response.encode())
+                    }
+                }
+                _ = try await connection.receiveBinary()
+            } catch {
+                await connection.close()
+            }
+        }
+        defer { server.stop() }
+        let client = ArcaThinClient(documentId: .zero, scopeId: .zero, reconnectPolicy: .disabled)
+        _ = try await client.connect(url: server.url)
+        let anchor = ArcaTextAnchor(cborBytes: ArcaCborCodec.encodeValue(.array([
+            .bytes(peer.data), .array([.uint(0)]), .array([.uint(1)]), .uint(1)
+        ])))
+        for _ in 0..<2 {
+            let resolved = try await client.resolveAnchor(anchor)
+            XCTAssertNil(resolved)
+            let snapshot = await client.snapshot()
+            XCTAssertEqual(snapshot.stateHash, current)
+        }
+        await client.disconnect()
+    }
 }

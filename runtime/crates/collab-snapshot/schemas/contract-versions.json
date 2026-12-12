@@ -425,10 +425,12 @@
         "wire-protocol.cddl#subtree-view",
         "wire-protocol.cddl#document-view",
         "wire-protocol.cddl#read-batch-view",
-        "wire-protocol.cddl#placement-diagnostics-view"
+        "wire-protocol.cddl#placement-diagnostics-view",
+        "wire-protocol.cddl#anchor-view",
+        "wire-protocol.cddl#resolved-anchor-view"
       ],
-      "query_tags": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
-      "meaning": "Reads arrive as canonical CBOR read queries (roadmap step 2, RM6; ADR-0027; ADR-0029): one closed grammar of thirteen queries (including single-request subtree/document/batch reads and placement diagnostics), each answered by the canonical CBOR of its view, a pure function of the canonical state (ARCA_CAP_GENERIC_READS)"
+      "query_tags": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+      "meaning": "Fifteen canonical CBOR read queries including batched reads, placement diagnostics and text anchor capture and resolution (ADR-0032). Each view is a pure function of the canonical state."
     },
     "projection-revisions-v1": {
       "artifact": "native-abi@1.3",
@@ -444,6 +446,12 @@
     }
   },
   "supporting_profiles": {
+    "collaborative-presence": {
+      "version": 1,
+      "lifecycle": "supported",
+      "authority": "adrs/0032-collaborative-presence.md",
+      "encoding": "wire-protocol.cddl#collaborative-presence-v1"
+    },
     "projection-patch-batch": {
       "version": 1,
       "lifecycle": "supported",

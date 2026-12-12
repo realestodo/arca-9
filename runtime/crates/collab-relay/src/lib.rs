@@ -161,7 +161,7 @@ pub fn prune_scope_changes<P: DurableDocumentStore>(
         .map_err(RelayError::Provider)
 }
 
-/// Evaluates any canonical `read-query` (`1..=13`) against the pinned snapshot of a named
+/// Evaluates any canonical `read-query` (`1..=15`) against the pinned snapshot of a named
 /// checkpoint completely off-room (`ADR-0030` Item 9).
 ///
 /// Never acquires a live room write lock or mutates live room state: loads `CheckpointRecord` and

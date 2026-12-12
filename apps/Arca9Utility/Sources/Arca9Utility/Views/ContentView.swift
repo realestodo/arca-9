@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 enum WorkspaceMode: String, CaseIterable, Identifiable {
@@ -6,6 +7,45 @@ enum WorkspaceMode: String, CaseIterable, Identifiable {
     case replay = "Replay Cockpit"
 
     var id: String { rawValue }
+}
+
+// SwiftUI's segmented picker gives all three titles equal widths. Let AppKit
+// size each segment to its title and share the remaining space equally.
+struct WorkspaceModePicker: NSViewRepresentable {
+    @Binding var selection: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(
+            labels: WorkspaceMode.allCases.map(\.rawValue),
+            trackingMode: .selectOne,
+            target: context.coordinator,
+            action: #selector(Coordinator.selectMode(_:))
+        )
+        control.segmentDistribution = .fill
+        control.setAccessibilityLabel("Workspace")
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        let index = WorkspaceMode.allCases.firstIndex { $0.rawValue == selection } ?? 0
+        if control.selectedSegment != index { control.selectedSegment = index }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var selection: Binding<String>
+
+        init(selection: Binding<String>) { self.selection = selection }
+
+        @objc func selectMode(_ control: NSSegmentedControl) {
+            let modes = WorkspaceMode.allCases
+            guard modes.indices.contains(control.selectedSegment) else { return }
+            selection.wrappedValue = modes[control.selectedSegment].rawValue
+        }
+    }
 }
 
 struct ContentView: View {
@@ -54,13 +94,8 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Picker("Mode", selection: $workspaceModeRaw) {
-                    ForEach(WorkspaceMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 440)
+                WorkspaceModePicker(selection: $workspaceModeRaw)
+                    .frame(width: 440)
             }
             ToolbarItem(placement: .primaryAction) {
                 switch workspaceMode {
@@ -72,6 +107,7 @@ struct ContentView: View {
                     } label: {
                         Label("Add Custom 131", systemImage: "puzzlepiece.extension")
                             .labelStyle(.titleAndIcon)
+                            .padding(.horizontal, 8)
                     }
                 case .editor:
                     Button {
@@ -81,6 +117,7 @@ struct ContentView: View {
                     } label: {
                         Label("Sync Proof", systemImage: "arrow.triangle.2.circlepath")
                             .labelStyle(.titleAndIcon)
+                            .padding(.horizontal, 8)
                     }
                 case .replay:
                     Button {
@@ -88,6 +125,7 @@ struct ContentView: View {
                     } label: {
                         Label("Run Replay", systemImage: "play.fill")
                             .labelStyle(.titleAndIcon)
+                            .padding(.horizontal, 8)
                     }
                     .disabled(store.state == .running)
                 }

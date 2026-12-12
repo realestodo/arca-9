@@ -4,7 +4,7 @@
 #
 # Build from the repository root:
 #   # Portable Linux ARM64 (default: runtime-dispatched LSE atomics + ARMv8 SHA-256)
-#   docker build --platform linux/arm64 -f deploy/Dockerfile.relay -t arca9-relay:0.1.0-alpha.8 .
+#   docker build --platform linux/arm64 -f deploy/Dockerfile.relay -t arca9-relay:0.1.0-alpha.9 .
 #
 #   # Controlled ARM64 server fleets (inline LSE, CRC, RCPC, and target scheduling):
 #   #   AWS Graviton2 / Ampere Altra: --build-arg RUSTFLAGS="-C target-cpu=neoverse-n1"

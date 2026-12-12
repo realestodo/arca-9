@@ -4806,7 +4806,10 @@ mod tests {
     fn read_queries_round_trip_and_match_the_cddl_rule() {
         use collab_history::{decode_read_query, encode_read_query, ReadQuery, READ_QUERY_TAGS};
         use collab_types::{CommentId, ComponentId, PlacementTarget, TextId};
-        assert_eq!(READ_QUERY_TAGS, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(
+            READ_QUERY_TAGS,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
         let component = ComponentId::from_bytes([0x11; 16]);
         let queries = [
             ReadQuery::Component(component),
@@ -4851,6 +4854,17 @@ mod tests {
                 ],
             },
             ReadQuery::PlacementDiagnostics,
+            ReadQuery::AnchorAt {
+                text_id: TextId::from_bytes([4; 16]),
+                scalar_index: u32::MAX,
+                association: AnchorAssociation::BeforeConcurrent,
+            },
+            ReadQuery::ResolveAnchor(TextAnchor {
+                text_id: TextId::from_bytes([4; 16]),
+                left: AtomRef::Start,
+                right: AtomRef::End,
+                association: AnchorAssociation::AfterConcurrent,
+            }),
         ];
         for query in &queries {
             let bytes = encode_read_query(query).unwrap();
@@ -5374,7 +5388,9 @@ mod tests {
                 "wire-protocol.cddl#subtree-view",
                 "wire-protocol.cddl#document-view",
                 "wire-protocol.cddl#read-batch-view",
-                "wire-protocol.cddl#placement-diagnostics-view"
+                "wire-protocol.cddl#placement-diagnostics-view",
+                "wire-protocol.cddl#anchor-view",
+                "wire-protocol.cddl#resolved-anchor-view"
             ])
         );
 
@@ -5411,6 +5427,60 @@ mod tests {
             "successor-id-map",
         ] {
             assert!(parsed.rules.iter().any(|candidate| candidate.name == rule));
+        }
+    }
+
+    #[test]
+    fn presence_v1_read_and_body_vectors_agree_with_cddl_and_anchor_codec() {
+        use collab_history::{decode_read_query, encode_read_query, ReadQuery};
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../tests/conformance/vectors/presence-v1.json"
+        ))
+        .unwrap();
+        let bytes = |field: &str| hex_to_bytes(fixture[field].as_str().unwrap());
+        let anchor = decode_text_anchor(1, &bytes("anchor_hex")).unwrap();
+        let capture = ReadQuery::AnchorAt {
+            text_id: anchor.text_id,
+            scalar_index: 0,
+            association: anchor.association,
+        };
+        for (key, query) in [
+            ("capture_query_hex", capture),
+            ("resolve_query_hex", ReadQuery::ResolveAnchor(anchor)),
+        ] {
+            assert_eq!(encode_read_query(&query).unwrap(), bytes(key));
+            assert_eq!(decode_read_query(&bytes(key)).unwrap(), query);
+        }
+        for (key, rule) in [
+            ("active_hex", "collaborative-presence-v1"),
+            ("idle_hex", "collaborative-presence-v1"),
+            ("leave_hex", "collaborative-presence-v1"),
+            ("capture_view_hex", "anchor-view"),
+            ("resolve_view_hex", "resolved-anchor-view"),
+        ] {
+            let raw = bytes(key);
+            cddl_cat::validate_cbor_bytes(rule, CONTRACT_CDDL, &raw).unwrap();
+            assert_eq!(encode(&decode_canonical(&raw).unwrap()).unwrap(), raw);
+        }
+        let mut full = bytes("anchor_hex");
+        full.push(0);
+        for invalid in [vec![], vec![0x80], full, vec![0; 257]] {
+            let query = encode(&CborValue::Array(vec![
+                CborValue::Int(15),
+                CborValue::Bytes(invalid),
+            ]))
+            .unwrap();
+            assert!(decode_read_query(&query).is_err());
+        }
+        for (index, association) in [(-1, 1), (1i128 << 32, 0), (0, 2)] {
+            let query = encode(&CborValue::Array(vec![
+                CborValue::Int(14),
+                CborValue::Bytes(vec![4; 16]),
+                CborValue::Int(index),
+                CborValue::Int(association),
+            ]))
+            .unwrap();
+            assert!(decode_read_query(&query).is_err());
         }
     }
 

@@ -1,6 +1,6 @@
 {
   "name": "@arca9/react",
-  "version": "0.1.0-alpha.8",
+  "version": "0.1.0-alpha.9",
   "private": true,
   "description": "React connector and 24-block library for the Arca-9 collaborative document runtime.",
   "license": "MIT",
@@ -52,7 +52,7 @@
     "test": "npm run build && npm run build:test && node --test out/index.test.js out/wave4.test.js out/blocks.*.test.js"
   },
   "peerDependencies": {
-    "@arca9/collab": "0.1.0-alpha.8",
+    "@arca9/collab": "0.1.0-alpha.9",
     "react": ">=18.0.0"
   },
   "devDependencies": {

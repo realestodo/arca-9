@@ -139,10 +139,6 @@ def validate_markdown_links(root: Path) -> list[str]:
 
 DEV_ONLY_REQUIRED_FILES = [
     "AGENTS.md",
-    "CLAUDE.md",
-    "GEMINI.md",
-    "llms.txt",
-    "tools/sync_agent_docs.py",
 ]
 
 COMMON_REQUIRED_FILES = [
@@ -767,42 +763,6 @@ def validate_mirrored_files(root: Path) -> list[str]:
     return errors
 
 
-def extract_agent_sync_block(path: Path) -> str:
-    text = path.read_text(encoding="utf-8")
-    begin_marker = "<!-- BEGIN:agent-sync -->"
-    end_marker = "<!-- END:agent-sync -->"
-    begin = text.find(begin_marker)
-    end = text.find(end_marker)
-    if begin == -1 or end == -1 or end < begin:
-        raise ValueError("missing or invalid agent-sync markers")
-    return text[begin : end + len(end_marker)].rstrip() + "\n"
-
-
-def validate_agent_doc_sync(root: Path) -> list[str]:
-    peers = ["llms.txt", "AGENTS.md", "GEMINI.md", "CLAUDE.md"]
-    errors: list[str] = []
-    expected: str | None = None
-    expected_name = peers[0]
-
-    for name in peers:
-        path = root / name
-        if not path.is_file():
-            errors.append(f"missing agent instruction peer: {name}")
-            continue
-        try:
-            block = extract_agent_sync_block(path)
-        except (OSError, UnicodeError, ValueError) as exc:
-            errors.append(f"invalid agent instruction peer: {name}: {exc}")
-            continue
-        if expected is None:
-            expected = block
-            expected_name = name
-        elif block != expected:
-            errors.append(f"agent instruction peer is out of sync: {name} differs from {expected_name}")
-
-    return errors
-
-
 def write_index(root: Path) -> None:
     paths = [path.relative_to(root).as_posix() for path in iter_files(root)]
     (root / "FILE_INDEX.txt").write_text("\n".join(paths) + "\n", encoding="utf-8")
@@ -918,8 +878,6 @@ def main() -> int:
     if args.release_tree:
         if manifest is not None:
             errors.extend(validate_release_tree_exclusions(root, manifest))
-    else:
-        errors.extend(validate_agent_doc_sync(root))
     errors.extend(validate_mirrored_files(root))
     errors.extend(validate_generated_native_abi(root))
     errors.extend(validate_oracle_reachability(root))

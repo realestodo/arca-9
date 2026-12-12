@@ -1,13 +1,7 @@
 //! Read surface (roadmap step 2, RM6): the closed grammar of the read queries that a binding
 //! accepts as canonical CBOR, and the views that it returns.
 //!
-//! The grammar is the `read-query` rule and the view rules of `schemas/wire-protocol.cddl`:
-//!
-//! ```text
-//! read-query = [1, component-id] / [2, placement-target] / [3, text-id]
-//!            / [4] / [5, comment-id] / [6]
-//!            / [7, component-id, field-name] / [8]
-//! ```
+//! The `read-query` rule and view rules in `schemas/wire-protocol.cddl` define the grammar.
 //!
 //! A view is a pure function of the canonical state: two replicas with the same state hash return
 //! the same bytes for the same query. Text indices count Unicode scalar values, as in the host
@@ -26,8 +20,8 @@ use collab_types::{
 /// Tags of the read queries: a component, the children of a target, a text, the comment
 /// identities, a comment, the root texts, a reference resolution, the effective registry, the
 /// document scope policy, a subtree read, a document read, a batched read, and placement
-/// diagnostics (`ADR-0022`, `ADR-0027`, `ADR-0029`).
-pub const READ_QUERY_TAGS: [u64; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+/// diagnostics, anchor capture and resolution (`ADR-0032`).
+pub const READ_QUERY_TAGS: [u64; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 /// Maximum number of queries permitted inside a single `ReadQuery::ReadBatch` (`ADR-0029` Item 6).
 pub const MAX_READ_BATCH_QUERIES: usize = 256;
@@ -51,6 +45,8 @@ const TAG_SUBTREE_READ: u64 = 10;
 const TAG_DOCUMENT_READ: u64 = 11;
 const TAG_READ_BATCH: u64 = 12;
 const TAG_PLACEMENT_DIAGNOSTICS: u64 = 13;
+const TAG_ANCHOR_AT: u64 = 14;
+const TAG_RESOLVE_ANCHOR: u64 = 15;
 
 /// One entry of the effective component registry (`[definition-hash, component-definition-v1]`).
 pub type EffectiveRegistryEntry = ([u8; 32], CanonicalValue);
@@ -101,6 +97,14 @@ pub enum ReadQuery {
     ReadBatch { queries: Vec<ReadQuery> },
     /// The canonical placement diagnostics recorded by the placement reducer (`ADR-0029` Item 10).
     PlacementDiagnostics,
+    /// Capture a gap in Unicode scalars, returning a byte string containing text-anchor-v1.
+    AnchorAt {
+        text_id: TextId,
+        scalar_index: u32,
+        association: AnchorAssociation,
+    },
+    /// Resolve a gap to a scalar index, or null if its origins are not present in this state.
+    ResolveAnchor(TextAnchor),
 }
 
 /// What a host reads of one field of a component.
@@ -348,6 +352,20 @@ fn read_query_to_cbor(query: &ReadQuery, allow_batch: bool) -> Result<CborValue>
             ])
         }
         ReadQuery::PlacementDiagnostics => tagged(TAG_PLACEMENT_DIAGNOSTICS, None),
+        ReadQuery::AnchorAt {
+            text_id,
+            scalar_index,
+            association,
+        } => CborValue::Array(vec![
+            CborValue::Int(i128::from(TAG_ANCHOR_AT)),
+            text_id.to_cbor(),
+            CborValue::Int(i128::from(*scalar_index)),
+            CborValue::Int(i128::from(anchor_association_to_u64(*association))),
+        ]),
+        ReadQuery::ResolveAnchor(anchor) => tagged(
+            TAG_RESOLVE_ANCHOR,
+            Some(CborValue::Bytes(encode_text_anchor_v1(anchor)?)),
+        ),
     })
 }
 
@@ -472,6 +490,26 @@ fn read_query_from_cbor(value: CborValue, allow_batch: bool) -> Result<ReadQuery
             Ok(ReadQuery::ReadBatch { queries })
         }
         (TAG_PLACEMENT_DIAGNOSTICS, 1) => Ok(ReadQuery::PlacementDiagnostics),
+        (TAG_ANCHOR_AT, 4) => Ok(ReadQuery::AnchorAt {
+            text_id: TextId::from_cbor_as(take(&mut items), "anchor-text-id")?,
+            scalar_index: u32::try_from(
+                expect_u64(take(&mut items), "scalar-index").map_err(codec_error)?,
+            )
+            .map_err(|_| CollabError::InvalidRange)?,
+            association: anchor_association_from_u64(
+                expect_u64(take(&mut items), "anchor-association").map_err(codec_error)?,
+            )?,
+        }),
+        (TAG_RESOLVE_ANCHOR, 2) => {
+            let bytes = expect_bytes(take(&mut items), "anchor-view").map_err(codec_error)?;
+            if !(1..=256).contains(&bytes.len()) {
+                return Err(CollabError::InvalidAnchor);
+            }
+            Ok(ReadQuery::ResolveAnchor(decode_text_anchor(
+                u64::from(TEXT_ANCHOR_FORMAT_VERSION),
+                &bytes,
+            )?))
+        }
         _ => Err(CollabError::Structural(
             "a read query is one of the thirteen tagged forms".into(),
         )),

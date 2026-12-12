@@ -1181,7 +1181,10 @@ fn wave3_read_queries_10_to_13_and_views_round_trip_and_reject_invalid() {
     };
     use collab_types::{ActorId, OperationId, PlacementConflictReason};
 
-    assert_eq!(READ_QUERY_TAGS, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert_eq!(
+        READ_QUERY_TAGS,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
 
     let queries = vec![
         ReadQuery::SubtreeRead {
@@ -1203,6 +1206,17 @@ fn wave3_read_queries_10_to_13_and_views_round_trip_and_reject_invalid() {
             include_registry: true,
         },
         ReadQuery::PlacementDiagnostics,
+        ReadQuery::AnchorAt {
+            text_id: text(4),
+            scalar_index: 0,
+            association: collab_types::AnchorAssociation::AfterConcurrent,
+        },
+        ReadQuery::ResolveAnchor(collab_types::TextAnchor {
+            text_id: text(4),
+            left: collab_types::AtomRef::Start,
+            right: collab_types::AtomRef::End,
+            association: collab_types::AnchorAssociation::AfterConcurrent,
+        }),
     ];
     for q in &queries {
         let bytes = encode_read_query(q).unwrap();

@@ -100,8 +100,12 @@ Giving it meaning changes this contract and requires an accepted ADR.
 | 42 | `UndoMarkResponse` | `[mark_id: uint, undo_depth: uint, redo_depth: uint, change_ids: [* bstr .size 32], state_hash: bstr .size 32, patches: bstr, can_undo: bool, can_redo: bool]` |
 | 43 | `SuccessorIdMapRequest` | `null` |
 | 44 | `SuccessorIdMapResponse` | `[sealed_state_hash: bstr .size 32, successor_document_id: bstr .size 16, successor_scope_id: bstr .size 16, map_bytes: bstr]` |
+| 45 | `MultiFeedSubscribe` | `[after_cursor: (uint / null), mode: feed-mode, max_batch_events: 1..1024, expected_log_id: (log-id / null), document_filter: ([* document-id] / null)]` |
+| 46 | `MultiFeedBatch` | `[events: [* multi-feed-event], next_cursor: uint, caught_up: bool, log_id: log-id]` |
+| 47 | `MultiFeedCursorExpired` | `[pruned_through_cursor: uint, latest_cursor: uint, log_id: log-id]` |
+| 48 | `MultiFeedUnsubscribe` | `null` |
 
-Frame tags `1..=44` form the complete contiguous `sync-protocol-frame` version 4 tag space ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md), [ADR-0030](../adrs/0030-change-feed-and-pinned-checkpoints.md)); any tag outside `1..=44` is rejected as an unknown frame tag.
+Frame tags `1..=48` form the complete contiguous `sync-protocol-frame` version 4 tag space ([ADR-0029](../adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md), [ADR-0030](../adrs/0030-change-feed-and-pinned-checkpoints.md)); any tag outside `1..=48` is rejected as an unknown frame tag.
 
 `official_registry_sha256` is the full 32-byte SHA-256 of the official
 definition file `schemas/component-registry-official.json` (ADR-0022 rule R-a).
@@ -388,6 +392,65 @@ advertises `presence = false` are excluded from presence fan-out. Presence
 expires when the WebSocket session disconnects; it has no wire TTL. Presence is
 never durable and never participates in canonical state or change identity.
 
+### Collaborative presence profile v1
+
+As defined by [ADR-0032](../adrs/0032-collaborative-presence.md), applications
+can opt into `collaborative-presence-v1` inside the opaque body of frame 10.
+The relay forwards opaque bytes exactly as before. Each update replaces the
+entire profile for its sending session. The envelope identifies the session.
+The display metadata is untrusted and conveys no permissions or authorship.
+
+The body is a single deterministic CBOR array of at most 768 bytes.
+
+```text
+["arca9.presence", 1, kind, name, color, status, selection]
+kind       = 0 (human) | 1 (agent)
+status     = 0 (active) | 1 (idle) | 2 (leave)
+selection  = null | [text-id, start-anchor-bytes, end-anchor-bytes]
+```
+
+The name contains 1–64 UTF-8 bytes. Reject C0, DEL, C1 and bidi controls
+U+061C, U+200E–200F, U+202A–202E and U+2066–2069. Color is an ASCII
+`#` followed by six hexadecimal digits. Leave requires a null selection.
+Each anchor is 1–256 bytes containing exactly one canonical `text-anchor-v1`
+matching the 16-byte text ID. Capture the ordered start with AfterConcurrent
+and the end with BeforeConcurrent. A caret uses the same AfterConcurrent
+anchor twice. A range belongs to one text. Hosts can send the moving caret
+for a selection that crosses blocks. Never transmit layout coordinates.
+
+Receivers ignore malformed and unrelated bodies. If an edit has not arrived
+yet, hide the unresolved range and resolve again as the document changes.
+An explicit leave immediately removes the participant. The connector defaults
+coalesce motion to at most 15 updates per second, repeat presence every 5
+seconds, signal idle after 15 seconds and expire a peer after 20 seconds
+without a valid refresh. These are local policies. There is no new wire TTL.
+Clear remote state on disconnect and announce the local profile on reconnect.
+Presence and any reads it triggers must never block local command commit.
+
+The relay compares incoming sequences within a live registration. A new
+registration may reuse the same session ID. For an observer that stayed
+connected, a valid typed leave or the 20-second local expiry ends that
+profile's sequence history. An ensuing valid typed update with a positive
+sequence can start a new history. Active profiles and opaque bodies keep
+strict sequence ordering. If a leave was lost, a restarted low sequence may
+take until expiry and the next heartbeat to become visible.
+
+### Anchor read queries
+
+The existing `ReadRequest` query bytes may include two additional forms.
+Both are available inside a single non-nesting `ReadBatch` of up to 256
+entries. A thin host can capture the endpoints together with a text read
+and discard results that disagree with the displayed revision or text.
+
+| Query | Result |
+| --- | --- |
+| `[14, text-id, scalar-index, association]` | A CBOR byte string holding one text-anchor-v1. The unsigned 32-bit index counts Unicode scalars. Association 0 means BeforeConcurrent and 1 means AfterConcurrent. An unknown text or out-of-bounds gap is InvalidRange. |
+| `[15, anchor-bytes]` | A CBOR unsigned scalar offset or null when the origins cannot resolve in this snapshot, including an unknown text. Malformed or non-canonical anchor bytes fail the query. |
+
+Only opt in when the reader supports these query tags. Earlier readers can
+reject them. Neither the protocol version nor the ABI version alone implies
+anchor query support.
+
 ## Thin-client sessions
 
 Instead of `ClientHello`, a client without a local replica may open a
@@ -433,8 +496,8 @@ non-null `request_id` (a null `request_id` receives `UnexpectedFrame`):
   execute atomically in one chunked provider transaction, and answer with one
   `CommandResponse` (or `Nack`).
 - `ReadRequest` executes a canonical `read-query` (`[0, query_bytes]`, tags
-  `1..=13` including `SubtreeRead`, `DocumentRead`, `ReadBatch`, and
-  `PlacementDiagnostics`), reads `registry-keys` (`[1]`), reads
+  `1..=15` including `SubtreeRead`, `DocumentRead`, `ReadBatch`,
+  `PlacementDiagnostics`, `AnchorAt` and `ResolveAnchor`), reads `registry-keys` (`[1]`), reads
   `BudgetReport` (`[2]`, returning canonical `budget-report-view`, `ADR-0029`),
   or evaluates an off-room historical `AsOfRead` against a named pinned
   checkpoint (`[3, checkpoint_id, query_bytes]`, `ADR-0030`, returning
@@ -562,7 +625,7 @@ Client-sent `CheckpointResponse` (tag `40`) or a null `request_id` receives
   the room's current cursor and state hash, or persists a fresh CAS snapshot and
   pins it.
 - `ReadRequest [3, checkpoint_id, query_bytes]` (`AsOfRead`) evaluates any
-  canonical `read-query` (`1..=13`) against the pinned checkpoint's snapshot
+  canonical `read-query` (`1..=15`) against the pinned checkpoint's snapshot
   off-room without mutating live room state, answering with `ReadResponse` (`19`)
   or streamed `ReadStreamStart`/`ReadStreamChunk` (`31..=32`) up to `64 MiB`, or
   non-closing `Nack("CheckpointNotFound",

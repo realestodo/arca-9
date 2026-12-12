@@ -15,6 +15,7 @@ import {
   ArcaBlockRendererRegistry,
   ArcaDocumentView,
   ArcaEditorController,
+  ArcaParticipantList,
   OFFICIAL_BLOCK_TYPE_IDS,
   createArcaEmbeddedBlockDataSource,
   readBlockPrimaryOwnedTextId,
@@ -220,6 +221,30 @@ function resolveContainerContext(dataSource, startBlockId) {
   return { table, columnGroup };
 }
 
+// The in-process document link carries Changes. Keep presence on a separate,
+// ephemeral channel with the same opaque payloads as a connected relay.
+function localPresenceLink(store, sessionIdHex) {
+  const listeners = new Set();
+  let peerPresence = {};
+  return {
+    sessionIdHex,
+    document: store.session,
+    getSnapshot: () => ({ status: "connected", peerPresence }),
+    subscribe(listener) {
+      const unsubscribe = store.subscribe(listener);
+      listeners.add(listener);
+      return () => {
+        unsubscribe();
+        listeners.delete(listener);
+      };
+    },
+    receive(peerId, body) {
+      peerPresence = { [peerId]: body.slice() };
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
 function createStudioRuntime(relayUrl, onStatusMessage) {
   const storeA = ArcaReactStore.create({
     documentIdHex: DOCUMENT_ID_HEX,
@@ -253,6 +278,24 @@ function createStudioRuntime(relayUrl, onStatusMessage) {
   let unsubB = () => {};
   let relaySessionA = null;
   let relaySessionB = null;
+  let presenceA;
+  let presenceB;
+  const connectPresence = () => {
+    presenceA?.dispose();
+    presenceB?.dispose();
+    const a = relaySessionA ?? localPresenceLink(storeA, ACTOR_A_HEX);
+    const b = relaySessionB ?? localPresenceLink(storeB, ACTOR_B_HEX);
+    if (!relaySessionA) {
+      a.sendPresence = body => b.receive(ACTOR_A_HEX, body);
+      b.sendPresence = body => a.receive(ACTOR_B_HEX, body);
+    }
+    presenceA = new collab.ArcaPresenceController(a, {
+      kind: "human", name: "Replica A", color: "#6941C6",
+    });
+    presenceB = new collab.ArcaPresenceController(b, {
+      kind: "human", name: "Replica B", color: "#047857",
+    });
+  };
 
   const wireInProcessFallback = () => {
     if (disposed) {
@@ -281,6 +324,7 @@ function createStudioRuntime(relayUrl, onStatusMessage) {
   }
 
   const seeded = seedBlockLibraryStudio(storeA, collab);
+  connectPresence();
 
   if (relayUrl && relaySessionA && relaySessionB) {
     void Promise.all([
@@ -292,7 +336,9 @@ function createStudioRuntime(relayUrl, onStatusMessage) {
       }
       relaySessionA?.disconnect();
       relaySessionB?.disconnect();
+      relaySessionA = relaySessionB = null;
       wireInProcessFallback();
+      connectPresence();
       onStatusMessage?.(
         `Relay ${relayUrl} unreachable — fell back to in-process two-replica convergence.`,
       );
@@ -348,6 +394,8 @@ function createStudioRuntime(relayUrl, onStatusMessage) {
     dataSourceA,
     dataSourceB,
     controllerA,
+    get presenceA() { return presenceA; },
+    get presenceB() { return presenceB; },
     localStateA,
     localStateB,
     seeded,
@@ -361,6 +409,8 @@ function createStudioRuntime(relayUrl, onStatusMessage) {
         return;
       }
       disposed = true;
+      presenceA.dispose();
+      presenceB.dispose();
       unsubA();
       unsubB();
       relaySessionA?.disconnect();
@@ -1116,6 +1166,8 @@ function StudioApp({ initialRelayUrl }) {
   const [isEditable, setIsEditable] = useState(true);
   const [unstyled, setUnstyled] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
+  const [followingA, setFollowingA] = useState(null);
+  const [followingB, setFollowingB] = useState(null);
 
   const registry = useMemo(
     () => createIrrumpeCustomRegistry(ArcaBlockRendererRegistry.standard, React),
@@ -1390,11 +1442,11 @@ function StudioApp({ initialRelayUrl }) {
           "div",
           { className: "studio-pane__header" },
           createElement("span", { className: "studio-pane__title" }, "Replica A — Local-First WASM"),
-          createElement(
-            "span",
-            { className: "studio-pane__meta" },
-            isEditable ? "Rich-Text Editor · LocalState A" : "Read-only · LocalState A",
-          ),
+          createElement(ArcaParticipantList, {
+            presence: runtime.presenceA,
+            followSessionIdHex: followingA,
+            onFollowChange: setFollowingA,
+          }),
         ),
         createElement(BlockActionBar, {
           runtime,
@@ -1411,6 +1463,8 @@ function StudioApp({ initialRelayUrl }) {
             unstyled,
             localState: runtime.localStateA,
             controller: runtime.controllerA,
+            presence: runtime.presenceA,
+            followSessionIdHex: followingA,
             isEditable,
             actions,
           }),
@@ -1423,11 +1477,11 @@ function StudioApp({ initialRelayUrl }) {
           "div",
           { className: "studio-pane__header" },
           createElement("span", { className: "studio-pane__title" }, "Replica B — Converged Peer"),
-          createElement(
-            "span",
-            { className: "studio-pane__meta" },
-            "Live Incremental Mirror · LocalState B",
-          ),
+          createElement(ArcaParticipantList, {
+            presence: runtime.presenceB,
+            followSessionIdHex: followingB,
+            onFollowChange: setFollowingB,
+          }),
         ),
         createElement(
           "div",
@@ -1438,7 +1492,9 @@ function StudioApp({ initialRelayUrl }) {
             theme,
             unstyled,
             localState: runtime.localStateB,
-            isEditable: false,
+            presence: runtime.presenceB,
+            followSessionIdHex: followingB,
+            isEditable,
             actions,
           }),
         ),

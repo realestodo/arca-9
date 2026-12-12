@@ -16,6 +16,7 @@ final class CollaborativeEditorStore {
     private(set) var replicaB: ArcaObservableDocument?
     private(set) var sessionA: ArcaRelaySyncSession?
     private(set) var sessionB: ArcaRelaySyncSession?
+    private(set) var presence: StudioPresence?
 
     private(set) var relayURLString: String = "Offline"
     private(set) var statusBanner: String = "Initializing runtime replicas..."
@@ -79,6 +80,7 @@ final class CollaborativeEditorStore {
             self?.recordPatchEvent(replicaLabel: "Replica B", event: event)
         }
 
+        self.presence = try StudioPresence(sessionA: sessA, sessionB: sessB)
         self.primaryTextId = docA.primaryTextId
         self.replicaA = docA
         self.replicaB = docB
@@ -113,6 +115,9 @@ final class CollaborativeEditorStore {
                 """
                 _ = try await docA.insertText(scalarIndex: 0, text: seedText)
                 try await docA.updateSelection(scalarRange: ArcaScalarRange(start: 7, end: 34))
+                presence?.alice.setSelection(
+                    textId: primaryTextId, scalarRange: docA.selectionScalarRange, visibleText: docA.primaryVisibleText
+                )
                 _ = try await docA.addCommentOnSelection(
                     body: "Anchored to 'Native Collaborative Editor' via text-anchor-v1",
                     author: "alice"
@@ -159,7 +164,13 @@ final class CollaborativeEditorStore {
                     from: textA.unicodeScalars.startIndex,
                     to: range.upperBound.samePosition(in: textA.unicodeScalars) ?? textA.unicodeScalars.startIndex
                 ))
-                try await docA.updateSelection(scalarRange: ArcaScalarRange(start: startScalar, end: endScalar))
+                let range = ArcaScalarRange(start: startScalar, end: endScalar)
+                try await docA.updateSelection(scalarRange: range)
+                // The demo moves the selection programmatically, outside the native text delegate.
+                let anchors = try await docA.engine.capturePresenceSelection(
+                    textId: primaryTextId, scalarRange: range, visibleText: textA
+                )
+                presence?.alice.setSelection(anchors)
             }
 
             // Replica B concurrently inserts a multi-scalar emoji prefix at offset 0

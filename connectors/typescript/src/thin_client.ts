@@ -1,3 +1,16 @@
+import { recordPeerPresence } from "./presence";
+export {
+  ArcaPresenceController,
+  decodePresenceBody,
+  encodePresenceBody,
+  type ArcaEmbeddedPresenceSource,
+  type ArcaPresenceBody,
+  type ArcaPresenceAnchors,
+  type ArcaPresencePeer,
+  type ArcaPresenceProfile,
+  type ArcaPresenceSelection,
+  type ArcaPresenceSnapshot,
+} from "./presence";
 import {
   Cbor,
   decodeCborRoot,
@@ -137,6 +150,8 @@ import {
 import {
   BUDGET_REPORT_VIEW_VERSION,
   MAX_READ_BATCH_QUERIES,
+  decodeAnchorAtView,
+  decodeResolveAnchorView,
   decodeBudgetReportView,
   decodeCommentIds,
   decodeCommentView,
@@ -482,6 +497,8 @@ export {
   type ProjectionPatchBatch,
   BUDGET_REPORT_VIEW_VERSION,
   MAX_READ_BATCH_QUERIES,
+  decodeAnchorAtView,
+  decodeResolveAnchorView,
   decodeBudgetReportView,
   decodeCommentIds,
   decodeCommentView,
@@ -973,7 +990,7 @@ type ThinPendingRequest =
   | {
       readonly kind: "read";
       readonly isRegistryKeys: boolean;
-      readonly isAsOf: boolean;
+      readonly preserveStateHash: boolean;
       readonly resolve: (outcome: ArcaThinReadOutcome) => void;
       readonly reject: (error: unknown) => void;
     }
@@ -1106,6 +1123,7 @@ export class ArcaThinClient {
   private tokenRefreshAttempts = 0;
   private isRefreshingToken = false;
   private nextRequestId = 1;
+  // Device slots can reuse a session id after reconnect. Live peers retain its sequence watermark.
   private nextPresenceSequence = 1;
   private currentSnapshot: ArcaThinClientSnapshot;
 
@@ -1295,7 +1313,6 @@ export class ArcaThinClient {
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.settledBulkRequestRemainingFrames.clear();
-    this.nextPresenceSequence = 1;
     this.isReconnecting = false;
     this.reconnectAttempt = 0;
     this.tokenRefreshAttempts = 0;
@@ -1419,7 +1436,6 @@ export class ArcaThinClient {
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.settledBulkRequestRemainingFrames.clear();
-    this.nextPresenceSequence = 1;
     this.status = "connecting";
     this.isReconnecting = true;
     this.reconnectAttempt = 1;
@@ -1809,7 +1825,6 @@ export class ArcaThinClient {
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.settledBulkRequestRemainingFrames.clear();
-    this.nextPresenceSequence = 1;
     this.status = "disconnected";
     this.canUndo = false;
     this.canRedo = false;
@@ -2476,6 +2491,10 @@ export class ArcaThinClient {
   }
 
   async readBytes(queryBytes: Uint8Array): Promise<ArcaThinReadOutcome> {
+    return this.readLiveBytes(queryBytes, false);
+  }
+
+  private readLiveBytes(queryBytes: Uint8Array, preserveStateHash: boolean): Promise<ArcaThinReadOutcome> {
     const sessionIdHex = this.ensureConnectedSession();
     const requestId = this.allocateRequestId();
     const frame = createReadQueryFrame({
@@ -2485,7 +2504,7 @@ export class ArcaThinClient {
       requestId,
       queryBytes,
     });
-    return this.sendReadFrame(requestId, frame, false, false);
+    return this.sendReadFrame(requestId, frame, false, preserveStateHash);
   }
 
   /**
@@ -2555,8 +2574,12 @@ export class ArcaThinClient {
     return decodeReadBatchView(res.viewBytes);
   }
 
-  async readQuery(query: ReadQuery): Promise<ArcaThinReadOutcome> {
-    return this.readBytes(encodeReadQuery(query));
+  /** Ephemeral reads can compare the returned hash without advancing the live document cursor. */
+  async readQuery(
+    query: ReadQuery,
+    options?: { readonly preserveStateHash?: boolean },
+  ): Promise<ArcaThinReadOutcome> {
+    return this.readLiveBytes(encodeReadQuery(query), options?.preserveStateHash ?? false);
   }
 
   async readComponent(componentIdHex: string): Promise<ComponentView> {
@@ -2576,6 +2599,20 @@ export class ArcaThinClient {
   async readText(textIdHex: string): Promise<TextView> {
     const res = await this.readQuery({ kind: "text", textIdHex });
     return decodeTextView(res.viewBytes);
+  }
+
+  async anchorAt(
+    textIdHex: string,
+    scalarIndex: number,
+    association: AnchorAssociation,
+  ): Promise<Uint8Array> {
+    const result = await this.readQuery({ kind: "anchorAt", textIdHex, scalarIndex, association });
+    return decodeAnchorAtView(result.viewBytes, textIdHex);
+  }
+
+  async resolveAnchor(anchorBytes: Uint8Array): Promise<number | null> {
+    const result = await this.readQuery({ kind: "resolveAnchor", anchorBytes });
+    return decodeResolveAnchorView(result.viewBytes);
   }
 
   async readCommentIds(): Promise<readonly string[]> {
@@ -2941,7 +2978,7 @@ export class ArcaThinClient {
     requestId: number,
     frame: ArcaWireFrame,
     isRegistryKeys: boolean,
-    isAsOf: boolean,
+    preserveStateHash: boolean,
   ): Promise<ArcaThinReadOutcome> {
     const encoded = encodeWireFrame(frame);
     const ws = this.socket!;
@@ -2949,7 +2986,7 @@ export class ArcaThinClient {
       this.pendingRequests.set(requestId, {
         kind: "read",
         isRegistryKeys,
-        isAsOf,
+        preserveStateHash,
         resolve,
         reject,
       });
@@ -3129,7 +3166,7 @@ export class ArcaThinClient {
           }
         }
         this.tokenRefreshAttempts = 0;
-        if (!pending.isAsOf) {
+        if (!pending.preserveStateHash) {
           this.stateHashHex = frame.payload.stateHashHex;
         }
         const outcome: ArcaThinReadOutcome = Object.freeze({
@@ -3288,7 +3325,7 @@ export class ArcaThinClient {
             }
           }
           this.tokenRefreshAttempts = 0;
-          if (!pending.isAsOf) {
+          if (!pending.preserveStateHash) {
             this.stateHashHex = stream.stateHashHex;
           }
           const outcome: ArcaThinReadOutcome = Object.freeze({
@@ -3761,16 +3798,10 @@ export class ArcaThinClient {
         break;
       }
       case "presenceUpdate": {
-        const prevSeq = this.peerPresenceSequences.get(frame.sessionIdHex) ?? 0;
-        if (frame.payload.sequence > prevSeq) {
-          this.peerPresenceSequences.set(
-            frame.sessionIdHex,
-            frame.payload.sequence,
-          );
-          this.peerPresenceMap.set(
-            frame.sessionIdHex,
-            new Uint8Array(frame.payload.body),
-          );
+        if (recordPeerPresence(
+          this.peerPresenceMap, this.peerPresenceSequences,
+          frame.sessionIdHex, frame.payload.sequence, frame.payload.body,
+        )) {
           this.publish();
         }
         break;
@@ -3963,7 +3994,6 @@ export class ArcaThinClient {
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.settledBulkRequestRemainingFrames.clear();
-    this.nextPresenceSequence = 1;
     this.canUndo = false;
     this.canRedo = false;
     this.actorIdHex = null;
@@ -4147,7 +4177,6 @@ export class ArcaThinClient {
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.settledBulkRequestRemainingFrames.clear();
-    this.nextPresenceSequence = 1;
     this.canUndo = false;
     this.canRedo = false;
     this.actorIdHex = null;
@@ -4222,7 +4251,6 @@ export class ArcaThinClient {
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.settledBulkRequestRemainingFrames.clear();
-    this.nextPresenceSequence = 1;
     this.canUndo = false;
     this.canRedo = false;
     this.rejectAllPendingRequests(closeErr);
@@ -4254,7 +4282,6 @@ export class ArcaThinClient {
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
     this.settledBulkRequestRemainingFrames.clear();
-    this.nextPresenceSequence = 1;
     this.status = "failed";
     this.canUndo = false;
     this.canRedo = false;

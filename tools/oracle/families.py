@@ -721,6 +721,49 @@ _OPERATION_NAMES = {
 }
 
 
+def verify_presence(data: Dict[str, Any]) -> FamilyResult:
+    """Derive the profile bytes from a known empty text and exercise the closed read grammar."""
+    result = FamilyResult("presence-v1.json", CATEGORY_GOLDEN)
+    text = bytes([4]) * 16
+    models = {text: _rtext.RText([])}
+    capture = [14, text, 0, 1]
+    anchor = _reads.anchor_view(models, capture)
+    resolve = [15, anchor]
+    selection = [text, anchor, anchor]
+
+    def body(kind=0, name="Zoë", color="#3B82F6", status=0, span=selection):
+        return cbor.encode(["arca9.presence", 1, kind, name, color, status, span])
+
+    expected = {
+        "text_id_hex": text,
+        "anchor_hex": anchor,
+        "capture_query_hex": cbor.encode(capture),
+        "capture_view_hex": cbor.encode(anchor),
+        "resolve_query_hex": cbor.encode(resolve),
+        "resolve_view_hex": cbor.encode(_reads.anchor_view(models, resolve)),
+        "active_hex": body(),
+        "idle_hex": body(1, "Atlas", "#0e7490", 1, None),
+        "leave_hex": body(status=2, span=None),
+    }
+    invalid = [
+        body(name="A\u202eB"), body(status=2), body(color="#F00"),
+        body(span=[bytes([2]) * 16, anchor, anchor]), body(span=[text, anchor, b"\x80"]),
+        body() + b"\x00",
+    ]
+    for key, raw in expected.items():
+        def check(key=key, raw=raw):
+            actual = hex_bytes(data[key], key)
+            expect_equal(actual, raw, key)
+            if key.endswith("_query_hex"):
+                _reads.check_read_query(cbor.decode(actual, cbor.change_limits(768)))
+        _run_item(result, key, check)
+    for i, raw in enumerate(data["invalid_hex"]):
+        def check_negative(i=i, raw=raw):
+            expect_equal(hex_bytes(raw, "invalid_hex"), invalid[i], "invalid presence case")
+        _run_item(result, f"invalid-{i}", check_negative)
+    return result
+
+
 def _verify_contract_goldens(data: Dict[str, Any], ctx: Context, kernel: Dict[str, Any]) -> List[FamilyResult]:
     anchors = FamilyResult("contract-goldens.json#anchors", CATEGORY_GOLDEN)
     for entry in data["anchors"]:

@@ -6,6 +6,116 @@ use collab_history::{ChangeBody, ChangeBodyInit};
 use collab_types::{ActorId, AtomInterval, CanonicalValue, Operation, TextDeleteAtoms};
 
 #[test]
+fn presence_anchor_reads_follow_concurrent_edits_without_mutating_either_replica() {
+    use collab_codec::{decode_canonical, CborValue};
+    use collab_history::{
+        decode_read_batch_view, decode_text_anchor, encode_read_query, ReadQuery,
+    };
+    use collab_types::AnchorAssociation::{AfterConcurrent, BeforeConcurrent};
+
+    let replica = |id| {
+        DocumentRuntime::new(
+            DocumentId::default(),
+            ScopeId::default(),
+            ActorId::from_bytes([id; 16]),
+        )
+    };
+    let mut a = replica(1);
+    let mut b = replica(2);
+    let base = a.seed_root_text("A😀B").unwrap();
+    let text_id = created_root_text_of(&base);
+    b.apply_change(&base.outbound_change).unwrap();
+    let before = a.state_hash().unwrap();
+    let capture = |association| ReadQuery::AnchorAt {
+        text_id,
+        scalar_index: 2,
+        association,
+    };
+    let query = |queries| encode_read_query(&ReadQuery::ReadBatch { queries }).unwrap();
+    let captured = a
+        .read(&query(vec![
+            capture(BeforeConcurrent),
+            capture(AfterConcurrent),
+        ]))
+        .unwrap();
+    let anchors: Vec<_> = decode_read_batch_view(&captured)
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|entry| {
+            let CborValue::Bytes(raw) = decode_canonical(&entry).unwrap() else {
+                panic!("missing anchor")
+            };
+            decode_text_anchor(1, &raw).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        anchors[1],
+        a.anchor_at(text_id, 2, AfterConcurrent).unwrap()
+    );
+    assert_eq!(a.state_hash().unwrap(), before);
+    assert_eq!(
+        a.read_query(&ReadQuery::AnchorAt {
+            text_id,
+            scalar_index: 4,
+            association: AfterConcurrent
+        }),
+        Err(CollabError::InvalidRange)
+    );
+
+    let insert = a
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::InsertText {
+                text_id,
+                scalar_index: 2,
+                text: "🌍".into(),
+            }],
+        )
+        .unwrap();
+    let delete = b
+        .transact(
+            TransactionMetadata::default(),
+            &[Command::DeleteText {
+                text_id,
+                start_scalar: 0,
+                end_scalar: 1,
+            }],
+        )
+        .unwrap();
+    let early = a.anchor_at(text_id, 3, AfterConcurrent).unwrap();
+    let resolve = query(vec![
+        ReadQuery::ResolveAnchor(anchors[0]),
+        ReadQuery::ResolveAnchor(early),
+        ReadQuery::ResolveAnchor(anchors[1]),
+    ]);
+    let positions = |runtime: &DocumentRuntime| {
+        let hash = runtime.state_hash().unwrap();
+        let views = decode_read_batch_view(&runtime.read(&resolve).unwrap()).unwrap();
+        assert_eq!(runtime.state_hash().unwrap(), hash);
+        views
+            .0
+            .iter()
+            .map(|raw| decode_canonical(raw).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // B has not received the insertion yet. Only the middle anchor depends on it.
+    assert_eq!(
+        positions(&b),
+        [CborValue::Int(1), CborValue::Null, CborValue::Int(1)]
+    );
+    a.apply_change(&delete.outbound_change).unwrap();
+    b.apply_change(&insert.outbound_change).unwrap();
+    assert_eq!(a.visible_text(text_id), "😀🌍B");
+    assert_eq!(a.state_hash().unwrap(), b.state_hash().unwrap());
+    assert_eq!(
+        positions(&a),
+        [CborValue::Int(1), CborValue::Int(2), CborValue::Int(2)]
+    );
+    assert_eq!(positions(&a), positions(&b));
+}
+
+#[test]
 fn local_commit_returns_projection_patches_with_utf16_ranges() {
     let mut runtime = DocumentRuntime::new(
         DocumentId::default(),

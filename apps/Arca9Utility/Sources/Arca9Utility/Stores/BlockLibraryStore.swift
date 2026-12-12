@@ -17,6 +17,7 @@ final class BlockLibraryStore {
     private(set) var replicaB: ArcaObservableDocument?
     private(set) var sessionA: ArcaRelaySyncSession?
     private(set) var sessionB: ArcaRelaySyncSession?
+    private(set) var presence: StudioPresence?
 
     private(set) var registry: ArcaBlockRendererRegistry = .standard
     private(set) var actions: ArcaBlockActions = .none
@@ -292,6 +293,7 @@ final class BlockLibraryStore {
             }
             self.patchObserverIdA = nil
             self.patchObserverIdB = nil
+            self.presence = nil
             self.sessionA = nil
             self.sessionB = nil
             self.replicaA = nil
@@ -368,6 +370,7 @@ final class BlockLibraryStore {
                 try Task.checkCancellation()
             }
 
+            self.presence = try StudioPresence(sessionA: sessA, sessionB: sessB)
             self.patchObserverIdA = createdObserverA
             self.patchObserverIdB = createdObserverB
             self.replicaA = docA
@@ -400,6 +403,8 @@ final class BlockLibraryStore {
     }
 
     func stop() async {
+        await presence?.stop()
+        presence = nil
         telemetryRefreshTask?.cancel()
         telemetryRefreshTask = nil
         editorControllerA.dismissTriggers()

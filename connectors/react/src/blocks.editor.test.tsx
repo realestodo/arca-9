@@ -21,6 +21,8 @@ import {
   inlineEquationValue,
   footnoteReferenceValue,
   type ArcaRetryScheduler,
+  type ArcaPresenceSelection,
+  type ArcaPresenceSnapshot,
   type ArcaWireFrame,
   type HostStepCommand,
   type Patch,
@@ -34,6 +36,7 @@ import {
   ArcaBlockRendererRegistry,
   ArcaDocumentView,
   ArcaEditorController,
+  ArcaParticipantList,
   ArcaInMemoryBlockDataSource,
   createArcaEmbeddedBlockDataSource,
   createArcaGuardedBlockDataSource,
@@ -56,7 +59,9 @@ import {
   type ArcaThinPatchEventLike,
   type ArcaThinSnapshotLike,
   type ArcaThinStoreLike,
+  type ArcaViewPresence,
 } from "./blocks";
+import { placePresenceLabel, type PresenceBox } from "./blocks/presence_geometry";
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -2040,5 +2045,133 @@ describe("Column collapse and 1-column column-group unwrap (alpha.7)", () => {
         },
       };
     });
+  });
+});
+
+describe("Collaborative presence", () => {
+  test("short documents place a label beside the caret even at a scrolled viewport edge", () => {
+    for (const scrollTop of [0, 600]) {
+      for (const x of [0, 305]) {
+        const caret = { x, y: scrollTop + 16, width: 2, height: 17 };
+        const flag = placePresenceLabel(caret, 92, 21, 320, 49, [], scrollTop);
+        assert.ok(flag);
+        assert.ok(flag.x >= 0 && flag.x + flag.width <= 320);
+        assert.ok(flag.x > x + 2 || flag.x + flag.width < x);
+        assert.ok(flag.y >= scrollTop && flag.y + flag.height <= scrollTop + 49);
+      }
+    }
+  });
+
+  test("three labels at the same caret fit above the line, or below the first line", () => {
+    for (const y of [3, 130]) {
+      const occupied: PresenceBox[] = [];
+      for (const width of [54, 105, 65]) {
+        const flag = placePresenceLabel({ x: 310, y, width: 2, height: 17 }, width, 20, 320, 160, occupied);
+        assert.ok(flag);
+        assert.ok(flag.x >= 0 && flag.x + width <= 320);
+        assert.ok(y < 20 ? flag.y >= y + 17 : flag.y + flag.height <= y);
+        assert.ok(occupied.every(prev => Math.abs(prev.y - flag.y) >= 23));
+        occupied.push(flag);
+      }
+    }
+  });
+
+  test("opt-in view publishes scalar offsets, keeps peers outside the editor, and cleans up", async () => {
+    const ds = new ArcaInMemoryBlockDataSource();
+    const text = "A🧭BC";
+    const block = await ds.createBlock({ kind: "paragraph", text });
+    const textIdHex = block.textId!;
+    const calls: Array<[ArcaPresenceSelection | null, string | undefined]> = [];
+    const listeners = new Set<() => void>();
+    let snapshot: ArcaPresenceSnapshot = { peers: [] };
+    const presence: ArcaViewPresence = {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      getSnapshot: () => snapshot,
+      setSelection(selection, visibleText) { calls.push([selection, visibleText]); },
+    };
+    const mounted = mount();
+    const { root, container } = mounted;
+    try {
+      await act(async () => root.render(createElement(ArcaDocumentView, { dataSource: ds, isEditable: true })));
+      assert.equal(container.querySelector("[data-arca-presence-layer]"), null);
+      await act(async () => root.render(createElement(ArcaDocumentView, { dataSource: ds, isEditable: true, presence })));
+      assert.equal(listeners.size, 1);
+      const editor = container.querySelector<HTMLElement>("[data-arca-rich-editor]")!;
+      await act(async () => {
+        editor.focus();
+        setDomSelection(editor, 1, 4);
+      });
+      assert.deepEqual(calls.at(-1), [{ textIdHex, startScalar: 1, endScalar: 3 }, text]);
+      await act(async () => {
+        snapshot = { peers: [{
+          sessionIdHex: idHex(23), status: "active",
+          selection: { textIdHex, startScalar: 2, endScalar: 4 },
+          profile: { kind: "agent", name: "<b>Scout</b>", color: "#3718b0" },
+        }] };
+        listeners.forEach(listener => listener());
+      });
+      assert.equal(container.querySelector("[data-arca-presence-layer]")?.getAttribute("aria-hidden"), "true");
+      assert.equal(container.querySelector("[data-arca-presence-label]")?.textContent, "Agent · <b>Scout</b>");
+      assert.equal(editor.querySelector("[data-arca-presence-peer]"), null);
+      assert.equal(document.activeElement, editor);
+      assert.equal(window.getSelection()?.toString(), "🧭B");
+      await act(async () => editor.blur());
+      assert.equal(calls.at(-1)?.[0], null);
+      assert.equal(ds.getText(textIdHex)?.visibleText, text);
+      await act(async () => root.render(createElement(ArcaDocumentView, { dataSource: ds, presence })));
+      assert.equal(container.querySelectorAll("[data-arca-presence-caret]").length, 1);
+    } finally {
+      await mounted.unmount();
+      ds.dispose();
+    }
+    assert.equal(listeners.size, 0);
+  });
+
+  test("follow targets the agent's session, stops on departure and accepts custom content", async () => {
+    const sessionIdHex = idHex(17);
+    let snapshot: ArcaPresenceSnapshot = { peers: [{
+      sessionIdHex, status: "idle", selection: null,
+      profile: { name: "Scout", color: "#333333", kind: "agent" },
+    }] };
+    const listeners = new Set<() => void>();
+    const presence: ArcaViewPresence = {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      getSnapshot: () => snapshot,
+      setSelection: () => assert.fail("A list cannot publish a selection"),
+    };
+    const changes: (string | null)[] = [];
+    const mounted = mount();
+    const render = async (followSessionIdHex: string | null) => {
+      await act(async () => mounted.root.render(createElement(ArcaParticipantList, {
+        presence, followSessionIdHex, onFollowChange: id => changes.push(id),
+        renderParticipant: peer => "Peer " + peer.profile.name,
+      })));
+    };
+    try {
+      await render(null);
+      const button = mounted.container.querySelector("button")!;
+      assert.equal(button.textContent, "Peer Scout");
+      assert.equal(button.getAttribute("aria-label"), "Follow Scout, agent, idle");
+      await act(async () => button.click());
+      await render(sessionIdHex);
+      assert.equal(button.getAttribute("aria-pressed"), "true");
+      await act(async () => button.click());
+      assert.deepEqual(changes, [sessionIdHex, null]);
+      await act(async () => {
+        snapshot = { peers: [] };
+        listeners.forEach(listener => listener());
+      });
+      assert.deepEqual(changes, [sessionIdHex, null, null]);
+      assert.equal(mounted.container.querySelector("button"), null);
+    } finally {
+      await mounted.unmount();
+    }
+    assert.equal(listeners.size, 0);
   });
 });

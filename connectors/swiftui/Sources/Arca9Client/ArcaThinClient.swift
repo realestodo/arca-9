@@ -527,7 +527,7 @@ public actor ArcaThinClient {
         )
         case read(
             isRegistryKeys: Bool,
-            isAsOf: Bool,
+            preserveStateHash: Bool,
             continuation: CheckedContinuation<ReadOutcome, Error>
         )
         case lineage(continuation: CheckedContinuation<ArcaScopeLineage, Error>)
@@ -596,7 +596,7 @@ public actor ArcaThinClient {
     private var canUndo: Bool = false
     private var canRedo: Bool = false
     private var peerPresence: [ArcaId: Data] = [:]
-    private var peerPresenceSequences: [ArcaId: UInt64] = [:]
+    private var peerPresenceSequences = ArcaPresenceWatermarks()
     private var lineage: ArcaScopeLineage?
     private var refusedCommandList: [Data] = []
     private var reconnectCount: Int = 0
@@ -615,6 +615,7 @@ public actor ArcaThinClient {
     private var connectionGeneration: UInt64 = 0
     private var nextRequestId: UInt64 = 1
     private var nextUploadId: UInt64 = 1
+    private var presenceListeners: [UUID: AsyncStream<ArcaPresenceEvent>.Continuation] = [:]
     private var nextPresenceSequence: UInt64 = 1
     private static let maxTrackedSettledBulkRequests = 256
     private var pendingRequests: [UInt64: PendingRequest] = [:]
@@ -764,7 +765,7 @@ public actor ArcaThinClient {
             canUndo = false
             canRedo = false
             peerPresence = [:]
-            peerPresenceSequences = [:]
+            peerPresenceSequences.removeAll()
             lineage = nil
             isReconnecting = false
             reconnectAttempt = 0
@@ -1275,6 +1276,19 @@ public actor ArcaThinClient {
     }
 
     public func readBytes(_ queryBytes: Data) async throws -> ReadOutcome {
+        try await readBytes(queryBytes, preserveStateHash: false)
+    }
+
+    /// A delayed ephemeral read must never roll back the durable snapshot, including
+    /// when a streamed response finishes after an intervening edit.
+    func presenceRead(_ query: ArcaReadQuery) async throws -> Data? {
+        let generation = connectionGeneration
+        let outcome = try await readBytes(ArcaReadCodec.encodeQuery(query), preserveStateHash: true)
+        guard connectionGeneration == generation, status == .connected, outcome.stateHash == stateHash else { return nil }
+        return outcome.viewBytes
+    }
+
+    private func readBytes(_ queryBytes: Data, preserveStateHash: Bool) async throws -> ReadOutcome {
         let (sessionId, task) = try requireConnectedSession()
         let requestId = allocateRequestId()
         let frame = ArcaWireFrame.readQuery(
@@ -1284,7 +1298,9 @@ public actor ArcaThinClient {
             requestId: requestId,
             queryBytes: queryBytes
         )
-        return try await sendReadFrame(requestId: requestId, frame: frame, isRegistryKeys: false, isAsOf: false, task: task)
+        return try await sendReadFrame(
+            requestId: requestId, frame: frame, isRegistryKeys: false, preserveStateHash: preserveStateHash, task: task
+        )
     }
 
     public func readQuery(_ query: ArcaReadQuery) async throws -> ReadOutcome {
@@ -1351,7 +1367,7 @@ public actor ArcaThinClient {
             scopeId: scopeId,
             requestId: requestId
         )
-        let outcome = try await sendReadFrame(requestId: requestId, frame: frame, isRegistryKeys: true, isAsOf: false, task: task)
+        let outcome = try await sendReadFrame(requestId: requestId, frame: frame, isRegistryKeys: true, preserveStateHash: false, task: task)
         return try ArcaHostCommandCodec.decodeRegistryKeys(outcome.viewBytes)
     }
 
@@ -1438,7 +1454,7 @@ public actor ArcaThinClient {
             scopeId: scopeId,
             requestId: requestId
         )
-        let outcome = try await sendReadFrame(requestId: requestId, frame: frame, isRegistryKeys: false, isAsOf: false, task: task)
+        let outcome = try await sendReadFrame(requestId: requestId, frame: frame, isRegistryKeys: false, preserveStateHash: false, task: task)
         return try ArcaReadCodec.decodeBudgetReportView(outcome.viewBytes)
     }
 
@@ -1689,7 +1705,7 @@ public actor ArcaThinClient {
             checkpointId: checkpointId,
             queryBytes: queryBytes
         )
-        return try await sendReadFrame(requestId: requestId, frame: frame, isRegistryKeys: false, isAsOf: true, task: task)
+        return try await sendReadFrame(requestId: requestId, frame: frame, isRegistryKeys: false, preserveStateHash: true, task: task)
     }
 
     /// Executes a typed `ArcaReadQuery` against an immutable checkpoint (`ReadRequest [3]`).
@@ -1944,7 +1960,7 @@ public actor ArcaThinClient {
         requestId: UInt64,
         frame: ArcaWireFrame,
         isRegistryKeys: Bool,
-        isAsOf: Bool,
+        preserveStateHash: Bool,
         task: URLSessionWebSocketTask
     ) async throws -> ReadOutcome {
         let encoded = try frame.encode()
@@ -1953,7 +1969,7 @@ public actor ArcaThinClient {
                 continuation.resume(throwing: ArcaError.disconnected("Thin client is not connected"))
                 return
             }
-            pendingRequests[requestId] = .read(isRegistryKeys: isRegistryKeys, isAsOf: isAsOf, continuation: continuation)
+            pendingRequests[requestId] = .read(isRegistryKeys: isRegistryKeys, preserveStateHash: preserveStateHash, continuation: continuation)
             task.send(.data(encoded)) { [weak self] error in
                 if let error {
                     Task {
@@ -2275,7 +2291,6 @@ public actor ArcaThinClient {
         canRedo = false
         peerPresence.removeAll()
         peerPresenceSequences.removeAll()
-        nextPresenceSequence = 1
         activeReadStreams.removeAll()
         activeFeedSubscription = nil
         clearSettledBulkRequests()
@@ -2313,7 +2328,6 @@ public actor ArcaThinClient {
         isRefreshingToken = false
         peerPresence.removeAll()
         peerPresenceSequences.removeAll()
-        nextPresenceSequence = 1
         activeReadStreams.removeAll()
         activeFeedSubscription = nil
         clearSettledBulkRequests()
@@ -2762,17 +2776,17 @@ public actor ArcaThinClient {
                 return
             }
             guard let requestId = frame.requestId,
-                  case .read(let isRegistryKeys, let isAsOf, let continuation) = pendingRequests.removeValue(forKey: requestId) else {
+                  case .read(let isRegistryKeys, let preserveStateHash, let continuation) = pendingRequests.removeValue(forKey: requestId) else {
                 return
             }
             activeReadStreams.removeValue(forKey: requestId)
             do {
-                let stateHashChanged = !isAsOf && self.stateHash != newStateHash
+                let stateHashChanged = !preserveStateHash && self.stateHash != newStateHash
                 if isRegistryKeys {
                     self.registryKeys = try ArcaHostCommandCodec.decodeRegistryKeys(viewBytes)
                 }
                 self.tokenRefreshAttempts = 0
-                if !isAsOf {
+                if !preserveStateHash {
                     self.stateHash = newStateHash
                 }
                 if isRegistryKeys || stateHashChanged {
@@ -2878,14 +2892,14 @@ public actor ArcaThinClient {
                 return
             }
             switch removedPending {
-            case .read(let isRegistryKeys, let isAsOf, let continuation):
+            case .read(let isRegistryKeys, let preserveStateHash, let continuation):
                 do {
-                    let stateHashChanged = !isAsOf && self.stateHash != stream.stateHash
+                    let stateHashChanged = !preserveStateHash && self.stateHash != stream.stateHash
                     if isRegistryKeys {
                         self.registryKeys = try ArcaHostCommandCodec.decodeRegistryKeys(stream.buffer)
                     }
                     self.tokenRefreshAttempts = 0
-                    if !isAsOf {
+                    if !preserveStateHash {
                         self.stateHash = stream.stateHash
                     }
                     if isRegistryKeys || stateHashChanged {
@@ -3301,11 +3315,11 @@ public actor ArcaThinClient {
             )
 
         case .presenceUpdate(let sequence, let body):
-            let previous = peerPresenceSequences[frame.sessionId] ?? 0
-            if sequence > previous {
-                peerPresenceSequences[frame.sessionId] = sequence
+            if peerPresenceSequences.accept(
+                frame.sessionId, sequence: sequence, body: body, previousBody: peerPresence[frame.sessionId]
+            ) {
                 peerPresence[frame.sessionId] = body
-                emitSnapshot()
+                emitSnapshot(peerId: frame.sessionId, body: body)
             }
 
         case .ping:
@@ -3402,7 +3416,30 @@ public actor ArcaThinClient {
         }
     }
 
-    private func emitSnapshot() {
+    func presenceEvents() -> AsyncStream<ArcaPresenceEvent> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<ArcaPresenceEvent>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        presenceListeners[id] = continuation
+        continuation.onTermination = { [weak self] _ in Task { await self?.removePresenceListener(id) } }
+        continuation.yield(presenceEvent())
+        return stream
+    }
+
+    private func removePresenceListener(_ id: UUID) {
+        presenceListeners[id] = nil
+    }
+
+    private func presenceEvent(peerId: ArcaId? = nil, body: Data? = nil) -> ArcaPresenceEvent {
+        ArcaPresenceEvent(
+            sessionId: status == .connected && presenceEnabled ? actorId : nil,
+            hash: stateHash, peerId: peerId, body: body
+        )
+    }
+
+    private func emitSnapshot(peerId: ArcaId? = nil, body: Data? = nil) {
+        for listener in presenceListeners.values {
+            listener.yield(presenceEvent(peerId: peerId, body: body))
+        }
         let current = snapshot()
         for continuation in snapshotContinuations.values {
             continuation.yield(current)

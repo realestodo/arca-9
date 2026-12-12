@@ -1,3 +1,4 @@
+import { recordPeerPresence } from "./presence";
 import {
   createArcaError,
   hexToFixedBytes,
@@ -693,6 +694,7 @@ export class ArcaRelaySyncSession {
   private lastRejectedChanges: readonly Uint8Array[] = Object.freeze([]);
   private pendingQuiescentCheck = false;
   private nextRequestId = 1;
+  // The session id survives reconnects. Peers still connected retain its sequence watermark.
   private nextPresenceSequence = 1;
   private readonly defaultRoomLeaseRetryDeadlineMs?: number;
   private autoStampedPrincipalId: string | null = null;
@@ -989,7 +991,6 @@ export class ArcaRelaySyncSession {
     this.teardownSocket(this.status === "connected");
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
-    this.nextPresenceSequence = 1;
     this.pendingQuiescentCheck = false;
     this.cancelPendingRetry();
     this.requeueInFlightChanges();
@@ -2114,7 +2115,6 @@ export class ArcaRelaySyncSession {
     this.teardownSocket(this.status === "connected");
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
-    this.nextPresenceSequence = 1;
     this.pendingQuiescentCheck = false;
     this.cancelPendingRetry();
     this.requeueInFlightChanges();
@@ -2654,7 +2654,6 @@ export class ArcaRelaySyncSession {
     this.teardownSocket(this.status === "connected");
     this.peerPresenceMap.clear();
     this.peerPresenceSequences.clear();
-    this.nextPresenceSequence = 1;
     this.pendingQuiescentCheck = false;
     this.cancelPendingRetry();
     this.requeueInFlightChanges();
@@ -4726,10 +4725,9 @@ export class ArcaRelaySyncSession {
     sequence: number,
     body: Uint8Array,
   ): void {
-    const prevSeq = this.peerPresenceSequences.get(peerSessionIdHex) ?? 0;
-    if (sequence > prevSeq) {
-      this.peerPresenceSequences.set(peerSessionIdHex, sequence);
-      this.peerPresenceMap.set(peerSessionIdHex, new Uint8Array(body));
+    if (recordPeerPresence(
+      this.peerPresenceMap, this.peerPresenceSequences, peerSessionIdHex, sequence, body,
+    )) {
       this.publish();
     }
   }

@@ -20,6 +20,27 @@ import SwiftUI
 @MainActor
 public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
     static let logger = Logger(subsystem: "dev.arca9.swiftui", category: "editor")
+    private let presenceOverlay = ArcaPresenceOverlay()
+
+    func bindPresence(_ session: ArcaPresenceSession?, reduceMotion: Bool) {
+        guard let document, let id = effectiveTextId, let session,
+              document.documentId == session.documentId, document.scopeId == session.scopeId else {
+            presenceOverlay.detach()
+            return
+        }
+        let changed = presenceOverlay.session !== session
+        presenceOverlay.bind(
+            session, textId: id, to: self, buffer: document.textBuffer(for: id), reduceMotion: reduceMotion
+        )
+        if changed, window?.firstResponder === self { document.shareSelection(for: id, with: session) }
+    }
+
+    private func refreshPresence() {
+        if presenceOverlay.session != nil, let document, let id = effectiveTextId {
+            presenceOverlay.refresh(self, buffer: document.textBuffer(for: id))
+        }
+    }
+
     public private(set) var document: ArcaObservableDocument?
     public private(set) var boundTextId: ArcaId?
     public private(set) var boundBlockId: ArcaId?
@@ -205,6 +226,11 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         }
     }
 
+    public override func layout() {
+        super.layout()
+        refreshPresence()
+    }
+
     public override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted {
@@ -217,6 +243,7 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
     public override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
         if resigned {
+            if let id = effectiveTextId { presenceOverlay.session?.clearSelection(for: id) }
             onFocusChange?(false)
         }
         return resigned
@@ -291,6 +318,7 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
     }
 
     public func detach() {
+        presenceOverlay.detach()
         controllerUnregister?()
         controllerUnregister = nil
         if let doc = document {
@@ -534,7 +562,7 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         needsDisplay = true
         notifyEmbeddedMetricsIfNeeded(deferToNextTurn: false)
         if window?.firstResponder === self {
-            publishSelectionStateAndTriggers()
+            publishSelectionStateAndTriggers(localActivity: !event.isRemote)
         }
     }
 
@@ -1516,9 +1544,12 @@ public final class ArcaEditorTextView: NSTextView, NSTextViewDelegate {
         return abs(curRect.minY - lastRect.minY) < 1.0
     }
 
-    private func publishSelectionStateAndTriggers() {
+    private func publishSelectionStateAndTriggers(localActivity: Bool = true) {
         guard let doc = document else { return }
         let targetId = boundTextId ?? doc.primaryTextId
+        if localActivity, window?.firstResponder === self, let session = presenceOverlay.session {
+            doc.shareSelection(for: targetId, with: session)
+        }
         let actions = effectiveActions
         let hasListeners = editorController != nil
             || actions.onSelectionChange != nil
@@ -1669,6 +1700,8 @@ internal final class ArcaPassThroughScrollView: NSScrollView {
 
 /// SwiftUI `NSViewRepresentable` embedding `ArcaEditorTextView` inside an `NSScrollView`.
 public struct ArcaNativeTextEditor: NSViewRepresentable {
+    @Environment(\.arcaPresenceSession) private var presence
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public var document: ArcaObservableDocument
     public var textId: ArcaId?
     public var blockId: ArcaId?
@@ -1851,6 +1884,7 @@ public struct ArcaNativeTextEditor: NSViewRepresentable {
         if textView.footnoteIndex != footnoteIndex {
             textView.footnoteIndex = footnoteIndex
         }
+        textView.bindPresence(presence, reduceMotion: reduceMotion)
         if let font, textView.editorFont != font {
             textView.editorFont = font
         }

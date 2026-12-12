@@ -353,6 +353,7 @@ public struct ArcaRichTextView: View {
 /// preserving per-text `@Observable` isolation and clean intrinsic row sizing.
 @MainActor
 public struct ArcaEditableOrStaticTextView: View {
+    @Environment(\.arcaPresenceSession) private var presence
     public let textId: ArcaId?
     public let context: ArcaBlockRenderContext
     public let font: ArcaPlatformFont
@@ -382,7 +383,15 @@ public struct ArcaEditableOrStaticTextView: View {
     public var body: some View {
         let effectivePlaceholder = context.canEditInline ? placeholder : nil
         if let textId {
-            if let document = context.dataSource.observableDocument,
+            if let presence, let store = context.dataSource as? ArcaThinDocumentStore,
+               presence.documentId == store.documentId, presence.scopeId == store.scopeId,
+               let snapshot = store.textSnapshot(id: textId) {
+                ArcaPresenceReader(
+                    snapshot: snapshot, session: presence, font: font,
+                    alignment: textAlignment, spacing: lineSpacing,
+                    footnotes: context.derivedStore.footnoteIndex, actions: context.actions
+                )
+            } else if let document = context.dataSource.observableDocument,
                let projection = document.untrackedTextProjection(id: textId) {
                 ArcaObservedBlockTextField(
                     document: document,
@@ -432,6 +441,7 @@ public struct ArcaEditableOrStaticTextView: View {
 /// on every keystroke (`M5`).
 @MainActor
 private struct ArcaObservedBlockTextField: View {
+    @Environment(\.arcaPresenceSession) private var presence
     let document: ArcaObservableDocument
     let textProjection: ArcaTextProjection
     let context: ArcaBlockRenderContext
@@ -507,6 +517,12 @@ private struct ArcaObservedBlockTextField: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: frameAlignment)
+        } else if let presence, presence.documentId == document.documentId, presence.scopeId == document.scopeId {
+            ArcaPresenceReader(
+                snapshot: ArcaTextNodeSnapshot(projection: textProjection), session: presence, font: font,
+                alignment: textAlignment, spacing: lineSpacing,
+                footnotes: context.derivedStore.footnoteIndex, actions: context.actions
+            )
         } else {
             let visible = textProjection.visibleText
             let inlines = textProjection.inlines

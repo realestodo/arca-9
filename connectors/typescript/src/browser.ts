@@ -1,3 +1,15 @@
+export {
+  ArcaPresenceController,
+  decodePresenceBody,
+  encodePresenceBody,
+  type ArcaEmbeddedPresenceSource,
+  type ArcaPresenceBody,
+  type ArcaPresenceAnchors,
+  type ArcaPresencePeer,
+  type ArcaPresenceProfile,
+  type ArcaPresenceSelection,
+  type ArcaPresenceSnapshot,
+} from "./presence";
 import {
   ArcaWebRuntimeHost,
   registerDefaultWasmBindings,
@@ -242,6 +254,8 @@ export {
 export {
   BUDGET_REPORT_VIEW_VERSION,
   MAX_READ_BATCH_QUERIES,
+  decodeAnchorAtView,
+  decodeResolveAnchorView,
   decodeBudgetReportView,
   decodeCommentIds,
   decodeCommentView,

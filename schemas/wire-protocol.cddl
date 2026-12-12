@@ -410,6 +410,13 @@ snapshot-chunk-frame = frame-envelope<7, [
 ]>
 ack-frame = frame-envelope<8, [[* change-id], [* change-id]]>
 presence-update-frame = frame-envelope<10, [sequence: uint, body: bstr]>
+; Optional body profile (ADR-0032). Raw presence stays opaque to the relay.
+; Max 768 bytes. SPEC-007 defines the name, color, status and text ID checks.
+collaborative-presence-v1 = [
+  "arca9.presence", 1, kind: (0 / 1), name: tstr .size (1..64),
+  color: tstr .size 7, status: (0 / 1 / 2),
+  selection: (null / [text-id, start: anchor-view, end: anchor-view])
+]
 ping-frame = frame-envelope<11, null>
 pong-frame = frame-envelope<12, null>
 close-frame = frame-envelope<13, null>
@@ -1130,6 +1137,11 @@ read-query-single =
            / [10, component-id, include-texts: bool, include-comments: bool, max-depth: (uint / null)] ; answered by subtree-view
            / [11, include-texts: bool, include-comments: bool, include-detached: bool, include-registry: bool] ; answered by document-view
            / [13]                                                                                   ; answered by placement-diagnostics-view
+           / [14, text-id, scalar-index: u32, anchor-association]                                  ; answered by anchor-view
+           / [15, anchor-view]                                                                     ; answered by resolved-anchor-view
+; The byte string contains exactly one canonical text-anchor-v1.
+anchor-view = bstr .size (1..256)
+resolved-anchor-view = uint / null
 ; ADR-0029 (Item 6): non-nesting batch of 1..=256 single read queries evaluated against one consistent state snapshot.
 read-batch-query = [12, queries: [+ read-query-single]]
 component-view = [

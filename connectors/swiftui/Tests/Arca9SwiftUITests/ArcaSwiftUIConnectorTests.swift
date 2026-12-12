@@ -6817,6 +6817,13 @@ final class ArcaSwiftUIConnectorTests: XCTestCase {
                                 try ArcaReadCodec.decodeReadBatchView(read.viewBytes),
                                 "\(context) readBatch \(read.id)"
                             )
+                        case .anchorAt(let textId, let index, let association):
+                            XCTAssertEqual(
+                                try rt.anchorAt(textId: textId, scalarIndex: index, association: association),
+                                try ArcaReadCodec.decodeTextAnchor(read.viewBytes, textId: textId, association: association)
+                            )
+                        case .resolveAnchor(let anchor):
+                            XCTAssertEqual(try? rt.resolveAnchor(anchor), try ArcaReadCodec.decodeResolvedAnchor(read.viewBytes))
                         case .placementDiagnostics:
                             XCTAssertEqual(
                                 try rt.readPlacementDiagnostics(),

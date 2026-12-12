@@ -21665,6 +21665,61 @@ mod tests {
             }
             assert_eq!(e1_runtime.state_hash().unwrap(), c3_resp.state_hash);
 
+            // A thin observer captures the end of "Hello" on the relay. Both
+            // topologies receive the same ephemeral body before the next edit.
+            let capture = ReadQuery::AnchorAt {
+                text_id,
+                scalar_index: 5,
+                association: collab_types::AnchorAssociation::AfterConcurrent,
+            };
+            write_frame(
+                &mut t2,
+                &WireFrame::read_query(
+                    t2_id,
+                    document_id,
+                    scope_id,
+                    40,
+                    encode_read_query(&capture).unwrap(),
+                ),
+            )
+            .await;
+            let FramePayload::ReadResponse(captured) = read_frame(&mut t2).await.payload else {
+                panic!("expected AnchorAt response");
+            };
+            assert_eq!(captured.state_hash, c3_resp.state_hash);
+            assert_eq!(
+                captured.view_bytes,
+                e1_runtime.read_query(&capture).unwrap()
+            );
+            let CborValue::Bytes(anchor) =
+                collab_codec::decode_canonical(&captured.view_bytes).unwrap()
+            else {
+                panic!("expected an anchor byte string");
+            };
+            let body = encode(&CborValue::Array(vec![
+                CborValue::Text("arca9.presence".into()),
+                CborValue::Int(1),
+                CborValue::Int(0),
+                CborValue::Text("Zoë".into()),
+                CborValue::Text("#3B82F6".into()),
+                CborValue::Int(0),
+                CborValue::Array(vec![
+                    text_id.to_cbor(),
+                    CborValue::Bytes(anchor.clone()),
+                    CborValue::Bytes(anchor.clone()),
+                ]),
+            ]))
+            .unwrap();
+            let presence = WireFrame::presence_update(t2_id, document_id, scope_id, 1, body);
+            write_frame(&mut t2, &presence).await;
+            for peer in [&mut t1, &mut e1] {
+                assert_eq!(read_frame(peer).await, presence);
+            }
+            assert_eq!(
+                relay.room.read().await.state_hash().unwrap(),
+                captured.state_hash
+            );
+
             write_frame(
                 &mut t1,
                 &WireFrame::command_close_undo_group(t1_id, document_id, scope_id, 6),
@@ -21745,6 +21800,11 @@ mod tests {
             }
             assert_eq!(e1_runtime.visible_text(text_id), " world");
 
+            // Remote insertion followed by undo of the original run leaves
+            // the captured caret after the surviving six Unicode scalars.
+            let caret = collab_history::decode_text_anchor(1, &anchor).unwrap();
+            assert_eq!(e1_runtime.resolve_anchor(&caret).unwrap(), 6);
+
             // T1 sends Undo #2: attempts to retire paragraph creation -> no-op because " world" is foreign!
             write_frame(
                 &mut t1,
@@ -21765,6 +21825,9 @@ mod tests {
                 ReadQuery::Children(PlacementTarget::ScopeRoot),
                 ReadQuery::Component(para_id),
                 ReadQuery::Text(text_id),
+                ReadQuery::ReadBatch {
+                    queries: vec![ReadQuery::ResolveAnchor(caret), capture],
+                },
             ] {
                 let query_cbor = encode_read_query(&query).unwrap();
                 let expected = e1_runtime.read(&query_cbor).unwrap();

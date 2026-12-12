@@ -257,7 +257,7 @@ the 99% `LocalReserve` of offline replicas) and the room's
   sanitized `reason=undo_mark_evicted` / `reason=undo_mark_stale` on invalid
   marks.
 - **Off-lock bulk, streamed, and as-of reads (Items 6, 8 & 9):** Thin reads (`thin_read`
-  for `read-query` tags `1..=13`, `thin_registry_keys` for `[1]`, and
+  for `read-query` tags `1..=15`, `thin_registry_keys` for `[1]`, and
   `thin_budget_report` for `[2]`) capture an `O(1)` immutable `Snapshot` handle
   under a brief shared room lock and evaluate/encode canonical views off-lock on
   a bounded blocking worker, while `ReadRequest [3, checkpoint_id, query_bytes]`
@@ -325,7 +325,7 @@ named pinned checkpoints (`CheckpointRequest` `39`, `CheckpointResponse` `40`,
   checkpoint_id]`, `seal` perm) unpins via `delete_checkpoint_fenced`.
 - **Off-room as-of reads:** `ReadRequest [3, checkpoint_id, query_bytes]`
   executes `collab_relay::read_as_of_checkpoint` off-room in `spawn_blocking`,
-  evaluating any canonical `read-query` (`1..=13`) on an ephemeral
+  evaluating any canonical `read-query` (`1..=15`) on an ephemeral
   `DocumentRuntime::from_snapshot` and mapping missing checkpoints to
   non-closing `Nack("CheckpointNotFound", ...)`.
 

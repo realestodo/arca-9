@@ -48,6 +48,7 @@ adrs/0028-capability-based-slot-admission.md
 adrs/0029-host-command-read-ergonomics-actor-reuse-and-large-writes.md
 adrs/0030-change-feed-and-pinned-checkpoints.md
 adrs/0031-relay-and-provider-production-operations.md
+adrs/0032-collaborative-presence.md
 api/README.md
 api/core.idl
 api/provider.idl
@@ -85,6 +86,7 @@ apps/Arca9Utility/Sources/Arca9Utility/Views/CollaborativeEditorView.swift
 apps/Arca9Utility/Sources/Arca9Utility/Views/ContentView.swift
 apps/Arca9Utility/Sources/Arca9Utility/Views/DetailView.swift
 apps/Arca9Utility/Sources/Arca9Utility/Views/SidebarView.swift
+apps/Arca9Utility/Sources/Arca9Utility/Views/StudioPresence.swift
 apps/Arca9Utility/Tests/Arca9UtilityTests/BlockLibraryStoreTests.swift
 apps/Arca9Utility/Tests/Arca9UtilityTests/ReplayRunnerTests.swift
 apps/Arca9WebUtility/app.mjs
@@ -93,6 +95,7 @@ apps/Arca9WebUtility/assets/architecture-diagram.svg
 apps/Arca9WebUtility/demo.test.mjs
 apps/Arca9WebUtility/editor.playwright.mjs
 apps/Arca9WebUtility/index.html
+apps/Arca9WebUtility/presence.playwright.mjs
 apps/Arca9WebUtility/seed_document.mjs
 apps/Arca9WebUtility/server.mjs
 connectors/react/README.md
@@ -124,6 +127,8 @@ connectors/react/src/blocks/in_memory_ops.ts
 connectors/react/src/blocks/in_memory_snapshot.ts
 connectors/react/src/blocks/index.ts
 connectors/react/src/blocks/media_blocks.tsx
+connectors/react/src/blocks/presence.tsx
+connectors/react/src/blocks/presence_geometry.ts
 connectors/react/src/blocks/registry.tsx
 connectors/react/src/blocks/rich_text.tsx
 connectors/react/src/blocks/rich_text_dom.ts
@@ -159,6 +164,8 @@ connectors/swiftui/Package.swift
 connectors/swiftui/Sources/Arca9Client/ArcaCborDecoder.swift
 connectors/swiftui/Sources/Arca9Client/ArcaClientTypes.swift
 connectors/swiftui/Sources/Arca9Client/ArcaHostCommand.swift
+connectors/swiftui/Sources/Arca9Client/ArcaPresence.swift
+connectors/swiftui/Sources/Arca9Client/ArcaPresenceSession.swift
 connectors/swiftui/Sources/Arca9Client/ArcaReadSurface.swift
 connectors/swiftui/Sources/Arca9Client/ArcaReapplyPlan.swift
 connectors/swiftui/Sources/Arca9Client/ArcaThinClient.swift
@@ -168,9 +175,12 @@ connectors/swiftui/Sources/Arca9SwiftUI/ArcaAbiTypes.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaBlockProjection.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaDeviceActorStore.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaDocumentActor.swift
+connectors/swiftui/Sources/Arca9SwiftUI/ArcaEmbeddedPresence.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaEngineExecutor.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaNativeTextEditor.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaObservableDocument.swift
+connectors/swiftui/Sources/Arca9SwiftUI/ArcaParticipantList.swift
+connectors/swiftui/Sources/Arca9SwiftUI/ArcaPresenceOverlay.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaRelaySyncSession.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaRichTextAttributes.swift
 connectors/swiftui/Sources/Arca9SwiftUI/ArcaRuntimeHandle.swift
@@ -185,18 +195,21 @@ connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaDocumentView.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaEditorCommands.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaEditorController.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaMediaAndCanvasBlocks.swift
+connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaPresenceReader.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaRichTextView.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaTableAndDataBlocks.swift
 connectors/swiftui/Sources/Arca9SwiftUI/Blocks/ArcaTextBlocks.swift
 connectors/swiftui/Sources/Arca9TestSupport/ArcaConformanceRunner.swift
 connectors/swiftui/Sources/Arca9TestSupport/ArcaEditorLatencyBench.swift
 connectors/swiftui/Sources/Arca9TestSupport/ArcaManagedRelayServer.swift
+connectors/swiftui/Tests/Arca9ClientTests/ArcaPresenceSessionTests.swift
 connectors/swiftui/Tests/Arca9ClientTests/ArcaThinClientTests.swift
 connectors/swiftui/Tests/Arca9ClientTests/ArcaWave5ClientParityTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockEditorParityTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockLibraryAdversarialTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockLibraryFoundationTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaBlockRendererTests.swift
+connectors/swiftui/Tests/Arca9SwiftUITests/ArcaNativePresenceTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaSwiftUIConnectorTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/ArcaWave5NativeParityTests.swift
 connectors/swiftui/Tests/Arca9SwiftUITests/F1ConformanceVectorRunnerTests.swift
@@ -219,6 +232,7 @@ connectors/typescript/src/irrumpe_acceptance.test.ts
 connectors/typescript/src/multi_feed_client.ts
 connectors/typescript/src/patch_codec.ts
 connectors/typescript/src/plate_bridge.ts
+connectors/typescript/src/presence.ts
 connectors/typescript/src/read_surface.ts
 connectors/typescript/src/reapply_plan.ts
 connectors/typescript/src/relay_reconnect.ts
@@ -468,6 +482,7 @@ tests/conformance/vectors/connector-digests-v1.json
 tests/conformance/vectors/contract-goldens.json
 tests/conformance/vectors/contract-rejections.json
 tests/conformance/vectors/host-command-goldens.json
+tests/conformance/vectors/presence-v1.json
 tests/conformance/vectors/replication-v1-cases.json
 tests/conformance/vectors/rtext-differential-v1.json
 tests/conformance/vectors/snapshot-rejections.json
@@ -497,6 +512,7 @@ tools/requirements-validation.txt
 tools/run_conformance_vectors.py
 tools/test_build_apple_xcframework.py
 tools/test_component_manifests.py
+tools/test_presence_interop.mjs
 tools/test_release_export.py
 tools/validate_component_manifests.py
 tools/validate_repo.py

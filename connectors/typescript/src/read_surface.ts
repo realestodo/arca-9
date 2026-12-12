@@ -1,5 +1,5 @@
 import { Cbor, decodeCborRoot, encodeCborValue, type CborValue } from "./cbor_codec";
-import { createArcaError, sha256DomainSeparatedBytes } from "./core_types";
+import { assertValidScalarIndex, createArcaError, sha256DomainSeparatedBytes, type AnchorAssociation } from "./core_types";
 import {
   INLINE_KINDS,
   SCOPE_POLICY_MARK_CATALOG_KEYS,
@@ -66,7 +66,14 @@ export type ReadQuerySingle =
       readonly includeDetached?: boolean;
       readonly includeRegistry?: boolean;
     }
-  | { readonly kind: "placementDiagnostics" };
+  | { readonly kind: "placementDiagnostics" }
+  | {
+      readonly kind: "anchorAt";
+      readonly textIdHex: string;
+      readonly scalarIndex: number;
+      readonly association: AnchorAssociation;
+    }
+  | { readonly kind: "resolveAnchor"; readonly anchorBytes: Uint8Array };
 
 export type ReadQuery =
   | ReadQuerySingle
@@ -341,6 +348,19 @@ function read_encodeReadQueryValue(query: ReadQuery, allowBatch: boolean): CborV
     }
     case "placementDiagnostics":
       return Cbor.array([Cbor.uint(13)]);
+    case "anchorAt":
+      if (query.association !== "BeforeConcurrent" && query.association !== "AfterConcurrent") {
+        readStructural("Invalid anchor association");
+      }
+      return Cbor.array([
+        Cbor.uint(14),
+        readId16(query.textIdHex, "text id"),
+        Cbor.uint(assertValidScalarIndex(query.scalarIndex)),
+        Cbor.uint(query.association === "AfterConcurrent" ? 1 : 0),
+      ]);
+    case "resolveAnchor":
+      validateTextAnchor(query.anchorBytes);
+      return Cbor.array([Cbor.uint(15), Cbor.bytes(query.anchorBytes)]);
   }
 }
 
@@ -418,6 +438,45 @@ function readExpectId(value: CborValue, length: number, what: string): string {
     readStructural(`${what} must be a ${length}-byte string`);
   }
   return readToHex(value.value);
+}
+
+/** Check the closed text-anchor-v1 grammar, leaving atom existence and order to the runtime. */
+export function validateTextAnchor(bytes: Uint8Array, expectedTextIdHex?: string): void {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 1 || bytes.length > 256) {
+    readStructural("Expected 1..256 text anchor bytes");
+  }
+  const anchor = readExpectArray(decodeCborRoot(bytes), 4, "text anchor");
+  const id = readExpectId(anchor[0]!, 16, "text id");
+  if (expectedTextIdHex !== undefined && expectedTextIdHex.toLowerCase() !== id) {
+    readStructural("Text anchor belongs to another text");
+  }
+  if (readExpectUint(anchor[3]!, "association") > 1) readStructural("Invalid anchor association");
+  for (const boundary of [anchor[1]!, anchor[2]!]) {
+    const ref = readExpectArray(boundary, null, "atom reference");
+    const tag = readTagOf(ref, "atom reference");
+    if (ref.length === 1 && (tag === 0 || tag === 1)) continue;
+    if (ref.length !== 2 || tag !== 2) readStructural("Invalid atom reference");
+    const atom = readExpectArray(ref[1]!, 2, "atom id");
+    const op = readExpectArray(atom[0]!, 3, "operation id");
+    readExpectId(op[0]!, 16, "actor id");
+    if (op[1]!.kind !== "uint" || op[1]!.value === 0n) readStructural("Invalid actor sequence");
+    assertValidScalarIndex(readExpectUint(op[2]!, "operation index"), "operation index");
+    assertValidScalarIndex(readExpectUint(atom[1]!, "scalar offset"), "scalar offset");
+  }
+}
+
+/** Unwrap a query 14 result, optionally checking its text identity. */
+export function decodeAnchorAtView(bytes: Uint8Array, expectedTextIdHex?: string): Uint8Array {
+  const value = decodeCborRoot(bytes);
+  if (value.kind !== "bytes") readStructural("Expected a text anchor byte string");
+  validateTextAnchor(value.value, expectedTextIdHex);
+  return value.value;
+}
+
+/** Query 15 returns null for a structurally valid anchor absent from this state. */
+export function decodeResolveAnchorView(bytes: Uint8Array): number | null {
+  const value = decodeCborRoot(bytes);
+  return value.kind === "null" ? null : assertValidScalarIndex(readExpectUint(value, "scalar index"));
 }
 
 function readTextKeyed(value: CborValue, what: string): ReadonlyArray<readonly [string, CborValue]> {

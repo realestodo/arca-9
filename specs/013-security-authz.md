@@ -135,7 +135,7 @@ Normative carrier rules:
 The relay authorizes:
 
 - scope handshake and subscription (`ClientHello` / `ClientOpen`);
-- document read (`VersionSummary`, `ReadRequest` including `Query` `1..=13`, `RegistryKeys`, `BudgetReport`, and `AsOfRead` `[3]`, `FeedSubscribe` / `FeedUnsubscribe`, `CheckpointRequest [1]` `ListCheckpoints`, `LineageRequest`, `SuccessorIdMapRequest`, `PlanReapplyRequest`);
+- document read (`VersionSummary`, `ReadRequest` including `Query` `1..=15`, `RegistryKeys`, `BudgetReport`, and `AsOfRead` `[3]`, `FeedSubscribe` / `FeedUnsubscribe`, `CheckpointRequest [1]` `ListCheckpoints`, `LineageRequest`, `SuccessorIdMapRequest`, `PlanReapplyRequest`);
 - document write (`ChangeBatch`, `ConditionalChangeBatch`, `ChangeGroupStart`/`Chunk`/`Commit`, `BulkCommandStart`/`Chunk`/`Commit`, full `CommandRequest` surface including conditional tag `20` and `CreateUndoMark`/`UndoToMark`);
 - comment-only actions (`CommandRequest::Execute` and `BulkCommand*` restricted to comment steps, inspecting `host-command` tag `20` inner commands identically to tag `14`);
 - scope sealing and checkpoint lifecycle (`SealRequest`, `SealFromCheckpointRequest`, `CheckpointRequest [0]` `CreateCheckpoint`, and `CheckpointRequest [2]` `DeleteCheckpoint`);
@@ -165,7 +165,7 @@ evaluate in order:
 |---|---|---|---|
 | `ClientHello` / `ClientOpen` | Matching `doc` + `scope`, `read` | Yes (checked first) | `Nack("TokenExpired")` or `Nack("Forbidden")` + `Close` (before room recovery; single-room relays echo caller target IDs and never disclose configured room IDs) |
 | `VersionSummary` (catch-up) | `read` | Yes (after permission check) | `Nack("Forbidden")` if lacking `read`; `Nack("TokenExpired")` if expired |
-| `ReadRequest` (`Query` `1..=13`, `RegistryKeys`, `BudgetReport` `[2]`, `AsOfRead` `[3]`, including `ReadStreamStart`/`ReadStreamChunk` responses) | `read` | Yes (after permission check) | `Nack("Forbidden")` if lacking `read`; `Nack("TokenExpired")` if expired |
+| `ReadRequest` (`Query` `1..=15`, `RegistryKeys`, `BudgetReport` `[2]`, `AsOfRead` `[3]`, including `ReadStreamStart`/`ReadStreamChunk` responses) | `read` | Yes (after permission check) | `Nack("Forbidden")` if lacking `read`; `Nack("TokenExpired")` if expired |
 | `FeedSubscribe` (tag `27`), `FeedUnsubscribe` (tag `30`, `ADR-0030`) | `read` | Yes (after permission check) | `Nack("Forbidden")` if lacking `read`; `Nack("TokenExpired")` if expired |
 | `CheckpointRequest [1]` (`ListCheckpoints`, tag `39`, `ADR-0030`) | `read` | Yes (after permission check) | `Nack("Forbidden")` if lacking `read`; `Nack("TokenExpired")` if expired |
 | `CheckpointRequest [0, label]` / `[2, checkpoint_id]` (`CreateCheckpoint` / `DeleteCheckpoint`, tag `39`, `ADR-0030`) | `seal` | Yes (after permission check) | `Nack("Forbidden")` if lacking `seal`; `Nack("TokenExpired")` if expired |

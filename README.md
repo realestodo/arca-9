@@ -1,6 +1,6 @@
 # Arca-9
 
-**Arca-9** (`v0.1.0-alpha.8`) is a deterministic, provider-agnostic,
+**Arca-9** (`v0.1.0-alpha.9`) is a deterministic, provider-agnostic,
 native-first collaborative backoffice engine paired with lightweight native and
 web clients so humans and AI agents collaborate over one canonical document
 graph.
@@ -23,7 +23,7 @@ component-specific semantics.
 
 ## Project status
 
-Arca-9 `0.1.0-alpha.8` is built on a single current contract (`ADR-0021`):
+Arca-9 `0.1.0-alpha.9` is built on a single current contract (`ADR-0021`):
 `change-body` `2`, `canonical-state` `4`, `snapshot-blob` `4`,
 `sync-protocol-frame` `4`, and `native-abi` `1.3` (`87` exports, `17` structs,
 `6` capability flags, including `arca_runtime_transact_host_command`,
@@ -34,6 +34,11 @@ compatibility policy is reinstated (`ADR-0021` §7).
 
 Implemented today:
 
+- **Collaborative presence.** Share anchored carets and selections across
+  web and Apple clients. React and SwiftUI render peer labels, ranges,
+  human and agent profiles, and follow controls. Presence is opt-in and
+  stays out of snapshots and undo. See the
+  [integration guide](docs/getting-started.md#collaborative-presence).
 - **24-definition Plate-parity catalog and manifest-only extensibility.** The
   official registry (`schemas/component-registry-official.json`, `ADR-0023`)
   ships 24 definitions across `core.generic.v1`, `core.dataset.v3`, and
@@ -41,7 +46,7 @@ Implemented today:
   dynamically via operation `131` (`AppendRegistryDefinitions`, `ADR-0022`)
   without core code or artifact-version changes.
 - **Two supported client topologies over `arca9-relay`:**
-  1. **Backend API + thin clients (`sync-protocol-frame` 4 tags `14..=25`):**
+  1. **Backend API + thin clients:**
      `arca9-relay` hosts `DocumentRuntime` rooms over `memory`, `filesystem`,
      or `postgres` providers and exposes room-assigned actors, isolated
      per-session undo/redo stacks, canonical read views (`ReadRequest` /
@@ -50,9 +55,9 @@ Implemented today:
      (`SealRequest`, `LineageRequest`, `ScopeLineage`, `PlanReapplyRequest`,
      `PlanReapplyResponse`, `ADR-0026`), and incremental `PatchPush` fan-out to
      WASM-free `@arca9/collab/client` + `@arca9/react/client` +
-     `@arca9/react/blocks` and Foundation-only `Arca9Client` (`macOS 26.0 /
+     `@arca9/react/blocks` and pure-Swift `Arca9Client` (`macOS 26.0 /
      iOS 26.0`, `swift-tools-version: 6.2`, zero `CArca9FFI` linkage).
-  2. **Embedded runtime connectors (`sync-protocol-frame` 4 tags `1..=13` and `21..=25`):**
+  2. **Embedded runtime connectors:**
      `@arca9/collab` and `@arca9/react` over `collab-wasm`, and `Arca9SwiftUI`
      over the static 3-slice `CArca9FFI.xcframework` (`macOS 26.0 / iOS 26.0`,
      `apple-a12` LSE codegen), with automatic delta and snapshot-plus-tail
@@ -61,8 +66,8 @@ Implemented today:
      libraries (`ArcaDocumentView`), and sealed-scope lineage plus anchor-safe
      `successor-reapply-plan` continuation (`ADR-0026`), all verified across all
      6 surfaces against all three conformance suites (`29` F1 digests in
-     `connector-digests-v1.json`, `54` `block-kernel-v4` items, and `49`
-     `catalog-parity-v1` multi-actor families / `618` permutations).
+     `connector-digests-v1.json`, `54` `block-kernel-v4` items, and `51`
+     `catalog-parity-v1` multi-actor families / `648` permutations).
 - **Provider-agnostic Room Ticket authentication and authorization (`SPEC-013` v1):**
   `collab-ws` and `arca9-relay` verify compact `EdDSA` (Ed25519) and `HS256`
   JWT Room Tickets over dual WebSocket upgrade carriers (`Authorization: Bearer`
@@ -136,10 +141,9 @@ SPDX identifier. There is no standard SPDX identifier named `MIT-2.0` or
 
 ```text
 Embedded Client (SwiftUI / TS / React)     Thin Client (Arca9Client / @arca9/*/client)
-  ↓ commands / patches / reads               ↓ sync-protocol-frame v4 tags 14..=25
+  ↓ commands / patches / reads               ↓ sync-protocol-frame v4
 Local Collaborative Document Runtime        │
-  ↓ sync-protocol-frame v4 tags 1..=13,      │
-    21..=25                                  │
+  ↓ sync-protocol-frame v4                   │
   └──────────────────────┬──────────────────┘
                          ↓
           Sync Relay (arca9-relay / collab-ws)
@@ -176,7 +180,7 @@ ADR-0014.
 
 - `specs/`: normative behavior of the runtime.
 - `api/`: language-neutral public API sketches.
-- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.8`) for codec,
+- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.9`) for codec,
   history, runtime, durable authoring, snapshots, text, conformance,
   memory/filesystem/PostgreSQL providers, transport-independent relay room,
   native C ABI, WebAssembly binding, deterministic replay debugger
@@ -209,7 +213,7 @@ ADR-0014.
   `release-export-manifest.json`).
 - `adrs/`: architectural decisions and rationale.
 - `tests/conformance/`: provider, replica and semantic vector requirements.
-- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.8` usage guide
+- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.9` usage guide
   covering relay setup, Docker, Swift, TypeScript/React, custom `131` blocks,
   and AI agents.
 - `docs/auth-room-tickets.md`: provider-agnostic `SPEC-013` Room Ticket JWT v1
@@ -379,18 +383,20 @@ node apps/Arca9WebUtility/server.mjs
 ## WebSocket transport
 
 The Rust workspace includes `collab-ws`, a WebSocket relay transport around
-`RelayRoom` implementing `sync-protocol-frame` v4 (tags `1..=25`). For
-embedded-runtime replicas (tags `1..=13` plus `21..=25`), it handles
+`RelayRoom` implementing `sync-protocol-frame` v4 (tags `1..=48`). For
+embedded-runtime replicas, it handles
 official-registry and state-profile handshake negotiation (`ClientHello`,
 `ServerHello`, `Nack`), delta and multi-chunk snapshot-plus-tail catch-up
 (`VersionSummary`, `CatchUpBatch`, `SnapshotStart`, `SnapshotChunk`), change
 batches, durable acknowledgements, peer fan-out, ping/pong, close, ephemeral
 presence, and scope sealing/lineage/reapply-plan compilation (`SealRequest`,
 `LineageRequest`, `ScopeLineage`, `PlanReapplyRequest`, `PlanReapplyResponse`).
-For thin clients (tags `14..=25`), it exposes `ClientOpen`, `ServerOpen`,
+For thin clients, it exposes `ClientOpen`, `ServerOpen`,
 `CommandRequest` (host commands, reapply-plan execution, plus per-session
 undo/redo/group close), `CommandResponse`, `ReadRequest`, `ReadResponse`,
-`PatchPush`, and the same sealing/lineage/reapply-plan frames.
+`PatchPush`, and the same sealing/lineage/reapply-plan frames. Both topologies
+use `PresenceUpdate` (frame 10). Thin clients use read queries 14 and 15 to
+capture and resolve text anchors through `ReadRequest` (frame 18).
 
 The transport does not own merge behavior. Accepted changes and thin-client
 commands pass through the shared `RelayRoom` runtime and durable provider before
@@ -422,16 +428,16 @@ Build it with:
 cargo build --manifest-path runtime/Cargo.toml --locked -p collab-ws --bin arca9-relay
 ```
 
-## Native C ABI (v1.2, ADR-0019)
+## Native C ABI (v1.3, ADR-0019)
 
 The Rust workspace includes `collab-ffi`, implementing the
-[ADR-0019](adrs/0019-native-c-abi-v1-contract.md) **Native C ABI v1 (`1.2`)**
+[ADR-0019](adrs/0019-native-c-abi-v1-contract.md) **Native C ABI v1 (`1.3`)**
 over `DocumentRuntime`, alongside the generated C11/C++17 header
 (`runtime/crates/collab-ffi/include/arcanine_ffi.h`, filename kept stable in
 alpha and kept synchronized by `tools/generate_native_abi.py`), machine-readable
 symbol and layout manifest (`schemas/native-abi-v1.json`), and real C11/C++17
-consumer tests under AddressSanitizer and UndefinedBehaviorSanitizer. Its `58`
-exports (`13` `#[repr(C)]` structs, `5` capability flags) cover exact-width
+consumer tests under AddressSanitizer and UndefinedBehaviorSanitizer. Its `87`
+exports (`17` `#[repr(C)]` structs, `6` capability flags) cover exact-width
 scalars, fixed-byte IDs and hashes, move-only owned output buffers, structured
 status codes and `ArcaErrorDetail` diagnostics, non-exclusive `RwLock` read
 concurrency alongside non-blocking exclusive writes, panic poisoning,
@@ -465,7 +471,9 @@ its view out).
 ## WebAssembly Binding (ADR-0020 / WASM0)
 
 The Rust workspace includes `collab-wasm`, a `wasm-bindgen` surface over
-`DocumentRuntime` with full Native C ABI v1.2 parity. It exposes
+`DocumentRuntime`. The WASM binding reports ABI `1.2` and capability mask
+`0x000000E5`. Both WASM and native ABI `1.3` builds in alpha.9 support the
+new anchor read queries. The WASM binding exposes
 `abiVersion` / `checkAbiVersion` / `abiCapabilities` / `abiLayout`, runtime
 construction, snapshot restore, identity getters (`documentIdHex`, `scopeIdHex`,
 `actorIdHex`), generic CBOR host commands (`transactHostCommand`,
@@ -502,13 +510,13 @@ products:
   (`snapshotEvents()`, `patchEvents()`, scope sealing, lineage queries,
   refused-command retention, and `successor-reapply-plan`
   compilation/execution), `@Observable` `@MainActor` `ArcaThinDocumentStore`,
-  `ArcaWireFrame` (`sync-protocol-frame` v4 tags `1..=25`),
+  `ArcaWireFrame` (`sync-protocol-frame` v4 tags `1..=48`),
   `ArcaHostCommandCodec`, `ArcaReapplyPlanCodec`, `ArcaCborCodec`,
   `ArcaReadCodec`, `ArcaRoomTicket`, and typed read/patch models for speaking
   directly to `arca9-relay` without shipping a native Rust library.
 - **`Arca9SwiftUI`** (`macOS 26.0` / `iOS 26.0`, statically linked against
   the 3-slice `CArca9FFI.xcframework` + `Arca9Client`, zero `dlopen` /
-  `loader.c` / `ARCANINE_FFI_LIB_PATH`): typed C-ABI v1.2 wrappers
+  `loader.c` / `ARCANINE_FFI_LIB_PATH`): typed C-ABI v1.3 wrappers
   (`ArcaRuntimeHandle`), Swift 6 off-main-thread `ArcaEngineExecutor` and
   `ArcaDocumentActor`, `@MainActor` `ArcaObservableDocument` and per-block
   `@Observable` projections with anchored selection, comment-range remapping,
@@ -521,8 +529,8 @@ products:
   snapshot-plus-tail catch-up, quiescent `stateHash` checks,
   `resynchronizeFromRoom` rejected-change retention, and live `sealDocument` /
   `queryLineage` / `planRejectedChangesReapplication`), and the conformance
-  runner covering all three suites (`29` F1 + `54` `block-kernel-v4` + `49`
-  `catalog-parity-v1` / `618` permutations).
+  runner covering all three suites (`29` F1 + `54` `block-kernel-v4` + `51`
+  `catalog-parity-v1` / `648` permutations).
 - **`Arca9TestSupport`** (`macOS 26.0` / `iOS 26.0`): deterministic test
   fixtures and in-process harness helpers shared by connector and app test
   suites.
@@ -561,7 +569,7 @@ both topologies:
   `<->` Arca-9 bridge (`manifestJsonToCborValue`, `flattenClassicPlateLists`,
   `nestClassicPlateLists`, `importPlateDocumentToThinClient`,
   `exportThinClientToPlateDocument`, plus `CustomPlateBlockAdapter` manifest-131
-  extensibility) over WebSocket tags `14..=25`.
+  extensibility) over `sync-protocol-frame` v4.
 - **`@arca9/collab`** (Node CJS, browser ESM, Web Worker, and
   `dist/browser.bundle.mjs` + `dist/collab_wasm_bg.wasm`): typed WASM runtime
   facade (`ArcaRuntime`, `ArcaWebRuntimeHost`, `ArcaWorkerRuntimeClient`,
@@ -618,7 +626,7 @@ topologies and the 24-block UI library via `useSyncExternalStore`:
   `useArcaTableProjection`, `useArcaChartProjection`, `useArcaRelaySync`),
   renderer helpers (`ArcaText`, `ArcaCollaborativeEditor`, `ArcaTableView`), the
   conformance runner (`runReactConnectorConformanceSuite` covering the `29` F1
-  vectors, `54` `block-kernel-v4` items, and `49` `catalog-parity-v1`
+  vectors, `54` `block-kernel-v4` items, and `51` `catalog-parity-v1`
   families), and re-exports of `@arca9/collab` and `@arca9/react/client`.
 
 Run it with:
@@ -632,7 +640,7 @@ The test gate first builds the TypeScript connector and generated WebAssembly
 package, then compiles the React connector, block library bundle
 (`dist/blocks.bundle.mjs`), and browser ESM module (`dist/browser.mjs`), and
 executes DOM-backed React tests and all three conformance suites (`29` F1
-vectors, `54` `block-kernel-v4` items, and `49` `catalog-parity-v1` families).
+vectors, `54` `block-kernel-v4` items, and `51` `catalog-parity-v1` families).
 
 ## Definition of success
 

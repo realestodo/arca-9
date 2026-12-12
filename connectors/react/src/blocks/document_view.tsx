@@ -46,6 +46,7 @@ import {
   type ArcaEditorShortcutOptions,
 } from "./types";
 import type { ArcaMentionTriggerOptions } from "./editor_controller";
+import { ArcaPresenceLayer, type ArcaPresenceOptions, type ArcaViewPresence } from "./presence";
 
 const EMPTY_ACTIONS: ArcaBlockActions = Object.freeze({});
 const EMPTY_ANCESTORS: ReadonlySet<string> = new Set();
@@ -212,6 +213,11 @@ export interface ArcaDocumentViewProps {
   readonly actions?: ArcaBlockActions;
   readonly localState?: ArcaBlockLocalState;
   readonly controller?: ArcaEditorController;
+  /** Caller-owned presence controller. Editable views publish their current text selection. */
+  readonly presence?: ArcaViewPresence;
+  readonly presenceOptions?: ArcaPresenceOptions;
+  /** Scroll to this peer's moving caret without focusing or changing the local selection. */
+  readonly followSessionIdHex?: string | null;
   readonly className?: string;
   readonly style?: CSSProperties;
   readonly emptyState?: ReactNode;
@@ -254,6 +260,9 @@ export function ArcaDocumentView({
   actions,
   localState: externalLocalState,
   controller: externalController,
+  presence,
+  presenceOptions,
+  followSessionIdHex,
   className,
   style,
   emptyState,
@@ -590,7 +599,7 @@ export function ArcaDocumentView({
       "data-arca-unstyled": unstyled ? "true" : undefined,
       "data-arca-editable": isEditable ? "true" : "false",
       className,
-      style: containerStyle,
+      style: presence ? { position: "relative", ...containerStyle } : containerStyle,
     },
     !activeDataSource || rootChildren.length === 0
       ? emptyState ??
@@ -627,6 +636,14 @@ export function ArcaDocumentView({
             shortcuts: activeShortcuts,
           }),
         ),
+    presence && activeDataSource && createElement(ArcaPresenceLayer, {
+      presence,
+      editor: activeController,
+      dataSource: activeDataSource,
+      editable: isEditable,
+      options: presenceOptions,
+      followSessionIdHex,
+    }),
   );
 }
 

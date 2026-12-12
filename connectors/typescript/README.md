@@ -1,11 +1,23 @@
 # `@arca9/collab`
 
-TypeScript connector for the **Arca-9** collaborative document runtime (`v0.1.0-alpha.8`, MIT License, Node.js `>=22.0.0`).
+TypeScript connector for the **Arca-9** collaborative document runtime (`v0.1.0-alpha.9`, MIT License, Node.js `>=22.0.0`).
 
 `@arca9/collab` supports two client topologies over `sync-protocol-frame` v4:
 
 - **Embedded local-first runtime (`@arca9/collab`, `@arca9/collab/browser`):** runs the deterministic Rust kernel compiled to WebAssembly (`collab-wasm`) for instant offline commits, incremental UTF-16 patches, local undo/redo, and relay sync (`ArcaDocumentSession`, `ArcaRelaySyncSession`, Web Worker clients).
 - **WASM-free thin client (`@arca9/collab/client`):** 100% WebAssembly-free and Node-free client (`ArcaThinClient`), canonical CBOR/wire/host-command/read-query/reapply-plan codecs, `SPEC-013` Room Ticket helpers, and the Plate.js v53 bridge.
+
+## Collaborative presence
+
+Create one `ArcaPresenceController` per `ArcaThinClient` or
+`ArcaRelaySyncSession`. Pass a profile such as
+`{kind: "human", name: "Zoë", color: "#3B82F6"}`. The controller publishes
+the profile automatically. Custom editors call
+`setSelection({textIdHex, startScalar, endScalar}, visibleText)` with the
+exact displayed text and Unicode scalar offsets. Call `setSelection(null)`
+on blur. Use `subscribe` and `getSnapshot().peers` to observe participants.
+Call `dispose()` before disconnect. Thin sharing requires a relay supporting
+read tags 14 and 15. Profile fields are peer-supplied display data.
 
 ## Installation
 
@@ -22,7 +34,7 @@ Copy the `.tgz` archive into your repository (for example `vendor/`), verify its
 ```json
 {
   "dependencies": {
-    "@arca9/collab": "file:./vendor/arca9-collab-0.1.0-alpha.8.tgz"
+    "@arca9/collab": "file:./vendor/arca9-collab-0.1.0-alpha.9.tgz"
   }
 }
 ```

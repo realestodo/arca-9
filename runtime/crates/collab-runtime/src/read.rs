@@ -9,14 +9,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use collab_codec::{encode, CborValue};
 use collab_history::{
     decode_read_query, encode_comment_ids, encode_comment_view, encode_component_children,
     encode_component_view, encode_document_view, encode_effective_registry_view,
     encode_placement_diagnostics_view, encode_read_batch_view, encode_reference_resolution_view,
-    encode_root_texts, encode_scope_policy_view, encode_subtree_view, encode_text_view,
-    sha256_bytes, CommentView, ComponentView, DocumentView, EffectiveRegistryEntry, FieldView,
-    InlineView, MarkRangeView, PlacementDiagnosticView, PlacementDiagnosticsView, ReadBatchView,
-    ReadQuery, ReferenceResolutionView, SubtreeView, TextView, MAX_READ_BATCH_QUERIES,
+    encode_root_texts, encode_scope_policy_view, encode_subtree_view, encode_text_anchor_v1,
+    encode_text_view, sha256_bytes, CommentView, ComponentView, DocumentView,
+    EffectiveRegistryEntry, FieldView, InlineView, MarkRangeView, PlacementDiagnosticView,
+    PlacementDiagnosticsView, ReadBatchView, ReadQuery, ReferenceResolutionView, SubtreeView,
+    TextView, MAX_READ_BATCH_QUERIES,
 };
 use collab_snapshot::kernel::{ComponentFieldKind, GenericFieldState};
 use collab_types::{
@@ -107,6 +109,24 @@ impl DocumentRuntime {
             ReadQuery::PlacementDiagnostics => encode_placement_diagnostics_view(
                 &PlacementDiagnosticsView(self.placement_diagnostics()),
             ),
+            ReadQuery::AnchorAt {
+                text_id,
+                scalar_index,
+                association,
+            } => {
+                let anchor = self.anchor_at(*text_id, *scalar_index as usize, *association)?;
+                Ok(encode(&CborValue::Bytes(encode_text_anchor_v1(&anchor)?))?)
+            }
+            ReadQuery::ResolveAnchor(anchor) => {
+                // Ephemeral cursors can arrive before their edits. Preserve the other
+                // entries in an atomic ReadBatch while this peer awaits its origins.
+                let value = match self.resolve_anchor(anchor) {
+                    Ok(index) => CborValue::Int(index as i128),
+                    Err(CollabError::InvalidAnchor) => CborValue::Null,
+                    Err(error) => return Err(error),
+                };
+                Ok(encode(&value)?)
+            }
         }
     }
 

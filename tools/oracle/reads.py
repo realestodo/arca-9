@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from . import grammar as g
 from . import reducer as _reducer
 from . import rtext as _rtext
-from .cbor import CborMap, encode as _cbor_encode
+from .cbor import CborError, CborMap, decode, encode as _cbor_encode, text_anchor_limits
 
 Op = Tuple[bytes, int, int]
 
@@ -36,7 +36,7 @@ def _text_map(entries: Dict[str, Any]) -> CborMap:
     return CborMap(ordered)
 
 
-READ_QUERY_TAGS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+READ_QUERY_TAGS: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 MAX_READ_BATCH_QUERIES = 256
 
 
@@ -106,11 +106,25 @@ def _check_single_read_query(value: Any, allow_batch: bool) -> int:
         for sub in value[1]:
             _check_single_read_query(sub, allow_batch=False)
         return tag
+    if tag == 14:
+        if (len(value) != 4 or not isinstance(value[1], bytes) or len(value[1]) != 16
+                or type(value[2]) is not int or not 0 <= value[2] <= 0xffff_ffff
+                or type(value[3]) is not int or value[3] not in (0, 1)):
+            raise ReadRefused("anchor capture requires text ID, unsigned scalar index and association")
+        return tag
+    if tag == 15:
+        if len(value) != 2 or not isinstance(value[1], bytes) or not 1 <= len(value[1]) <= 256:
+            raise ReadRefused("anchor resolution requires a 1..256 byte anchor")
+        try:
+            g.check_standalone_anchor(decode(value[1], text_anchor_limits()), 1)
+        except (CborError, g.Reject) as error:
+            raise ReadRefused("malformed anchor") from error
+        return tag
     raise ReadRefused(f"read query tag {tag} is outside the closed set")
 
 
 def check_read_query(value: Any) -> int:
-    """Validate one read-query (tags 1..=13, ADR-0022/0027/0029)."""
+    """Validate one read-query (tags 1..=15, ADR-0022/0027/0029/0032)."""
 
     return _check_single_read_query(value, allow_batch=True)
 
@@ -462,4 +476,38 @@ def answer(state: State, query: Any) -> Any:
         return document_view(state, query[1], query[2], query[3], query[4])
     if tag == 12:
         return [_cbor_encode(answer(state, sub)) for sub in query[1]]
+    if tag in (14, 15):
+        return anchor_view(state.models, query)
     return placement_diagnostics_view(state)
+
+
+def anchor_view(models: Dict[bytes, _rtext.RText], query: list) -> Any:
+    """Answer a validated anchor capture or resolution against a single set of text models."""
+    tag = query[0]
+    if tag == 14:
+        def reference(atom: Any) -> list:
+            if atom == _rtext.START:
+                return [0]
+            if atom == _rtext.END:
+                return [1]
+            return [2, [list(atom[0]), atom[1]]]
+
+        model = models.get(query[1])
+        if model is None:
+            raise ReadRefused("unknown text for anchor capture")
+        try:
+            left, right = model.capture_gap(query[2])
+        except _rtext.OracleError as error:
+            raise ReadRefused("anchor index out of range") from error
+        return _cbor_encode([query[1], reference(left), reference(right), query[3]])
+    if tag == 15:
+        text_id, left, right, association = decode(query[1], text_anchor_limits())
+        model = models.get(text_id)
+        if model is None:
+            return None
+        try:
+            a, b = _rtext.atom_reference(left), _rtext.atom_reference(right)
+            return model.resolve_anchor(a, b, association) if model.precedes(a, b) else None
+        except _rtext.OracleError:
+            return None
+    raise ReadRefused("expected an anchor query")

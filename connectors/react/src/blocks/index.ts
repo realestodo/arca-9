@@ -400,6 +400,14 @@ export {
 } from "./document_view";
 
 export {
+  ArcaParticipantList,
+  useArcaPresence,
+  type ArcaParticipantListProps,
+  type ArcaPresenceOptions,
+  type ArcaViewPresence,
+} from "./presence";
+
+export {
   createArcaListId,
   isArcaTextMergeTarget,
   resolveNumberedListIdForNewItem,

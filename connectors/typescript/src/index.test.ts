@@ -16,6 +16,12 @@ import {
   ArcaBrowserWorkerClient,
   ArcaDeviceActorLeaseManager,
   ArcaDocumentSession,
+  ArcaPresenceController,
+  type ArcaPresenceBody,
+  decodeAnchorAtView,
+  decodePresenceBody,
+  decodeResolveAnchorView,
+  encodePresenceBody,
   ArcaRelaySyncSession,
   ArcaRuntime,
   ArcaTextBridge,
@@ -21472,4 +21478,346 @@ describe("Wave 3 (ADR-0029 Group 2A): Bulk Reads, Conditional Writes, UndoMark, 
       await relay.close();
     }
   });
+});
+
+const presenceHuman = { kind: "human", name: "Zoë", color: "#3B82F6" } as const;
+const presenceAgent = { kind: "agent", name: "Atlas", color: "#0e7490" } as const;
+
+test("collaborative presence and anchor reads match the shared v1 fixture in both browser bundles", async () => {
+  const fixture = JSON.parse(readFileSync(
+    join(__dirname, "../../../tests/conformance/vectors/presence-v1.json"), "utf8",
+  ));
+  const anchorBytes = hexToBytes(fixture.anchor_hex);
+  const textIdHex = fixture.text_id_hex;
+  const selection = { textIdHex, startAnchorBytes: anchorBytes, endAnchorBytes: anchorBytes };
+  const cases: [string, ArcaPresenceBody][] = [
+    [fixture.active_hex, { profile: presenceHuman, status: "active", selection }],
+    [fixture.idle_hex, { profile: presenceAgent, status: "idle", selection: null }],
+    [fixture.leave_hex, { profile: presenceHuman, status: "leave", selection: null }],
+  ];
+  for (const filename of ["client.bundle.mjs", "browser.bundle.mjs"]) {
+    const bundle = await importEsm(pathToFileURL(join(__dirname, "../dist", filename)).href) as
+      unknown as typeof import("./thin_client");
+    assert.equal(typeof bundle.ArcaPresenceController, "function");
+    for (const [hex, body] of cases) {
+      assert.equal(bytesToHex(bundle.encodePresenceBody(body)), hex);
+      assert.deepEqual(bundle.decodePresenceBody(hexToBytes(hex)), body);
+    }
+    for (const hex of fixture.invalid_hex) assert.throws(() => bundle.decodePresenceBody(hexToBytes(hex)));
+    assert.equal(bytesToHex(bundle.encodeReadQuery({
+      kind: "anchorAt", textIdHex, scalarIndex: 0, association: "AfterConcurrent",
+    })), fixture.capture_query_hex);
+    assert.equal(bytesToHex(bundle.encodeReadQuery({
+      kind: "resolveAnchor", anchorBytes,
+    })), fixture.resolve_query_hex);
+    assert.deepEqual(bundle.decodeAnchorAtView(hexToBytes(fixture.capture_view_hex)), anchorBytes);
+    assert.equal(bundle.decodeResolveAnchorView(hexToBytes(fixture.resolve_view_hex)), 0);
+  }
+  for (const name of ["", "a\n", "x\u061c", "\u0085", "\u200f", "\u2069", "\ud800", "🌊".repeat(17)]) {
+    assert.throws(() => encodePresenceBody({ profile: { ...presenceHuman, name }, status: "active", selection }));
+  }
+  assert.throws(() => encodePresenceBody({ profile: presenceAgent, status: "leave", selection }));
+  assert.throws(() => decodePresenceBody(new Uint8Array(769)));
+  assert.throws(() => decodeAnchorAtView(hexToBytes(fixture.capture_view_hex), idHex(55)));
+  assert.throws(() => decodeResolveAnchorView(encodeCborValue(Cbor.uint(2 ** 32))));
+  assert.throws(() => encodeReadQuery({ kind: "resolveAnchor", anchorBytes: Uint8Array.of(0x80) }));
+  assert.throws(() => encodeReadQuery({
+    kind: "anchorAt", textIdHex, scalarIndex: -1, association: "BeforeConcurrent",
+  }));
+});
+
+test("collaborative presence coalesces, idles, expires by actual arrival, and ignores unrelated payloads", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const document = ArcaDocumentSession.create(runtimeIds(1, 2, 3));
+  const textIdHex = document.createRootText().created[0]!.idHex;
+  document.insertText(textIdHex, 0, "abc");
+  const peerPresence: Record<string, Uint8Array> = {};
+  const sent: ArcaPresenceBody[] = [];
+  const listeners = new Set<() => void>();
+  const notify = () => listeners.forEach(listener => listener());
+  const controller = new ArcaPresenceController({
+    document,
+    sessionIdHex: idHex(1),
+    getSnapshot: () => ({ status: "connected", peerPresence }),
+    subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
+    sendPresence: body => sent.push(decodePresenceBody(body)),
+  }, presenceAgent);
+  try {
+    const heartbeat = encodePresenceBody({ profile: presenceHuman, status: "active", selection: null });
+    peerPresence[idHex(2)] = heartbeat;
+    notify();
+    const first = controller.getSnapshot();
+    assert.equal(first.peers.length, 1);
+    peerPresence[idHex(3)] = new TextEncoder().encode("custom payload");
+    notify();
+    assert.equal(first, controller.getSnapshot());
+    for (const scalar of [0, 1, 2, 3]) {
+      controller.setSelection({ textIdHex, startScalar: scalar, endScalar: scalar }, "abc");
+    }
+    t.mock.timers.tick(66);
+    assert.equal(sent.length, 1);
+    t.mock.timers.tick(1);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(sent.length, 2);
+    const selection = sent[1]!.selection!;
+    assert.equal(document.resolveAnchor(selection.startAnchorBytes), 3);
+    assert.deepEqual(selection.startAnchorBytes, selection.endAnchorBytes);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(sent[2], sent[1]);
+    peerPresence[idHex(2)] = heartbeat.slice();
+    notify();
+    assert.equal(controller.getSnapshot(), first);
+    t.mock.timers.tick(10000);
+    assert.equal(sent.at(-1)?.status, "idle");
+    notify();
+    t.mock.timers.tick(9999);
+    assert.equal(controller.getSnapshot(), first);
+    t.mock.timers.tick(1);
+    assert.equal(controller.getSnapshot().peers.length, 0);
+    notify();
+    assert.equal(controller.getSnapshot().peers.length, 0);
+    controller.setSelection(null);
+    t.mock.timers.tick(67);
+    assert.deepEqual(sent.at(-1), { profile: presenceAgent, status: "active", selection: null });
+  } finally {
+    controller.dispose();
+    document.free();
+  }
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(sent.at(-1), { profile: presenceAgent, status: "leave", selection: null });
+  const count = sent.length;
+  t.mock.timers.tick(30000);
+  assert.equal(sent.length, count);
+});
+
+test("collaborative presence shares anchored emoji selections across live thin and embedded sessions", async () => {
+  const ids = runtimeIds(0x91, 0x92, 0x93);
+  const relay = await startLiveRelayServer(ids.documentIdHex, ids.scopeIdHex);
+  const document = ArcaDocumentSession.create(ids);
+  const sync = new ArcaRelaySyncSession({ document, sessionIdHex: idHex(0x94) });
+  const thin = new ArcaThinClient(ids);
+  const human = new ArcaPresenceController(sync, presenceHuman);
+  const agent = new ArcaPresenceController(thin, presenceAgent);
+  const humanView = () => human.getSnapshot().peers[0];
+  const agentView = () => agent.getSnapshot().peers[0];
+  try {
+    await Promise.all([thin.connect(relay.url), sync.connect(relay.url)]);
+    const textIdHex = document.createRootText().created[0]!.idHex;
+    document.insertText(textIdHex, 0, "A👋bc");
+    const initial = document.stateHashHex();
+    await waitForCondition(() => thin.getSnapshot().stateHashHex === initial, 5000, "initial text");
+    const anchorBytes = await thin.anchorAt(textIdHex, 2, "AfterConcurrent");
+    assert.deepEqual(anchorBytes, document.anchorAt(textIdHex, 2, "AfterConcurrent"));
+    assert.equal(await thin.resolveAnchor(anchorBytes), 2);
+    const missing = new Uint8Array(anchorBytes);
+    missing[2] = missing[2]! ^ 1;
+    const batch = await thin.readBatch([
+      { kind: "resolveAnchor", anchorBytes: missing },
+      { kind: "resolveAnchor", anchorBytes },
+    ]);
+    assert.deepEqual(batch.map(decodeResolveAnchorView), [null, 2]);
+    human.setSelection({ textIdHex, startScalar: 1, endScalar: 3 }, "A👋bc");
+    agent.setSelection({ textIdHex, startScalar: 2, endScalar: 2 }, "A👋bc");
+    await waitForCondition(() => agentView()?.selection?.startScalar === 1 &&
+      humanView()?.selection?.startScalar === 2, 5000, "bidirectional anchored selection");
+    assert.equal(agentView()?.selection?.endScalar, 3);
+    assert.deepEqual(agentView()?.profile, presenceHuman);
+    assert.deepEqual(humanView()?.profile, presenceAgent);
+    assert.equal(initial, document.stateHashHex());
+    assert.equal(initial, thin.getSnapshot().stateHashHex);
+    document.insertText(textIdHex, 0, "🐙");
+    await waitForCondition(() => agentView()?.selection?.startScalar === 2 &&
+      humanView()?.selection?.startScalar === 3, 5000, "selection moves after emoji prefix");
+    assert.equal(agentView()?.selection?.endScalar, 4);
+    assert.equal(await thin.resolveAnchor(anchorBytes), 3);
+    agent.setSelection({ textIdHex, startScalar: 0, endScalar: 0 }, "A👋bc");
+    await waitForCondition(() => humanView()?.selection === null, 5000, "stale capture suppressed");
+    sync.disconnect();
+    assert.deepEqual(human.getSnapshot().peers, []);
+    human.setProfile({ ...presenceHuman, name: "Reconnected" });
+    await sync.connect(relay.url);
+    await waitForCondition(() => agentView()?.profile.name === "Reconnected" &&
+      agentView()?.selection?.startScalar === 2, 5000, "same-session reannouncement");
+    human.dispose();
+    await waitForCondition(() => agent.getSnapshot().peers.length === 0, 5000, "leave");
+  } finally {
+    human.dispose();
+    agent.dispose();
+    thin.dispose();
+    sync.dispose();
+    document.free();
+    await relay.close();
+  }
+});
+
+test("collaborative presence discards superseded thin captures and batched resolutions", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const ids = runtimeIds(0x11, 0x22, 0x33);
+  const document = ArcaDocumentSession.create(ids);
+  const textIdHex = document.createRootText().created[0]!.idHex;
+  document.insertText(textIdHex, 0, "abc");
+  const socket = new FakeRelaySocket();
+  const thin = new ArcaThinClient({ ...ids, webSocketFactory: () => socket });
+  const controller = new ArcaPresenceController(thin, presenceHuman);
+  const stateHashHex = document.stateHashHex();
+  const point = (n: number) => ({ textIdHex, startScalar: n, endScalar: n });
+  const peer = (sequence: number, n: number | null) => socket.deliver(createPresenceUpdateFrame({
+    ...ids, sequence, sessionIdHex: idHex(0x55),
+    body: encodePresenceBody({
+      profile: presenceAgent, status: n === null ? "leave" : "active",
+      selection: n === null ? null : document.captureSelectionAnchors(textIdHex, point(n), "forward"),
+    }),
+  }));
+  const reads = () => socket.sent.filter(frame => frame.payload.kind === "readRequest");
+  const updates = () => socket.sent.flatMap(({ payload }) => payload.kind === "presenceUpdate"
+    ? [decodePresenceBody(payload.body)] : []);
+  const respond = (index: number, views: CborValue[], hash = stateHashHex) => socket.deliver({
+    ...reads()[index]!, frameType: ArcaWireFrameType.ReadResponse,
+    payload: {
+      kind: "readResponse", stateHashHex: hash,
+      viewBytes: encodeCborValue(Cbor.array(views.map(value => Cbor.bytes(encodeCborValue(value))))),
+    },
+  });
+  const anchor = (n: number) => Cbor.bytes(document.anchorAt(textIdHex, n, "AfterConcurrent"));
+  const resolved = (n: number) => [Cbor.uint(n), Cbor.uint(n)];
+  const current = () => controller.getSnapshot().peers[0]?.selection;
+  try {
+    const connect = async () => {
+      const connected = thin.connect("ws://fake-presence");
+      socket.open();
+      await socket.deliver({
+        ...socket.sent.at(-1)!, frameType: ArcaWireFrameType.ServerOpen, sessionIdHex: idHex(0x44),
+        payload: {
+          kind: "serverOpen", maxFrameBytes: DEFAULT_MAX_FRAME_BYTES, presence: true,
+          stateHashHex, registryKeysBytes: encodeCborValue(Cbor.array([])),
+        },
+      });
+      await connected;
+    };
+    await connect();
+    controller.setSelection(point(1));
+    t.mock.timers.tick(67);
+    controller.setSelection(point(2));
+    controller.setSelection(point(3));
+    await respond(0, [anchor(1)]);
+    assert.equal(updates().length, 1, "superseded point was never announced");
+    assert.equal(reads().length, 1, "capture reads are also throttled");
+    t.mock.timers.tick(67);
+    await respond(1, [anchor(3)]);
+    assert.equal(document.resolveAnchor(updates().at(-1)!.selection!.startAnchorBytes), 3);
+    controller.setSelection(point(0));
+    t.mock.timers.tick(67);
+    await respond(2, [anchor(0)], "ab".repeat(32));
+    assert.equal(updates().at(-1)!.selection, null);
+    assert.equal(thin.getSnapshot().stateHashHex, stateHashHex);
+
+    await peer(1, 1);
+    await peer(2, 2);
+    await peer(3, 3);
+    assert.equal(reads().length, 4, "only one resolution batch in flight");
+    await respond(3, resolved(1));
+    assert.equal(current(), null, "an older response must not paint the wrong point");
+    await respond(4, resolved(3));
+    assert.deepEqual(current(), point(3));
+    const stable = controller.getSnapshot();
+    await peer(4, 3);
+    assert.equal(reads().length, 5, "identical heartbeat did not trigger a read");
+    assert.equal(controller.getSnapshot(), stable);
+    await peer(5, 2);
+    assert.equal(controller.getSnapshot(), stable);
+    assert.deepEqual(current(), point(3), "last resolved point remains visible until its replacement");
+    await respond(5, [Cbor.null(), Cbor.null()]);
+    assert.equal(current(), null);
+    await peer(6, 1);
+    await peer(7, null);
+    await respond(6, resolved(1));
+    assert.equal(controller.getSnapshot().peers.length, 0, "late resolution did not revive a departed peer");
+    await peer(8, 2);
+    thin.disconnect();
+    assert.equal(controller.getSnapshot().peers.length, 0);
+    await connect();
+    await respond(7, resolved(2));
+    assert.equal(controller.getSnapshot().peers.length, 0, "previous connection work is invalid");
+    const sequences = socket.sent.flatMap(({ payload }) =>
+      payload.kind === "presenceUpdate" ? [payload.sequence] : []);
+    assert.ok(sequences.at(-1)! > sequences.at(-2)!, "a reused device slot keeps increasing its sequence");
+    controller.setSelection(point(1));
+    t.mock.timers.tick(67);
+    controller.dispose();
+    await respond(8, [anchor(1)]);
+    assert.equal(updates().at(-1)?.status, "leave");
+  } finally {
+    controller.dispose();
+    thin.dispose();
+    document.free();
+  }
+});
+
+test("collaborative presence accepts reused peer ids only after typed leave or expiry on both transports", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const ids = runtimeIds(0x21, 0x22, 0x23);
+  const document = ArcaDocumentSession.create(ids);
+  const embeddedSocket = new FakeRelaySocket();
+  const embedded = await connectToFakeRelay(document, embeddedSocket);
+  const thinSocket = new FakeRelaySocket();
+  const thin = new ArcaThinClient({ ...ids, webSocketFactory: () => thinSocket });
+  try {
+    const connected = thin.connect("ws://fake-presence");
+    thinSocket.open();
+    await thinSocket.deliver({
+      ...thinSocket.frame(0), frameType: ArcaWireFrameType.ServerOpen, sessionIdHex: idHex(0x24),
+      payload: {
+        kind: "serverOpen", maxFrameBytes: DEFAULT_MAX_FRAME_BYTES, presence: true,
+        stateHashHex: document.stateHashHex(), registryKeysBytes: encodeCborValue(Cbor.array([])),
+      },
+    });
+    await connected;
+    const first = encodePresenceBody({ profile: presenceAgent, status: "active", selection: null });
+    const returned = encodePresenceBody({ profile: presenceHuman, status: "active", selection: null });
+    const leave = encodePresenceBody({ profile: presenceAgent, status: "leave", selection: null });
+    const raw = Uint8Array.of(0x80);
+    for (const [transport, socket] of [[thin, thinSocket], [embedded, embeddedSocket]] as const) {
+      const controller = new ArcaPresenceController(transport, presenceHuman);
+      try {
+        const sessionIdHex = idHex(0x25);
+        const send = (sequence: number, body: Uint8Array) =>
+          socket.deliver(createPresenceUpdateFrame({ ...ids, sessionIdHex, sequence, body }));
+        const received = () => transport.getSnapshot().peerPresence[sessionIdHex];
+        const profile = () => controller.getSnapshot().peers[0]?.profile;
+        await send(90, first);
+        const original = received();
+        await send(90, returned);
+        await send(1, leave);
+        assert.equal(received(), original);
+        assert.deepEqual(profile(), presenceAgent);
+        await send(91, leave);
+        assert.equal(profile(), undefined);
+        await send(1, raw);
+        assert.deepEqual(received(), leave);
+        await send(1, returned);
+        assert.deepEqual(profile(), presenceHuman);
+        await send(2, first);
+        t.mock.timers.tick(19999);
+        await send(1, returned);
+        assert.deepEqual(profile(), presenceAgent);
+        t.mock.timers.tick(1);
+        assert.equal(profile(), undefined);
+        await send(1, raw);
+        assert.deepEqual(received(), first);
+        await send(1, returned);
+        assert.deepEqual(profile(), presenceHuman);
+        await send(120, raw);
+        t.mock.timers.tick(20000);
+        await send(1, first);
+        await send(2, Uint8Array.of(1));
+        assert.deepEqual(received(), raw);
+      } finally {
+        controller.dispose();
+      }
+    }
+  } finally {
+    thin.dispose();
+    embedded.dispose();
+    document.free();
+  }
 });

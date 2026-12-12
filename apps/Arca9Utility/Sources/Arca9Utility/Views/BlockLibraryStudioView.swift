@@ -8,13 +8,14 @@ struct BlockLibraryStudioView: View {
         VStack(spacing: 12) {
             BlockLibraryToolbarView(store: store)
 
-            if let replicaA = store.replicaA, let replicaB = store.replicaB {
+            if let replicaA = store.replicaA, let replicaB = store.replicaB, let presence = store.presence {
                 HStack(alignment: .top, spacing: 12) {
                     BlockLibraryReplicaPaneView(
                         title: "Replica A — Alice (Actor 0x11)",
                         badgeText: "Editable",
                         accentColor: .blue,
                         document: replicaA,
+                        presence: presence.alice,
                         registry: store.registry,
                         actions: store.actions,
                         localState: store.localStateA,
@@ -28,6 +29,7 @@ struct BlockLibraryStudioView: View {
                         badgeText: store.replicaBEditable ? "Editable" : "Read-Only",
                         accentColor: .purple,
                         document: replicaB,
+                        presence: presence.bob,
                         registry: store.registry,
                         actions: store.actions,
                         localState: store.localStateB,
@@ -49,7 +51,7 @@ struct BlockLibraryStudioView: View {
     }
 }
 
-private struct BlockLibraryToolbarView: View {
+struct BlockLibraryToolbarView: View {
     @Bindable var store: BlockLibraryStore
     @State private var showingLinkPopover: Bool = false
 
@@ -89,205 +91,205 @@ private struct BlockLibraryToolbarView: View {
                 }
             }
 
-            // Row 1: Live Formatting Bar + Undo/Redo + Authoring Inserts (fits cleanly down to 1120pt)
-            HStack(spacing: 8) {
-                BlockLibraryFormattingBarView(
-                    store: store,
-                    showingLinkPopover: $showingLinkPopover
-                )
-
-                Divider().frame(height: 16)
-
-                HStack(spacing: 4) {
-                    Button {
-                        Task { await store.undo() }
-                    } label: {
-                        Label("Undo", systemImage: "arrow.uturn.backward")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!(store.replicaA?.canUndo ?? false))
-
-                    Button {
-                        Task { await store.redo() }
-                    } label: {
-                        Label("Redo", systemImage: "arrow.uturn.forward")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!(store.replicaA?.canRedo ?? false))
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    BlockLibraryFormattingBarView(store: store, showingLinkPopover: $showingLinkPopover)
+                    groupSeparator
+                    historyControls
+                    groupSeparator
+                    insertControls
                 }
+                GridRow {
+                    structureControls
+                    groupSeparator
+                    tableMenu
+                    groupSeparator
+                    HStack(spacing: 8) {
+                        Toggle("Replica B Editable", isOn: $store.replicaBEditable)
+                            .toggleStyle(.switch)
+                            .font(.callout)
+                            .fixedSize()
 
-                Divider().frame(height: 16)
+                        Spacer(minLength: 12)
 
-                Menu {
-                    ForEach(BlockLibraryStore.slashCatalog) { item in
-                        Button {
-                            Task { await store.applySlashCommand(item) }
-                        } label: {
-                            Label(item.title, systemImage: item.symbolName)
-                        }
+                        Text(store.lastActionBanner)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                } label: {
-                    Label("/ Insert", systemImage: "plus.square.on.square")
                 }
-                .controlSize(.small)
-                .fixedSize()
-
-                Menu {
-                    ForEach(BlockLibraryStore.mentionCatalog) { person in
-                        Button {
-                            Task { await store.applyMention(person) }
-                        } label: {
-                            Text("@\(person.label) — \(person.role)")
-                        }
-                    }
-                } label: {
-                    Label("@ Mention", systemImage: "at")
-                }
-                .controlSize(.small)
-                .fixedSize()
-
-                Menu {
-                    Button {
-                        Task { await store.appendParagraph() }
-                    } label: {
-                        Label("Add Paragraph", systemImage: "text.badge.plus")
-                    }
-                    Button {
-                        Task { await store.appendCallout() }
-                    } label: {
-                        Label("Add Callout", systemImage: "lightbulb.min")
-                    }
-                    Divider()
-                    Button {
-                        Task { await store.toggleFirstTask() }
-                    } label: {
-                        Label("Toggle First Task", systemImage: "checklist")
-                    }
-                } label: {
-                    Label("Quick Blocks", systemImage: "square.stack.3d.up")
-                }
-                .controlSize(.small)
-                .fixedSize()
-
-                Button {
-                    Task { await store.appendCustomMentionCard() }
-                } label: {
-                    Label("Custom 131", systemImage: "puzzlepiece.extension")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Spacer(minLength: 0)
             }
-
-            // Row 2: Block Structure, Grouped Table/Column Menu, Replica B Toggle + Status Banner
-            HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    Button {
-                        Task { await store.moveSelectedBlock(delta: -1) }
-                    } label: {
-                        Label("Up", systemImage: "arrow.up")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Move active block up (Option+Up)")
-
-                    Button {
-                        Task { await store.moveSelectedBlock(delta: 1) }
-                    } label: {
-                        Label("Down", systemImage: "arrow.down")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Move active block down (Option+Down)")
-
-                    Button {
-                        store.toggleLockSelectedBlock()
-                    } label: {
-                        Label(
-                            store.isSelectedBlockLocked ? "Locked" : "Lock",
-                            systemImage: store.isSelectedBlockLocked ? "lock.fill" : "lock.open"
-                        )
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(store.isSelectedBlockLocked ? .orange : nil)
-                    .controlSize(.small)
-                    .help("Guard active block with onBeforeBlockDelete")
-
-                    Button(role: .destructive) {
-                        Task { _ = await store.deleteSelectedBlock() }
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                Divider().frame(height: 16)
-
-                Menu {
-                    Section("Table") {
-                        Button {
-                            Task { await store.addRowToActiveTable() }
-                        } label: {
-                            Label("Add Row", systemImage: "plus.rectangle.on.rectangle")
-                        }
-                        Button {
-                            Task { await store.removeLastRowFromActiveTable() }
-                        } label: {
-                            Label("Remove Last Row", systemImage: "minus.rectangle")
-                        }
-                        Button {
-                            Task { await store.addColumnToActiveTable() }
-                        } label: {
-                            Label("Add Table Column", systemImage: "rectangle.split.3x1")
-                        }
-                        Button {
-                            Task { await store.removeLastColumnFromActiveTable() }
-                        } label: {
-                            Label("Remove Last Column", systemImage: "rectangle.split.2x1")
-                        }
-                        Button {
-                            Task { await store.toggleHeaderOnActiveTable() }
-                        } label: {
-                            Label("Toggle Header Row", systemImage: "tablecells")
-                        }
-                    }
-                    Section("Layout Columns") {
-                        Button {
-                            Task { await store.addColumnToActiveColumnGroup() }
-                        } label: {
-                            Label("Add Layout Column", systemImage: "rectangle.split.3x1.fill")
-                        }
-                    }
-                } label: {
-                    Label("Table & Columns", systemImage: "tablecells")
-                }
-                .controlSize(.small)
-                .fixedSize()
-
-                Divider().frame(height: 16)
-
-                Toggle("Replica B Editable", isOn: $store.replicaBEditable)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .font(.caption)
-                    .fixedSize()
-
-                Spacer(minLength: 12)
-
-                Text(store.lastActionBanner)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+            .controlSize(.regular)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var groupSeparator: some View {
+        Rectangle().fill(.separator).frame(width: 1, height: 18)
+    }
+
+    private var historyControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                Task { await store.undo() }
+            } label: {
+                Label("Undo", systemImage: "arrow.uturn.backward")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!(store.replicaA?.canUndo ?? false))
+
+            Button {
+                Task { await store.redo() }
+            } label: {
+                Label("Redo", systemImage: "arrow.uturn.forward")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!(store.replicaA?.canRedo ?? false))
+        }
+    }
+
+    private var insertControls: some View {
+        HStack(spacing: 6) {
+            Menu {
+                ForEach(BlockLibraryStore.slashCatalog) { item in
+                    Button {
+                        Task { await store.applySlashCommand(item) }
+                    } label: {
+                        Label(item.title, systemImage: item.symbolName)
+                    }
+                }
+            } label: {
+                Label("Insert", systemImage: "plus.square.on.square")
+            }
+            .fixedSize()
+
+            Menu {
+                ForEach(BlockLibraryStore.mentionCatalog) { person in
+                    Button {
+                        Task { await store.applyMention(person) }
+                    } label: {
+                        Text("@\(person.label) — \(person.role)")
+                    }
+                }
+            } label: {
+                Label("Mention", systemImage: "at")
+            }
+            .fixedSize()
+
+            Menu {
+                Button {
+                    Task { await store.appendParagraph() }
+                } label: {
+                    Label("Add Paragraph", systemImage: "text.badge.plus")
+                }
+                Button {
+                    Task { await store.appendCallout() }
+                } label: {
+                    Label("Add Callout", systemImage: "lightbulb.min")
+                }
+                Divider()
+                Button {
+                    Task { await store.toggleFirstTask() }
+                } label: {
+                    Label("Toggle First Task", systemImage: "checklist")
+                }
+            } label: {
+                Label("Quick Blocks", systemImage: "square.stack.3d.up")
+            }
+            .fixedSize()
+
+            Button {
+                Task { await store.appendCustomMentionCard() }
+            } label: {
+                Label("Custom 131", systemImage: "puzzlepiece.extension")
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .fixedSize()
+    }
+
+    private var structureControls: some View {
+        HStack(spacing: 6) {
+            Button {
+                Task { await store.moveSelectedBlock(delta: -1) }
+            } label: {
+                Label("Up", systemImage: "arrow.up")
+            }
+            .buttonStyle(.bordered)
+            .help("Move active block up (Option+Up)")
+
+            Button {
+                Task { await store.moveSelectedBlock(delta: 1) }
+            } label: {
+                Label("Down", systemImage: "arrow.down")
+            }
+            .buttonStyle(.bordered)
+            .help("Move active block down (Option+Down)")
+
+            Button {
+                store.toggleLockSelectedBlock()
+            } label: {
+                Label(
+                    store.isSelectedBlockLocked ? "Locked" : "Lock",
+                    systemImage: store.isSelectedBlockLocked ? "lock.fill" : "lock.open"
+                )
+            }
+            .buttonStyle(.bordered)
+            .tint(store.isSelectedBlockLocked ? .orange : nil)
+            .help("Guard active block with onBeforeBlockDelete")
+
+            Button(role: .destructive) {
+                Task { _ = await store.deleteSelectedBlock() }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+
+    private var tableMenu: some View {
+        Menu {
+            Section("Table") {
+                Button {
+                    Task { await store.addRowToActiveTable() }
+                } label: {
+                    Label("Add Row", systemImage: "plus.rectangle.on.rectangle")
+                }
+                Button {
+                    Task { await store.removeLastRowFromActiveTable() }
+                } label: {
+                    Label("Remove Last Row", systemImage: "minus.rectangle")
+                }
+                Button {
+                    Task { await store.addColumnToActiveTable() }
+                } label: {
+                    Label("Add Table Column", systemImage: "rectangle.split.3x1")
+                }
+                Button {
+                    Task { await store.removeLastColumnFromActiveTable() }
+                } label: {
+                    Label("Remove Last Column", systemImage: "rectangle.split.2x1")
+                }
+                Button {
+                    Task { await store.toggleHeaderOnActiveTable() }
+                } label: {
+                    Label("Toggle Header Row", systemImage: "tablecells")
+                }
+            }
+            Section("Layout Columns") {
+                Button {
+                    Task { await store.addColumnToActiveColumnGroup() }
+                } label: {
+                    Label("Add Layout Column", systemImage: "rectangle.split.3x1.fill")
+                }
+            }
+        } label: {
+            Label("Table & Columns", systemImage: "tablecells")
+        }
+        .fixedSize()
     }
 }
 
@@ -297,7 +299,7 @@ private struct BlockLibraryFormattingBarView: View {
 
     var body: some View {
         let marks = store.activeMarks
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             markButton(label: "B", markKey: "core.bold", isActive: marks.bold, isBold: true)
             markButton(label: "I", markKey: "core.italic", isActive: marks.italic, isItalic: true)
             markButton(label: "U", markKey: "core.underline", isActive: marks.underline, isUnderline: true)
@@ -312,12 +314,11 @@ private struct BlockLibraryFormattingBarView: View {
                 }
             } label: {
                 Image(systemName: marks.linkUrl != nil ? "link.badge.minus" : "link")
-                    .font(.caption)
-                    .frame(minWidth: 20, minHeight: 14)
+                    .font(.body)
+                    .frame(width: 24, height: 16)
             }
             .buttonStyle(.bordered)
             .tint(marks.linkUrl != nil ? .accentColor : nil)
-            .controlSize(.small)
             .disabled(!store.hasActiveSelection)
             .help(marks.linkUrl != nil ? "Remove link (\(marks.linkUrl ?? ""))" : "Apply link to selection")
             .popover(isPresented: $showingLinkPopover, arrowEdge: .bottom) {
@@ -363,16 +364,15 @@ private struct BlockLibraryFormattingBarView: View {
             Task { await store.toggleActiveMark(markKey) }
         } label: {
             Text(label)
-                .font(isMono ? .system(.caption, design: .monospaced) : .caption)
+                .font(isMono ? .system(.callout, design: .monospaced) : .body)
                 .fontWeight(isBold ? .bold : .semibold)
                 .italic(isItalic)
                 .underline(isUnderline)
                 .strikethrough(isStrike)
-                .frame(minWidth: 20, minHeight: 14)
+                .frame(width: 24, height: 16)
         }
         .buttonStyle(.bordered)
         .tint(isActive ? .accentColor : nil)
-        .controlSize(.small)
         .disabled(!store.hasActiveSelection)
     }
 }
@@ -470,6 +470,7 @@ private struct BlockLibraryReplicaHeaderView: View {
     let badgeText: String
     let accentColor: Color
     var document: ArcaObservableDocument
+    let presence: ArcaPresenceSession
     let isEditable: Bool
 
     var body: some View {
@@ -479,6 +480,8 @@ private struct BlockLibraryReplicaHeaderView: View {
                 .frame(width: 9, height: 9)
             Text(title)
                 .font(.headline)
+                .lineLimit(1)
+                .layoutPriority(1)
             Text(badgeText)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(isEditable ? accentColor : .secondary)
@@ -486,16 +489,19 @@ private struct BlockLibraryReplicaHeaderView: View {
                 .padding(.vertical, 2)
                 .background(accentColor.opacity(isEditable ? 0.14 : 0.06), in: Capsule())
 
-            Spacer()
+            Spacer(minLength: 0)
 
             Text("\(document.blocks.count) blocks")
+                .lineLimit(1)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
 
             Text(document.stateHash.hex.prefix(12) + "…")
+                .lineLimit(1)
                 .font(.system(.caption2, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+            StudioParticipantsButton(session: presence)
         }
     }
 }
@@ -505,6 +511,7 @@ private struct BlockLibraryReplicaPaneView: View {
     let badgeText: String
     let accentColor: Color
     var document: ArcaObservableDocument
+    let presence: ArcaPresenceSession
     let registry: ArcaBlockRendererRegistry
     let actions: ArcaBlockActions
     let localState: ArcaBlockLocalState
@@ -519,23 +526,33 @@ private struct BlockLibraryReplicaPaneView: View {
                 badgeText: badgeText,
                 accentColor: accentColor,
                 document: document,
+                presence: presence,
                 isEditable: isEditable
             )
 
-            if let storeForPopovers {
+            if let storeForPopovers,
+               editorController.slashTrigger != nil || editorController.mentionTrigger != nil {
                 BlockLibraryTriggerPopoverOverlayView(store: storeForPopovers)
             }
 
-            ScrollView {
-                ArcaDocumentView(
-                    document: document,
-                    registry: registry,
-                    theme: .default,
-                    isEditable: isEditable,
-                    actions: actions,
-                    localState: localState,
-                    editorController: editorController
-                )
+            ScrollViewReader { proxy in
+                ScrollView {
+                    ArcaDocumentView(
+                        document: document,
+                        registry: registry,
+                        theme: .default,
+                        isEditable: isEditable,
+                        actions: actions,
+                        localState: localState,
+                        editorController: editorController
+                    )
+                    .arcaPresence(presence)
+                }
+                .onChange(of: presence.followedParticipant?.textId) { _, textId in
+                    if let textId, let root = document.studioRoot(containing: textId) {
+                        proxy.scrollTo(root, anchor: .center)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(.background, in: RoundedRectangle(cornerRadius: 8))
@@ -547,5 +564,22 @@ private struct BlockLibraryReplicaPaneView: View {
         .padding(12)
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+extension ArcaObservableDocument {
+    /// The lazy document stack mounts root blocks. A followed text can belong to
+    /// a descendant (for example a table cell) without being a scroll target itself.
+    func studioRoot(containing textId: ArcaId) -> ArcaId? {
+        var visited: Set<ArcaId> = []
+        for root in rootChildren {
+            var pending = [root]
+            while let id = pending.popLast() {
+                guard visited.insert(id).inserted, let block = blockSnapshot(id: id) else { continue }
+                if block.fields.values.contains(.ownedText(textId)) { return root }
+                pending.append(contentsOf: block.slots.values.joined())
+            }
+        }
+        return nil
     }
 }

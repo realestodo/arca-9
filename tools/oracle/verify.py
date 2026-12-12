@@ -138,6 +138,7 @@ VECTOR_FILES = (
     "contract-goldens.json",
     "contract-rejections.json",
     "host-command-goldens.json",
+    "presence-v1.json",
     "replication-v1-cases.json",
     "rtext-differential-v1.json",
     "snapshot-rejections.json",
@@ -188,6 +189,7 @@ EXPECTED_ITEM_COUNTS: Dict[str, int] = {
     "host-command-goldens.json#scenarios": 1,
     "host-command-goldens.json#scenario-reads": 38,
     "host-command-goldens.json#read-scenarios": 2,
+    "presence-v1.json": 15,
     "replication-v1-cases.json": 5,
     "snapshot-rejections.json": 12,
     "snapshot-rejections.json#precedence": 1,
@@ -275,6 +277,8 @@ def run_file(name: str, files: Dict[str, Any], seeds: Dict[str, bytes], ctx: f.C
             return f._verify_contract_rejections(data, ctx)
         if name == "host-command-goldens.json":
             return f.verify_host_command_goldens(data, ctx)
+        if name == "presence-v1.json":
+            return [f.verify_presence(data)]
         if name == "replication-v1-cases.json":
             return f.verify_replication_cases(data, ctx, files)
         if name == "rtext-differential-v1.json":
@@ -705,7 +709,7 @@ def gate_self_check(contract: Dict[str, Any]) -> List[str]:
     ]
     if not native_abi_failures(abi_manifest=abi_missing_v13):
         failures.append("gate self-check: missing v1.3 native ABI symbol is not refused")
-    for qtag in (7, 8, 9, 10, 11, 12, 13):
+    for qtag in (7, 8, 9, 10, 11, 12, 13, 14, 15):
         no_qtag = copy.deepcopy(contract)
         qtags = no_qtag.get("capabilities", {}).get("generic-reads", {}).get("query_tags", [])
         if qtag in qtags:
@@ -1003,6 +1007,16 @@ def build_targets(files: Dict[str, Any], seeds: Dict[str, bytes], ctx: f.Context
             other = "Structural" if entry["error"] != "Structural" else "InvalidComponentPlacement"
             add(f"block-kernel rejection {entry['id']}", K, f"{K}#rejections", entry["id"], K, ["rejections", index, "snapshot_blob_hex"], "class",
                 pinned_by="error", relabel=(K, ["rejections", index, "error"], other))
+
+    presence = "presence-v1.json"
+    for key in files[presence]:
+        if key == "invalid_hex":
+            for i in range(len(files[presence][key])):
+                add(f"presence rejection {i}", presence, presence, f"invalid-{i}", presence,
+                    [key, i], "pinned", pinned_by="ADR-0032 rejection bytes")
+        else:
+            add(f"presence {key}", presence, presence, key, presence, [key], "pinned",
+                pinned_by="ADR-0032 empty text and profiles")
 
     H = "host-command-goldens.json"
     CP = "catalog-parity-v1-goldens.json"

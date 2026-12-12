@@ -6,6 +6,50 @@ import XCTest
 
 final class BlockLibraryStoreTests: XCTestCase {
     @MainActor
+    func testStudioToolbarsFitTheMinimumAndWideWindows() async throws {
+        let document = try await ArcaObservableDocument.creatingRootText(
+            documentId: ArcaId(repeating: 1), scopeId: ArcaId(repeating: 2), actorId: ArcaId(repeating: 3)
+        )
+        let actions = NSHostingController(rootView: BlockLibraryToolbarView(store: BlockLibraryStore()))
+        let editor = NSHostingController(rootView: ReplicaEditorToolbar(document: document, onAddComment: {}))
+        for width: CGFloat in [1120, 1440, 1728] {
+            let studioWidth = width - 2 * 16
+            let paneWidth = (studioWidth - 12) / 2 - 2 * 12
+            let header = actions.sizeThatFits(in: CGSize(width: studioWidth, height: 180))
+            let buttons = editor.sizeThatFits(in: CGSize(width: paneWidth, height: 60))
+            XCTAssertLessThanOrEqual(header.width, studioWidth)
+            XCTAssertLessThanOrEqual(buttons.width, paneWidth)
+            XCTAssertGreaterThan(buttons.height, 0)
+            XCTAssertLessThanOrEqual(buttons.height, 32, "Editor actions should fit in one row")
+        }
+    }
+
+    @MainActor
+    func testWorkspaceTabsFitLabelsAndSwitchModes() throws {
+        var mode = WorkspaceMode.editor.rawValue
+        let picker = WorkspaceModePicker(selection: Binding(get: { mode }, set: { mode = $0 }))
+        let host = NSHostingView(rootView: picker.frame(width: 440))
+        host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+
+        func findControl(in view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl { return control }
+            return view.subviews.lazy.compactMap { findControl(in: $0) }.first
+        }
+
+        let control = try XCTUnwrap(findControl(in: host))
+        XCTAssertEqual(control.segmentDistribution, .fill)
+        XCTAssertEqual(control.selectedSegment, 1)
+        XCTAssertEqual(control.segmentCount, WorkspaceMode.allCases.count)
+        for (index, item) in WorkspaceMode.allCases.enumerated() {
+            XCTAssertEqual(control.label(forSegment: index), item.rawValue)
+            control.selectedSegment = index
+            XCTAssertTrue(control.sendAction(control.action, to: control.target))
+            XCTAssertEqual(mode, item.rawValue)
+        }
+    }
+
+    @MainActor
     private func waitUntil(
         timeoutSeconds: TimeInterval = 5.0,
         condition: @MainActor () -> Bool
@@ -398,6 +442,96 @@ final class BlockLibraryStoreTests: XCTestCase {
             await store.stop()
             XCTAssertEqual(replicaA.patchObserverCount, 0)
             XCTAssertEqual(replicaB.patchObserverCount, 0)
+        } catch {
+            await store.stop()
+            throw error
+        }
+    }
+}
+
+extension BlockLibraryStoreTests {
+    @MainActor
+    func testCollaborativeStudioPresenceFollowsSeededSelectionAcrossEditsAndReconnect() async throws {
+        let store = CollaborativeEditorStore()
+        await store.startLiveRelayAndSeedIfNeeded()
+        defer {
+            store.sessionA?.disconnect()
+            store.sessionB?.disconnect()
+        }
+        XCTAssertTrue(store.isConnected, store.statusBanner)
+        let a = try XCTUnwrap(store.replicaA)
+        let b = try XCTUnwrap(store.replicaB)
+        let presence = try XCTUnwrap(store.presence)
+        try await waitUntil { store.isConverged }
+        let initialHash = a.stateHash
+        presence.bob.start()
+        try await waitUntil { presence.bob.sessionId != nil }
+        presence.alice.start()
+        try await waitUntil { presence.bob.participants.first?.range != nil }
+        let alice = try XCTUnwrap(presence.bob.participants.first)
+        XCTAssertEqual(alice.identity.name, "Alice")
+        XCTAssertEqual(alice.id, store.actorA)
+        XCTAssertEqual(alice.range, ArcaScalarRange(start: 7, end: 34))
+        presence.bob.follow(alice.id)
+        XCTAssertEqual(initialHash, b.stateHash)
+
+        _ = try await b.insertText(scalarIndex: 0, text: "🚀")
+        await store.sessionB?.flushOutboundChanges()
+        let shifted = ArcaScalarRange(start: 8, end: 35)
+        try await waitUntil { store.isConverged && presence.bob.followedParticipant?.range == shifted }
+        XCTAssertTrue(store.isConverged)
+        XCTAssertEqual(presence.bob.followedParticipant?.range, shifted)
+        await store.toggleConnection()
+        try await waitUntil { presence.bob.sessionId == nil && presence.alice.sessionId == nil }
+        XCTAssertTrue(presence.bob.participants.isEmpty)
+        XCTAssertNil(presence.bob.following)
+
+        await store.toggleConnection()
+        XCTAssertTrue(store.isConnected, store.statusBanner)
+        try await waitUntil { presence.bob.sessionId != nil && presence.alice.sessionId != nil }
+        let caret = ArcaScalarRange(start: 2, end: 2)
+        presence.alice.setSelection(textId: a.primaryTextId, scalarRange: caret, visibleText: a.primaryVisibleText)
+        try await waitUntil { presence.bob.participants.first?.range == caret }
+        XCTAssertEqual(presence.bob.participants.first?.range, caret)
+        await presence.stop()
+        XCTAssertFalse(presence.alice.isRunning)
+        XCTAssertFalse(presence.bob.isRunning)
+    }
+
+    @MainActor
+    func testBlockStudioPresenceTracksOwnedTextAndStopsWithRelay() async throws {
+        let store = BlockLibraryStore()
+        await store.start()
+        do {
+            let presence = try XCTUnwrap(store.presence)
+            let a = try XCTUnwrap(store.replicaA)
+            let b = try XCTUnwrap(store.replicaB)
+            try await waitUntil { store.converged }
+            let heading = try XCTUnwrap(a.rootChildren.first)
+            let text = try XCTUnwrap(a.blockSnapshot(id: heading)?.primaryOwnedTextId)
+            let range = ArcaScalarRange(start: 1, end: 4)
+            XCTAssertFalse(store.replicaBEditable)
+            presence.bob.start()
+            try await waitUntil { presence.bob.sessionId != nil }
+            presence.alice.start()
+            presence.alice.setSelection(textId: text, scalarRange: range, visibleText: a.visibleText(for: text))
+            try await waitUntil { presence.bob.participants.first?.range == range }
+            presence.bob.follow(store.actorA)
+            let followed = try XCTUnwrap(presence.bob.followedParticipant)
+            XCTAssertEqual(followed.range, range)
+            XCTAssertEqual(b.studioRoot(containing: try XCTUnwrap(followed.textId)), heading)
+            let columns = try XCTUnwrap(a.rootChildren.first { a.blockSnapshot(id: $0)?.typeId == "core.column-group" })
+            let column = try XCTUnwrap(a.slotChildren(parent: columns, slot: "columns").first)
+            let child = try XCTUnwrap(a.slotChildren(parent: column, slot: "content").first)
+            let nested = try XCTUnwrap(a.blockSnapshot(id: child)?.primaryOwnedTextId)
+            XCTAssertEqual(b.studioRoot(containing: nested), columns)
+            XCTAssertNil(b.studioRoot(containing: .zero))
+            await store.stop()
+            XCTAssertNil(store.presence)
+            XCTAssertFalse(presence.alice.isRunning)
+            XCTAssertFalse(presence.bob.isRunning)
+            XCTAssertEqual(a.patchObserverCount, 0)
+            XCTAssertEqual(b.patchObserverCount, 0)
         } catch {
             await store.stop()
             throw error

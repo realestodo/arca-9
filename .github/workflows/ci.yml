@@ -81,7 +81,7 @@ jobs:
           set -o pipefail
           python3 -c 'import sys; assert sys.version_info >= (3, 10), sys.version' \
             2>&1 | tee "$CI_ARTIFACTS/python-version.log"
-          if [ -f tools/sync_agent_docs.py ]; then
+          if [ -f AGENTS.md ]; then
             python3 tools/validate_repo.py \
               2>&1 | tee "$CI_ARTIFACTS/repository-validation.log"
           else
@@ -109,21 +109,10 @@ jobs:
           "$component_python" tools/test_component_manifests.py \
             2>&1 | tee "$CI_ARTIFACTS/component-validation-tests.log"
 
-      - name: Verify synchronized agent instructions
-        run: |
-          set -o pipefail
-          if [ -f tools/sync_agent_docs.py ]; then
-            python3 tools/sync_agent_docs.py --check \
-              2>&1 | tee "$CI_ARTIFACTS/agent-doc-sync.log"
-          else
-            echo "Release export tree: agent instruction peers excluded by schemas/release-export-manifest.json" \
-              | tee "$CI_ARTIFACTS/agent-doc-sync.log"
-          fi
-
       - name: Test release export workflow
         run: |
           set -o pipefail
-          if [ -f tools/sync_agent_docs.py ]; then
+          if [ -f AGENTS.md ]; then
             python3 tools/test_release_export.py \
               2>&1 | tee "$CI_ARTIFACTS/release-export-tests.log"
           else
@@ -774,6 +763,12 @@ jobs:
             swiftui:connectors/swiftui; do
             grep -Fq "$surface" "$CI_ARTIFACTS/conformance-vectors.log"
           done
+
+      - name: Verify live Node and Swift presence
+        run: |
+          set -o pipefail
+          node --test tools/test_presence_interop.mjs \
+            2>&1 | tee "$CI_ARTIFACTS/presence-interop.log"
 
       - name: Upload failure diagnostics
         if: ${{ failure() }}
