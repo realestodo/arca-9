@@ -1958,6 +1958,13 @@ impl WasmRuntime {
         self.runtime.undo_mark()
     }
 
+    /// Moves the undo and redo stacks of `previous` into this runtime, which replaces it in the
+    /// same session. Returns `false` when this runtime lacks a change that the session authored.
+    #[wasm_bindgen(js_name = adoptUndoHistory)]
+    pub fn adopt_undo_history(&mut self, previous: &mut WasmRuntime) -> bool {
+        self.runtime.adopt_undo_history(&mut previous.runtime)
+    }
+
     #[wasm_bindgen(js_name = undoToMark)]
     pub fn undo_to_mark(&mut self, mark_id: u64) -> Result<WasmUndoToMarkResult, JsValue> {
         self.try_undo_to_mark(mark_id)

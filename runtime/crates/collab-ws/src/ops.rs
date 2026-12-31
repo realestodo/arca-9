@@ -1715,120 +1715,6 @@ fn retryable_accept_error(error: &io::Error) -> bool {
     false
 }
 
-#[cfg(test)]
-mod listener_tests {
-    use super::*;
-    use std::future::{pending, ready};
-    use tokio::sync::mpsc;
-
-    #[tokio::test]
-    async fn transient_error_recovers_and_admission_waits_for_a_free_slot() {
-        let (stop, stop_rx) = watch::channel(false);
-        let (attempted, mut attempts) = mpsc::unbounded_channel();
-        let (served, mut handlers) = mpsc::unbounded_channel();
-        let listener = tokio::spawn(async move {
-            let ops = RelayOpsState::default();
-            let mut attempt = 0;
-            run_accept_loop(
-                move || {
-                    attempt += 1;
-                    attempted.send(attempt).unwrap();
-                    ready(if attempt == 1 {
-                        Err(io::ErrorKind::ConnectionAborted.into())
-                    } else {
-                        Ok(attempt)
-                    })
-                },
-                stop_rx,
-                1,
-                &ops,
-                move |id, slot| {
-                    let served = served.clone();
-                    async move { served.send((id, slot)).unwrap() }
-                },
-            )
-            .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            assert_eq!(attempts.recv().await, Some(1));
-            assert_eq!(attempts.recv().await, Some(2));
-            let (id, first_slot) = handlers.recv().await.unwrap();
-            assert_eq!(id, 2);
-            assert!(matches!(
-                attempts.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-            ));
-
-            drop(first_slot);
-            assert_eq!(attempts.recv().await, Some(3));
-            let (id, second_slot) = handlers.recv().await.unwrap();
-            assert_eq!(id, 3);
-            stop.send(true).unwrap();
-            listener.await.unwrap().unwrap();
-            drop(second_slot);
-        })
-        .await
-        .expect("listener should recover, admit one slot at a time, and stop while full");
-    }
-
-    #[tokio::test]
-    async fn stop_interrupts_accept_backoff() {
-        let (stop, stop_rx) = watch::channel(false);
-        let ops = RelayOpsState::default();
-        let listener = run_accept_loop(
-            || ready(Err::<(), _>(io::ErrorKind::ConnectionAborted.into())),
-            stop_rx,
-            1,
-            &ops,
-            |(), _| pending(),
-        );
-        tokio::pin!(listener);
-        assert!(futures_util::poll!(&mut listener).is_pending());
-
-        stop.send(true).unwrap();
-        assert!(matches!(
-            futures_util::poll!(&mut listener),
-            Poll::Ready(Ok(()))
-        ));
-        assert!(!ops.is_unready());
-    }
-
-    #[tokio::test]
-    async fn terminal_listener_error_marks_surviving_readiness_unavailable() {
-        let (_stop, stop_rx) = watch::channel(false);
-        let ops = RelayOpsState::default();
-        let failure = run_accept_loop(
-            || ready(Err::<(), _>(io::ErrorKind::PermissionDenied.into())),
-            stop_rx,
-            1,
-            &ops,
-            |(), _| pending(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
-
-        let (mut server, mut probe) = tokio::io::duplex(1024);
-        let provider = collab_provider::MemoryProvider::default();
-        handle_public_http_request(&mut server, "GET", "/readyz", &ops, &provider)
-            .await
-            .unwrap();
-        drop(server);
-        let mut response = String::new();
-        probe.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn descriptor_and_buffer_pressure_are_retryable() {
-        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS] {
-            assert!(retryable_accept_error(&io::Error::from_raw_os_error(errno)));
-        }
-    }
-}
-
 /// Parses an `http://host[:port][/path]` URL for the stdlib `healthcheck` CLI probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedHttpUrl {
@@ -2013,5 +1899,119 @@ pub fn run_http_healthcheck(url: &str, timeout: Duration) -> Result<u16, String>
         Ok(status_code)
     } else {
         Err(format!("healthcheck returned HTTP {status_code}"))
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn transient_error_recovers_and_admission_waits_for_a_free_slot() {
+        let (stop, stop_rx) = watch::channel(false);
+        let (attempted, mut attempts) = mpsc::unbounded_channel();
+        let (served, mut handlers) = mpsc::unbounded_channel();
+        let listener = tokio::spawn(async move {
+            let ops = RelayOpsState::default();
+            let mut attempt = 0;
+            run_accept_loop(
+                move || {
+                    attempt += 1;
+                    attempted.send(attempt).unwrap();
+                    ready(if attempt == 1 {
+                        Err(io::ErrorKind::ConnectionAborted.into())
+                    } else {
+                        Ok(attempt)
+                    })
+                },
+                stop_rx,
+                1,
+                &ops,
+                move |id, slot| {
+                    let served = served.clone();
+                    async move { served.send((id, slot)).unwrap() }
+                },
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert_eq!(attempts.recv().await, Some(1));
+            assert_eq!(attempts.recv().await, Some(2));
+            let (id, first_slot) = handlers.recv().await.unwrap();
+            assert_eq!(id, 2);
+            assert!(matches!(
+                attempts.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+
+            drop(first_slot);
+            assert_eq!(attempts.recv().await, Some(3));
+            let (id, second_slot) = handlers.recv().await.unwrap();
+            assert_eq!(id, 3);
+            stop.send(true).unwrap();
+            listener.await.unwrap().unwrap();
+            drop(second_slot);
+        })
+        .await
+        .expect("listener should recover, admit one slot at a time, and stop while full");
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_accept_backoff() {
+        let (stop, stop_rx) = watch::channel(false);
+        let ops = RelayOpsState::default();
+        let listener = run_accept_loop(
+            || ready(Err::<(), _>(io::ErrorKind::ConnectionAborted.into())),
+            stop_rx,
+            1,
+            &ops,
+            |(), _| pending(),
+        );
+        tokio::pin!(listener);
+        assert!(futures_util::poll!(&mut listener).is_pending());
+
+        stop.send(true).unwrap();
+        assert!(matches!(
+            futures_util::poll!(&mut listener),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!ops.is_unready());
+    }
+
+    #[tokio::test]
+    async fn terminal_listener_error_marks_surviving_readiness_unavailable() {
+        let (_stop, stop_rx) = watch::channel(false);
+        let ops = RelayOpsState::default();
+        let failure = run_accept_loop(
+            || ready(Err::<(), _>(io::ErrorKind::PermissionDenied.into())),
+            stop_rx,
+            1,
+            &ops,
+            |(), _| pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+
+        let (mut server, mut probe) = tokio::io::duplex(1024);
+        let provider = collab_provider::MemoryProvider::default();
+        handle_public_http_request(&mut server, "GET", "/readyz", &ops, &provider)
+            .await
+            .unwrap();
+        drop(server);
+        let mut response = String::new();
+        probe.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn descriptor_and_buffer_pressure_are_retryable() {
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS] {
+            assert!(retryable_accept_error(&io::Error::from_raw_os_error(errno)));
+        }
     }
 }

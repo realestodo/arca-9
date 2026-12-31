@@ -2938,6 +2938,45 @@ test("F4 canonical CBOR codec and SPEC-007 WireFrame encode/decode/validation fo
   );
 });
 
+test("a document session keeps its undo and redo history when it changes its actor or catches up from a snapshot", () => {
+  const session = ArcaDocumentSession.create(runtimeIds(0xb1, 0xb2, 0xb3));
+  const peer = ArcaDocumentSession.create(runtimeIds(0xb1, 0xb2, 0xb4));
+  const forward = (commit: { outboundChange: Uint8Array } | null): void => {
+    assert.ok(commit !== null, "the replay performed");
+    peer.applyChange(commit.outboundChange);
+  };
+  try {
+    const root = session.createRootText();
+    const textId = root.created[0]!.idHex;
+    forward(root);
+    forward(session.insertText(textId, 0, "one"));
+    session.closeUndoGroup();
+    const beforeTwo = session.snapshot().snapshotBlobBytes;
+    forward(session.insertText(textId, 3, " two"));
+    forward(session.undoSession());
+
+    session.setActor(idHex(0xb5));
+    assert.equal(session.ids.actorIdHex, idHex(0xb5));
+    assert.equal(session.canUndo() && session.canRedo(), true);
+    forward(session.redoSession());
+    assert.equal(peer.visibleText(textId), "one two");
+
+    session.replaceFromSnapshot(peer.snapshot().snapshotBlobBytes);
+    forward(session.undoSession());
+    forward(session.undoSession());
+    assert.equal(peer.visibleText(textId), "");
+    assert.equal(session.stateHashHex(), peer.stateHashHex());
+
+    // A replacement that drops changes of the session cannot keep the entries that name them.
+    session.replaceFromSnapshot(beforeTwo);
+    assert.equal(session.visibleText(textId), "one");
+    assert.equal(session.canUndo() || session.canRedo(), false);
+  } finally {
+    session.free();
+    peer.free();
+  }
+});
+
 test("RM7a: native-abi 1.2 session undo/redo (canUndo, canRedo, closeUndoGroup, undoSession, redoSession) replays deletions and marks on ArcaRuntime and ArcaDocumentSession, and a peer converges", () => {
   const session = ArcaDocumentSession.create(runtimeIds(0xa1, 0xa2, 0xa3));
   const peer = ArcaDocumentSession.create(runtimeIds(0xa1, 0xa2, 0xa4));

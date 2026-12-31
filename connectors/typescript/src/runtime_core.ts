@@ -1033,6 +1033,7 @@ export interface WasmRuntimeHandle {
   undoDepth?(): number;
   redoDepth?(): number;
   undoMark?(): bigint;
+  adoptUndoHistory?(previous: WasmRuntimeHandle): boolean;
   undoToMark?(markId: bigint): WasmUndoToMarkResultHandle;
   undoToMarkDeferredHash?(markId: bigint): WasmDeferredUndoToMarkResultHandle;
   closeUndoGroup(): void;
@@ -2839,6 +2840,23 @@ export class ArcaRuntime {
       );
     }
     return invokeWasm(() => handle.undoMark!());
+  }
+
+  /**
+   * Moves the undo and redo stacks of `previous` into this runtime, which replaces it in the same
+   * session. Returns `false`, and moves nothing, when this runtime lacks a change that the
+   * session authored in `previous`.
+   */
+  adoptUndoHistory(previous: ArcaRuntime): boolean {
+    const handle = this.ensureActive();
+    const previousHandle = previous.ensureActive();
+    if (typeof handle.adoptUndoHistory !== "function") {
+      throw createArcaError(
+        "UnsupportedArtifactVersion",
+        "the WebAssembly package does not export adoptUndoHistory(); rebuild it with npm run build:wasm",
+      );
+    }
+    return invokeWasm(() => handle.adoptUndoHistory!(previousHandle));
   }
 
   /**

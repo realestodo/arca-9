@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Arca-9 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 during pre-release (`0.1.0-alpha.*`).
 
+## [0.1.0-alpha.11] - 2026-12-31
+
+### Fixed
+
+- Undoing the creation of a block no longer hides what another person wrote in
+  it. A container stays when a block created with it holds text of another
+  person, and a block stays when another person changed one of its fields.
+- Undoing a field change keeps an equal value that another person wrote later.
+- Undoing the creation of a group around an existing block also removes the
+  group.
+- Embedded TypeScript sessions keep their undo and redo history when they catch
+  up from a snapshot or change their actor. The history is dropped only when the
+  replacement lacks a change that the session authored.
+
+### Known limits
+
+- Native Swift sessions still start with an empty undo history after a catch-up
+  from a snapshot.
+- Undoing a text mark also reverts an identical mark that another person wrote
+  over it.
+
+### Upgrade
+
+Update `@arca9/collab` and `@arca9/react` together. Thin clients undo on the
+relay, so they get the new rules when `arca9-relay` is updated. The durable
+formats, the wire protocol and native ABI 1.3 are unchanged, and clients on
+alpha.10 and alpha.11 can share a room.
+
 ## [0.1.0-alpha.10] - 2026-12-31
 
 ### Added

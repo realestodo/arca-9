@@ -14,19 +14,21 @@
 //! that the undo of an insertion also removes what an earlier undo restored of it.
 //!
 //! The stacks belong to the session: they are not part of the document state, and a runtime
-//! restored from a snapshot starts with empty stacks. The runtime has no clock; a host that wants
+//! restored from a snapshot starts with empty stacks. A host that replaces the runtime of a live
+//! session moves its stacks with `adopt_undo_history`. The runtime has no clock; a host that wants
 //! a pause in typing to start a new entry calls `close_undo_group`.
 
 use super::*;
 use crate::causal::AuthoringCausalContext;
 use crate::overlay::MaterializedCowReads;
 use crate::projection::resolve_anchored_command;
+use collab_snapshot::kernel::{GenericComponent, GenericFieldState};
 use collab_text::CausalContext;
 use collab_types::inline_catalog::InlineKind;
 use collab_types::{
-    AnchorAssociation, AtomId, AtomInterval, AtomRef, BlockRef, CanonicalValue, ComponentId,
-    ComponentLifecycleState, MarkBoundaryMode, MarkValue, PlacementTarget, TextAnchor,
-    TransactionHandle,
+    ActorId, AnchorAssociation, AtomId, AtomInterval, AtomRef, BlockRef, CanonicalValue,
+    ComponentId, ComponentLifecycleState, MarkBoundaryMode, MarkValue, PlacementTarget,
+    ProfileRegister, TextAnchor, TransactionHandle,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -158,6 +160,9 @@ pub(crate) enum PlacementInverse {
     },
 }
 
+/// One field of a component, or one entry of it.
+type FieldRegister = (ComponentId, String, Option<String>);
+
 /// What a replay knows about a component after its own earlier steps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Standing {
@@ -204,6 +209,12 @@ pub(crate) enum Inverse {
         key: Option<String>,
         written: MarkValue,
         previous: MarkValue,
+        /// The operation that the command lowered to.
+        operation: OperationId,
+        /// The operation that wrote `previous`, when the register held a value.
+        previous_operation: Option<OperationId>,
+        /// Whether the command was an undo or a redo that wrote back a value of another actor.
+        for_another: bool,
     },
     /// Of a placement command, with the operation that the command lowered to.
     Placement {
@@ -307,12 +318,18 @@ impl Inverse {
                 key,
                 written,
                 previous,
+                operation,
+                previous_operation,
+                for_another,
             } => Self::RestoreField {
                 component_id: remap.component(*component_id),
                 field: field.clone(),
                 key: key.clone(),
                 written: written.clone(),
                 previous: previous.clone(),
+                operation: remap.op(*operation),
+                previous_operation: previous_operation.map(|operation| remap.op(operation)),
+                for_another: *for_another,
             },
             Self::Placement {
                 component_id,
@@ -731,6 +748,10 @@ pub(crate) fn capture_inverse(
                 key: key.clone(),
                 written: value.clone(),
                 previous,
+                operation: creating,
+                previous_operation: register_of(component, field, key.as_deref())
+                    .map(ProfileRegister::visible_operation_id),
+                for_another: false,
             }]
         }
         Command::AttachComponent { component_id, .. }
@@ -741,6 +762,19 @@ pub(crate) fn capture_inverse(
             capture_placement(reads, *component_id, command, creating)
         }
         _ => Vec::new(),
+    }
+}
+
+/// The register of a field, or of its entry `key`.
+fn register_of<'a>(
+    component: &'a GenericComponent,
+    field: &str,
+    key: Option<&str>,
+) -> Option<&'a ProfileRegister> {
+    match (component.fields().get(field)?, key) {
+        (GenericFieldState::Value(register), None) => Some(register),
+        (GenericFieldState::Map(entries), Some(key)) => entries.get(key),
+        _ => None,
     }
 }
 
@@ -787,6 +821,15 @@ pub struct UndoStack {
     /// The components that this session created. Retiring one of them keeps the rule of the undo
     /// of a creation in every later undo.
     created: BTreeSet<ComponentId>,
+    /// What this session authored with the actors that it had before its current one: for each
+    /// actor, ranges of its sequence from after the first number through the second. Another
+    /// session can use the same actor before and after, so the actor alone does not tell.
+    former_work: BTreeMap<ActorId, Vec<(u64, u64)>>,
+    /// The current actor is the session's own only after this sequence.
+    authored_after: u64,
+    /// The operations of this session that wrote back a value of another actor. They count as
+    /// work of that actor.
+    brought_back: BTreeSet<OperationId>,
     /// Set by `close_undo_group` and by a replay: the next recorded transaction starts a new
     /// entry.
     boundary: bool,
@@ -803,6 +846,9 @@ impl Default for UndoStack {
             max_evicted_id: 0,
             aliases: Arc::default(),
             created: BTreeSet::new(),
+            former_work: BTreeMap::new(),
+            authored_after: 0,
+            brought_back: BTreeSet::new(),
             boundary: false,
             replaying: None,
         }
@@ -921,8 +967,18 @@ impl UndoStack {
             }
         }
         for inverse in &inverses {
-            if let Inverse::RetireCreated { component_id } = inverse {
-                self.created.insert(*component_id);
+            match inverse {
+                Inverse::RetireCreated { component_id } => {
+                    self.created.insert(*component_id);
+                }
+                Inverse::RestoreField {
+                    operation,
+                    for_another: true,
+                    ..
+                } => {
+                    self.brought_back.insert(*operation);
+                }
+                _ => {}
             }
         }
         if inverses.is_empty() {
@@ -1063,6 +1119,56 @@ impl DocumentRuntime {
     /// this after a pause in typing; the runtime has no clock.
     pub fn close_undo_group(&mut self) {
         self.undo_stack.boundary = true;
+    }
+
+    /// Moves the undo and redo stacks of `previous` into this runtime, for a host that replaces
+    /// the runtime of one live session: to catch up from a snapshot, or to author with another
+    /// actor. What the session wrote with the actor of `previous` stays its own work. What another session writes with the same actor, before or after, is not.
+    ///
+    /// Returns `false`, and leaves both runtimes as they are, when this runtime does not hold
+    /// every change that the session authored in `previous`. The entries would then name
+    /// operations that this runtime lacks, or that a later change could reuse.
+    pub fn adopt_undo_history(&mut self, previous: &mut DocumentRuntime) -> bool {
+        if self.document_id != previous.document_id || self.scope_id != previous.scope_id {
+            return false;
+        }
+        let last_of = |runtime: &DocumentRuntime, actor: ActorId| {
+            runtime
+                .graph
+                .version()
+                .actor_max
+                .get(&actor)
+                .copied()
+                .unwrap_or(0)
+        };
+        let last = last_of(previous, previous.actor_id);
+        // The changes of one actor are a chain, so the last one of a range stands for the range.
+        let holds_every_change = previous
+            .undo_stack
+            .former_work
+            .iter()
+            .flat_map(|(actor, ranges)| ranges.iter().map(|(_, through)| (*actor, *through)))
+            .chain((last > 0).then_some((previous.actor_id, last)))
+            .all(|(actor, sequence)| {
+                previous.graph.change_id_for_actor_clock(actor, sequence)
+                    == self.graph.change_id_for_actor_clock(actor, sequence)
+            });
+        if !holds_every_change {
+            return false;
+        }
+        let mut stack = std::mem::take(&mut previous.undo_stack);
+        if previous.actor_id != self.actor_id {
+            if last > stack.authored_after {
+                stack
+                    .former_work
+                    .entry(previous.actor_id)
+                    .or_default()
+                    .push((stack.authored_after, last));
+            }
+            stack.authored_after = last_of(self, self.actor_id);
+        }
+        self.undo_stack = stack;
+        true
     }
 
     /// Replays every undo entry strictly above `mark_id` until the top undo entry equals
@@ -1732,10 +1838,27 @@ impl DocumentRuntime {
                 _ => None,
             })
             .collect();
+        // The registers where this entry wrote over a value of another actor.
+        let overwritten: BTreeSet<FieldRegister> = entry
+            .inverses
+            .iter()
+            .filter_map(|inverse| match inverse {
+                Inverse::RestoreField {
+                    component_id,
+                    field,
+                    key,
+                    previous_operation: Some(operation),
+                    ..
+                } if !self.is_own_operation(*operation) => {
+                    Some((*component_id, field.clone(), key.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         // What the steps of this replay did so far, which the committed state does not show yet.
         let mut moved: BTreeMap<ComponentId, Standing> = BTreeMap::new();
-        let mut written: BTreeMap<(ComponentId, String, Option<String>), MarkValue> =
-            BTreeMap::new();
+        // The value that each step wrote back, and whether it is a value of another actor.
+        let mut written: BTreeMap<FieldRegister, (MarkValue, bool)> = BTreeMap::new();
         // The children of each target that a step of this replay placed into or took from.
         let mut lists: BTreeMap<PlacementTarget, Vec<ComponentId>> = BTreeMap::new();
         for inverse in entry.inverses.iter().rev() {
@@ -2053,15 +2176,20 @@ impl DocumentRuntime {
                     key,
                     written: mine,
                     previous,
+                    operation,
+                    previous_operation,
+                    ..
                 } => {
-                    if retiring.contains(component_id)
+                    let register = (*component_id, field.clone(), key.clone());
+                    if (retiring.contains(component_id) && !overwritten.contains(&register))
                         || self.standing(*component_id, &moved) == Some(Standing::Tombstoned)
                     {
                         continue;
                     }
-                    let register = (*component_id, field.clone(), key.clone());
-                    let current = match written.get(&register) {
-                        Some(value) => value.clone(),
+                    // What another actor wrote over the author's value stays, also when it is the
+                    // same value.
+                    let (current, of_another) = match written.get(&register) {
+                        Some(shown) => shown.clone(),
                         None => {
                             let Some(component) =
                                 self.component_kernel.generic_component(*component_id)
@@ -2072,11 +2200,19 @@ impl DocumentRuntime {
                                 Some(key) => component.visible_map_value(field, key),
                                 None => component.visible_value(field),
                             };
-                            visible.cloned().map_or(MarkValue::Clear, MarkValue::Set)
+                            (
+                                visible.cloned().map_or(MarkValue::Clear, MarkValue::Set),
+                                self.written_by_another(
+                                    component,
+                                    field,
+                                    key.as_deref(),
+                                    mine,
+                                    *operation,
+                                ),
+                            )
                         }
                     };
-                    // What another actor wrote over the author's value stays.
-                    if current != *mine {
+                    if current != *mine || of_another {
                         continue;
                     }
                     self.execute(
@@ -2088,7 +2224,18 @@ impl DocumentRuntime {
                             value: previous.clone(),
                         },
                     )?;
-                    written.insert(register, previous.clone());
+                    let brings_back = previous_operation
+                        .is_some_and(|operation| !self.is_own_operation(operation));
+                    if brings_back {
+                        if let Some(Inverse::RestoreField { for_another, .. }) = self
+                            .open_transactions
+                            .get_mut(&handle)
+                            .and_then(|transaction| transaction.inverses.last_mut())
+                        {
+                            *for_another = true;
+                        }
+                    }
+                    written.insert(register, (previous.clone(), brings_back));
                     executed = true;
                 }
                 Inverse::Placement {
@@ -2115,7 +2262,12 @@ impl DocumentRuntime {
                                 // author asked for does not.
                                 if mode == Replay::Undo
                                     && self.undo_stack.created.contains(component_id)
-                                    && self.holds_foreign_content(*component_id, &retiring)
+                                    && self.holds_foreign_content(
+                                        *component_id,
+                                        &retiring,
+                                        &overwritten,
+                                        &mut lists,
+                                    )
                                 {
                                     continue;
                                 }
@@ -2293,8 +2445,12 @@ impl DocumentRuntime {
                     if !matches!(
                         self.standing(*component_id, &moved),
                         Some(Standing::Attached(_))
-                    ) || self.holds_foreign_content(*component_id, &retiring)
-                    {
+                    ) || self.holds_foreign_content(
+                        *component_id,
+                        &retiring,
+                        &overwritten,
+                        &mut lists,
+                    ) {
                         continue;
                     }
                     self.execute(
@@ -2418,78 +2574,161 @@ impl DocumentRuntime {
             .values()
             .any(|entry| {
                 entry.component_id == component_id
-                    && entry.operation_id.actor_id != self.actor_id
+                    && !self.is_own_operation(entry.operation_id)
                     && !causal.operation_happens_before(entry.operation_id, since)
             })
     }
 
-    /// Whether this actor placed the component after its own operation `since`.
+    /// Whether this session placed the component after its own operation `since`.
     fn placed_by_self_after(&self, component_id: ComponentId, since: OperationId) -> bool {
+        let causal = crate::causal::GraphCausalContext::new(&self.graph);
         self.component_kernel
             .explicit_placement_log()
             .values()
             .any(|entry| {
                 entry.component_id == component_id
-                    && entry.operation_id.actor_id == self.actor_id
-                    && (
-                        entry.operation_id.actor_sequence,
-                        entry.operation_id.operation_index,
-                    ) > (since.actor_sequence, since.operation_index)
+                    && self.is_own_operation(entry.operation_id)
+                    && causal.operation_happens_before(since, entry.operation_id)
             })
     }
 
-    /// The latest tombstone of the component by this actor: the one that the restore of the
+    /// The latest tombstone of the component by this session: the one that the restore of the
     /// kernel takes its cascade from, when no other actor tombstoned the component later.
     fn latest_own_tombstone(&self, component_id: ComponentId) -> Option<OperationId> {
+        // One session writes one change after another, so its operations are totally ordered.
+        let causal = crate::causal::GraphCausalContext::new(&self.graph);
         self.component_kernel
             .explicit_placement_log()
             .values()
             .filter(|entry| {
                 entry.component_id == component_id
-                    && entry.operation_id.actor_id == self.actor_id
+                    && self.is_own_operation(entry.operation_id)
                     && matches!(entry.action, PlacementAction::Tombstone)
             })
             .map(|entry| entry.operation_id)
-            .max_by_key(|operation| (operation.actor_sequence, operation.operation_index))
+            .reduce(|latest, operation| {
+                if causal.operation_happens_before(latest, operation) {
+                    operation
+                } else {
+                    latest
+                }
+            })
     }
 
-    /// Whether the component holds something that an undo must not hide: a child that is not
-    /// retired with it, text or a mark of another actor in one of its texts, or a comment on one
-    /// of its texts.
+    /// Whether the operation is this session's own work, authored with its current actor or with
+    /// an earlier one.
+    fn is_own_operation(&self, operation: OperationId) -> bool {
+        let stack = &self.undo_stack;
+        let authored = (operation.actor_id == self.actor_id
+            && operation.actor_sequence > stack.authored_after)
+            || stack
+                .former_work
+                .get(&operation.actor_id)
+                .is_some_and(|ranges| {
+                    ranges.iter().any(|(after, through)| {
+                        (*after < operation.actor_sequence)
+                            && (operation.actor_sequence <= *through)
+                    })
+                });
+        authored && !stack.brought_back.contains(&operation)
+    }
+
+    /// Whether a surviving write of another actor, other than `operation`, holds `value` in the
+    /// field, or in its entry `key`.
+    fn written_by_another(
+        &self,
+        component: &GenericComponent,
+        field: &str,
+        key: Option<&str>,
+        value: &MarkValue,
+        operation: OperationId,
+    ) -> bool {
+        register_of(component, field, key).is_some_and(|register| {
+            register.candidates().iter().any(|candidate| {
+                candidate.value() == value
+                    && candidate.operation_id() != operation
+                    && !self.is_own_operation(candidate.operation_id())
+            })
+        })
+    }
+
+    /// Whether retiring the component would hide something that an undo must not hide: a child
+    /// that this replay does not retire, or work of another actor in the component or in anything
+    /// below it. A block that stays because of such work keeps every container above it.
     fn holds_foreign_content(
         &self,
         component_id: ComponentId,
         retiring: &BTreeSet<ComponentId>,
+        overwritten: &BTreeSet<FieldRegister>,
+        lists: &mut BTreeMap<PlacementTarget, Vec<ComponentId>>,
     ) -> bool {
-        let kernel = &self.component_kernel;
-        let has_children = kernel
-            .placement_slots_of(component_id)
-            .unwrap_or_default()
-            .iter()
-            .any(|target| {
-                kernel
-                    .placement_children(target)
-                    .is_some_and(|children| children.iter().any(|child| !retiring.contains(child)))
-            });
-        if has_children {
-            return true;
+        let mut pending = vec![component_id];
+        while let Some(current) = pending.pop() {
+            if self.has_work_of_another(current)
+                || overwritten.iter().any(|(owner, _, _)| *owner == current)
+            {
+                return true;
+            }
+            // The slots that hold a child now, and those that got one back in this replay.
+            let mut targets: BTreeSet<PlacementTarget> = self
+                .component_kernel
+                .placement_slots_of(current)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            targets.extend(
+                lists
+                    .keys()
+                    .filter(|target| {
+                        matches!(
+                            target,
+                            PlacementTarget::ComponentSlot { parent, .. } if *parent == current
+                        )
+                    })
+                    .cloned(),
+            );
+            for target in targets {
+                for child in self.children_in_replay(&target, lists).iter() {
+                    if !retiring.contains(child) {
+                        return true;
+                    }
+                    pending.push(*child);
+                }
+            }
         }
-        let Some(component) = kernel.generic_component(component_id) else {
+        false
+    }
+
+    /// Whether the component itself holds a field value of another actor, text or a mark of
+    /// another actor in one of its texts, or a comment on one of its texts.
+    fn has_work_of_another(&self, component_id: ComponentId) -> bool {
+        let Some(component) = self.component_kernel.generic_component(component_id) else {
             return false;
         };
-        component.owned_resources().values().any(|text_id| {
-            let foreign_text = self.texts.as_map().get(text_id).is_some_and(|state| {
-                state
-                    .operation_ids()
-                    .any(|operation| operation.actor_id != self.actor_id)
-            });
-            let commented = self
-                .comments
-                .as_map()
-                .values()
-                .any(|thread| thread.anchor().start.text_id == *text_id);
-            foreign_text || commented
-        })
+        let foreign = |register: &ProfileRegister| {
+            register
+                .candidates()
+                .iter()
+                .any(|candidate| !self.is_own_operation(candidate.operation_id()))
+        };
+        let foreign_field = component.fields().values().any(|state| match state {
+            GenericFieldState::Value(register) => foreign(register),
+            GenericFieldState::Map(entries) => entries.values().any(foreign),
+        });
+        foreign_field
+            || component.owned_resources().values().any(|text_id| {
+                let foreign_text = self.texts.as_map().get(text_id).is_some_and(|state| {
+                    state
+                        .operation_ids()
+                        .any(|operation| !self.is_own_operation(operation))
+                });
+                let commented = self
+                    .comments
+                    .as_map()
+                    .values()
+                    .any(|thread| thread.anchor().start.text_id == *text_id);
+                foreign_text || commented
+            })
     }
 
     /// All runs that the last step of the open transaction inserted (starting from `before_len` in

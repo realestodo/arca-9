@@ -201,8 +201,15 @@ across Rust, Native C ABI `1.2` (`RM7a`: `arca_runtime_can_undo`,
 A runtime keeps an undo stack and a redo stack for its session: `undo()`,
 `redo()`, `can_undo()`, `can_redo()`, and `close_undo_group()`. The stacks are
 session state, not document state: they are not in a snapshot, and a runtime
-restored from a snapshot starts with empty stacks. Nothing of the wire format
-knows about them. An undo or a redo is one ordinary transaction built from the
+restored from a snapshot starts with empty stacks. A host that replaces the
+runtime of a live session, to catch up from a snapshot or to author with another
+actor, moves the stacks with `adopt_undo_history()`. The move is refused when the
+new runtime lacks a change that the session authored. In the rules below, the work
+of another actor is everything that this session did not author. What the session
+wrote with its earlier actors is its own work, and what another session writes with
+the same actor is not. A field value of another actor that an undo writes back
+still counts as work of that actor. Nothing of the wire format knows about the
+stacks. An undo or a redo is one ordinary transaction built from the
 existing commands, so it validates, reports patches, and replicates like any
 other change.
 
@@ -224,15 +231,19 @@ other change.
   part of the range, with the boundary mode of the command, where the value
   that the command wrote still shows.
 - Fields. The inverse of a field write writes back what the register showed,
-  when what the command wrote is still what it shows.
+  when what the command wrote is still what it shows and no surviving write of
+  another actor holds the same value.
 - Placements. Attach, move, detach, tombstone, and restore are reversed from the
   recorded position when the component still stands where the command put it
   and no other actor placed it since. The inverse of a detach or of a tombstone
   also puts back the attached descendants that the command detached.
 - Creation. The undo of the creation of a component tombstones it when it is
-  attached and holds no child, no comment, and no text or mark of another
-  actor; a redo restores the same identity at the same place. A detached
-  component and a root text are left as they are.
+  attached and holds no comment and no field value, text or mark of another
+  actor. The children that it holds once the moves of the entry are reverted must
+  meet the same rule and be created by the same entry, so a block that stays
+  keeps every container above it. A redo restores the same
+  identity at the same place. A detached component and a root text are left as
+  they are.
 - Grouping. Transactions with the same `undo_group` are one entry. Consecutive
   insertions that continue the same run of text without crossing a word
   boundary are one entry, and so are consecutive backspaces or forward
@@ -255,8 +266,8 @@ other change.
   aggregated `patches`, final `state_hash` (optional in deferred mode),
   `can_undo`, `can_redo`, `undo_depth`, and `redo_depth`.
 
-Known limits: the guards compare values, so an identical write of another
-actor over the author's write is reverted with it; the tombstone of a
+Known limits: the guard of a mark compares values, so an identical mark that
+another actor writes over the author's mark is reverted with it; the tombstone of a
 component that was detached has no inverse; the redo of a deletion that
 another actor repeated inserts the text again.
 

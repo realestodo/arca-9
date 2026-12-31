@@ -743,6 +743,7 @@ export class ArcaDocumentSession {
    * Switches the local `ActorId` of this session without altering replicated document state
    * (`ADR-0029` Addition C). Used by `ArcaRelaySyncSession` to install a leased device actor
    * once initial catch-up completes before the first local commit, or to rotate fail-closed.
+   * The undo and redo history of the session stays.
    */
   setActor(actorIdHex: string): void {
     const normalized = bytesToLowerHex(hexToFixedBytes(actorIdHex, 16, "actorIdHex"));
@@ -757,6 +758,12 @@ export class ArcaDocumentSession {
     }
     const nextRuntime = this.runtime.withActor(normalized);
     const oldRuntime = this.runtime;
+    try {
+      nextRuntime.adoptUndoHistory(oldRuntime);
+    } catch (error) {
+      nextRuntime.free();
+      throw error;
+    }
     this.runtime = nextRuntime;
     oldRuntime.free();
     this.ids = Object.freeze({
@@ -917,6 +924,8 @@ export class ArcaDocumentSession {
           }
         }
       }
+      // The session keeps its undo history unless the replacement drops one of its own changes.
+      nextRuntime.adoptUndoHistory(this.runtime);
     } catch (error) {
       nextRuntime.free();
       throw error;
