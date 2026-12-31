@@ -129,6 +129,13 @@ export interface ArcaError {
   readonly secondaryValue?: bigint;
 }
 
+/** A connection this long had a working ticket, so its expiry is routine and not a failed renewal. */
+const STABLE_CONNECTION_MS = 10_000;
+
+export function wasStableConnection(connectedAtMs: number | null): boolean {
+  return connectedAtMs !== null && Date.now() - connectedAtMs >= STABLE_CONNECTION_MS;
+}
+
 export function isArcaError(value: unknown): value is ArcaError {
   if (typeof value !== "object" || value === null) {
     return false;

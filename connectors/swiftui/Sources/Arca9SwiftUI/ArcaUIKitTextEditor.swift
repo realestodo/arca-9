@@ -333,6 +333,25 @@ public final class ArcaUIKitEditorTextView: UITextView, UITextViewDelegate {
         lastReportedIsEmpty = nil
     }
 
+    /// Caret targets take keyboard focus. A find selection does not, so the find field keeps the keyboard.
+    private static func focusRange(
+        for target: ArcaCaretTarget,
+        utf16Length: Int
+    ) -> (offset: Int, length: Int, claimsKeyboard: Bool) {
+        switch target {
+        case .start:
+            return (0, 0, true)
+        case .end:
+            return (utf16Length, 0, true)
+        case .offset(let requested):
+            return (max(0, min(utf16Length, requested)), 0, true)
+        case .selection(let location, let requestedLength):
+            let offset = max(0, min(utf16Length, location))
+            let length = max(0, min(max(0, requestedLength), utf16Length - offset))
+            return (offset, length, false)
+        }
+    }
+
     private func registerWithControllerIfNeeded(textId: ArcaId) {
         guard let controller = editorController else { return }
         let handle = ArcaMountedEditorHandle(
@@ -341,16 +360,17 @@ public final class ArcaUIKitEditorTextView: UITextView, UITextViewDelegate {
             focusAt: { [weak self] target in
                 guard let self else { return false }
                 let len = self.textStorage.length
-                let offset: Int
-                switch target {
-                case .start: offset = 0
-                case .end: offset = len
-                case .offset(let requested): offset = max(0, min(len, requested))
+                let (offset, selectionLength, claimsKeyboard) = Self.focusRange(for: target, utf16Length: len)
+                let range = NSRange(location: offset, length: selectionLength)
+                if claimsKeyboard {
+                    _ = self.becomeFirstResponder()
                 }
-                _ = self.becomeFirstResponder()
-                self.selectedRange = NSRange(location: offset, length: 0)
+                self.selectedRange = range
+                if !claimsKeyboard {
+                    self.scrollRangeToVisible(range)
+                }
                 if let doc = self.document {
-                    let utf16Sel = ArcaUtf16Range(start: UInt64(offset), len: 0)
+                    let utf16Sel = ArcaUtf16Range(start: UInt64(offset), len: UInt64(selectionLength))
                     self.enqueueInput("focusSelect", on: doc) { [weak self] document in
                         try await document.updateSelection(textId: textId, utf16Range: utf16Sel)
                         self?.publishSelectionStateAndTriggers()

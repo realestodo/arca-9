@@ -43,6 +43,7 @@ import {
   type RuntimeIds,
   type ScalarRange,
   type Utf16Range,
+  wasStableConnection,
 } from "./core_types";
 import {
   ATOMIC_GROUP_EXTENSION_KIND,
@@ -818,7 +819,7 @@ export interface ArcaThinConnectOptions {
   readonly reconnectMaxDelayMs?: number;
   /** Maximum consecutive reconnect attempts before transitioning to `"failed"` (default: Infinity). */
   readonly maxReconnectAttempts?: number;
-  /** Maximum consecutive mid-session `TokenExpired` refresh-reconnect attempts when `ticket` is a function (default: 3). */
+  /** Maximum consecutive `TokenExpired` refreshes without a connection that lasts 10 s, when `ticket` is a function (default: 3). */
   readonly maxTokenRefreshAttempts?: number;
   /** Schedules reconnect backoff delays; defaults to `setTimeout`. */
   readonly retryScheduler?: ArcaRetryScheduler;
@@ -856,7 +857,7 @@ export interface ArcaThinClientOptions {
   readonly reconnectMaxDelayMs?: number;
   /** Maximum consecutive reconnect attempts before transitioning to `"failed"` (default: Infinity). */
   readonly maxReconnectAttempts?: number;
-  /** Maximum consecutive mid-session `TokenExpired` refresh-reconnect attempts when `ticket` is a function (default: 3). */
+  /** Maximum consecutive `TokenExpired` refreshes without a connection that lasts 10 s, when `ticket` is a function (default: 3). */
   readonly maxTokenRefreshAttempts?: number;
   /** Schedules reconnect backoff delays; defaults to `setTimeout`. */
   readonly retryScheduler?: ArcaRetryScheduler;
@@ -1121,6 +1122,8 @@ export class ArcaThinClient {
   private isReconnecting = false;
   private reconnectAttempt = 0;
   private tokenRefreshAttempts = 0;
+  /** When the current connection was established; `null` once its loss has been handled. */
+  private connectedAtMs: number | null = null;
   private isRefreshingToken = false;
   private nextRequestId = 1;
   // Device slots can reuse a session id after reconnect. Live peers retain its sequence watermark.
@@ -1682,6 +1685,7 @@ export class ArcaThinClient {
               connectSettled = true;
               this.pendingConnectReject = null;
               this.status = "connected";
+              this.connectedAtMs = Date.now();
               this.isReconnecting = false;
               this.reconnectAttempt = 0;
               this.isRefreshingToken = false;
@@ -3973,12 +3977,21 @@ export class ArcaThinClient {
     }
   }
 
+  /** Starts a new ticket-renewal budget when the connection being lost had been stable. */
+  private renewTicketBudgetAfterStableConnection(): void {
+    if (wasStableConnection(this.connectedAtMs)) {
+      this.tokenRefreshAttempts = 0;
+    }
+    this.connectedAtMs = null;
+  }
+
   private handleUnexpectedDrop(
     ws: WebSocketLike,
     requestError: unknown,
     reason: string,
   ): void {
     this.stopHeartbeatTimer();
+    this.renewTicketBudgetAfterStableConnection();
     if (this.socket === ws) {
       this.socket = null;
       if (this.detachSocketListeners) {
@@ -4140,6 +4153,7 @@ export class ArcaThinClient {
     diag: string,
     matchingPending: ThinPendingRequest | null,
   ): void {
+    this.renewTicketBudgetAfterStableConnection();
     const canRefresh =
       typeof this.activeTicketProvider === "function" &&
       this.lastConnectUrl !== null &&

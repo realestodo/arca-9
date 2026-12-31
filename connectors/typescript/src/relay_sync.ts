@@ -5,6 +5,7 @@ import {
   isArcaError,
   randomNonZeroId16Hex,
   sha256Hex,
+  wasStableConnection,
 } from "./core_types";
 import {
   ArcaDeviceActorLeaseManager,
@@ -12,7 +13,7 @@ import {
   type ArcaDeviceActorLease,
   type ArcaDeviceActorOptions,
 } from "./device_actor";
-import { ArcaDocumentSession } from "./document_session";
+import { ArcaDocumentSession, type ArcaPatchStreamEvent } from "./document_session";
 import {
   MAX_HOST_PRECONDITIONS,
   extractAtomicGroupExtension,
@@ -315,6 +316,10 @@ export {
   type ArcaRelayReconnectPolicy,
 };
 
+/** A pause this long while typing sends the unfinished word (`typingDelivery: "word"`). */
+const TYPING_PAUSE_MS = 400;
+/** Typed text never waits longer than this, even when no word ends. */
+const TYPING_MAX_WAIT_MS = 1000;
 const DEFAULT_TRANSIENT_RETRY_BASE_DELAY_MS = 100;
 const DEFAULT_TRANSIENT_RETRY_MAX_DELAY_MS = 5000;
 const DEFAULT_MAX_ACKED_CHANGE_IDS = 1024;
@@ -535,6 +540,19 @@ export interface ArcaRelayRefreshOptions {
   readonly ticket?: ArcaRoomTicketProvider;
 }
 
+/**
+ * When typed text leaves this replica. Local commits are immediate in both modes.
+ *
+ * - `"word"`: consecutive typing is sent together when a word ends (whitespace, punctuation or a
+ *   symbol), after a 400 ms pause, or 1 s after the first unsent edit, whichever comes first.
+ * - `"letter"`: every edit is sent as soon as it is committed. Peers see each letter, at the cost of
+ *   one relay request and one provider transaction per keystroke.
+ *
+ * Any edit other than typing or deleting text is sent at once in both modes, after the text typed
+ * before it.
+ */
+export type ArcaTypingDelivery = "word" | "letter";
+
 export interface ArcaRelaySyncSessionOptions {
   readonly sessionIdHex: string;
   readonly documentIdHex?: string;
@@ -543,7 +561,7 @@ export interface ArcaRelaySyncSessionOptions {
   readonly webSocketFactory?: WebSocketFactory;
   /** Optional JWT room ticket (static string or sync/async provider called on connect/reconnect). */
   readonly ticket?: ArcaRoomTicketProvider;
-  /** Maximum consecutive mid-session `TokenExpired` refresh-reconnect attempts when `ticket` is a function (default: 3). */
+  /** Maximum consecutive `TokenExpired` refreshes without a connection that lasts 10 s, when `ticket` is a function (default: 3). */
   readonly maxTokenRefreshAttempts?: number;
   /** Schedules resubmission after a transient Nack and automatic reconnect attempts; defaults to `setTimeout`. */
   readonly retryScheduler?: ArcaRetryScheduler;
@@ -586,6 +604,64 @@ export interface ArcaRelaySyncSessionOptions {
   readonly atomicGroupFlushTimeoutMs?: number;
   /** Optional initial connect retry budget in ms on `reason=room_lease_held;` (`0.1.0-alpha.5` Item 2). */
   readonly roomLeaseRetryDeadlineMs?: number;
+  /** When typed text is sent to the relay (default: `"word"`). See {@link ArcaTypingDelivery}. */
+  readonly typingDelivery?: ArcaTypingDelivery;
+}
+
+interface TypingHold {
+  /** Time (ms since the epoch) at which the held text must be sent. */
+  readonly deadline: number;
+  timer: ReturnType<typeof setTimeout>;
+  readonly stopWatchingPage: () => void;
+  /** True once an asynchronous device-lease store has recorded that this text may have been sent. */
+  leasePersisted: boolean;
+}
+
+const WORD_END = /[\s\p{P}\p{S}]/u;
+
+/** True for a commit that only types or deletes text and does not end a word. */
+function isUnfinishedTyping(event: ArcaPatchStreamEvent): boolean {
+  if (event.source !== "local" && event.source !== "transaction") {
+    return false;
+  }
+  let editsText = false;
+  for (const patch of event.patches) {
+    switch (patch.kind) {
+      case "TextInserted":
+        if (patch.text === undefined || WORD_END.test(patch.text)) {
+          return false;
+        }
+        editsText = true;
+        break;
+      case "TextDeleted":
+        editsText = true;
+        break;
+      case "MarksChanged":
+        // Typing with an active mark also reports the marks of the new text.
+        break;
+      default:
+        return false;
+    }
+  }
+  return editsText;
+}
+
+/** Calls `listener` when a browser hides or closes the page; does nothing outside a browser page. */
+function onPageHidden(listener: () => void): () => void {
+  if (typeof document === "undefined" || typeof window === "undefined") {
+    return () => {};
+  }
+  const onVisibilityChange = (): void => {
+    if (document.visibilityState === "hidden") {
+      listener();
+    }
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("pagehide", listener);
+  return () => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.removeEventListener("pagehide", listener);
+  };
 }
 
 interface ActiveCatchUpState {
@@ -624,6 +700,8 @@ export class ArcaRelaySyncSession {
   private lastConnectUrl: string | null = null;
   private readonly maxTokenRefreshAttempts: number;
   private tokenRefreshAttempts = 0;
+  /** When the current connection was established; `null` once its loss has been handled. */
+  private connectedAtMs: number | null = null;
   private isRefreshingToken = false;
   private connectGeneration = 0;
   private readonly retryScheduler: ArcaRetryScheduler;
@@ -646,6 +724,12 @@ export class ArcaRelaySyncSession {
   private reconnectAttempt = 0;
   private reconnectCount = 0;
   private readonly listeners = new Set<() => void>();
+  /** When typed text is sent to the relay. */
+  public readonly typingDelivery: ArcaTypingDelivery;
+  /** Set while typed text waits to be sent as a word. */
+  private typingHold: TypingHold | null = null;
+  /** Latest presence body withheld until the text that its anchors may name has been sent. */
+  private presenceAfterTyping: Uint8Array | null = null;
   private readonly unsubscribeOutbound: () => void;
   private readonly unsubscribeDocument: () => void;
   private socket: WebSocketLike | null = null;
@@ -723,6 +807,7 @@ export class ArcaRelaySyncSession {
     if (typeof options.ticket === "string") {
       this.applyTicketPrincipalId(options.ticket);
     }
+    this.typingDelivery = options.typingDelivery ?? "word";
     this.maxTokenRefreshAttempts = Math.max(
       1,
       Math.trunc(
@@ -792,7 +877,7 @@ export class ArcaRelaySyncSession {
       }
     });
 
-    this.unsubscribeOutbound = this.document.subscribeOutboundChanges(() => {
+    this.unsubscribeOutbound = this.document.subscribeOutboundChanges((_change, event) => {
       this.flushDeferredRelayActorRotation();
       if (this.activeDeviceLease !== null) {
         if (!this.deviceLeaseCaughtUp) {
@@ -820,7 +905,11 @@ export class ArcaRelaySyncSession {
         return;
       }
       if (this.status === "connected" && this.activeCatchUp === null) {
-        this.flushOutboundChanges();
+        if (this.typingDelivery === "word" && isUnfinishedTyping(event)) {
+          this.holdTyping();
+        } else {
+          this.flushOutboundChanges();
+        }
       }
     });
   }
@@ -836,6 +925,8 @@ export class ArcaRelaySyncSession {
    * hold is released. Returns an idempotent release function.
    */
   holdOutboundFlush(): () => void {
+    // Text typed before the hold is not part of the atomic batch that the hold accumulates.
+    this.sendHeldTyping();
     this.outboundFlushHoldCount += 1;
     let released = false;
     return () => {
@@ -1085,7 +1176,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createSealRequestFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1129,7 +1220,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createSealFromCheckpointRequestFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1172,7 +1263,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createFeedSubscribeFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1239,7 +1330,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createFeedUnsubscribeFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1272,7 +1363,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createCheckpointCreateFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1305,7 +1396,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createCheckpointListFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1339,7 +1430,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createCheckpointDeleteFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1379,7 +1470,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createReadAsOfCheckpointFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1456,7 +1547,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createLineageRequestFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1493,7 +1584,7 @@ export class ArcaRelaySyncSession {
     }
     const ws = this.socket;
     const sourceChanges = changes ?? this.lastRejectedChanges;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createPlanReapplyChangesFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1532,7 +1623,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createSuccessorIdMapRequestFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1574,7 +1665,7 @@ export class ArcaRelaySyncSession {
       throw createArcaError("InvalidCbor", "sendChanges requires at least one change");
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createChangeBatchFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1635,7 +1726,7 @@ export class ArcaRelaySyncSession {
       );
     }
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const frame = createConditionalChangeBatchFrame({
       sessionIdHex: this.sessionIdHex,
       documentIdHex: this.documentIdHex,
@@ -1717,7 +1808,7 @@ export class ArcaRelaySyncSession {
     }
     hexToFixedBytes(groupIdHex, 16, "groupIdHex");
     const ws = this.socket;
-    const requestId = this.allocateRequestId();
+    const requestId = this.allocateControlRequestId();
     const encodedFrames = this.buildChangeGroupFrames(
       requestId,
       groupIdHex,
@@ -1868,9 +1959,70 @@ export class ArcaRelaySyncSession {
    * asynchronously, honoring negotiated `maxFrameBytes`. Multi-change atomic batches
    * (`arcanine.atomic-group.v1` or held batches exceeding a single `ChangeBatch` frame) are
    * automatically shipped as one atomic `ChangeGroup` (`36..=38`) instead of splitting into
-   * separate `ChangeBatch` frames.
+   * separate `ChangeBatch` frames. Text held by `typingDelivery: "word"` is sent too.
    */
   flushOutboundChanges(): number {
+    const leasePersisted = this.typingHold?.leasePersisted ?? false;
+    this.endTypingHold();
+    const sent = this.transmitOutboundChanges(leasePersisted);
+    this.sendPresenceAfterTyping();
+    return sent;
+  }
+
+  /** Starts or extends the wait for the end of the word being typed. */
+  private holdTyping(): void {
+    const now = Date.now();
+    const hold = this.typingHold;
+    if (hold !== null) {
+      clearTimeout(hold.timer);
+      const delay = Math.min(TYPING_PAUSE_MS, hold.deadline - now);
+      if (delay <= 0) {
+        this.flushOutboundChanges();
+      } else {
+        hold.timer = setTimeout(this.sendHeldTyping, delay);
+      }
+      return;
+    }
+    const started: TypingHold = {
+      deadline: now + TYPING_MAX_WAIT_MS,
+      timer: setTimeout(this.sendHeldTyping, TYPING_PAUSE_MS),
+      stopWatchingPage: onPageHidden(this.sendHeldTyping),
+      leasePersisted: false,
+    };
+    this.typingHold = started;
+    // Persisting now lets a disconnect or a closing page send the text without waiting for the store.
+    this.persistDeviceLeaseAmbiguousBeforeSend()?.then(
+      () => {
+        started.leasePersisted = true;
+      },
+      () => {},
+    );
+  }
+
+  /** Sends the text held by `typingDelivery: "word"` now; does nothing when no text is held. */
+  private readonly sendHeldTyping = (): void => {
+    if (this.typingHold !== null) {
+      this.flushOutboundChanges();
+    }
+  };
+
+  private endTypingHold(): void {
+    if (this.typingHold !== null) {
+      clearTimeout(this.typingHold.timer);
+      this.typingHold.stopWatchingPage();
+      this.typingHold = null;
+    }
+  }
+
+  private sendPresenceAfterTyping(): void {
+    const body = this.presenceAfterTyping;
+    this.presenceAfterTyping = null;
+    if (body !== null) {
+      this.sendPresence(body);
+    }
+  }
+
+  private transmitOutboundChanges(leasePersisted: boolean): number {
     if (
       this.status !== "connected" ||
       !this.socket ||
@@ -2008,7 +2160,9 @@ export class ArcaRelaySyncSession {
         this.inFlightHeldAtomicGroups.add(item.requestId);
       }
     }
-    const pendingAmbiguousPersist = this.persistDeviceLeaseAmbiguousBeforeSend();
+    const pendingAmbiguousPersist = leasePersisted
+      ? null
+      : this.persistDeviceLeaseAmbiguousBeforeSend();
     this.publish();
     const failOutboundSend = (error: unknown) => {
       if (this.socket !== ws) {
@@ -2077,6 +2231,10 @@ export class ArcaRelaySyncSession {
     if (this.status !== "connected" || !this.socket) {
       return;
     }
+    if (this.typingHold !== null) {
+      this.presenceAfterTyping = body;
+      return;
+    }
     const sequence = this.nextPresenceSequence;
     this.nextPresenceSequence += 1;
     const frame = createPresenceUpdateFrame({
@@ -2103,6 +2261,7 @@ export class ArcaRelaySyncSession {
   }
 
   disconnect(): void {
+    this.sendHeldTyping();
     this.connectGeneration += 1;
     this.isRefreshingToken = false;
     this.tokenRefreshAttempts = 0;
@@ -2177,6 +2336,8 @@ export class ArcaRelaySyncSession {
   private markConnected(): void {
     this.completeDeviceLeaseOnCatchUp();
     this.status = "connected";
+    // A catch-up on a live connection returns here without renewing the connection.
+    this.connectedAtMs ??= Date.now();
     this.hasConnectedOnce = true;
     if (this.reconnectPending) {
       this.reconnectCount += 1;
@@ -2462,6 +2623,14 @@ export class ArcaRelaySyncSession {
     return true;
   }
 
+  /** Starts a new ticket-renewal budget when the connection being lost had been stable. */
+  private renewTicketBudgetAfterStableConnection(): void {
+    if (wasStableConnection(this.connectedAtMs)) {
+      this.tokenRefreshAttempts = 0;
+    }
+    this.connectedAtMs = null;
+  }
+
   /**
    * Hands a lost connection to automatic reconnection. Returns true when the loss was taken over: a timer is
    * pending and the status is "connecting", or the attempts are exhausted and the status is "failed". Returns
@@ -2481,6 +2650,7 @@ export class ArcaRelaySyncSession {
     if (this.cancelReconnectTimer !== null) {
       return true;
     }
+    this.renewTicketBudgetAfterStableConnection();
     const nextAttempt = this.reconnectAttempt + 1;
     if (nextAttempt > this.reconnectPolicy.maxAttempts) {
       this.reconnectPending = false;
@@ -2841,6 +3011,7 @@ export class ArcaRelaySyncSession {
     },
   ): Promise<ArcaRelaySyncSnapshot> {
     const { officialRegistrySha256Hex, stateProfiles } = opts;
+    this.connectedAtMs = null;
     let ws: WebSocketLike;
     try {
       ws = this.webSocketFactory(url, protocols);
@@ -3753,6 +3924,8 @@ export class ArcaRelaySyncSession {
   }
 
   private teardownSocket(sendCloseFrame: boolean): void {
+    this.endTypingHold();
+    this.presenceAfterTyping = null;
     this.rotateAwayFromRelayAssignedActor(true);
     const ws = this.socket;
     this.socket = null;
@@ -3831,6 +4004,9 @@ export class ArcaRelaySyncSession {
       this.scheduleTransientRetry();
       this.publish();
       return;
+    }
+    if (nackPayload.code === "TokenExpired") {
+      this.renewTicketBudgetAfterStableConnection();
     }
     if (
       nackPayload.code === "TokenExpired" &&
@@ -4904,6 +5080,12 @@ export class ArcaRelaySyncSession {
       : typeof error === "object" && error !== null && "message" in error
         ? String((error as { message: unknown }).message)
         : String(error);
+  }
+
+  /** Allocates the id of a request that must reach the relay after the text typed before it. */
+  private allocateControlRequestId(): number {
+    this.sendHeldTyping();
+    return this.allocateRequestId();
   }
 
   private allocateRequestId(): number {

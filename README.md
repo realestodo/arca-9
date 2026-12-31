@@ -1,6 +1,6 @@
 # Arca-9
 
-**Arca-9** (`v0.1.0-alpha.9`) is a deterministic, provider-agnostic,
+**Arca-9** (`v0.1.0-alpha.10`) is a deterministic, provider-agnostic,
 native-first collaborative backoffice engine paired with lightweight native and
 web clients so humans and AI agents collaborate over one canonical document
 graph.
@@ -23,7 +23,7 @@ component-specific semantics.
 
 ## Project status
 
-Arca-9 `0.1.0-alpha.9` is built on a single current contract (`ADR-0021`):
+Arca-9 `0.1.0-alpha.10` is built on a single current contract (`ADR-0021`):
 `change-body` `2`, `canonical-state` `4`, `snapshot-blob` `4`,
 `sync-protocol-frame` `4`, and `native-abi` `1.3` (`87` exports, `17` structs,
 `6` capability flags, including `arca_runtime_transact_host_command`,
@@ -39,6 +39,9 @@ Implemented today:
   human and agent profiles, and follow controls. Presence is opt-in and
   stays out of snapshots and undo. See the
   [integration guide](docs/getting-started.md#collaborative-presence).
+- **Word-level typing delivery.** Embedded web and Apple sessions send typed
+  text word by word by default, and hosts can opt into per-keystroke delivery.
+  See [Typing delivery](docs/getting-started.md#typing-delivery).
 - **24-definition Plate-parity catalog and manifest-only extensibility.** The
   official registry (`schemas/component-registry-official.json`, `ADR-0023`)
   ships 24 definitions across `core.generic.v1`, `core.dataset.v3`, and
@@ -180,7 +183,7 @@ ADR-0014.
 
 - `specs/`: normative behavior of the runtime.
 - `api/`: language-neutral public API sketches.
-- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.9`) for codec,
+- `runtime/`: Rust reference implementation crates (`0.1.0-alpha.10`) for codec,
   history, runtime, durable authoring, snapshots, text, conformance,
   memory/filesystem/PostgreSQL providers, transport-independent relay room,
   native C ABI, WebAssembly binding, deterministic replay debugger
@@ -213,7 +216,7 @@ ADR-0014.
   `release-export-manifest.json`).
 - `adrs/`: architectural decisions and rationale.
 - `tests/conformance/`: provider, replica and semantic vector requirements.
-- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.9` usage guide
+- `docs/getting-started.md`: complete Arca-9 `v0.1.0-alpha.10` usage guide
   covering relay setup, Docker, Swift, TypeScript/React, custom `131` blocks,
   and AI agents.
 - `docs/auth-room-tickets.md`: provider-agnostic `SPEC-013` Room Ticket JWT v1

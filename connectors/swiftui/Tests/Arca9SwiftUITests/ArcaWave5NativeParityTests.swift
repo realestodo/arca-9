@@ -1,5 +1,6 @@
 import Arca9Client
 @testable import Arca9SwiftUI
+import Arca9TestSupport
 import CArca9FFI
 import CryptoKit
 import Foundation
@@ -3031,4 +3032,365 @@ final class ArcaWave5NativeParityTests: XCTestCase {
             await session.disconnectAndReleaseDeviceLease()
         }
     }
+    // MARK: - 10. Typing delivery
+
+    @MainActor
+    private struct Typist {
+        let document: ArcaObservableDocument
+        let session: ArcaRelaySyncSession
+        let transport: ControllableMockRelayTransport
+        let textId: ArcaId
+        let start: Int
+
+        func type(_ text: String) async throws {
+            for letter in text {
+                let end = UInt64(document.texts[textId]?.visibleText.unicodeScalars.count ?? 0)
+                try await document.insertText(textId: textId, scalarIndex: end, text: String(letter))
+            }
+        }
+
+        /// What the relay received since the text was created: change counts, or the kind of any other frame.
+        func received() -> [String] {
+            transport.recordedFrames().dropFirst(start).map { frame in
+                if case .changeBatch(let changes, _) = frame.payload { return "\(changes.count)" }
+                return "\(frame.frameType)"
+            }
+        }
+
+        func waitForFrames(_ count: Int) async throws {
+            _ = try await transport.nextSentFrame(at: start + count - 1)
+        }
+    }
+
+    /// Delays every send, so that a test can act while a flush is in progress.
+    private final class SlowRelayTransport: ArcaRelayTransport {
+        private let base: ControllableMockRelayTransport
+
+        init(_ base: ControllableMockRelayTransport) { self.base = base }
+
+        func send(_ data: Data) async throws {
+            try await Task.sleep(for: .milliseconds(100))
+            try await base.send(data)
+        }
+
+        func receive() async throws -> Data { try await base.receive() }
+
+        func close() { base.close() }
+    }
+
+    @MainActor
+    private func openTypist(
+        _ delivery: ArcaTypingDelivery? = nil,
+        slowly: Bool = false,
+        lease: ArcaDeviceActorLeaseManager? = nil
+    ) async throws -> Typist {
+        let document = try await ArcaObservableDocument.open(
+            documentId: .randomNonZero(),
+            scopeId: .randomNonZero(),
+            actorId: .randomNonZero(),
+            primaryTextId: .zero
+        )
+        let transport = ControllableMockRelayTransport()
+        let session = delivery.map {
+            ArcaRelaySyncSession(
+                sessionId: .randomNonZero(), document: document, reconnectPolicy: .disabled, typingDelivery: $0
+            )
+        } ?? ArcaRelaySyncSession(
+            sessionId: .randomNonZero(), document: document, reconnectPolicy: .disabled, deviceActorManager: lease
+        )
+        let connecting = Task { @MainActor in
+            try await session.connect(transport: slowly ? SlowRelayTransport(transport) : transport)
+        }
+        let hello = try await transport.nextSentFrame(at: 0)
+        try transport.pushInbound(try Self.makeServerHello(replyingTo: hello, stateHash: document.stateHash))
+        try await connecting.value
+        let created = try await document.transactHostStep(.createRootText)
+        _ = try await transport.nextSentFrame(at: 1)
+        return Typist(
+            document: document,
+            session: session,
+            transport: transport,
+            textId: try XCTUnwrap(created.created.first?.id),
+            start: 2
+        )
+    }
+
+    @MainActor
+    func testTypingDeliverySendsOneBatchPerWordByDefault() async throws {
+        let typist = try await openTypist()
+        try await typist.type("hola ")
+        try await typist.waitForFrames(1)
+        try await typist.type("mundo,")
+        try await typist.waitForFrames(2)
+        XCTAssertEqual(typist.received(), ["5", "6"])
+        typist.session.disconnect()
+    }
+
+    @MainActor
+    func testTypingDeliverySendsEveryLetterWhenTheHostAsksForIt() async throws {
+        let typist = try await openTypist(.letter)
+        for (index, letter) in ["h", "o", "l", "a"].enumerated() {
+            try await typist.type(letter)
+            try await typist.waitForFrames(index + 1)
+        }
+        XCTAssertEqual(typist.received(), ["1", "1", "1", "1"])
+        typist.session.disconnect()
+    }
+
+    @MainActor
+    func testTypingDeliverySendsAnUnfinishedWordAfterAPause() async throws {
+        let typist = try await openTypist()
+        try await typist.type("ho")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(typist.received(), [])
+        try await typist.waitForFrames(1)
+        XCTAssertEqual(typist.received(), ["2"])
+        typist.session.disconnect()
+    }
+
+    @MainActor
+    func testTypingDeliveryDoesNotHoldTextLongerThanOneSecondWhileTypingContinues() async throws {
+        let typist = try await openTypist()
+        let start = ContinuousClock.now
+        while typist.received().isEmpty, ContinuousClock.now - start < .seconds(3) {
+            try await typist.type("a")
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(1500))
+        typist.session.disconnect()
+    }
+
+    @MainActor
+    func testTypingDeliverySendsAnyOtherEditAtOnceAfterTheTextTypedBeforeIt() async throws {
+        let typist = try await openTypist()
+        try await typist.type("ho")
+        let typed = typist.document.drainOutboundChanges()
+        typist.document.requeueOutboundChanges(typed)
+        XCTAssertEqual(typed.count, 2)
+        try await typist.document.transactHostStep(.createRootText)
+        try await typist.waitForFrames(1)
+        guard case .changeBatch(let changes, _) = try XCTUnwrap(typist.transport.recordedFrames().last).payload else {
+            return XCTFail("expected a ChangeBatch")
+        }
+        XCTAssertEqual(changes.count, 3)
+        XCTAssertEqual(Array(changes.prefix(2)), typed)
+        typist.session.disconnect()
+    }
+
+    @MainActor
+    func testTypingDeliverySendsPresenceAfterTheTextThatItsAnchorsMayName() async throws {
+        let typist = try await openTypist()
+        try await typist.type("ho")
+        try await typist.session.sendPresence(Data([1]))
+        try await typist.session.sendPresence(Data([2]))
+        XCTAssertEqual(typist.received(), [])
+        try await typist.waitForFrames(2)
+        XCTAssertEqual(typist.received(), ["2", "presenceUpdate"])
+        guard case .presenceUpdate(_, let body) = try XCTUnwrap(typist.transport.recordedFrames().last).payload else {
+            return XCTFail("expected a PresenceUpdate")
+        }
+        XCTAssertEqual(body, Data([2]))
+        typist.session.disconnect()
+    }
+
+    @MainActor
+    func testTypingDeliverySendsTheUnfinishedWordBeforeACheckpointRequest() async throws {
+        let typist = try await openTypist()
+        try await typist.type("ho")
+        let checkpoint = Task { @MainActor in try await typist.session.createCheckpoint(label: "v1") }
+        try await typist.waitForFrames(2)
+        XCTAssertEqual(typist.received(), ["2", "checkpointRequest"])
+        typist.session.disconnect()
+        _ = await checkpoint.result
+    }
+
+    @MainActor
+    func testTypingDeliveryCheckpointWaitsForTheUnfinishedWordWhileAFlushIsInProgress() async throws {
+        let typist = try await openTypist(slowly: true)
+        try await typist.type("hola ")
+        try await Task.sleep(for: .milliseconds(30))
+        try await typist.type("x")
+        let checkpoint = Task { @MainActor in try await typist.session.createCheckpoint(label: "v1") }
+        try await typist.waitForFrames(3)
+        XCTAssertEqual(typist.received(), ["5", "1", "checkpointRequest"])
+        typist.session.disconnect()
+        _ = await checkpoint.result
+    }
+
+    @MainActor
+    func testTypingDeliveryDisconnectSendsTheUnfinishedWordWhileAFlushIsInProgress() async throws {
+        for awaitsRelease in [false, true] {
+            let typist = try await openTypist(slowly: true)
+            try await typist.type("hola ")
+            try await Task.sleep(for: .milliseconds(30))
+            try await typist.type("x")
+            if awaitsRelease {
+                await typist.session.disconnectAndReleaseDeviceLease()
+            } else {
+                typist.session.disconnect()
+            }
+            try await typist.waitForFrames(2)
+            XCTAssertEqual(typist.received(), ["5", "1"])
+        }
+    }
+
+    @MainActor
+    func testTypingDeliveryDisconnectPersistsTheDeviceLeaseAndSendsTheUnfinishedWord() async throws {
+        let storage = ArcaMemoryDeviceActorStorage()
+        let typist = try await openTypist(
+            lease: .inMemory(storage: storage, lock: ArcaMemoryDeviceActorLock())
+        )
+        try await typist.type("ho")
+        typist.session.disconnect()
+        try await typist.waitForFrames(1)
+        XCTAssertEqual(typist.received(), ["2"])
+        let record = try await Self.readPersistedDeviceRecord(
+            storage: storage, docId: typist.document.documentId, scopeId: typist.document.scopeId
+        )
+        XCTAssertTrue(record.ambiguous)
+    }
+
+    @MainActor
+    func testTypingDeliveryDisconnectSendsTheLatestPresenceAfterTheUnfinishedWord() async throws {
+        let typist = try await openTypist()
+        try await typist.type("ho")
+        try await typist.session.sendPresence(Data([7]))
+        typist.session.disconnect()
+        try await typist.waitForFrames(2)
+        XCTAssertEqual(typist.received(), ["2", "presenceUpdate"])
+    }
+
+    @MainActor
+    func testTypingDeliverySendsTheUnfinishedWordWhenTheHostReleasesTheSession() async throws {
+        var typist: Typist? = try await openTypist()
+        try await typist?.type("ho")
+        let transport = try XCTUnwrap(typist?.transport)
+        weak let session = typist?.session
+        typist = nil
+        guard case .changeBatch(let changes, _) = try await transport.nextSentFrame(at: 2).payload else {
+            return XCTFail("expected a ChangeBatch")
+        }
+        XCTAssertEqual(changes.count, 2)
+        try await waitUntil { session == nil }
+    }
+
+    /// A session on a relay that accepts every ticket; `expire` ends the current one.
+    @MainActor
+    private final class TicketedSession {
+        let session: ArcaRelaySyncSession
+        private var transports: [ControllableMockRelayTransport] = []
+
+        init(stableAfter duration: Duration) async throws {
+            let document = try await ArcaObservableDocument.open(
+                documentId: .randomNonZero(), scopeId: .randomNonZero(), actorId: .randomNonZero(), primaryTextId: .zero
+            )
+            session = ArcaRelaySyncSession(
+                sessionId: .randomNonZero(),
+                document: document,
+                reconnectPolicy: ArcaReconnectPolicy(
+                    initialDelayNanoseconds: 1_000_000, heartbeatIntervalNanoseconds: nil
+                ),
+                ticketProvider: { "hdr.payload.sig" }
+            )
+            session.stableConnectionDuration = duration
+            let hash = document.stateHash
+            try await session.connect { @MainActor in
+                let transport = ControllableMockRelayTransport { transport, frame in
+                    guard case .clientHello = frame.payload,
+                          let hello = try? makeServerHello(replyingTo: frame, stateHash: hash) else { return }
+                    try? transport.pushInbound(hello)
+                }
+                self.transports.append(transport)
+                return transport
+            }
+        }
+
+        func expire() async throws {
+            let nack = ArcaWireFrame(
+                frameType: .nack,
+                sessionId: session.sessionId,
+                documentId: session.document.documentId,
+                scopeId: session.document.scopeId,
+                requestId: nil,
+                payload: .nack(try ArcaWireNack(code: "TokenExpired", diagnostic: "room ticket has expired"))
+            )
+            try await untilSettled { try $0.pushInbound(nack) }
+        }
+
+        func drop() async throws {
+            try await untilSettled { $0.failReceive() }
+        }
+
+        private func untilSettled(_ lose: (ControllableMockRelayTransport) throws -> Void) async throws {
+            let count = transports.count
+            try lose(XCTUnwrap(transports.last))
+            for _ in 0..<500 {
+                if case .failed = session.state { return }
+                if case .connected = session.state, transports.count > count { return }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTFail("the session neither reconnected nor gave up: \(session.state)")
+        }
+
+        var isConnected: Bool {
+            if case .connected = session.state { true } else { false }
+        }
+    }
+
+    /// The limit of refused renewals is covered by the bounded `TokenExpired` loop test.
+    @MainActor
+    func testRoutineTicketExpiryKeepsAnIdleSessionConnected() async throws {
+        let ticketed = try await TicketedSession(stableAfter: .milliseconds(20))
+        for renewal in 1...6 {
+            try await Task.sleep(for: .milliseconds(30))
+            try await ticketed.expire()
+            XCTAssertTrue(ticketed.isConnected, "renewal \(renewal)")
+        }
+        ticketed.session.disconnect()
+    }
+
+    @MainActor
+    func testTicketRenewsAfterALongSessionThatEndsWithALostConnection() async throws {
+        let ticketed = try await TicketedSession(stableAfter: .milliseconds(400))
+        for _ in 0..<3 { try await ticketed.expire() }
+        XCTAssertTrue(ticketed.isConnected)
+        try await Task.sleep(for: .milliseconds(450))
+        try await ticketed.drop()
+        try await ticketed.expire()
+        XCTAssertTrue(ticketed.isConnected)
+        ticketed.session.disconnect()
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testTypingDeliverySynchronousDisconnectDeliversTheUnfinishedWordToALiveRelay() async throws {
+        let documentId = ArcaId.randomNonZero()
+        let scopeId = ArcaId.randomNonZero()
+        let server = try ArcaManagedRelayServer.start(documentId: documentId, scopeId: scopeId)
+        defer { server.stop() }
+        let writer = try await ArcaObservableDocument.open(
+            documentId: documentId, scopeId: scopeId, actorId: .randomNonZero(), primaryTextId: .zero
+        )
+        let writing = ArcaRelaySyncSession(sessionId: .randomNonZero(), document: writer)
+        try await writing.connect(url: server.url)
+        let created = try await writer.transactHostStep(.createRootText)
+        let textId = try XCTUnwrap(created.created.first?.id)
+        try await writer.insertText(textId: textId, scalarIndex: 0, text: "hola")
+        writing.disconnect()
+        XCTAssertGreaterThan(writer.pendingOutboundChangeCount, 0, "unacknowledged text stays queued")
+
+        var delivered: String?
+        for _ in 0..<50 where delivered != "hola" {
+            let reader = try await ArcaObservableDocument.open(
+                documentId: documentId, scopeId: scopeId, actorId: .randomNonZero(), primaryTextId: .zero
+            )
+            let reading = ArcaRelaySyncSession(sessionId: .randomNonZero(), document: reader)
+            try await reading.connect(url: server.url)
+            delivered = reader.texts[textId]?.visibleText
+            reading.disconnect()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(delivered, "hola")
+    }
+    #endif
 }

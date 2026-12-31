@@ -521,6 +521,7 @@ export {
   type ArcaSealPreconditions,
   type ArcaThinActorMode,
   type ArcaTicketAttribution,
+  type ArcaTypingDelivery,
   type ArcaWireFrame,
   type ArcaWireFramePayload,
   type WebSocketFactory,

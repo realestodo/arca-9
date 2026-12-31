@@ -11,14 +11,16 @@
     "CLAUDE.md",
     "GEMINI.md",
     "llms.txt",
-    "tools/sync_agent_docs.py"
+    "tools/sync_agent_docs.py",
+    "docs/arca9-app-ui-spec.md"
   ],
   "excluded_path_prefixes": [
     ".agents/",
     ".claude/",
     ".codex/",
     "briefs/",
-    "docs/performance-runs/artifacts/"
+    "docs/performance-runs/artifacts/",
+    "apps/Arca9/"
   ],
   "excluded_basenames": [
     "settings.local.json",

@@ -648,5 +648,8 @@ _ = try await thinStore.connect(url: URL(string: "wss://relay.example.com")!)
     automatically refreshes on **mid-session** `TokenExpired` (not initial
     handshake `TokenExpired`), and Swift `ArcaRelaySyncSession` automatically
     refreshes on `TokenExpired` reconnects; both bound consecutive refresh
-    attempts by `maxTokenRefreshAttempts` (default `3`), resetting the counter
-    only upon receiving a durable `Ack` (or explicit `connect()`/`disconnect()`).
+    attempts by `maxTokenRefreshAttempts` (default `3`). The counter resets on a
+    durable `Ack`, on explicit `connect()`/`disconnect()`, and when the lost
+    connection had lasted at least 10 seconds. An idle session therefore stays
+    connected for as long as its provider returns valid tickets. Issue tickets
+    that last longer than 10 seconds.

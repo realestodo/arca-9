@@ -1,6 +1,6 @@
 # `@arca9/react`
 
-React connector and 24-block renderer/editor library for **Arca-9** (`v0.1.0-alpha.9`, MIT License, Node.js `>=22.0.0`, `react >=18.0.0`).
+React connector and 24-block renderer/editor library for **Arca-9** (`v0.1.0-alpha.10`, MIT License, Node.js `>=22.0.0`, `react >=18.0.0`).
 
 `@arca9/react` supports both embedded WebAssembly stores (`@arca9/react`, `@arca9/react/browser`) and **100% WASM-free, Node-free** thin-client stores and block editors (`@arca9/react/client`, `@arca9/react/blocks`).
 
@@ -29,8 +29,8 @@ Copy both `.tgz` archives into your repository (for example `vendor/`), verify t
 ```json
 {
   "dependencies": {
-    "@arca9/collab": "file:./vendor/arca9-collab-0.1.0-alpha.9.tgz",
-    "@arca9/react": "file:./vendor/arca9-react-0.1.0-alpha.9.tgz",
+    "@arca9/collab": "file:./vendor/arca9-collab-0.1.0-alpha.10.tgz",
+    "@arca9/react": "file:./vendor/arca9-react-0.1.0-alpha.10.tgz",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   }

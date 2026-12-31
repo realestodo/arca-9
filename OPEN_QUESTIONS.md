@@ -29,7 +29,7 @@
 ## Product and implementation decisions
 
 1. **Resolved (07-07-2026):** the polished reference demo client targets SwiftUI on macOS; the WinUI 3 connector follows afterwards within the frameworks brief.
-2. What transaction batching interval gives the best typing latency versus change overhead?
+2. **Partly resolved (30-12-2026):** embedded sessions send typed text word by word by default (`typingDelivery`, 400 ms pause, 1 s limit), and hosts can opt into per-keystroke delivery. Still open: whether the keystrokes of a word should also be stored as one change, and how thin clients can group typing while drawing it at once.
 3. Which table cell types are in the hackathon demo beyond text and decimal?
 4. Whether the AI actor emits direct semantic commands or reviewable proposal branches by default.
 5. **Settled (`RM9`, 29-11-2026: `Francisco Ávila`):** the root MIT `LICENSE` file names `Francisco Ávila` as copyright holder.

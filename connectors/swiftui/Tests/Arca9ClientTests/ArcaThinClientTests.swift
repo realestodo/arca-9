@@ -1,4 +1,4 @@
-import Arca9Client
+@testable import Arca9Client
 import CryptoKit
 import Foundation
 import Network
@@ -4530,6 +4530,49 @@ final class ArcaThinClientTests: XCTestCase {
             requestId: requestId,
             payload: .nack(try ArcaWireNack(code: code, diagnostic: diagnostic))
         )
+    }
+
+    func testRoutineTicketExpiryKeepsAnIdleThinClientConnected() async throws {
+        let documentId = ArcaId.randomNonZero()
+        let scopeId = ArcaId.randomNonZero()
+        let renewals = 6
+        let server = try await LocalMultiConnectionWebSocketServer.start { idx, conn in
+            do {
+                let sessionId = try ArcaId(repeatingNonZero: UInt8(idx))
+                _ = try await Self.acceptServerOpen(
+                    on: conn, documentId: documentId, scopeId: scopeId, sessionId: sessionId,
+                    stateHash: .randomNonZero()
+                )
+                guard idx <= renewals else { return }
+                try await Task.sleep(for: .milliseconds(40))
+                let nack = try Self.makeNackFrame(
+                    sessionId: sessionId, documentId: documentId, scopeId: scopeId,
+                    requestId: nil, code: "TokenExpired", diagnostic: "room ticket has expired"
+                )
+                try await conn.sendBinary(try nack.encode())
+            } catch {
+                await conn.close()
+            }
+        }
+        defer { server.stop() }
+        let client = ArcaThinClient(
+            documentId: documentId,
+            scopeId: scopeId,
+            ticketProvider: { "hdr.payload.sig" },
+            reconnectPolicy: ArcaThinReconnectPolicy(enabled: true)
+        )
+        await client.setStableConnectionDuration(.milliseconds(20))
+        _ = try await client.connect(url: server.url)
+        let deadline = Date().addingTimeInterval(5)
+        var snapshot = await client.snapshot()
+        while snapshot.reconnectCount < renewals, Date() < deadline {
+            if case .failed = snapshot.status { break }
+            try await Task.sleep(for: .milliseconds(10))
+            snapshot = await client.snapshot()
+        }
+        XCTAssertEqual(snapshot.status, .connected)
+        XCTAssertEqual(snapshot.reconnectCount, renewals)
+        await client.disconnect()
     }
 
     private static func acceptServerOpen(

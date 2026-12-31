@@ -190,6 +190,12 @@ export interface ArcaPatchStreamEvent {
   readonly patches: readonly Patch[];
 }
 
+/** Receives each queued local change and the patch event of the commit that produced it. */
+export type ArcaOutboundChangeListener = (
+  changeBytes: Uint8Array,
+  event: ArcaPatchStreamEvent,
+) => void;
+
 export interface ArcaDocumentSessionSnapshot {
   readonly revision: number;
   readonly stateHashHex: string | null;
@@ -589,9 +595,7 @@ export class ArcaDocumentSession {
   private readonly patchListeners = new Set<
     (event: ArcaPatchStreamEvent) => void
   >();
-  private readonly outboundListeners = new Set<
-    (changeBytes: Uint8Array) => void
-  >();
+  private readonly outboundListeners = new Set<ArcaOutboundChangeListener>();
   private readonly textCache = new Map<string, string>();
   private readonly trackedSelections = new Map<string, SelectionAnchorPair>();
   private readonly activeTypingMarks = new Map<string, TypingMarkSpec>();
@@ -694,7 +698,7 @@ export class ArcaDocumentSession {
   };
 
   subscribeOutboundChanges = (
-    listener: (changeBytes: Uint8Array) => void,
+    listener: ArcaOutboundChangeListener,
   ): (() => void) => {
     this.outboundListeners.add(listener);
     return () => {
@@ -2709,7 +2713,7 @@ export class ArcaDocumentSession {
     this.notifyPatchListeners(event);
     this.notifyStateListeners();
     for (const listener of this.outboundListeners) {
-      listener(outboundCopy);
+      listener(outboundCopy, event);
     }
   }
 
@@ -2757,7 +2761,7 @@ export class ArcaDocumentSession {
     this.notifyStateListeners();
     for (const copy of outboundCopies) {
       for (const listener of this.outboundListeners) {
-        listener(copy);
+        listener(copy, event);
       }
     }
   }

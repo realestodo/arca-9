@@ -131,6 +131,42 @@ public struct ArcaReconnectPolicy: Equatable, Sendable {
     }
 }
 
+/// When typed text leaves this replica. Local commits are immediate in both modes, and any edit other
+/// than typing or deleting text is sent at once, after the text typed before it.
+public enum ArcaTypingDelivery: Equatable, Sendable {
+    /// Sends consecutive typing together when a word ends (whitespace, punctuation or a symbol),
+    /// after a 400 ms pause, or 1 s after the first unsent edit, whichever comes first.
+    case word
+    /// Sends every edit as soon as it is committed. Peers see each letter, at the cost of one relay
+    /// request and one provider transaction per keystroke.
+    case letter
+
+    static let pause: Duration = .milliseconds(400)
+    static let maximumWait: Duration = .seconds(1)
+
+    /// Whether a commit only types or deletes text and does not end a word.
+    static func isUnfinishedTyping(_ patches: [ArcaPatch]) -> Bool {
+        var editsText = false
+        for patch in patches {
+            switch patch {
+            case .textInserted(_, _, let text):
+                guard !text.contains(where: { $0.isWhitespace || $0.isPunctuation || $0.isSymbol }) else {
+                    return false
+                }
+                editsText = true
+            case .textDeleted:
+                editsText = true
+            case .marksChanged:
+                // Typing with an active mark also reports the marks of the new text.
+                continue
+            default:
+                return false
+            }
+        }
+        return editsText
+    }
+}
+
 /// Outcome returned by `ArcaRelaySyncSession.resynchronizeFromRoom(url:)` when recovering
 /// from a terminal relay refusal (ADR-0022 decision 8.5, rule B-5).
 public struct ArcaResyncOutcome: Equatable, Sendable {
@@ -192,6 +228,8 @@ public final class ArcaRelaySyncSession {
     public let sessionId: ArcaId
     public let document: ArcaObservableDocument
     public let reconnectPolicy: ArcaReconnectPolicy
+    /// When typed text is sent to the relay.
+    public let typingDelivery: ArcaTypingDelivery
     /// Optional stable device identifier (`1..=128` UTF-8 bytes) advertised in `ClientHello`
     /// `options[0]` when `deviceActorManager == nil` to request a relay-managed exclusive embedded
     /// actor slot (`Wave C Item 9(b)`).
@@ -351,6 +389,12 @@ public final class ArcaRelaySyncSession {
     private var activeConnectionHasDynamicTicketProvider: Bool = false
     @ObservationIgnored
     private var tokenRefreshAttempts: Int = 0
+    /// When the current connection was established; `nil` once its loss has been handled.
+    @ObservationIgnored
+    private var connectedSince: ContinuousClock.Instant?
+    /// How long a connection must last for its ticket to count as valid.
+    @ObservationIgnored
+    var stableConnectionDuration: Duration = .seconds(10)
     @ObservationIgnored
     internal var urlTransportBuilder: @Sendable (URLRequest, Int) -> any ArcaRelayTransport = {
         URLSessionRelayTransport(request: $0, maximumMessageSize: $1)
@@ -379,6 +423,17 @@ public final class ArcaRelaySyncSession {
     private var inFlight = ArcaInFlightBatches()
     @ObservationIgnored
     private var isFlushing: Bool = false
+    /// Callers waiting for the flush in progress, which also sends the text that they released.
+    @ObservationIgnored
+    private var flushWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Time at which the typed text now held must be sent; `nil` while no text is held.
+    @ObservationIgnored
+    private var typingHoldDeadline: ContinuousClock.Instant?
+    @ObservationIgnored
+    private nonisolated(unsafe) var typingHoldTask: Task<Void, Never>?
+    /// Latest presence body withheld until the text that its anchors may name has been sent.
+    @ObservationIgnored
+    private var presenceAfterTyping: Data?
     @ObservationIgnored
     private let transientRetryBaseDelay: Duration
     @ObservationIgnored
@@ -474,6 +529,7 @@ public final class ArcaRelaySyncSession {
     ///   - maxFrameBytes: maximum wire frame size advertised in `ClientHello`.
     ///   - maxAckedChangeIds: maximum history length retained in `ackedChangeIds`.
     ///   - reconnectPolicy: automatic reconnect backoff and client `Ping`/`Pong` heartbeat settings.
+    ///   - typingDelivery: when typed text is sent to the relay.
     public init(
         sessionId: ArcaId,
         document: ArcaObservableDocument,
@@ -484,12 +540,14 @@ public final class ArcaRelaySyncSession {
         reconnectPolicy: ArcaReconnectPolicy = .default,
         ticketProvider: ArcaRoomTicketProvider? = nil,
         deviceActorManager: ArcaDeviceActorLeaseManager? = nil,
-        deviceId: String? = nil
+        deviceId: String? = nil,
+        typingDelivery: ArcaTypingDelivery = .word
     ) {
         let effectiveMaxBytes = maxFrameBytes > 0 ? maxFrameBytes : ArcaWireFrame.defaultMaxFrameBytes
         self.sessionId = sessionId
         self.document = document
         self.reconnectPolicy = reconnectPolicy
+        self.typingDelivery = typingDelivery
         self.deviceId = deviceId
         self.defaultTicketProvider = ticketProvider
         self.deviceActorManager = deviceActorManager
@@ -499,8 +557,9 @@ public final class ArcaRelaySyncSession {
         self.localMaxFrameBytes = effectiveMaxBytes
         self.negotiatedMaxFrameBytes = effectiveMaxBytes
         self.maxAckedChangeIds = max(0, maxAckedChangeIds)
-        self.outboundObserverId = document.addOutboundObserver { [weak self] _ in
+        self.outboundObserverId = document.addOutboundObserver { [weak self] _, patches in
             guard let self else { return }
+            let holdsTyping = self.holdTypingIfUnfinished(patches)
             if self.activeDeviceLease != nil && !self.deviceLeaseCaughtUp {
                 self.localCommitBeforeCatchUp = true
                 self.deviceLeaseAmbiguous = true
@@ -510,7 +569,9 @@ public final class ArcaRelaySyncSession {
                 guard let self else { return }
                 await self.flushDeferredRelayActorRotation()
                 await self.handleLocalOutboundWhileUncaughtUpIfNeeded()
-                await self.flushOutboundChanges()
+                if !holdsTyping {
+                    await self.flushOutboundChanges()
+                }
             }
         }
         self.transactionDrainObserverId = document.addTransactionDrainObserver { [weak self] in
@@ -524,6 +585,7 @@ public final class ArcaRelaySyncSession {
         heartbeatTask?.cancel()
         receiveTask?.cancel()
         retryTask?.cancel()
+        typingHoldTask?.cancel()
         transport?.close()
         if let lease = activeDeviceLease {
             activeDeviceLease = nil
@@ -767,6 +829,7 @@ public final class ArcaRelaySyncSession {
         successorDocumentId: ArcaId,
         successorScopeId: ArcaId
     ) async throws -> ArcaScopeLineage {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected("Relay sync session must be connected before calling sealDocument()")
         }
@@ -802,6 +865,7 @@ public final class ArcaRelaySyncSession {
     }
 
     public func queryLineage() async throws -> ArcaScopeLineage {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected("Relay sync session must be connected before calling queryLineage()")
         }
@@ -837,6 +901,7 @@ public final class ArcaRelaySyncSession {
     public func planRejectedChangesReapplication(
         changes: [Data]? = nil
     ) async throws -> (plan: ArcaSuccessorReapplyPlan, planBytes: Data) {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling planRejectedChangesReapplication()"
@@ -886,6 +951,7 @@ public final class ArcaRelaySyncSession {
         _ changes: [Data],
         preconditions: [ArcaHostPrecondition]
     ) async throws -> (durableIds: [ArcaStateHash], existingIds: [ArcaStateHash]) {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling sendConditionalChanges()"
@@ -974,6 +1040,7 @@ public final class ArcaRelaySyncSession {
         groupId explicitGroupId: ArcaId? = nil,
         preconditions: [ArcaHostPrecondition]? = nil
     ) async throws -> (durableIds: [ArcaStateHash], existingIds: [ArcaStateHash]) {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling sendChangeGroup()"
@@ -1155,6 +1222,7 @@ public final class ArcaRelaySyncSession {
     /// Reads the durable predecessor-to-successor ID map (`SuccessorIdMapRequest` 43 -> `44` or
     /// streamed `31..=32`) for a sealed scope (`ADR-0029` Addition A).
     public func readSuccessorIdMap() async throws -> ArcaSuccessorIdMapOutcome {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling readSuccessorIdMap()"
@@ -1204,6 +1272,7 @@ public final class ArcaRelaySyncSession {
         onCursorExpired: (@Sendable (ArcaFeedCursorExpired) throws -> Void)? = nil,
         onLineage: (@Sendable (ArcaScopeLineage) throws -> Void)? = nil
     ) async throws -> ArcaFeedSubscribeResult {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling subscribeFeed()"
@@ -1275,6 +1344,7 @@ public final class ArcaRelaySyncSession {
     /// Unsubscribes from the per-scope durable change feed (`FeedUnsubscribe` 30) and awaits the
     /// echoed barrier frame without closing the WebSocket session.
     public func unsubscribeFeed() async throws {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling unsubscribeFeed()"
@@ -1348,6 +1418,7 @@ public final class ArcaRelaySyncSession {
 
     /// Creates a named pinned checkpoint (`CheckpointRequest [0, label]`, `ADR-0030` Item 9).
     public func createCheckpoint(label: String = "") async throws -> ArcaCheckpointMetadata {
+        await sendHeldTyping()
         let requestId = allocateRequestId()
         let frame = ArcaWireFrame.checkpointCreate(
             sessionId: sessionId,
@@ -1365,6 +1436,7 @@ public final class ArcaRelaySyncSession {
 
     /// Lists pinned checkpoints for the current scope (`CheckpointRequest [1]`).
     public func listCheckpoints() async throws -> [ArcaCheckpointMetadata] {
+        await sendHeldTyping()
         let requestId = allocateRequestId()
         let frame = ArcaWireFrame.checkpointList(
             sessionId: sessionId,
@@ -1381,6 +1453,7 @@ public final class ArcaRelaySyncSession {
 
     /// Deletes a pinned checkpoint (`CheckpointRequest [2, checkpointId]`).
     public func deleteCheckpoint(_ checkpointId: ArcaId) async throws -> ArcaCheckpointDeleteResult {
+        await sendHeldTyping()
         let requestId = allocateRequestId()
         let frame = ArcaWireFrame.checkpointDelete(
             sessionId: sessionId,
@@ -1402,6 +1475,7 @@ public final class ArcaRelaySyncSession {
         checkpointId: ArcaId,
         queryBytes: Data
     ) async throws -> (stateHash: ArcaStateHash, viewBytes: Data) {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling readAsOfCheckpoint()"
@@ -1506,6 +1580,7 @@ public final class ArcaRelaySyncSession {
         successorDocumentId: ArcaId,
         successorScopeId: ArcaId
     ) async throws -> ArcaScopeLineage {
+        await sendHeldTyping()
         guard case .connected = state, let activeTransport = transport else {
             throw ArcaError.disconnected(
                 "Relay sync session must be connected before calling sealFromCheckpoint()"
@@ -2474,6 +2549,7 @@ public final class ArcaRelaySyncSession {
             }
 
             state = .connected(serverStateHash: finalServerHash)
+            connectedSince = .now
             startHeartbeatLoop(transport: activeTransport, generation: generation)
             await flushOutboundChanges()
             return finalServerHash
@@ -2606,9 +2682,10 @@ public final class ArcaRelaySyncSession {
     }
 
     public func disconnect() {
-        let (lease, installedActor, markAmbiguous) = disconnectCore()
+        let (lease, installedActor, markAmbiguous, sendingHeldTyping) = disconnectCore()
         if let lease {
             Task { @MainActor [weak self] in
+                await sendingHeldTyping?.value
                 if let self {
                     await self.rotateAndReleaseDeviceLease(
                         lease,
@@ -2625,11 +2702,41 @@ public final class ArcaRelaySyncSession {
         }
     }
 
+    /// Encodes the text and the presence held by `ArcaTypingDelivery.word` for a synchronous disconnect.
+    /// The changes stay queued on `document`, because no acknowledgement can arrive before the socket
+    /// closes.
+    private func encodeHeldTyping() -> [Data] {
+        // A flush that is still persisting the device lease holds changes that this text depends on.
+        guard typingHoldDeadline != nil, case .connected = state, activeCatchUp == nil,
+              retryTask == nil, !isFlushing || activeDeviceLease == nil else {
+            return []
+        }
+        let changes = document.drainOutboundChanges()
+        document.requeueOutboundChanges(changes)
+        guard !changes.isEmpty else { return [] }
+        do {
+            let text = try ArcaWireFrame.changeBatch(
+                sessionId: sessionId,
+                documentId: document.documentId,
+                scopeId: document.scopeId,
+                requestId: allocateRequestId(),
+                changes: changes
+            ).encode()
+            guard text.count <= Int(clamping: negotiatedMaxFrameBytes) else { return [] }
+            return [text] + (try presenceAfterTyping.map { [try encodePresence($0)] } ?? [])
+        } catch {
+            Self.logger.error("failed to encode held text: \(String(describing: error), privacy: .public)")
+            return []
+        }
+    }
+
     /// Disconnects the session, rotates the local runtime onto a fresh random non-zero `ActorId`,
     /// and awaits release of the Addition C `flock` device lease (and any serialized relay-assigned
     /// actor rotation) before returning.
     public func disconnectAndReleaseDeviceLease() async {
-        let (lease, installedActor, markAmbiguous) = disconnectCore()
+        await sendHeldTyping()
+        let (lease, installedActor, markAmbiguous, sendingHeldTyping) = disconnectCore()
+        await sendingHeldTyping?.value
         if let lease {
             await rotateAndReleaseDeviceLease(
                 lease,
@@ -2640,13 +2747,19 @@ public final class ArcaRelaySyncSession {
         await awaitRelayActorRotationIfNeeded()
     }
 
-    private func disconnectCore() -> (lease: ArcaDeviceActorLease?, installedActor: ArcaId?, markAmbiguous: Bool) {
+    private func disconnectCore() -> (
+        lease: ArcaDeviceActorLease?,
+        installedActor: ArcaId?,
+        markAmbiguous: Bool,
+        sendingHeldTyping: Task<Void, Never>?
+    ) {
         let wasCaughtUp = deviceLeaseCaughtUp
         let hasPendingOrInFlight = hasUnackedOutboundWork
             || deviceLeaseAmbiguous
             || deviceLeaseHasRejectedWrite
             || localCommitBeforeCatchUp
             || deviceLeaseNeedsRotation
+        let heldTyping = encodeHeldTyping()
         let lease = activeDeviceLease
         let installedActor = installedDeviceActorId
         activeDeviceLease = nil
@@ -2661,12 +2774,12 @@ public final class ArcaRelaySyncSession {
             catchUp.continuation.resume(throwing: ArcaError.disconnected("Session disconnected during catch-up"))
         }
         pendingQuiescentCheck = false
-        tearDownSocket(sendClose: true)
+        let sendingHeldTyping = tearDownSocket(sendClose: true, lastFrames: heldTyping, sentUnder: lease)
         clearPeerPresence()
         cancelTransientRetry()
         requeueInFlightRequests()
         state = .disconnected
-        return (lease, installedActor, hasPendingOrInFlight || !wasCaughtUp)
+        return (lease, installedActor, hasPendingOrInFlight || !wasCaughtUp, sendingHeldTyping)
     }
 
     private func cancelHeartbeat() {
@@ -2679,8 +2792,20 @@ public final class ArcaRelaySyncSession {
         reconnectTask = nil
     }
 
-    private func tearDownSocket(sendClose: Bool) {
+    /// - Parameters:
+    ///   - lastFrames: frames sent before the socket closes.
+    ///   - lease: device lease that must persist that it sent a change before `lastFrames` leave.
+    /// - Returns: the task that sends `lastFrames` and closes the socket, when there are any.
+    @discardableResult
+    private func tearDownSocket(
+        sendClose: Bool,
+        lastFrames: [Data] = [],
+        sentUnder lease: ArcaDeviceActorLease? = nil
+    ) -> Task<Void, Never>? {
+        var sendingLastFrames: Task<Void, Never>?
         sessionGeneration &+= 1
+        endTypingHold()
+        presenceAfterTyping = nil
         receiveTask?.cancel()
         receiveTask = nil
         cancelHeartbeat()
@@ -2691,26 +2816,46 @@ public final class ArcaRelaySyncSession {
         )
         if let activeTransport = transport {
             transport = nil
-            if sendClose, let urlTransport = activeTransport as? URLSessionRelayTransport {
-                let closeFrame = ArcaWireFrame.close(
-                    sessionId: sessionId,
-                    documentId: document.documentId,
-                    scopeId: document.scopeId
-                )
-                do {
-                    let encoded = try closeFrame.encode()
-                    urlTransport.sendCloseAndClose(encoded)
-                } catch {
-                    urlTransport.close()
-                }
+            if lastFrames.isEmpty {
+                closeTransport(activeTransport, sendClose: sendClose)
             } else {
-                activeTransport.close()
+                sendingLastFrames = Task {
+                    do {
+                        if await lease?.markAmbiguousBeforeSend() ?? true {
+                            for frame in lastFrames {
+                                try await activeTransport.send(frame)
+                            }
+                        }
+                    } catch {
+                        Self.logger.error("failed to send held text: \(String(describing: error), privacy: .public)")
+                    }
+                    closeTransport(activeTransport, sendClose: sendClose)
+                }
             }
         }
         // Single canonical teardown path: synchronously clear assignment and enqueue serialized
         // actor rotation on `document`'s FIFO queue (covers disconnect, drop, terminal failure,
         // and all `.reconnecting`-preserving catch-up teardowns without duplicate task spawning).
         scheduleRelayAssignedActorRotation(clearAssignment: true)
+        return sendingLastFrames
+    }
+
+    private func closeTransport(_ activeTransport: any ArcaRelayTransport, sendClose: Bool) {
+        guard sendClose, let urlTransport = activeTransport as? URLSessionRelayTransport else {
+            activeTransport.close()
+            return
+        }
+        let closeFrame = ArcaWireFrame.close(
+            sessionId: sessionId,
+            documentId: document.documentId,
+            scopeId: document.scopeId
+        )
+        do {
+            let encoded = try closeFrame.encode()
+            urlTransport.sendCloseAndClose(encoded)
+        } catch {
+            urlTransport.close()
+        }
     }
 
     private func enterDivergedState(localStateHash: ArcaStateHash, serverStateHash: ArcaStateHash) {
@@ -2875,6 +3020,15 @@ public final class ArcaRelaySyncSession {
         }
     }
 
+    /// Starts a new ticket-renewal budget when the connection being lost had been stable: its ticket
+    /// worked, so its expiry is routine and not a failed renewal.
+    private func renewTicketBudgetAfterStableConnection() {
+        if let connectedSince, ContinuousClock.now - connectedSince >= stableConnectionDuration {
+            tokenRefreshAttempts = 0
+        }
+        connectedSince = nil
+    }
+
     private func handleUnexpectedTransportDrop(reason: String) {
         guard !isExplicitlyDisconnected else { return }
         switch state {
@@ -2884,6 +3038,7 @@ public final class ArcaRelaySyncSession {
             break
         }
         guard reconnectTask == nil else { return }
+        renewTicketBudgetAfterStableConnection()
 
         let hadUnackedWork = hasUnackedOutboundWork
         let wasUncaughtUp = !deviceLeaseCaughtUp
@@ -3461,6 +3616,9 @@ public final class ArcaRelaySyncSession {
         }
         pendingQuiescentCheck = false
         lastNackDiagnostic = nack.description
+        if nack.code == "TokenExpired" {
+            renewTicketBudgetAfterStableConnection()
+        }
         if nack.code == "TokenExpired",
            activeConnectionHasDynamicTicketProvider,
            reconnectPolicy.enabled,
@@ -3526,13 +3684,74 @@ public final class ArcaRelaySyncSession {
         retryTask = nil
     }
 
+    /// Starts or extends the wait for the end of the word being typed. Returns `false`, holding
+    /// nothing, when the commit must be sent now.
+    private func holdTypingIfUnfinished(_ patches: [ArcaPatch]) -> Bool {
+        guard typingDelivery == .word, case .connected = state, activeCatchUp == nil,
+              ArcaTypingDelivery.isUnfinishedTyping(patches) else {
+            return false
+        }
+        let now = ContinuousClock.now
+        let deadline = typingHoldDeadline ?? now + ArcaTypingDelivery.maximumWait
+        typingHoldDeadline = deadline
+        typingHoldTask?.cancel()
+        let wakeUp = min(now + ArcaTypingDelivery.pause, deadline)
+        // Keeps the session alive until the text is sent, even if the host releases it first.
+        typingHoldTask = Task { @MainActor in
+            do {
+                try await Task.sleep(until: wakeUp, clock: .continuous)
+            } catch {
+                return
+            }
+            await self.sendHeldTyping()
+        }
+        return true
+    }
+
+    /// Sends the text held by `ArcaTypingDelivery.word` now; does nothing when no text is held.
+    private func sendHeldTyping() async {
+        if typingHoldDeadline != nil {
+            await flushOutboundChanges()
+        }
+    }
+
+    private func endTypingHold() {
+        typingHoldDeadline = nil
+        typingHoldTask?.cancel()
+        typingHoldTask = nil
+    }
+
     /// Flushes any pending local outbound changes from `document` to the relay,
     /// splitting batches so every encoded `ChangeBatch` fits within `negotiatedMaxFrameBytes`.
+    /// Text held by `ArcaTypingDelivery.word` is sent too.
     public func flushOutboundChanges() async {
+        let releasesHeldTyping = typingHoldDeadline != nil
+        endTypingHold()
+        if releasesHeldTyping, isFlushing {
+            await withCheckedContinuation { flushWaiters.append($0) }
+        } else {
+            await transmitOutboundChanges()
+        }
+        if let body = presenceAfterTyping {
+            presenceAfterTyping = nil
+            do {
+                try await sendPresence(body)
+            } catch {
+                Self.logger.error("failed to send held presence: \(String(describing: error), privacy: .public)")
+            }
+        }
+    }
+
+    private func transmitOutboundChanges() async {
         // While catch-up or a transient-Nack backoff is pending, wait before flushing.
         guard !isFlushing, retryTask == nil, activeCatchUp == nil else { return }
         isFlushing = true
-        defer { isFlushing = false }
+        defer {
+            isFlushing = false
+            let waiters = flushWaiters
+            flushWaiters = []
+            for waiter in waiters { waiter.resume() }
+        }
 
         let maxBytesLimit = Int(clamping: negotiatedMaxFrameBytes)
 
@@ -3666,16 +3885,23 @@ public final class ArcaRelaySyncSession {
         guard case .connected = state, let activeTransport = transport else {
             return
         }
+        guard typingHoldDeadline == nil else {
+            presenceAfterTyping = body
+            return
+        }
+        try await activeTransport.send(try encodePresence(body))
+    }
+
+    private func encodePresence(_ body: Data) throws -> Data {
         let seq = nextPresenceSequence
         nextPresenceSequence &+= 1
-        let frame = ArcaWireFrame.presenceUpdate(
+        return try ArcaWireFrame.presenceUpdate(
             sessionId: sessionId,
             documentId: document.documentId,
             scopeId: document.scopeId,
             sequence: seq,
             body: body
-        )
-        try await activeTransport.send(try frame.encode())
+        ).encode()
     }
 
     private func sendPong(requestId: UInt64?) {

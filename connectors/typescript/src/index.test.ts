@@ -6,12 +6,13 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { describe } from "node:test";
+import test, { describe, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { MessageChannel } from "node:worker_threads";
 
 import { type CborValue } from "./cbor_codec";
 import {
+  ArcaMultiFeedClient,
   ArcaArtifactKind,
   ArcaBrowserWorkerClient,
   ArcaDeviceActorLeaseManager,
@@ -3663,6 +3664,8 @@ async function connectToFakeRelay(
     ...extra,
   });
   const connected = sync.connect("ws://fake-relay");
+  // A device lease is acquired asynchronously before the socket opens.
+  await new Promise((resolve) => setImmediate(resolve));
   socket.open();
   const hello = socket.frame(0);
   await socket.deliver(relayReply(hello, fakeServerHelloPayload(document)));
@@ -3679,6 +3682,7 @@ test("SPEC-007 transient Nack keeps the rejected batch and its dependents in cau
   const socket = new FakeRelaySocket();
   const scheduled: { retry: () => void; delayMs: number }[] = [];
   const sync = await connectToFakeRelay(document, socket, {
+    typingDelivery: "letter",
     retryScheduler: (retry: () => void, delayMs: number) => {
       scheduled.push({ retry, delayMs });
       return () => undefined;
@@ -3734,6 +3738,183 @@ test("SPEC-007 transient Nack keeps the rejected batch and its dependents in cau
   await socket.deliver(relayReply(next, nackPayload("BlockingCapacityExhausted")));
   assert.equal(scheduled[3]?.delayMs, 10, "an Ack resets the backoff");
   sync.dispose();
+});
+
+describe("typingDelivery", () => {
+  async function openTypist(
+    t: TestContext,
+    extra: Record<string, unknown> = {},
+  ): Promise<{
+    readonly document: ArcaDocumentSession;
+    readonly socket: FakeRelaySocket;
+    readonly sync: ArcaRelaySyncSession;
+    readonly type: (text: string) => void;
+    /** What the relay received since the text was created: change counts, or the kind of any other frame. */
+    readonly received: () => readonly (number | string)[];
+  }> {
+    const document = ArcaDocumentSession.create({
+      documentIdHex: idHex(0xe1),
+      scopeIdHex: idHex(0xe2),
+      actorIdHex: idHex(0xe3),
+    });
+    const socket = new FakeRelaySocket();
+    const sync = await connectToFakeRelay(document, socket, extra);
+    const textIdHex = document.createRootText().created[0]!.idHex;
+    const start = socket.sent.length;
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    t.after(() => sync.dispose());
+    return {
+      document,
+      socket,
+      sync,
+      type: (text) => {
+        for (const letter of text) {
+          document.insertText(
+            textIdHex,
+            [...document.visibleText(textIdHex)].length,
+            letter,
+          );
+        }
+      },
+      received: () =>
+        socket.sent
+          .slice(start)
+          .map(({ payload }) =>
+            payload.kind === "changeBatch" ? payload.changes.length : payload.kind,
+          ),
+    };
+  }
+
+  test("sends one batch per word by default", async (t) => {
+    const { type, received } = await openTypist(t);
+    type("hola");
+    assert.deepEqual(received(), []);
+    type(" ");
+    assert.deepEqual(received(), [5]);
+    type("mundo,");
+    assert.deepEqual(received(), [5, 6]);
+  });
+
+  test("sends every letter when the host asks for it", async (t) => {
+    const { type, received } = await openTypist(t, { typingDelivery: "letter" });
+    type("hola");
+    assert.deepEqual(received(), [1, 1, 1, 1]);
+  });
+
+  test("sends an unfinished word after a pause", async (t) => {
+    const { type, received } = await openTypist(t);
+    type("ho");
+    t.mock.timers.tick(399);
+    assert.deepEqual(received(), []);
+    t.mock.timers.tick(1);
+    assert.deepEqual(received(), [2]);
+  });
+
+  test("does not hold text longer than one second while typing continues", async (t) => {
+    const { type, received } = await openTypist(t);
+    for (let elapsed = 0; elapsed < 1000; elapsed += 200) {
+      type("a");
+      t.mock.timers.tick(200);
+    }
+    assert.deepEqual(received(), [5]);
+  });
+
+  test("sends any other edit at once, after the text typed before it", async (t) => {
+    const { document, type, socket, received } = await openTypist(t);
+    type("ho");
+    const typed = document.drainOutboundChanges();
+    document.requeueOutboundChanges(typed);
+    document.createParagraph(0);
+    assert.deepEqual(received(), [3]);
+    const { payload } = socket.frame(socket.sent.length - 1);
+    assert.ok(payload.kind === "changeBatch");
+    assert.deepEqual(payload.changes.slice(0, 2), typed);
+  });
+
+  test("sends undo at once", async (t) => {
+    const { document, type, received } = await openTypist(t);
+    type("ho");
+    document.undoSession();
+    assert.deepEqual(received(), [3]);
+  });
+
+  test("sends the unfinished word before disconnecting", async (t) => {
+    const { sync, type, received } = await openTypist(t);
+    type("ho");
+    sync.disconnect();
+    assert.deepEqual(received(), [2, "close"]);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(received(), [2, "close"]);
+  });
+
+  test("sends the unfinished word before disconnecting with an asynchronous device-lease store", async (t) => {
+    const memory = createMemoryDeviceActorStorage();
+    const { sync, type, received } = await openTypist(t, {
+      deviceActor: {
+        storage: {
+          get: (key: string) => memory.get(key),
+          set: async (key: string, value: string) => memory.set(key, value),
+          delete: (key: string) => memory.delete(key),
+        },
+        lock: createMemoryDeviceActorLock(),
+      },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const before = received().length;
+    type("ho");
+    await new Promise((resolve) => setImmediate(resolve));
+    sync.disconnect();
+    assert.deepEqual(received().slice(before), [2, "close"]);
+  });
+
+  test("sends the unfinished word when the browser hides or closes the page", async (t) => {
+    const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    const frame = new EventTarget();
+    for (const [name, value] of [["document", page], ["window", frame]] as const) {
+      Object.defineProperty(globalThis, name, { value, configurable: true });
+      t.after(() => Reflect.deleteProperty(globalThis, name));
+    }
+    const { type, received } = await openTypist(t);
+    type("ho");
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    assert.deepEqual(received(), [2]);
+    type("la");
+    frame.dispatchEvent(new Event("pagehide"));
+    assert.deepEqual(received(), [2, 2]);
+  });
+
+  test("sends presence after the text that its anchors may name, keeping only the latest", async (t) => {
+    const { sync, type, socket, received } = await openTypist(t);
+    type("ho");
+    sync.sendPresence(new Uint8Array([1]));
+    sync.sendPresence(new Uint8Array([2]));
+    assert.deepEqual(received(), []);
+    type(" ");
+    assert.deepEqual(received(), [3, "presenceUpdate"]);
+    const { payload } = socket.frame(socket.sent.length - 1);
+    assert.ok(payload.kind === "presenceUpdate");
+    assert.deepEqual([...payload.body], [2]);
+  });
+
+  test("sends the unfinished word before a checkpoint request", async (t) => {
+    const { sync, type, received } = await openTypist(t);
+    type("ho");
+    const checkpoint = sync.createCheckpoint("v1");
+    checkpoint.catch(() => {});
+    assert.deepEqual(received(), [2, "checkpointRequest"]);
+  });
+
+  test("keeps text typed earlier out of an explicit atomic hold", async (t) => {
+    const { document, sync, type, received } = await openTypist(t);
+    type("ho");
+    const release = sync.holdOutboundFlush();
+    assert.deepEqual(received(), [2]);
+    document.createParagraph(0);
+    document.createParagraph(1);
+    release();
+    assert.deepEqual(received(), [2, 2]);
+  });
 });
 
 test("SPEC-007 terminal Nack keeps every batch, stops sending and fails the session", async () => {
@@ -6007,6 +6188,7 @@ describe("RM5d catch-up, diverged, B-5 recovery, and live relay convergence", ()
     const sync = new ArcaRelaySyncSession({
       sessionIdHex: idHex(0x54),
       document,
+      typingDelivery: "letter",
       maxAckedChangeIds: 4,
       webSocketFactory: () => socket,
     });
@@ -11996,6 +12178,7 @@ describe("RM6c Deliverable 3: Web connector hardening WB1-WB5", () => {
     const sync = new ArcaRelaySyncSession({
       sessionIdHex: idHex(0x65),
       document: docSession,
+      typingDelivery: "letter",
       webSocketFactory: () => fakeSock,
     });
 
@@ -16535,6 +16718,148 @@ describe("E1: Embedded executeHostCommand transactions & ArcaThinClient automati
       checksum: null,
     };
   }
+
+  describe("routine ticket expiry", () => {
+    interface TicketedClient {
+      readonly connect: (url: string) => Promise<unknown>;
+      readonly getSnapshot: () => { readonly status: string; readonly reconnectCount: number };
+      readonly dispose: () => void;
+    }
+    const documentIdHex = idHex(0xf1);
+    const scopeIdHex = idHex(0xf2);
+    type SocketOptions = {
+      readonly ticket: () => Promise<string>;
+      readonly autoReconnect: true;
+      readonly webSocketFactory: () => WebSocketLike;
+    };
+    const clients: Record<string, (options: SocketOptions) => TicketedClient> = {
+      ArcaRelaySyncSession: (options) =>
+        new ArcaRelaySyncSession({
+          sessionIdHex: idHex(0xf3),
+          document: ArcaDocumentSession.create({
+            documentIdHex,
+            scopeIdHex,
+            actorIdHex: idHex(0xf4),
+          }),
+          ...options,
+        }),
+      ArcaThinClient: (options) => new ArcaThinClient({ documentIdHex, scopeIdHex, ...options }),
+      ArcaMultiFeedClient: (options) => {
+        const feed = new ArcaMultiFeedClient(options);
+        return {
+          connect: (url) => feed.connect(url),
+          getSnapshot: () => feed.getSnapshot(),
+          dispose: () => feed.disconnect(),
+        };
+      },
+    };
+
+    /** Connects a client to a relay that accepts every ticket; `expire` ends the current one. */
+    async function openIdle(
+      t: TestContext,
+      create: (options: SocketOptions) => TicketedClient,
+    ): Promise<{
+      readonly client: TicketedClient;
+      readonly tickets: () => number;
+      readonly expire: () => Promise<void>;
+      readonly drop: () => Promise<void>;
+    }> {
+      let tickets = 0;
+      const sockets: MockReconnectWebSocket[] = [];
+      const client = create({
+        autoReconnect: true,
+        ticket: async () => `hdr.payload.sig${(tickets += 1)}`,
+        webSocketFactory: () => {
+          const socket = new MockReconnectWebSocket([], (frame, s) => {
+            if (frame.payload.kind === "clientOpen") {
+              queueMicrotask(() =>
+                s.deliverFrame(
+                  serverOpenFrame(documentIdHex, scopeIdHex, idHex(0xf5), frame.requestId),
+                ),
+              );
+            } else if (frame.payload.kind === "clientHello") {
+              const empty = ArcaDocumentSession.create({
+                documentIdHex,
+                scopeIdHex,
+                actorIdHex: idHex(0xf6),
+              });
+              queueMicrotask(() =>
+                s.deliverFrame(relayReply(frame, fakeServerHelloPayload(empty))),
+              );
+            }
+          });
+          sockets.push(socket);
+          queueMicrotask(() => socket.open());
+          return socket;
+        },
+      });
+      t.mock.timers.enable({ apis: ["Date"] });
+      t.after(() => client.dispose());
+      await client.connect("ws://mock.routine-expiry");
+      const untilSettled = async (lose: () => void): Promise<void> => {
+        const reconnects = client.getSnapshot().reconnectCount;
+        lose();
+        await waitForCondition(
+          () => {
+            const { status, reconnectCount } = client.getSnapshot();
+            return (status === "connected" && reconnectCount > reconnects) || status === "failed";
+          },
+          5000,
+          "the client reconnects or gives up",
+        );
+      };
+      return {
+        client,
+        tickets: () => tickets,
+        expire: () =>
+          untilSettled(() =>
+            sockets.at(-1)!.deliverFrame(
+              nackFrame(
+                documentIdHex,
+                scopeIdHex,
+                idHex(client instanceof ArcaThinClient ? 0xf5 : 0xf3),
+                null,
+                "TokenExpired",
+                "room ticket has expired",
+              ),
+            ),
+          ),
+        drop: () => untilSettled(() => sockets.at(-1)!.close()),
+      };
+    }
+
+    for (const [name, create] of Object.entries(clients)) {
+      test(`${name} stays connected while idle for as long as its tickets are renewed`, { timeout: 10_000 }, async (t) => {
+        const { client, expire } = await openIdle(t, create);
+        for (let renewal = 1; renewal <= 6; renewal += 1) {
+          t.mock.timers.tick(241_000);
+          await expire();
+          assert.equal(client.getSnapshot().status, "connected", `renewal ${renewal}`);
+        }
+      });
+
+      test(`${name} gives up when a relay refuses each new ticket at once, even after a long session`, { timeout: 10_000 }, async (t) => {
+        const { client, tickets, expire } = await openIdle(t, create);
+        t.mock.timers.tick(241_000);
+        while (client.getSnapshot().status !== "failed" && tickets() < 10) {
+          await expire();
+        }
+        assert.equal(client.getSnapshot().status, "failed");
+        assert.equal(tickets(), 1 + 3);
+      });
+
+      test(`${name} renews its ticket after a long session that ends with a lost connection`, { timeout: 10_000 }, async (t) => {
+        const { client, expire, drop } = await openIdle(t, create);
+        for (let refusal = 0; refusal < 3; refusal += 1) {
+          await expire();
+        }
+        t.mock.timers.tick(241_000);
+        await drop();
+        await expire();
+        assert.equal(client.getSnapshot().status, "connected");
+      });
+    }
+  });
 
   test("E1.2a: ArcaThinClient autoReconnect performs exponential backoff via retryScheduler, fetches fresh ticket, rejects in-flight requests without double-applying, and bounds maxReconnectAttempts", async () => {
     const documentIdHex = idHex(0xd1);

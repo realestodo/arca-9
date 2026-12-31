@@ -1,7 +1,7 @@
-# Getting Started with Arca-9 (`v0.1.0-alpha.9`)
+# Getting Started with Arca-9 (`v0.1.0-alpha.10`)
 
 **Arca-9** is a deterministic, provider-agnostic, native-first collaborative
-backoffice engine (`v0.1.0-alpha.9`, MIT License) paired with lightweight native
+backoffice engine (`v0.1.0-alpha.10`, MIT License) paired with lightweight native
 and web clients so humans and AI agents collaborate over the same canonical
 document graph.
 
@@ -129,7 +129,33 @@ changes and ephemeral updates in process. To exercise the relay with four
 live clients, run `node apps/Arca9WebUtility/presence.playwright.mjs` with
 Chromium, Playwright and the debug relay installed.
 
-### Wire-stable tokens in `0.1.0-alpha.9`
+### Typing delivery
+
+An embedded session commits and draws every keystroke at once. `typingDelivery`
+on `ArcaRelaySyncSession` chooses when that text is sent to the relay:
+
+| Value | When typed text is sent | Use it when |
+|---|---|---|
+| `"word"` / `.word` (default) | The word ends (whitespace, punctuation or a symbol), typing pauses for 400 ms, or 1 s passes since the first unsent edit | You want fewer relay requests and provider transactions |
+| `"letter"` / `.letter` | After every keystroke | Peers must see each letter and your relay and database can take one request per keystroke |
+
+```ts
+new ArcaRelaySyncSession({ sessionIdHex, document: store.session, typingDelivery: "letter" });
+```
+
+```swift
+ArcaRelaySyncSession(sessionId: sessionId, document: document, typingDelivery: .letter)
+```
+
+Every other edit, such as a new block, formatting or undo, is sent at once after
+the text typed before it. An unfinished word is also sent before `disconnect()`,
+before a checkpoint or seal request, and when the browser hides or closes the
+page. Call `flushOutboundChanges()` to send it at any other time.
+
+The setting applies to embedded sessions. Thin clients draw a letter only when
+the relay answers, so they keep sending each edit as it is made.
+
+### Wire-stable tokens in `0.1.0-alpha.10`
 
 To preserve bit-for-bit canonical wire and golden-vector compatibility across
 alpha releases, a small set of internal protocol, header, benchmark, and
@@ -414,13 +440,13 @@ built-in `HEALTHCHECK` running `/usr/local/bin/arca9-relay healthcheck --url htt
 # Portable Linux ARM64 (default: `-C target-feature=+outline-atomics` + runtime ARMv8 SHA-256)
 docker build --platform linux/arm64 \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.9 .
+  -t arca9-relay:0.1.0-alpha.10 .
 
 # Controlled cloud fleet example (AWS Graviton3):
 docker build --platform linux/arm64 \
   --build-arg RUSTFLAGS="-C target-cpu=neoverse-v1" \
   -f deploy/Dockerfile.relay \
-  -t arca9-relay:0.1.0-alpha.9-graviton3 .
+  -t arca9-relay:0.1.0-alpha.10-graviton3 .
 
 # Run with PostgreSQL, dedicated schema, ops listener, and mounted keyring:
 docker run --rm -p 8080:8080 -p 127.0.0.1:9090:9090 \
@@ -428,7 +454,7 @@ docker run --rm -p 8080:8080 -p 127.0.0.1:9090:9090 \
   -e ARCA9_OPS_TOKEN="$ARCA9_OPS_TOKEN" \
   -e ARCA9_ADMIN_TOKEN="$ARCA9_ADMIN_TOKEN" \
   -v /etc/arca9/room-ticket-keyring.json:/etc/arca9/keyring.json:ro \
-  arca9-relay:0.1.0-alpha.9 \
+  arca9-relay:0.1.0-alpha.10 \
   --bind 0.0.0.0:8080 \
   --ops-bind 0.0.0.0:9090 \
   --ops-bearer-token-env ARCA9_OPS_TOKEN \

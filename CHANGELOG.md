@@ -6,6 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Arca-9 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 during pre-release (`0.1.0-alpha.*`).
 
+## [0.1.0-alpha.10] - 2026-12-31
+
+### Added
+
+- `ArcaCaretTarget.selection(location:length:)` selects a range in a native
+  text editor without taking keyboard focus, so a find field can show each match
+  and keep the keyboard.
+- `typingDelivery` on the embedded TypeScript and Swift `ArcaRelaySyncSession`
+  chooses when typed text reaches the relay. `"word"` (`.word`) sends each word
+  when it ends, after a 400 ms pause, or 1 s after the first unsent edit.
+  `"letter"` (`.letter`) sends every keystroke.
+
+### Fixed
+
+- An idle session no longer ends at its fourth ticket expiry. The TypeScript
+  embedded, thin and multi-document feed clients and the Swift embedded and thin
+  clients counted every routine renewal as a failed one. Losing a connection
+  that lasted at least 10 seconds now starts a new `maxTokenRefreshAttempts`
+  budget. Tickets refused right after connecting still end the session after
+  that many attempts. Hosts that raised the limit to avoid this can remove it.
+
+### Changed
+
+- Embedded sessions now send typed text word by word by default. Local commits
+  and rendering remain immediate, and any other edit is still sent at once. Set
+  `typingDelivery` to `"letter"` (`.letter`) to keep the previous behavior. The
+  wire protocol and the stored changes are the same in both modes.
+
+### Upgrade
+
+Update `@arca9/collab` and `@arca9/react` together. The relay, the durable
+formats, the protocol frame version and the ABI are unchanged, so clients on
+alpha.9 and alpha.10 can share a room and the relay does not need an update.
+
 ## [0.1.0-alpha.9] - 2026-12-12
 
 ### Added

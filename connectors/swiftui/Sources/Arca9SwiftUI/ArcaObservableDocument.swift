@@ -204,7 +204,7 @@ public final class ArcaObservableDocument {
     @ObservationIgnored
     private var patchObservers: [UInt64: @MainActor (ArcaEditorPatchEvent) -> Void] = [:]
     @ObservationIgnored
-    private var outboundObservers: [UInt64: @MainActor (Data) -> Void] = [:]
+    private var outboundObservers: [UInt64: @MainActor (Data, [ArcaPatch]) -> Void] = [:]
     @ObservationIgnored
     private var uiEditQueueTail: Task<Void, Never>?
     @MainActor
@@ -994,6 +994,14 @@ public final class ArcaObservableDocument {
 
     @discardableResult
     public func addOutboundObserver(_ observer: @escaping @MainActor (Data) -> Void) -> UInt64 {
+        addOutboundObserver { change, _ in observer(change) }
+    }
+
+    /// Registers an observer that also receives the patches of the commit that produced the change.
+    /// The patches are empty for commits that are not direct edits, such as undo and redo.
+    func addOutboundObserver(
+        _ observer: @escaping @MainActor (Data, [ArcaPatch]) -> Void
+    ) -> UInt64 {
         let id = nextObserverId
         nextObserverId &+= 1
         outboundObservers[id] = observer
@@ -2908,12 +2916,12 @@ public final class ArcaObservableDocument {
             localUndoStack.append(bundle.outcome.changeId)
         }
         try applyDelta(bundle.delta, isRemote: false)
-        notifyOutboundObservers(bundle.outcome.outboundChangeBytes)
+        notifyOutboundObservers(bundle.outcome.outboundChangeBytes, patches: bundle.delta.patches)
     }
 
-    private func notifyOutboundObservers(_ changeBytes: Data) {
+    private func notifyOutboundObservers(_ changeBytes: Data, patches: [ArcaPatch] = []) {
         for observer in outboundObservers.values {
-            observer(changeBytes)
+            observer(changeBytes, patches)
         }
     }
 

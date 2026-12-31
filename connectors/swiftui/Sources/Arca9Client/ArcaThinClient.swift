@@ -603,6 +603,10 @@ public actor ArcaThinClient {
     private var isReconnecting: Bool = false
     private var reconnectAttempt: Int = 0
     private var tokenRefreshAttempts: Int = 0
+    /// When the current connection was established; `nil` once its loss has been handled.
+    private var connectedSince: ContinuousClock.Instant?
+    /// How long a connection must last for its ticket to count as valid.
+    private var stableConnectionDuration: Duration = .seconds(10)
     private var isRefreshingToken: Bool = false
     private var isExplicitlyDisconnected: Bool = false
 
@@ -2207,6 +2211,7 @@ public actor ArcaThinClient {
 
             let decodedKeys = try ArcaHostCommandCodec.decodeRegistryKeys(registryKeysBytes)
             self.status = .connected
+            self.connectedSince = .now
             self.actorId = responseFrame.sessionId
             self.effectiveMaxFrameBytes = min(maxFrameBytes, serverMaxFrameBytes)
             self.stateHash = serverStateHash
@@ -2346,6 +2351,7 @@ public actor ArcaThinClient {
         guard !isExplicitlyDisconnected else { return }
         if case .failed = status { return }
         guard reconnectTask == nil else { return }
+        renewTicketBudgetAfterStableConnection()
 
         tearDownSocketOnly(sendClose: false, pendingError: pendingError)
 
@@ -2381,7 +2387,22 @@ public actor ArcaThinClient {
         )
     }
 
+    /// Shortens the stable period for tests, which cannot wait for the real one.
+    func setStableConnectionDuration(_ duration: Duration) {
+        stableConnectionDuration = duration
+    }
+
+    /// Starts a new ticket-renewal budget when the connection being lost had been stable: its ticket
+    /// worked, so its expiry is routine and not a failed renewal.
+    private func renewTicketBudgetAfterStableConnection() {
+        if let connectedSince, ContinuousClock.now - connectedSince >= stableConnectionDuration {
+            tokenRefreshAttempts = 0
+        }
+        connectedSince = nil
+    }
+
     private func handleTokenExpiredNack(_ nack: ArcaWireNack, matchingPending: PendingRequest?) {
+        renewTicketBudgetAfterStableConnection()
         let rejected = ArcaError.relayRejected(nack)
         let canRefresh = hasDynamicTicketProvider
             && lastURL != nil

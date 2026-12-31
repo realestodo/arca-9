@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-The current source prerelease is `v0.1.0-alpha.9`. Security fixes are applied to the latest commit on the default branch and included in subsequent release exports.
+The current source prerelease is `v0.1.0-alpha.10`. Security fixes are applied to the latest commit on the default branch and included in subsequent release exports.
 
 | Version | Supported |
 | --- | --- |
-| `0.1.0-alpha.9` (latest) | Yes |
-| `0.1.0-alpha.8` / earlier alpha snapshots | No |
+| `0.1.0-alpha.10` (latest) | Yes |
+| `0.1.0-alpha.9` / earlier alpha snapshots | No |
 
 ## Deployment Security Posture
 

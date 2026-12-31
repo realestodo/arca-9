@@ -168,6 +168,7 @@ export {
   type ArcaSeedTextRunSpan,
   type ArcaSessionHashMode,
   type ArcaSuccessorIdMap,
+  type ArcaTypingDelivery,
   type BudgetDimensionView,
   type BudgetMetricSnapshot,
   type BudgetReportSnapshot,

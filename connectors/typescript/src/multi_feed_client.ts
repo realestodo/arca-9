@@ -3,6 +3,7 @@ import {
   hexToFixedBytes,
   isArcaError,
   randomNonZeroId16Hex,
+  wasStableConnection,
 } from "./core_types";
 import {
   buildArcaWebSocketProtocols,
@@ -68,7 +69,7 @@ export interface ArcaMultiFeedClientOptions {
   readonly reconnectMaxDelayMs?: number;
   /** Maximum consecutive reconnect attempts before `"failed"` (default: Infinity). */
   readonly maxReconnectAttempts?: number;
-  /** Maximum consecutive mid-session `TokenExpired` refresh-reconnect attempts when `ticket` is a function (default: 3). */
+  /** Maximum consecutive `TokenExpired` refreshes without a connection that lasts 10 s, when `ticket` is a function (default: 3). */
   readonly maxTokenRefreshAttempts?: number;
   /** Schedules reconnect delays; defaults to `setTimeout`. */
   readonly retryScheduler?: ArcaRetryScheduler;
@@ -185,6 +186,8 @@ export class ArcaMultiFeedClient {
   private isReconnecting = false;
   private reconnectAttempt = 0;
   private tokenRefreshAttempts = 0;
+  /** When the current connection was established; `null` once its loss has been handled. */
+  private connectedAtMs: number | null = null;
   private isRefreshingToken = false;
   private hasActiveSubscription = false;
   private activeSubOptions: ArcaMultiFeedSubscribeOptions | null = null;
@@ -502,6 +505,7 @@ export class ArcaMultiFeedClient {
         }
         opened = true;
         this.status = "connected";
+        this.connectedAtMs = Date.now();
         this.isReconnecting = false;
         this.reconnectAttempt = 0;
         if (isReconnect) {
@@ -850,8 +854,17 @@ export class ArcaMultiFeedClient {
     }
   }
 
+  /** Starts a new ticket-renewal budget when the connection being lost had been stable. */
+  private renewTicketBudgetAfterStableConnection(): void {
+    if (wasStableConnection(this.connectedAtMs)) {
+      this.tokenRefreshAttempts = 0;
+    }
+    this.connectedAtMs = null;
+  }
+
   private handleSocketDrop(ws: WebSocketLike, error: unknown): void {
     this.stopHeartbeatTimer();
+    this.renewTicketBudgetAfterStableConnection();
     this.teardownSocket(false, 1000, "dropped", error);
     const subOpts = this.activeSubOptions;
     if (
@@ -942,6 +955,7 @@ export class ArcaMultiFeedClient {
   }
 
   private handleTokenExpiredNack(err: ArcaRelayNackError): void {
+    this.renewTicketBudgetAfterStableConnection();
     const canRefresh =
       typeof this.activeTicketProvider === "function" &&
       this.connectUrl !== null &&

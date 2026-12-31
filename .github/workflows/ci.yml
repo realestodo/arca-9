@@ -4,15 +4,26 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full cross-arch, MSRV 1.95.0, macOS 15/26, SwiftUI, iOS Simulator, and Rosetta matrix"
+        type: boolean
+        default: false
+      run_swiftui:
+        description: "Run macOS 26 SwiftUI & 6-surface conformance job only (10x billing; combines with full_matrix)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -28,13 +39,186 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  changes:
+    name: Detect changed domains
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.detect.outputs.full }}
+      run_swiftui: ${{ steps.detect.outputs.run_swiftui }}
+      runtime: ${{ steps.detect.outputs.runtime }}
+      js: ${{ steps.detect.outputs.js }}
+      postgres: ${{ steps.detect.outputs.postgres }}
+      deps: ${{ steps.detect.outputs.deps }}
+      rust_matrix: ${{ steps.detect.outputs.rust_matrix }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files and execution tier
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          INPUT_FULL_MATRIX: ${{ inputs.full_matrix }}
+          INPUT_RUN_SWIFTUI: ${{ inputs.run_swiftui }}
+        run: |
+          python3 - <<'PY'
+          from __future__ import annotations
+
+          import json
+          import os
+          import subprocess
+
+          event = os.environ["EVENT_NAME"]
+          ref = os.environ["REF_NAME"]
+          full = (
+              ref.startswith("refs/tags/v")
+              or (event == "workflow_dispatch" and os.environ.get("INPUT_FULL_MATRIX") == "true")
+          )
+          run_swiftui = full or (
+              event == "workflow_dispatch" and os.environ.get("INPUT_RUN_SWIFTUI") == "true"
+          )
+
+          def git_changed_files() -> list[str] | None:
+              if event == "pull_request" and os.environ.get("PR_BASE_SHA"):
+                  base = os.environ["PR_BASE_SHA"]
+                  check = subprocess.run(
+                      ["git", "cat-file", "-e", f"{base}^{{commit}}"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
+                  if check.returncode == 0:
+                      out = subprocess.check_output(
+                          ["git", "diff", "--name-only", f"{base}...HEAD"],
+                          text=True,
+                      )
+                      return [line.strip() for line in out.splitlines() if line.strip()]
+                  return None
+              if event == "push":
+                  before = os.environ.get("PUSH_BEFORE_SHA", "")
+                  if before and set(before) != {"0"}:
+                      check = subprocess.run(
+                          ["git", "cat-file", "-e", f"{before}^{{commit}}"],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,
+                      )
+                      if check.returncode == 0:
+                          out = subprocess.check_output(
+                              ["git", "diff", "--name-only", before, "HEAD"],
+                              text=True,
+                          )
+                          return [line.strip() for line in out.splitlines() if line.strip()]
+                  out = subprocess.check_output(
+                      ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                      text=True,
+                  )
+                  return [line.strip() for line in out.splitlines() if line.strip()]
+              return None
+
+          if full:
+              runtime = True
+              js = True
+              postgres = True
+              deps = True
+              changed = []
+          elif event == "workflow_dispatch":
+              if run_swiftui:
+                  runtime = js = postgres = deps = False
+              else:
+                  runtime = js = postgres = deps = True
+              changed = []
+          else:
+              changed = git_changed_files()
+              if changed is None:
+                  runtime = js = postgres = deps = True
+              else:
+                  def any_match(prefixes: tuple[str, ...], exact: tuple[str, ...] = ()) -> bool:
+                      for path in changed:
+                          if path in exact or path.startswith(prefixes):
+                              return True
+                      return False
+
+                  ci_self = (".github/workflows/ci.yml",)
+                  runtime = any_match(
+                      ("runtime/", "api/", "schemas/", "tests/conformance/", "tools/"),
+                      exact=ci_self + ("rust-toolchain.toml",),
+                  )
+                  js = any_match(
+                      (
+                          "connectors/typescript/",
+                          "connectors/react/",
+                          "apps/Arca9WebUtility/",
+                          "runtime/",
+                          "schemas/",
+                          "tests/conformance/",
+                      ),
+                      exact=ci_self
+                      + (
+                          "tools/build_wasm_node_package.sh",
+                          "tools/install_ci_binaryen.sh",
+                          "tools/pack_js_connectors.mjs",
+                      ),
+                  )
+                  postgres = any_match(
+                      (
+                          "runtime/crates/collab-provider/",
+                          "runtime/crates/collab-relay/",
+                          "runtime/crates/collab-debugger/",
+                      ),
+                      exact=ci_self + ("runtime/Cargo.toml", "runtime/Cargo.lock"),
+                  )
+                  deps = any_match(
+                      (),
+                      exact=ci_self
+                      + (
+                          "runtime/Cargo.toml",
+                          "runtime/Cargo.lock",
+                          "runtime/deny.toml",
+                          "connectors/typescript/package-lock.json",
+                          "connectors/react/package-lock.json",
+                      ),
+                  )
+
+          if full:
+              rust_matrix = [
+                  {"os": "ubuntu-24.04", "toolchain": "stable"},
+                  {"os": "ubuntu-24.04", "toolchain": "1.95.0"},
+                  {"os": "ubuntu-24.04-arm", "toolchain": "stable"},
+                  {"os": "ubuntu-24.04-arm", "toolchain": "1.95.0"},
+                  {"os": "macos-15", "toolchain": "stable"},
+                  {"os": "macos-15", "toolchain": "1.95.0"},
+              ]
+          else:
+              rust_matrix = [{"os": "ubuntu-24.04", "toolchain": "stable"}]
+
+          def b(v: bool) -> str:
+              return "true" if v else "false"
+
+          changed_count = "all" if changed is None else str(len(changed))
+          print(f"changed_files={changed_count} full={full} run_swiftui={run_swiftui} runtime={runtime} js={js} postgres={postgres} deps={deps}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"full={b(full)}\n")
+              fh.write(f"run_swiftui={b(run_swiftui)}\n")
+              fh.write(f"runtime={b(runtime)}\n")
+              fh.write(f"js={b(js)}\n")
+              fh.write(f"postgres={b(postgres)}\n")
+              fh.write(f"deps={b(deps)}\n")
+              fh.write(f"rust_matrix={json.dumps(rust_matrix)}\n")
+          PY
+
   quality:
     name: Repository quality
+    needs:
+      - changes
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      # Overrides rust-toolchain.toml for every rustup proxy invocation
-      # (cargo subcommands like clippy/fmt resolve through PATH proxies).
       RUSTUP_TOOLCHAIN: stable
     steps:
       - name: Check out repository
@@ -43,7 +227,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Cache Cargo and Clippy artifacts
+        if: ${{ needs.changes.outputs.runtime == 'true' }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            runtime/target
+          key: ${{ runner.os }}-quality-stable-${{ hashFiles('runtime/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-quality-stable-
+
       - name: Install stable Rust
+        if: ${{ needs.changes.outputs.runtime == 'true' }}
         env:
           RUST_TOOLCHAIN: stable
         run: |
@@ -60,12 +258,14 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Check Rust formatting
+        if: ${{ needs.changes.outputs.runtime == 'true' }}
         run: |
           set -o pipefail
           "$CARGO_BIN" fmt --manifest-path runtime/Cargo.toml --all --check \
             2>&1 | tee "$CI_ARTIFACTS/rustfmt.log"
 
       - name: Run Clippy
+        if: ${{ needs.changes.outputs.runtime == 'true' }}
         run: |
           set -o pipefail
           "$CARGO_BIN" clippy \
@@ -78,6 +278,7 @@ jobs:
 
       - name: Validate repository
         run: |
+          mkdir -p "$CI_ARTIFACTS"
           set -o pipefail
           python3 -c 'import sys; assert sys.version_info >= (3, 10), sys.version' \
             2>&1 | tee "$CI_ARTIFACTS/python-version.log"
@@ -90,6 +291,7 @@ jobs:
           fi
 
       - name: Verify independent golden oracle
+        if: ${{ needs.changes.outputs.runtime == 'true' }}
         run: |
           set -o pipefail
           python3 tools/oracle/verify.py \
@@ -97,6 +299,7 @@ jobs:
             2>&1 | tee "$CI_ARTIFACTS/golden-oracle.log"
 
       - name: Validate component manifests and catalog
+        if: ${{ needs.changes.outputs.runtime == 'true' }}
         run: |
           set -o pipefail
           python3 -m venv "$RUNNER_TEMP/component-validation"
@@ -110,6 +313,7 @@ jobs:
             2>&1 | tee "$CI_ARTIFACTS/component-validation-tests.log"
 
       - name: Test release export workflow
+        if: ${{ needs.changes.outputs.runtime == 'true' }}
         run: |
           set -o pipefail
           if [ -f AGENTS.md ]; then
@@ -146,10 +350,13 @@ jobs:
           name: quality-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   security-audit:
     name: Dependency security and license audit
+    needs:
+      - changes
+    if: ${{ needs.changes.outputs.deps == 'true' || needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -167,6 +374,14 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
+      - name: Cache cargo-deny and cargo-audit binaries
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-audit-tools-v1
+
       - name: Install stable Rust
         run: |
           mkdir -p "$CI_ARTIFACTS"
@@ -179,13 +394,19 @@ jobs:
             echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
           } >> "$GITHUB_ENV"
 
-      - name: Install cargo-deny and cargo-audit
+      - name: Install cargo-deny and cargo-audit if not cached
         run: |
           set -o pipefail
-          "$CARGO_BIN" install --locked cargo-deny \
-            2>&1 | tee "$CI_ARTIFACTS/cargo-deny-install.log"
-          "$CARGO_BIN" install --locked cargo-audit \
-            2>&1 | tee "$CI_ARTIFACTS/cargo-audit-install.log"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! command -v cargo-deny >/dev/null 2>&1; then
+            "$CARGO_BIN" install --locked --force cargo-deny \
+              2>&1 | tee "$CI_ARTIFACTS/cargo-deny-install.log"
+          fi
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            "$CARGO_BIN" install --locked --force cargo-audit \
+              2>&1 | tee "$CI_ARTIFACTS/cargo-audit-install.log"
+          fi
 
       - name: Audit Rust licenses, bans, and sources
         run: |
@@ -219,10 +440,13 @@ jobs:
           name: security-audit-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   rust:
     name: Rust ${{ matrix.toolchain }} on ${{ matrix.os }}
+    needs:
+      - changes
+    if: ${{ needs.changes.outputs.runtime == 'true' || needs.changes.outputs.full == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -230,18 +454,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - ubuntu-24.04-arm
-          - macos-15
-        toolchain:
-          - stable
-          - "1.95.0"
+        include: ${{ fromJSON(needs.changes.outputs.rust_matrix) }}
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            runtime/target
+          key: ${{ matrix.os }}-rust-${{ matrix.toolchain }}-${{ hashFiles('runtime/Cargo.lock') }}
+          restore-keys: |
+            ${{ matrix.os }}-rust-${{ matrix.toolchain }}-
 
       - name: Install Rust ${{ matrix.toolchain }}
         env:
@@ -271,6 +501,7 @@ jobs:
             --workspace 2>&1 | tee "$CI_ARTIFACTS/workspace-tests.log"
 
       - name: Capture canonical identity record
+        if: ${{ needs.changes.outputs.full == 'true' }}
         run: |
           set -o pipefail
           mkdir -p "$CI_ARTIFACTS/identity"
@@ -356,6 +587,7 @@ jobs:
           test -s "$CI_ARTIFACTS/identity/runner-build-identity.txt"
 
       - name: Upload canonical identity record
+        if: ${{ needs.changes.outputs.full == 'true' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: identity-${{ matrix.os }}-${{ matrix.toolchain }}
@@ -370,20 +602,20 @@ jobs:
           name: rust-${{ matrix.os }}-${{ matrix.toolchain }}-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   wasm:
-    name: WebAssembly ${{ matrix.toolchain }}
+    name: WebAssembly MSRV 1.95.0
+    needs:
+      - changes
+    # Release/full runs verify MSRV 1.95.0 WASM; stable WASM with wasm-opt is
+    # already built and tested inside the connectors job on every JS/runtime change.
+    if: ${{ needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
-    strategy:
-      fail-fast: false
-      matrix:
-        toolchain:
-          - stable
-          - "1.95.0"
+      RUST_TOOLCHAIN: "1.95.0"
+      RUSTUP_TOOLCHAIN: "1.95.0"
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -396,9 +628,20 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
+      - name: Cache Cargo, wasm-bindgen CLI, and WASM target
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            runtime/target
+          key: ${{ runner.os }}-wasm-1.95.0-${{ hashFiles('runtime/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-1.95.0-
+
       - name: Install Rust and wasm32 target
-        env:
-          RUST_TOOLCHAIN: ${{ matrix.toolchain }}
         run: |
           mkdir -p "$CI_ARTIFACTS"
           set -o pipefail
@@ -417,9 +660,11 @@ jobs:
           set -o pipefail
           bash tools/install_ci_binaryen.sh 2>&1 | tee "$CI_ARTIFACTS/wasm-opt-version.log"
 
-      - name: Install matching wasm-bindgen CLI
+      - name: Install matching wasm-bindgen CLI if not cached
         run: |
           set -o pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           wasm_bindgen_version="$(awk '
             $0 == "name = \"wasm-bindgen\"" { found = 1; next }
             found && /^version = / {
@@ -429,14 +674,16 @@ jobs:
             }
           ' runtime/Cargo.lock)"
           test -n "$wasm_bindgen_version"
-          "$CARGO_BIN" install wasm-bindgen-cli \
-            --version "$wasm_bindgen_version" \
-            --locked 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version)" != "wasm-bindgen $wasm_bindgen_version" ]; then
+            "$CARGO_BIN" install wasm-bindgen-cli \
+              --version "$wasm_bindgen_version" \
+              --locked \
+              --force 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          fi
           test "$(wasm-bindgen --version)" = "wasm-bindgen $wasm_bindgen_version"
 
       - name: Build release WebAssembly binding with wasm-opt
         env:
-          RUST_TOOLCHAIN: ${{ matrix.toolchain }}
           ARCA9_REQUIRE_WASM_OPT: "1"
         run: |
           set -o pipefail
@@ -450,13 +697,16 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: wasm-${{ matrix.toolchain }}-failure
+          name: wasm-1.95.0-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   connectors:
     name: TypeScript and React connectors
+    needs:
+      - changes
+    if: ${{ needs.changes.outputs.js == 'true' || needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -474,6 +724,21 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+
+      - name: Cache Cargo, wasm-bindgen CLI, target, and npm cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.npm
+            runtime/target
+          key: ${{ runner.os }}-connectors-stable-${{ hashFiles('runtime/Cargo.lock', 'connectors/typescript/package-lock.json', 'connectors/react/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-connectors-stable-${{ hashFiles('runtime/Cargo.lock') }}-
+            ${{ runner.os }}-connectors-stable-
 
       - name: Install stable Rust and wasm32 target
         run: |
@@ -494,9 +759,11 @@ jobs:
           set -o pipefail
           bash tools/install_ci_binaryen.sh 2>&1 | tee "$CI_ARTIFACTS/wasm-opt-version.log"
 
-      - name: Install matching wasm-bindgen CLI
+      - name: Install matching wasm-bindgen CLI if not cached
         run: |
           set -o pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           wasm_bindgen_version="$(awk '
             $0 == "name = \"wasm-bindgen\"" { found = 1; next }
             found && /^version = / {
@@ -506,9 +773,12 @@ jobs:
             }
           ' runtime/Cargo.lock)"
           test -n "$wasm_bindgen_version"
-          "$CARGO_BIN" install wasm-bindgen-cli \
-            --version "$wasm_bindgen_version" \
-            --locked 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version)" != "wasm-bindgen $wasm_bindgen_version" ]; then
+            "$CARGO_BIN" install wasm-bindgen-cli \
+              --version "$wasm_bindgen_version" \
+              --locked \
+              --force 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          fi
           test "$(wasm-bindgen --version)" = "wasm-bindgen $wasm_bindgen_version"
 
       - name: Build arca9-relay for live relay tests
@@ -569,20 +839,20 @@ jobs:
           name: connectors-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   swiftui:
     name: SwiftUI connector and cross-connector conformance
-    # connectors/swiftui/Package.swift requires swift-tools-version: 6.2 and
-    # Xcode 26 / macOS 26 / iOS 26 SDKs (.macOS(.v26), .iOS(.v26)).
+    needs:
+      - changes
+    # macOS runners bill at 10x minutes on private repositories; run on release
+    # tags (v*) or explicit workflow_dispatch (full_matrix or run_swiftui).
+    if: ${{ needs.changes.outputs.run_swiftui == 'true' }}
     runs-on: macos-26
     timeout-minutes: 60
     env:
       RUST_TOOLCHAIN: stable
       RUSTUP_TOOLCHAIN: stable
-      # Every dev-profile build in this job, including the ones started by
-      # tools/run_conformance_vectors.py, shares this setting so collab-ffi and
-      # its dependency graph are compiled once.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Check out repository
@@ -595,6 +865,21 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+
+      - name: Cache Cargo, wasm-bindgen CLI, target, and npm cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.npm
+            runtime/target
+          key: macos-26-swiftui-${{ hashFiles('runtime/Cargo.lock', 'connectors/typescript/package-lock.json', 'connectors/react/package-lock.json') }}
+          restore-keys: |
+            macos-26-swiftui-${{ hashFiles('runtime/Cargo.lock') }}-
+            macos-26-swiftui-
 
       - name: Install stable Rust, wasm32, and Apple iOS targets
         run: |
@@ -613,9 +898,11 @@ jobs:
             echo "RUSTDOC=$(rustup which --toolchain "$RUST_TOOLCHAIN" rustdoc)"
           } >> "$GITHUB_ENV"
 
-      - name: Install matching wasm-bindgen CLI
+      - name: Install matching wasm-bindgen CLI if not cached
         run: |
           set -o pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           wasm_bindgen_version="$(awk '
             $0 == "name = \"wasm-bindgen\"" { found = 1; next }
             found && /^version = / {
@@ -625,9 +912,12 @@ jobs:
             }
           ' runtime/Cargo.lock)"
           test -n "$wasm_bindgen_version"
-          "$CARGO_BIN" install wasm-bindgen-cli \
-            --version "$wasm_bindgen_version" \
-            --locked 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [ "$(wasm-bindgen --version)" != "wasm-bindgen $wasm_bindgen_version" ]; then
+            "$CARGO_BIN" install wasm-bindgen-cli \
+              --version "$wasm_bindgen_version" \
+              --locked \
+              --force 2>&1 | tee "$CI_ARTIFACTS/wasm-bindgen-install.log"
+          fi
           test "$(wasm-bindgen --version)" = "wasm-bindgen $wasm_bindgen_version"
 
       - name: Record Swift toolchain
@@ -752,8 +1042,6 @@ jobs:
           set -o pipefail
           python3 tools/run_conformance_vectors.py \
             2>&1 | tee "$CI_ARTIFACTS/conformance-vectors.log"
-          # The runner skips surfaces whose package is absent or whose host
-          # platform is unsupported; require positive evidence for each one.
           for surface in \
             rust:collab-conformance \
             c-abi:collab-ffi+c11/c++17 \
@@ -777,14 +1065,16 @@ jobs:
           name: swiftui-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   postgres:
     name: PostgreSQL provider integration
+    needs:
+      - changes
+    if: ${{ needs.changes.outputs.postgres == 'true' || needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      # PostgresProvider::connect defaults bare URLs to Require TLS since RM5; the disposable CI service container runs unencrypted loopback Postgres.
       ARCANINE_TEST_DATABASE_URL: postgres://arcanine:arcanine@localhost:5432/arcanine_ci?sslmode=disable
       CARGO_TERM_COLOR: never
       RUSTUP_TOOLCHAIN: stable
@@ -807,6 +1097,18 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            runtime/target
+          key: ${{ runner.os }}-postgres-stable-${{ hashFiles('runtime/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-postgres-stable-
 
       - name: Install stable Rust
         env:
@@ -888,12 +1190,14 @@ jobs:
           name: postgres-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   cross-arch-identity:
     name: Cross-architecture identity
     needs:
+      - changes
       - rust
+    if: ${{ needs.changes.outputs.full == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -928,6 +1232,9 @@ jobs:
 
   macos-x86-rosetta:
     name: x86_64 macOS (Rosetta 2, advisory)
+    needs:
+      - changes
+    if: ${{ needs.changes.outputs.full == 'true' }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -937,6 +1244,18 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+
+      - name: Cache Cargo registry and x86_64 target
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            runtime/target
+          key: macos-15-rosetta-stable-${{ hashFiles('runtime/Cargo.lock') }}
+          restore-keys: |
+            macos-15-rosetta-stable-
 
       - name: Install stable Rust with the x86_64 target
         env:
@@ -976,12 +1295,13 @@ jobs:
           name: rosetta-failure
           path: ${{ env.CI_ARTIFACTS }}/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   required:
     name: Required CI
     if: ${{ always() }}
     needs:
+      - changes
       - quality
       - security-audit
       - rust
@@ -993,8 +1313,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every CI leaf to pass
+      - name: Require every active CI leaf to pass
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
           CONNECTORS_RESULT: ${{ needs.connectors.result }}
           IDENTITY_RESULT: ${{ needs.cross-arch-identity.result }}
           POSTGRES_RESULT: ${{ needs.postgres.result }}
@@ -1004,7 +1325,8 @@ jobs:
           SWIFTUI_RESULT: ${{ needs.swiftui.result }}
           WASM_RESULT: ${{ needs.wasm.result }}
         run: |
-          printf 'quality=%s\nsecurity-audit=%s\nrust=%s\nwasm=%s\nconnectors=%s\nswiftui=%s\npostgres=%s\nidentity=%s\n' \
+          printf 'changes=%s\nquality=%s\nsecurity-audit=%s\nrust=%s\nwasm=%s\nconnectors=%s\nswiftui=%s\npostgres=%s\nidentity=%s\n' \
+            "$CHANGES_RESULT" \
             "$QUALITY_RESULT" \
             "$SECURITY_AUDIT_RESULT" \
             "$RUST_RESULT" \
@@ -1013,8 +1335,9 @@ jobs:
             "$SWIFTUI_RESULT" \
             "$POSTGRES_RESULT" \
             "$IDENTITY_RESULT"
+          test "$CHANGES_RESULT" = success
+          test "$QUALITY_RESULT" = success
           for result in \
-            "$QUALITY_RESULT" \
             "$SECURITY_AUDIT_RESULT" \
             "$RUST_RESULT" \
             "$WASM_RESULT" \
@@ -1022,5 +1345,5 @@ jobs:
             "$SWIFTUI_RESULT" \
             "$POSTGRES_RESULT" \
             "$IDENTITY_RESULT"; do
-            test "$result" = success
+            test "$result" = success -o "$result" = skipped
           done

@@ -300,9 +300,13 @@ Nack classes):
   provider (such as `ArcaRelaySyncSession` in TypeScript and Swift) MAY requeue
   in-flight outbound changes, fetch a fresh short-lived ticket, reconnect, and
   flush pending writes, bounded by a finite `maxTokenRefreshAttempts` limit
-  (default `3`) that resets **only** upon receiving a durable `Ack` (or on
-  explicit `connect()` / `disconnect()`), never merely on `ServerHello` or
-  catch-up completion.
+  (default `3`). The limit counts refreshes that did not produce a working
+  connection. It resets upon receiving a durable `Ack` (or an authenticated
+  response on a thin or feed session), on explicit `connect()` /
+  `disconnect()`, and when the connection being lost had stayed connected for
+  at least 10 seconds, because its ticket had worked and its expiry is routine.
+  It never resets merely on `ServerHello` or catch-up completion, so a relay
+  that admits a session and then refuses its frames still ends the loop.
 
 ## Validation
 

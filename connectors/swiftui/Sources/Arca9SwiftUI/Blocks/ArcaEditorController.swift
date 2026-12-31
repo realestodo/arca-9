@@ -3,11 +3,15 @@ import CoreGraphics
 import Foundation
 import Observation
 
-/// Target caret offset when programmatically focusing an editable block.
+/// Target caret or selection when programmatically focusing an editable block.
 public enum ArcaCaretTarget: Equatable, Sendable {
     case offset(Int)
     case start
     case end
+    /// UTF-16 range to select. Find uses this so the hit is a selection, not a caret.
+    /// Callers that must keep keyboard focus elsewhere (the find field) rely on editors
+    /// applying this range without becoming first responder.
+    case selection(location: Int, length: Int)
 }
 
 /// Headless selection payload emitted by `ArcaBlockActions.onSelectionChange` and `ArcaEditorController`.

@@ -1,6 +1,6 @@
 # `@arca9/collab`
 
-TypeScript connector for the **Arca-9** collaborative document runtime (`v0.1.0-alpha.9`, MIT License, Node.js `>=22.0.0`).
+TypeScript connector for the **Arca-9** collaborative document runtime (`v0.1.0-alpha.10`, MIT License, Node.js `>=22.0.0`).
 
 `@arca9/collab` supports two client topologies over `sync-protocol-frame` v4:
 
@@ -34,7 +34,7 @@ Copy the `.tgz` archive into your repository (for example `vendor/`), verify its
 ```json
 {
   "dependencies": {
-    "@arca9/collab": "file:./vendor/arca9-collab-0.1.0-alpha.9.tgz"
+    "@arca9/collab": "file:./vendor/arca9-collab-0.1.0-alpha.10.tgz"
   }
 }
 ```
